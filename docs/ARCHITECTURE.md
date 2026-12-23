@@ -28,7 +28,8 @@ crates/
   mas-server    HTTP/JSON front end over a kernel; mas-client implements Space over HTTP
   mas-client
   mas-runner    trusted runner: executes kits, signs test-execution evidence
-  mas-flow      deterministic rules: fan-out, verification requests, merge actor, removal gate
+  mas-flow      deterministic rules: fan-out, stall detection, removal gate
+  mas-merge     per-realm merge actor: admission, verification requests, two-phase merge, reconciler
   mas-worker    realm agent: claims tasks, drives a harness, offers patches
   mas-cli       the `mas` binary: serve | keys | out | rd | scan | watch | claim | runner |
                 flow | merge | worker | ledger | demo
@@ -36,7 +37,7 @@ crates/
 
 Dependency direction: `mas-core` ← `mas-kernel`, `mas-client`, `mas-vocab`;
 `mas-trust` and `mas-harness` depend on neither kernel nor each other;
-`mas-vocab` ← `mas-runner`, `mas-flow`, `mas-worker`; `mas-cli` depends on all.
+`mas-vocab` ← `mas-runner`, `mas-flow`, `mas-merge`, `mas-worker`; `mas-cli` depends on all.
 Everything above the kernel is written against the `Space` trait, so it runs
 in-process or over HTTP unchanged.
 
@@ -104,7 +105,7 @@ All operations are issued through a handle bound to an authenticated principal.
 
 | Operation | Semantics |
 |---|---|
-| `out(tuple, opts)` | Insert. `opts`: `dedup` key (unique among live tuples of the same space and kind; on a hit the existing tuple is returned with `created = false`), `ttl`, `max_attempts`, `trace`, `idem`. Permission- and quota-checked; may be refused; never blocks. |
+| `out(tuple, opts)` | Insert. `opts`: `dedup` key (unique among live tuples of the same space and kind; on a hit the existing tuple is returned with `created = false`), `ttl`, `max_attempts`, `trace`, `idem`. Permission- and quota-checked; may be refused; never blocks. On a dedup hit, a caller who is neither the author nor allowed to read gets only id, rev, space, kind and dedup key back. |
 | `rd(template, timeout)` | Blocking non-consuming read of one match. A timeout asserts nothing about absence. Sees leased tuples; does not see dead ones unless `meta.dead = true`. |
 | `scan(template, limit)` | Consistent snapshot of all matches plus the revision it was taken at. |
 | `events(template, from_rev, max, timeout)` | Long-poll watch: ordered events with `rev > from_rev` whose tuple matches. Kinds: `out`, `taken`, `claimed`, `released`, `expired`, `dead`, `ttl`. Resumable from any revision. |
@@ -144,6 +145,11 @@ single writer makes it well defined.
 - **Lease clocks are frozen while the kernel is down.** On restart every lease and
   `not_before` is shifted by the downtime, so a restart never mass-expires claims.
 - TTL expiry removes the tuple (`ttl` event).
+- Expiries due at the same instant may be split over several revisions (bounded
+  commits); one tuple's `expired` and `dead` stay in one revision.
+- The per-author quota counts live tuples only. Blocked operations per principal are
+  limited (`Limits::max_waiters_per_principal`); beyond it a call that would have to
+  wait returns `Limit`.
 - Delivery is at-least-once. Effects outside the space must be idempotent or
   two-phase (see merge intent/record in §6).
 
@@ -193,6 +199,10 @@ Ed25519 throughout. A key id is `ed25519:` plus the hex SHA-256 of the public ke
 - **Owner keys** (one per realm owner): sign realm `policy`, `delegation`, `waiver`.
 - **Merge-actor keys** (one per realm): sign `verdict` and merge records.
 - **Agent keys**: sign patches (authorship claim only; never evidence).
+
+Revocation and expiry are judged by the hub-observed revision and time of the tuple
+that carried the envelope (`Observed`); a statement's own values can only count
+against it. A revoked key stays listed in `keys`.
 
 The prototype uses key files. The envelope and statement formats are DSSE and in-toto
 Statement v1, so Sigstore/SPIFFE identities can replace key files later without
@@ -267,6 +277,17 @@ patch_from: [bob]                 # persons; signed delegations extend this
 forbid_paths: ["tests/**"]        # a patch may not touch the oracle
 human_approval: none              # optional owner policy (premise 3)
 ```
+
+A `require` line may pin a kit by manifest digest (`kit`). The contract owner's
+`change` tuple may add pinned lines for the provider's own expand and contract patches
+(§11.4); the merge actor evaluates the realm policy plus those lines.
+
+Each `control` line expecting FAILED must be answered by a `green` line expecting
+PASSED over the same kit manifest and test tree, and every test that failed in control
+must have passed in green. If the context names an obligation, evidence must name it.
+A line with `fixture_old_path` needs a provider commit in the context. A `provider` kit
+manifest names the contract owner's realm and must be signed by an owner key of that
+realm. `passed_tests` and `failed_tests` together list each executed test exactly once.
 
 `evaluate(policy, context, evidence) -> Evaluation` is a pure function. The context
 gives realm, base, candidate, patch author, obligation and lineage target. Each
@@ -345,9 +366,10 @@ Service A changes an API contract in a breaking way; B, C and D consume it.
 6. **Remove.** The flow rule issues one blocking step:
    `step{ read(merge-record{realm: A, role: expand, target: d1}), absent(obligation{contract, target: d1, state ∈ {open, stalled, exhausted}}), absent(question{contract, state: open}), absent(problem{state: open}) → out(task{realm: A, role: contract}) }`.
    Nothing schedules this; it becomes satisfiable when the last consumer is proven.
-   A's contract patch is admitted only with `provider-verify` evidence: each consumer's
-   merged commit, with its own tests, passing against A's candidate with the old
-   behaviour removed.
+   A's contract patch is admitted only with `provider-verify` evidence (each consumer's
+   merged commit, with its own tests, passing against A's candidate) **and** a pinned
+   removal kit that positively asserts the old behaviour is gone. Consumer runs alone
+   cannot tell a removal from a no-op.
 
 Complications:
 
@@ -392,9 +414,13 @@ enum HarnessEvent {
   and normalises its NDJSON events. It never reads, stores or forwards credentials, and
   it pins the billing path: in seat mode it removes API-key variables from the child
   environment and records `billing_path = subscription` in every usage event.
-- `ApiHarness` (API-key mode): a minimal tool loop over the Anthropic Messages API with
-  file and command tools confined to the workspace; the key is read from the worker's
-  own environment.
+- `ApiHarness` (API-key mode): a minimal tool loop over the Anthropic Messages API. File
+  tools are confined to the workspace. `run_command` is off by default and is confined
+  only by the wrapper the worker configures. The key is read from the worker's own
+  environment and masked in every event.
+- `CliHarness` passes `--setting-sources user` to Claude Code by default, so a
+  repository's own settings, hooks and MCP servers cannot redirect a run to another
+  gateway or credential. Conventions a task needs travel in the brief.
 
 A harness edits files in a workspace; the worker turns the result into a patch. A
 harness never talks to the space.
@@ -417,3 +443,110 @@ organisations and trust domains; embargoed spaces; container sandboxing; wire-re
 kits and the old-path-quiet observer; contract revision mid-flight; flake/suspect
 handling; witnessed checkpoints; MCP/gRPC/A2A front ends; a web UI; fairness scheduling
 beyond a read-only ledger.
+
+## 11. Protocol details for v0.1
+
+These are the conventions `mas-vocab`, `mas-runner`, `mas-flow`, `mas-merge` and
+`mas-worker` share. Typed structs for every kind live in `mas-vocab`; nothing else
+builds tuples by hand.
+
+### 11.1 Identifiers
+
+- Space: `dev`. Commits are full git SHA-1 hex. Blob and statement digests are
+  `sha256:<hex>`.
+- Obligation key: `<contract>/<realm>` (also its dedup key and the value of
+  `discharges.obligation`).
+- Task key: `<realm>/<role>/<contract>/<target>/<round>`.
+- A tree digest of a test directory is `sha256` over the sorted list of
+  `(relative path, sha256 of content)` lines, ignoring `__pycache__/` and `*.pyc`.
+
+### 11.2 Additional and refined kinds
+
+| Kind | Fields | Payload | Dedup |
+|---|---|---|---|
+| `realm` | `realm`, `owner` | `{repo_url, branch, test_dir, framework, provides: [contract]}` | realm |
+| `task` | `realm`, `role`, `contract`, `target`, `round`, `open_to` (`owner` \| `delegates`), `obligation` | brief: `{objective, context: [{name, content}], constraints: [..], expected_output}` plus `{base_hint, fixture: {realm, commit} \| null}` | task key |
+| `patch` | `realm`, `role`, `contract`, `target`, `round`, `base`, `diff`, `task`, `author` | `{envelope (signed Patch statement), summary, touched: [paths]}` | realm/base/diff |
+| `verify-request` | `realm`, `subject`, `phase`, `kit` (manifest digest, or the literal `pre-existing`), `tests_from` (commit), `base`, `fixture_realm`, `fixture_commit`, `old_path` (`on` \| `off` \| `none`), `contract`, `target`, `role`, `obligation` (key or `none`), `runs`, `policy` (digest or `none`) | — | sha256 of all fields |
+| `evidence` | as `verify-request` plus `result`, `statement` (digest), `kit_manifest` (digest actually used) | `{envelope, log: blob digest}` | statement digest |
+| `test-kit` | `digest` (manifest digest), `realm`, `name`, `role`, `oracle`, `author`, `tree` | `{envelope (signed manifest), archive: blob digest}` | digest |
+| `rejection` | `realm`, `patch` (tuple id), `task`, `reason` (code) | `{detail}` | realm/patch |
+| `usage` | `person`, `realm`, `task`, `provider`, `mode`, `billing_path` | `{input_tokens, output_tokens, cost_usd, wall_ms}` | — |
+
+`open_to`: a task starts `owner`. When it has been unclaimed past the stall deadline
+the flow rule replaces it with `open_to = delegates` and marks the obligation `stalled`.
+
+### 11.3 Blobs and repositories
+
+- `BlobStore { put(bytes) -> digest, get(digest) -> bytes }`. Filesystem
+  implementation in `mas-vocab`; the server exposes `PUT /v1/blobs` and
+  `GET /v1/blobs/<digest>` for remote participants. Diffs, kit archives (tar) and test
+  logs are blobs.
+- Each realm's repository is reachable by the `repo_url` in its `realm` tuple (a local
+  bare repository in the demo). Workers and the runner only fetch. Only the merge
+  actor pushes: candidates to `refs/mas/candidates/<commit>`, and the branch by
+  compare-and-swap (`--force-with-lease=<branch>:<base>`). In v0.1 this is convention;
+  a forge ref rule or pre-receive hook must enforce it before real use.
+- A patch is `git diff --binary <base>` of the worker's workspace. The merge actor
+  builds the candidate as: check out `<base>`, `git apply --index`, commit with fixed
+  identity `mas-merge <realm>` and the patch tuple's `created_at` as author and
+  committer date, so the candidate id is reproducible. Touched paths come from
+  `git diff -z --no-renames --name-only`.
+
+### 11.4 Verification requests per work role
+
+`fixture` for consumers is the provider's merged expand commit
+(`merge-record{realm: provider, role: expand, contract, target}`).
+
+| Role | Requests issued by the merge actor |
+|---|---|
+| `adapt` (consumer) | `control`: subject = base, kit `pre-existing`, tests from base, fixture old path off. `green`: subject = candidate, tests from base, old path off, `runs` = policy `min_runs`. `regression`: subject = candidate, tests from base, old path on. |
+| `expand` (provider) | `regression`: subject = candidate, kit `pre-existing`, tests from base, no fixture. Plus one request per pinned line in `change.payload.require.expand` (provider kits run with the candidate itself as fixture). |
+| `contract` (provider) | `regression` as above; pinned lines from `change.payload.require.contract`; and one `provider-verify` per proven consumer: subject = the consumer's merged commit, kit `pre-existing`, tests from that commit, fixture = this realm's candidate. |
+
+For a `pre-existing` kit the runner lists the tests in the test tree, mints a
+deterministic kit manifest (so control and green share one manifest digest), signs it,
+and publishes it as a `test-kit` if not already present.
+
+`change.payload.require = { expand: [RequireLine], contract: [RequireLine] }`, each
+line pinning a published provider kit by manifest digest.
+
+### 11.5 Runner contract
+
+- Runs each request in a fresh directory: export the subject commit; overlay the test
+  directory from `tests_from`; export the fixture commit beside it.
+- Environment given to tests: `MAS_FIXTURE_DIR` (provider checkout, or the subject
+  itself for provider kits), `MAS_OLD_PATH` (`on`/`off`), `PYTHONDONTWRITEBYTECODE=1`,
+  a minimal `PATH`; nothing else from the runner's environment, in particular no
+  `MAS_*` credentials.
+- Framework adapters are owned by the runner. `python-unittest`: the runner's own
+  script discovers the tests (declared), runs them and reports per-test outcomes;
+  output from the code under test is never parsed for results.
+- The statement follows §4.3; `discharges` is set whenever `obligation != none`;
+  for `provider-verify` with a `pre-existing` kit `tests.source_commit` is the subject.
+- Completion is one step: `consume(request lease) → out(evidence)`. A failed run is
+  still evidence (`FAILED`), not an error. Infrastructure errors release the request.
+
+### 11.6 Merge actor loop
+
+For its realm: claim a `patch`; verify the signed authorship statement; admission
+(`patch_from` or signed delegation, `forbid_paths`, base equals branch head); build and
+publish the candidate; out the verify-requests of §11.4 (dedup makes this idempotent);
+wait for matching `evidence`, verifying each envelope with
+`Observed::at(tuple rev, tuple time)`; evaluate; on success the two-phase merge of §6
+step 5; on a definite failure out a `rejection` and re-open the task with `round + 1`,
+or mark the obligation `exhausted` after `max_rounds` (default 3). It renews its patch
+lease while waiting and gives up cleanly if the lease is lost. A reconciler handles
+`merge-intent` without `merge-record` after a crash by comparing with the branch head.
+
+### 11.7 Worker loop
+
+Configuration: person, agent key, owned realms, harness. Claims `task` tuples for
+owned realms, and for realms where a signed `delegation` names the person and the task
+is `open_to = delegates`. For a claimed task: fetch the realm at its branch head into a
+fresh workspace, materialise the fixture if the brief names one, run the harness with
+the task's brief, renew the lease on progress, and on `Done` compute the diff, store
+it as a blob, sign a Patch statement and out the `patch`, then consume the task in the
+same step. On `LimitHit` or `Refused` it releases the task (no attempt is burned) and
+publishes `capacity{state: limit}` with a TTL. Usage events are summed into one `usage`
+tuple per task. An empty diff is reported as a failed attempt, not as a patch.
