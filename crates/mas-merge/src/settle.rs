@@ -1,0 +1,606 @@
+//! How a decision takes effect: the merge and the rejection.
+
+use std::time::Duration;
+
+use mas_core::{Claimed, Commit, EventKind, MetaKey, OutOpts, Space, Step, Stored, Template};
+use mas_trust::{
+    evaluate_with, sign_statement, verdict_statement, Evaluation, Statement, TaskRole, Verifier,
+};
+use mas_vocab::kinds::{self, ContextDoc, IssueState, Obligation, ObligationState, Task};
+use mas_vocab::{BlobStore, CommitId, GitError, Kind, StepExt, Typed, VocabError};
+
+use crate::ancestry::contains;
+use crate::config::{reason, Checkpoint, Halt, Next, Outcome};
+use crate::plan::{provable, Plan};
+use crate::rules::{is_genuine, newer_than, Rules};
+use crate::{MergeActor, MergeError};
+
+/// Longest explanation put into a rejection and into the next brief.
+const MAX_DETAIL: usize = 16 * 1024;
+
+/// Attempts at a step that depends on tuples others may change meanwhile.
+const TRIES: u32 = 20;
+const TRY_AGAIN: Duration = Duration::from_millis(25);
+
+/// Cuts a text to at most `max` bytes.
+pub(crate) fn cut(mut text: String, max: usize) -> String {
+    if text.len() > max {
+        let mut end = max;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+    }
+    text
+}
+
+/// Appends an `out` without a dedup key.
+///
+/// The kernel lets every merge actor write these kinds, under any key, and what it finds
+/// under a key it keeps. So another realm's actor could occupy ours, and a verdict or record
+/// of our own that lost its standing would shut out its replacement. Instead, steps
+/// make sure by guards that there is nothing by *this* principal yet that counts.
+fn out_undeduped<T: Kind>(step: Step, space: &str, item: &T) -> Result<Step, VocabError> {
+    Ok(step.out_with(item.to_tuple(space)?, OutOpts::new()))
+}
+
+fn by(author: &str, template: impl Into<Template>) -> Template {
+    template.into().meta(MetaKey::Author, author)
+}
+
+/// The tuple of a kind that a commit created, as the space stamped it.
+fn stored<T: Kind>(commit: &Commit) -> Option<Typed<T>> {
+    let outs = commit.outs.iter().filter(|o| o.created);
+    let mut outs = outs.filter(|o| o.tuple.tuple.kind == T::KIND);
+    outs.find_map(|o| Typed::try_from(o.tuple.clone()).ok())
+}
+
+/// Whether `record` is this actor's valid record of what `intent` announced. Contract, target
+/// and role are not signed, but must agree.
+fn records_intent(
+    record: &Typed<kinds::MergeRecord>,
+    intent: &kinds::MergeIntent,
+    identity: &str,
+    verifier: &Verifier,
+) -> bool {
+    record.envelope.author == identity
+        && (&record.contract, &record.target, record.role)
+            == (&intent.contract, &intent.target, intent.role)
+        && record.candidate == intent.candidate
+        && is_genuine(record, verifier)
+}
+
+impl<S: Space, B: BlobStore> MergeActor<S, B> {
+    /// First phase: verdict and intent, provided the lease is held, nothing blocks and the
+    /// rules are still the same. `None` if they are not, so that all has to be looked at
+    /// again.
+    pub(crate) async fn decide(
+        &self,
+        rules: &Rules,
+        claimed: &Claimed,
+        patch: &kinds::Patch,
+        plan: &Plan,
+        evaluation: &Evaluation,
+        candidate: &CommitId,
+    ) -> Result<Option<Typed<kinds::MergeIntent>>, Halt> {
+        let space = &self.config.space;
+        let intent = kinds::MergeIntent {
+            realm: patch.realm.clone(),
+            contract: patch.contract.clone(),
+            target: patch.target.clone(),
+            base: patch.base.clone(),
+            candidate: candidate.clone(),
+            role: patch.role,
+            patch: claimed.id(),
+            task: patch.task.clone(),
+        };
+        let contract = &patch.contract;
+        let mut blocking: Vec<(Template, String)> = vec![
+            (
+                kinds::Problem::about(space, contract).into(),
+                format!("a problem is open for {contract}"),
+            ),
+            (
+                by(
+                    &rules.identity,
+                    kinds::MergeIntent::template_in(space)
+                        .realm(&patch.realm)
+                        .candidate(candidate),
+                ),
+                format!("candidate {candidate} is being merged for another patch"),
+            ),
+        ];
+        if patch.role == TaskRole::Contract {
+            // The flow rule checks these before it issues the task, but a patch can be
+            // offered without one, and either can come up while the task is worked on.
+            let obligations = Obligation::template_in(space)
+                .contract(contract)
+                .target(&patch.target)
+                .state(ObligationState::BLOCKING);
+            let questions = kinds::Question::template_in(space)
+                .contract(contract)
+                .state(IssueState::Open);
+            blocking.push((
+                obligations.into(),
+                format!("an unproven obligation is open for {contract}"),
+            ));
+            blocking.push((
+                questions.into(),
+                format!("a question is open for {contract}"),
+            ));
+        }
+        let mut step = Step::new().guard(claimed.holds());
+        for (template, _) in &blocking {
+            step = step.absent(template.clone());
+        }
+        let step = self
+            .out_verdict(step, rules, plan, evaluation, candidate)
+            .await?;
+        let step = out_undeduped(step, space, &intent)?;
+        let Some(commit) = self.space.step(&step, Duration::ZERO).await? else {
+            for (template, why) in blocking {
+                if self.space.rd(&template, Duration::ZERO).await?.is_some() {
+                    return Err(Halt::Defer(why));
+                }
+            }
+            return Ok(None);
+        };
+        self.check_verdict(rules, &commit)?;
+        let intent = stored::<kinds::MergeIntent>(&commit);
+        // The reconciler only believes intents of this principal, so without this a crash
+        // from here on could not be repaired.
+        match intent.filter(|i| i.envelope.author == rules.identity) {
+            Some(intent) => Ok(Some(intent)),
+            None => {
+                let why = "the merge intent is not in the space under this actor's name";
+                Err(MergeError::NotReady(why.into()).into())
+            }
+        }
+    }
+
+    /// Adds the verdict to a step, on condition that the rules it goes by are still in force
+    /// and that no other instance of this actor was faster.
+    async fn out_verdict(
+        &self,
+        mut step: Step,
+        rules: &Rules,
+        plan: &Plan,
+        evaluation: &Evaluation,
+        candidate: &CommitId,
+    ) -> Result<Step, Halt> {
+        let space = &self.config.space;
+        let (context, lineage) = (&plan.context, &plan.context.lineage);
+        let statement = verdict_statement(&rules.policy, context, evaluation)?;
+        let verdict = kinds::Verdict {
+            realm: context.realm.clone(),
+            contract: lineage.contract.clone(),
+            target: lineage.target.clone(),
+            subject: candidate.clone(),
+            satisfied: evaluation.satisfied,
+            envelope: sign_statement(&statement, &self.key)?,
+            evaluation: serde_json::to_value(evaluation).unwrap_or_default(),
+        };
+        // There may be one from an attempt whose intent was withdrawn, or by a key that has
+        // been revoked. It stays, as history, and the new one stands beside it.
+        let earlier = kinds::Verdict::template_in(space)
+            .realm(&verdict.realm)
+            .subject(candidate);
+        let (_, last) = self.all_seen(&earlier).await?;
+        step = step.absent(by(&rules.identity, newer_than(earlier, last)));
+        for guard in &rules.unchanged {
+            step = step.guard(guard.clone());
+        }
+        Ok(out_undeduped(step, space, &verdict)?)
+    }
+
+    /// Nothing may be pushed on a verdict that others will not accept.
+    fn check_verdict(&self, rules: &Rules, commit: &Commit) -> Result<(), MergeError> {
+        match stored::<kinds::Verdict>(commit) {
+            Some(verdict) => Ok(verdict.verify(&rules.verifier).map(drop)?),
+            None => Err(MergeError::NotReady(
+                "the space did not store the verdict".into(),
+            )),
+        }
+    }
+
+    /// Whether there is a valid verdict for what an intent announces.
+    pub(crate) async fn vouched(
+        &self,
+        rules: &Rules,
+        intent: &kinds::MergeIntent,
+    ) -> Result<bool, MergeError> {
+        let verdicts = kinds::Verdict::template_in(&self.config.space)
+            .realm(&intent.realm)
+            .subject(&intent.candidate)
+            .contract(&intent.contract)
+            .target(&intent.target)
+            .satisfied(true);
+        let verdicts = self.all(&verdicts).await?;
+        Ok(verdicts.iter().any(|v| v.verify(&rules.verifier).is_ok()))
+    }
+
+    /// Judges a candidate anew that is in the branch already, on an intent of this actor
+    /// whose verdict has lost its standing. The author is not judged again: that was done
+    /// before the branch moved and cannot be undone by leaving the merge unrecorded.
+    ///
+    /// Does not wait for evidence. What is missing is asked for and used by a later pass.
+    pub(crate) async fn vouch_again(
+        &self,
+        rules: &Rules,
+        intent: &Typed<kinds::MergeIntent>,
+        held: Option<&Claimed>,
+    ) -> Result<(), Halt> {
+        let patch = match held {
+            Some(c) => Some(c.tuple.clone()),
+            None => self.former_patch(intent.patch).await?,
+        };
+        let Some(patch) = patch else {
+            let why = format!("patch {} is nowhere to be found", intent.patch);
+            return Err(Halt::Defer(why));
+        };
+        let patch = Typed::<kinds::Patch>::try_from(patch)?;
+        let plan = self.plan(rules, &patch, &intent.candidate, true).await?;
+        let found = self.gather(&rules.verifier, &plan.requests).await?;
+        if !found.unproven.is_empty() {
+            for request in &found.unproven {
+                self.ask(request).await?;
+            }
+            return Err(Halt::Defer(found.missing()));
+        }
+        let statements = &found.statements;
+        let evaluation = evaluate_with(&rules.policy, &plan.extra, &plan.context, statements);
+        if !evaluation.satisfied {
+            return Err(Halt::Defer(evaluation.explain()));
+        }
+        let mut step = Step::new().read(intent.this());
+        if let Some(claimed) = held {
+            step = step.guard(claimed.holds());
+        }
+        let step = self
+            .out_verdict(step, rules, &plan, &evaluation, &intent.candidate)
+            .await?;
+        match self.space.step(&step, Duration::ZERO).await? {
+            Some(commit) => Ok(self.check_verdict(rules, &commit)?),
+            None => Err(Halt::Defer(
+                "the rules changed while the merge was judged again".into(),
+            )),
+        }
+    }
+
+    /// Rejects the patch of an intent because the branch went elsewhere, and withdraws the
+    /// intent.
+    pub(crate) async fn overtaken(
+        &self,
+        rules: &Rules,
+        intent: &Typed<kinds::MergeIntent>,
+        held: Option<&Claimed>,
+        head: &CommitId,
+    ) -> Result<Outcome, MergeError> {
+        let detail = format!(
+            "the branch moved from {} to {head} before the patch could land",
+            intent.base
+        );
+        let patch = match held {
+            Some(c) => Some(c.tuple.clone()),
+            None => self.former_patch(intent.patch).await?,
+        };
+        let (patch, why) = (patch.as_ref(), reason::STALE_BASE);
+        self.reject(rules, held, Some(intent), patch, why, detail)
+            .await
+    }
+
+    /// Second and third phase, for an intent with a valid verdict: advances the branch
+    /// unless that has happened, and records it. If the branch went elsewhere, rejects the
+    /// patch and withdraws the intent.
+    pub(crate) async fn land(
+        &self,
+        rules: &Rules,
+        intent: &Typed<kinds::MergeIntent>,
+        held: Option<&Claimed>,
+    ) -> Result<Outcome, MergeError> {
+        let realm = &rules.realm;
+        let advance = self.git.advance_branch(
+            &realm.repo_url,
+            &realm.branch,
+            &intent.base,
+            &intent.candidate,
+        );
+        match self.bounded(advance).await {
+            Ok(_) => {}
+            Err(GitError::BranchMoved {
+                actual: Some(head), ..
+            }) => {
+                // Somebody may have built on the candidate before its merge was recorded.
+                let built_on = contains(&realm.repo_url, &head, &intent.candidate);
+                if !self.bounded(built_on).await? {
+                    return self.overtaken(rules, intent, held, &head).await;
+                }
+            }
+            Err(e) => return Err(e.into()),
+        }
+        self.checkpoint(Checkpoint::Pushed)?;
+        self.record(rules, intent, held).await
+    }
+
+    async fn record(
+        &self,
+        rules: &Rules,
+        intent: &Typed<kinds::MergeIntent>,
+        held: Option<&Claimed>,
+    ) -> Result<Outcome, MergeError> {
+        let statement = Statement::new(mas_trust::MergeRecord {
+            realm: intent.realm.clone(),
+            base: intent.base.to_string(),
+            candidate: intent.candidate.to_string(),
+            observed_ref: format!("refs/heads/{}", rules.realm.branch),
+        })?;
+        let record = kinds::MergeRecord {
+            realm: intent.realm.clone(),
+            contract: intent.contract.clone(),
+            target: intent.target.clone(),
+            base: intent.base.clone(),
+            candidate: intent.candidate.clone(),
+            role: intent.role,
+            envelope: sign_statement(&statement, &self.key)?,
+            patch: intent.patch,
+            task: intent.task.clone(),
+        };
+        let space = &self.config.space;
+        let own = by(
+            &rules.identity,
+            kinds::MergeRecord::template_in(space)
+                .realm(&record.realm)
+                .candidate(&record.candidate),
+        );
+        let merged = Outcome::Merged {
+            candidate: intent.candidate.clone(),
+        };
+        for _ in 0..TRIES {
+            let mut step = Step::new();
+            if let Some(claimed) = held {
+                step = step.guard(claimed.consume());
+            }
+            if intent.role == TaskRole::Adapt {
+                // The branch has moved, so the record must be written whatever became of
+                // the obligation meanwhile. If another patch exhausted it, the realm has
+                // adapted all the same.
+                let obligation = self.obligation(&intent.contract).await?;
+                if let Some(o) = obligation.filter(|o| {
+                    o.target == intent.target && ObligationState::BLOCKING.contains(&o.state)
+                }) {
+                    step = step.replace(&o, &o.with_state(ObligationState::Proven))?;
+                }
+            }
+            let (records, last) = self.records(intent).await?;
+            let recorded = records
+                .iter()
+                .any(|r| records_intent(r, intent, &rules.identity, &rules.verifier));
+            if !recorded {
+                step = step.absent(newer_than(own.clone(), last));
+                step = out_undeduped(step, space, &record)?;
+            }
+            if step.guards.is_empty() {
+                return Ok(merged);
+            }
+            if let Some(commit) = self.space.step(&step, Duration::ZERO).await? {
+                let valid = |r: Typed<_>| {
+                    records_intent(&r, intent, &rules.identity, &rules.verifier).then_some(())
+                };
+                if !recorded && stored(&commit).and_then(valid).is_none() {
+                    // The intent is still there, so the reconciler comes back to it.
+                    let why = "the merge record this actor wrote does not verify";
+                    return Err(MergeError::NotReady(why.into()));
+                }
+                return Ok(merged);
+            }
+            tokio::time::sleep(TRY_AGAIN).await;
+        }
+        Err(MergeError::Contended("record the merge"))
+    }
+
+    /// Everything that calls itself a record of the intent's merge, and the last id.
+    async fn records(
+        &self,
+        intent: &kinds::MergeIntent,
+    ) -> Result<(Vec<Typed<kinds::MergeRecord>>, u64), MergeError> {
+        let template = kinds::MergeRecord::template_in(&self.config.space)
+            .realm(&intent.realm)
+            .candidate(&intent.candidate);
+        self.all_seen(&template).await
+    }
+
+    /// Whether the intent's merge is validly on record.
+    pub(crate) async fn is_recorded(
+        &self,
+        rules: &Rules,
+        intent: &kinds::MergeIntent,
+    ) -> Result<bool, MergeError> {
+        let (records, _) = self.records(intent).await?;
+        let (identity, verifier) = (&rules.identity, &rules.verifier);
+        Ok(records
+            .iter()
+            .any(|r| records_intent(r, intent, identity, verifier)))
+    }
+
+    /// Turns a patch down in one step: consumes it, withdraws the intent if there is one,
+    /// says why, and reopens or exhausts the work.
+    ///
+    /// `patch` is the tuple as it is or was; it may be unknown if the patch is gone. A patch
+    /// that is neither held nor has an intent is one the space has given up.
+    pub(crate) async fn reject(
+        &self,
+        rules: &Rules,
+        held: Option<&Claimed>,
+        intent: Option<&Typed<kinds::MergeIntent>>,
+        patch: Option<&Stored>,
+        reason: &str,
+        detail: String,
+    ) -> Result<Outcome, MergeError> {
+        let space = &self.config.space;
+        let detail = cut(detail, MAX_DETAIL);
+        let task = match patch {
+            Some(patch) => self.consumed_task(patch).await?,
+            None => None,
+        };
+        let id = patch
+            .map(Stored::id)
+            .or(intent.map(|i| i.patch))
+            .unwrap_or_default();
+        let rejection = kinds::Rejection {
+            realm: self.config.realm.clone(),
+            reason: reason.into(),
+            patch: id,
+            task: patch
+                .and_then(|p| p.tuple.get_str("task"))
+                .unwrap_or(mas_vocab::NONE)
+                .into(),
+            detail: detail.clone(),
+        };
+        let head = self
+            .git
+            .branch_head(&rules.realm.repo_url, &rules.realm.branch);
+        let head = self.bounded(head).await.ok().flatten();
+
+        for _ in 0..TRIES {
+            let mut step = Step::new();
+            if let Some(claimed) = held {
+                step = step.guard(claimed.consume());
+            }
+            if let Some(intent) = intent {
+                step = step.take(intent.this());
+            }
+            if held.is_none() {
+                step = step.absent(self.own_rejection(rules, id));
+            }
+            step = out_undeduped(step, space, &rejection)?;
+            let mut next = Next::Nothing;
+            if let Some(task) = &task {
+                (step, next) = self.follow_up(step, task, reason, &detail, &head).await?;
+            }
+            if self.space.step(&step, Duration::ZERO).await?.is_some() {
+                return Ok(Outcome::Rejected {
+                    reason: reason.into(),
+                    detail,
+                    next,
+                });
+            }
+            tokio::time::sleep(TRY_AGAIN).await;
+        }
+        Err(MergeError::Contended("reject the patch"))
+    }
+
+    /// Matches the rejection of a patch by this actor.
+    pub(crate) fn own_rejection(&self, rules: &Rules, patch: u64) -> Template {
+        let template = kinds::Rejection::template_in(&self.config.space)
+            .realm(&self.config.realm)
+            .patch(patch);
+        by(&rules.identity, template)
+    }
+
+    /// Adds to a rejection step what becomes of the task.
+    async fn follow_up(
+        &self,
+        mut step: Step,
+        task: &Task,
+        reason: &str,
+        detail: &str,
+        head: &Option<CommitId>,
+    ) -> Result<(Step, Next), MergeError> {
+        let space = &self.config.space;
+        let obligation = match task.role {
+            TaskRole::Adapt => self.obligation(&task.contract).await?,
+            _ => None,
+        };
+        if let Some(o) = &obligation {
+            // In another round, the work goes on without this patch: a sibling of it, or
+            // somebody else, has taken it there.
+            if o.target != task.target || !provable(o.state) || o.round != task.round {
+                return Ok((step, Next::Nothing));
+            }
+        }
+        if task.round >= self.config.max_rounds {
+            if let Some(o) = &obligation {
+                step = step.replace(o, &o.with_state(ObligationState::Exhausted))?;
+            }
+            let slug = format!("exhausted:{}", task.key());
+            let problem = kinds::Problem {
+                key: kinds::Problem::key_for(&task.contract, &slug),
+                state: IssueState::Open,
+                text: format!(
+                    "Task {} was rejected in its last round ({reason}).\n{detail}",
+                    task.key()
+                ),
+            };
+            return Ok((step.out_kind(space, &problem)?, Next::Exhausted));
+        }
+        let round = task.round.saturating_add(1);
+        if let Some(o) = &obligation {
+            step = step.replace(o, &o.with_round(round))?;
+        }
+        let mut again = task.with_round(round);
+        again.brief.context.push(ContextDoc {
+            name: format!("rejection of round {}", task.round),
+            content: format!("{reason}: {detail}"),
+        });
+        if head.is_some() {
+            again.base_hint.clone_from(head);
+        }
+        Ok((step.out_kind(space, &again)?, Next::Reopened { round }))
+    }
+
+    /// The task that was consumed by the very step that offered the patch. Only then does
+    /// a rejection leave work undone: a patch that merely names a task takes nothing away,
+    /// and must not be able to multiply tasks.
+    ///
+    /// Nor must several patches offered by one step. One answers for the task: the first
+    /// that names it, or the first of all if none does.
+    async fn consumed_task(&self, patch: &Stored) -> Result<Option<Task>, MergeError> {
+        let rev = patch.envelope.rev;
+        let tasks = Task::template_in(&self.config.space).realm(&self.config.realm);
+        let tasks = self.happened(&tasks, rev, EventKind::Taken).await?;
+        if tasks.is_empty() {
+            return Ok(None);
+        }
+        let patches = Template::new(&self.config.space, kinds::Patch::KIND)
+            .eq("realm", self.config.realm.as_str());
+        let mut patches = self.happened(&patches, rev, EventKind::Out).await?;
+        patches.sort_by_key(Stored::id);
+        let answers = |task: &Task| {
+            let key = task.key();
+            let naming = patches
+                .iter()
+                .find(|p| p.tuple.get_str("task") == Some(&key));
+            naming.or(patches.first()).map(Stored::id) == Some(patch.id())
+        };
+        Ok(tasks
+            .iter()
+            .filter_map(|t| Task::from_tuple(&t.tuple).ok())
+            .find(answers))
+    }
+
+    /// What happened to matching tuples in one revision.
+    async fn happened(
+        &self,
+        template: &Template,
+        rev: u64,
+        kind: EventKind,
+    ) -> Result<Vec<Stored>, MergeError> {
+        // Revisions are never split, so this gets all of it.
+        let batch = self
+            .space
+            .events(template, rev.saturating_sub(1), 1, Duration::ZERO)
+            .await?;
+        let events = batch.events.into_iter();
+        Ok(events
+            .filter(|e| e.rev == rev && e.kind == kind)
+            .map(|e| e.tuple)
+            .collect())
+    }
+
+    /// A patch that is no longer alive, as it was offered.
+    async fn former_patch(&self, id: u64) -> Result<Option<Stored>, MergeError> {
+        let template = Template::new(&self.config.space, kinds::Patch::KIND).id(id);
+        let batch = self.space.events(&template, 0, 1, Duration::ZERO).await?;
+        Ok(batch.events.into_iter().next().map(|e| e.tuple))
+    }
+}

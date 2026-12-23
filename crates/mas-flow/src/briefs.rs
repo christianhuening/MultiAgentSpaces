@@ -1,0 +1,122 @@
+//! The texts agents get. A brief is all an agent sees besides the checkout, so it must
+//! stand on its own.
+
+use mas_trust::FixtureRef;
+use mas_vocab::kinds::{Change, ContextDoc, MergeRecord, Realm, TaskBrief};
+
+const SCOPE: &str = "Change only what this task needs; keep all unrelated behaviour as it is.";
+
+fn hands_off_tests(realm: Option<&Realm>) -> String {
+    match realm {
+        Some(r) => format!(
+            "Do not add, change or delete anything below {}/: a patch that touches the \
+             tests is turned down.",
+            r.test_dir
+        ),
+        None => "Do not add, change or delete tests: a patch that touches them is turned \
+                 down."
+            .into(),
+    }
+}
+
+fn what_changes(change: &Change) -> String {
+    if change.description.trim().is_empty() {
+        "See the context documents for what changes.".into()
+    } else {
+        format!("What changes: {}", change.description.trim())
+    }
+}
+
+/// For a consumer: move to the new version.
+pub(crate) fn adapt(
+    change: &Change,
+    realm: &str,
+    tuple: Option<&Realm>,
+    fixture: &FixtureRef,
+) -> TaskBrief {
+    let Change {
+        contract, from, to, ..
+    } = change;
+    let provider = &change.realm;
+    TaskBrief {
+        objective: format!(
+            "This repository, realm {realm:?}, uses the contract {contract:?} of realm \
+             {provider:?}. The contract changes in a breaking way, from version {from} to \
+             version {to}. Adapt this repository so that it works with the new version.\n\n{}",
+            what_changes(change)
+        ),
+        context: change.context.clone(),
+        constraints: vec![
+            hands_off_tests(tuple),
+            SCOPE.into(),
+            format!(
+                "Use only the new version of {contract:?}. The provider still serves the old \
+                 behaviour next to the new one, but removes it once all consumers have moved."
+            ),
+        ],
+        expected_output: format!(
+            "The repository's own tests, unchanged, pass against realm {provider:?} at commit \
+             {}, both while it still serves the old behaviour (MAS_OLD_PATH=on) and with the \
+             old behaviour switched off (MAS_OLD_PATH=off).",
+            fixture.commit
+        ),
+    }
+}
+
+/// How a consumer was settled.
+pub(crate) struct Consumer<'a> {
+    pub realm: &'a str,
+    /// What proved it; `None` if it was waived.
+    pub merged: Option<&'a MergeRecord>,
+}
+
+/// For the provider: remove the old behaviour.
+pub(crate) fn contract(
+    change: &Change,
+    tuple: Option<&Realm>,
+    consumers: &[Consumer<'_>],
+) -> TaskBrief {
+    let Change {
+        contract, from, to, ..
+    } = change;
+    let mut list = String::new();
+    for c in consumers {
+        let how = match c.merged {
+            Some(m) => format!("proven, merged as {}", m.candidate),
+            None => "waived by its owner, not proven".to_owned(),
+        };
+        list.push_str(&format!("{}: {how}\n", c.realm));
+    }
+    if list.is_empty() {
+        list.push_str("No realm has declared a dependency on this contract.\n");
+    }
+    let mut context = change.context.clone();
+    context.push(ContextDoc {
+        name: "consumers".into(),
+        content: list,
+    });
+    TaskBrief {
+        objective: format!(
+            "This repository, realm {:?}, provides the contract {contract:?} and currently \
+             serves two versions of it: the old one, {from}, and the new one, {to}. Every \
+             known consumer has moved to the new version (see the document \"consumers\"). \
+             Remove the old behaviour, together with the switch that turns it off \
+             (MAS_OLD_PATH).\n\n{}",
+            change.realm,
+            what_changes(change)
+        ),
+        context,
+        constraints: vec![
+            hands_off_tests(tuple),
+            SCOPE.into(),
+            "The new behaviour must stay exactly as it is: the listed consumers are tested \
+             against the result."
+                .into(),
+        ],
+        expected_output: format!(
+            "Only the new version of {contract:?} is served, whatever MAS_OLD_PATH is set to, \
+             and no trace of the old one is left in the code. The repository's own tests, \
+             unchanged, pass."
+        ),
+    }
+}

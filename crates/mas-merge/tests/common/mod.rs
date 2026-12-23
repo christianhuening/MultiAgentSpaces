@@ -1,0 +1,516 @@
+//! The demo world over a real kernel, with the other actors played by hand.
+#![allow(dead_code)]
+
+use std::path::Path;
+use std::process::Command;
+use std::sync::Arc;
+use std::time::Duration;
+
+use mas_core::{Claimed, Space, Step};
+use mas_demo::{names, repo_fixtures_dir, DemoOptions, DemoWorld, CONSUMERS, CONTRACT};
+use mas_kernel::{Clock, Handle, Kernel, Location, ManualClock, SystemClock};
+use mas_merge::{Checkpoint, MergeActor, MergeConfig, Outcome};
+use mas_trust::*;
+use mas_vocab::kinds::{
+    Evidence, MergeRecord, Obligation, ObligationState, OpenTo, Patch, Task, TaskBrief,
+    VerifyRequest,
+};
+use mas_vocab::{
+    out_kind, scan_kind, BlobStore, CommitId, FsBlobStore, Git, Kind, KitSelector, StepExt, Typed,
+    DEFAULT_SPACE as DEV,
+};
+use tempfile::TempDir;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+pub type Actor = MergeActor<Handle, Arc<FsBlobStore>>;
+pub const NOW: Duration = Duration::ZERO;
+
+pub struct Bench {
+    dir: TempDir,
+    pub world: Arc<DemoWorld>,
+    pub kernel: Kernel,
+}
+
+/// What the played runner does with a request.
+#[derive(Clone)]
+pub enum Answer {
+    /// Signs this result.
+    Signed(TestResult),
+    /// Signs the expected result with another key.
+    Forged(String),
+    /// Signs the expected result, but observed on another commit.
+    Misplaced(CommitId),
+}
+
+/// What the scenario's tests really do.
+pub fn truth(r: &VerifyRequest) -> Answer {
+    Answer::Signed(match r.phase {
+        Phase::Control => TestResult::Failed,
+        _ => TestResult::Passed,
+    })
+}
+
+/// Answers requests until dropped.
+pub struct Runner(JoinHandle<()>);
+impl Drop for Runner {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl Bench {
+    /// The seeded world, before the change is proposed.
+    pub async fn bare(clock: Arc<dyn Clock>) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let options = DemoOptions::default();
+        let world = DemoWorld::create(&repo_fixtures_dir(), &dir.path().join("w"), options)
+            .await
+            .unwrap();
+        let mut config = world.kernel_config();
+        config.backoff_base_ms = 1;
+        let kernel = Kernel::open_with_clock(&Location::Memory, config, clock).unwrap();
+        world.seed(|p| kernel.handle(p)).await.unwrap();
+        // So that every movement of a branch leaves a line in its log.
+        for r in world.realms() {
+            let args = ["config", "core.logAllRefUpdates", "always"];
+            let mut git = Command::new("git");
+            git.arg("-C").arg(r.tuple.repo_url.as_str()).args(args);
+            assert!(git.status().unwrap().success());
+        }
+        Bench {
+            dir,
+            world: Arc::new(world),
+            kernel,
+        }
+    }
+
+    /// The change is proposed.
+    pub async fn proposed() -> Self {
+        Self::proposed_at(Arc::new(SystemClock::new())).await
+    }
+
+    pub async fn proposed_at(clock: Arc<dyn Clock>) -> Self {
+        let b = Self::bare(clock).await;
+        let alice = b.handle(&names::owner("alice"));
+        b.world.propose_change(&alice).await.unwrap().unwrap();
+        b
+    }
+
+    /// The provider has expanded, and every consumer has its obligation and task.
+    pub async fn expanded() -> Self {
+        Self::expanded_at(Arc::new(SystemClock::new())).await
+    }
+
+    pub async fn manual() -> (Self, Arc<ManualClock>) {
+        let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+        (Self::expanded_at(clock.clone()).await, clock)
+    }
+
+    async fn expanded_at(clock: Arc<dyn Clock>) -> Self {
+        let b = Self::proposed_at(clock).await;
+        let runner = b.runner(truth);
+        b.offer("alice", "a", "inventory_api/expand.py").await;
+        b.expect_merge("a").await;
+        drop(runner);
+        let flow = b.handle(names::FLOW);
+        for realm in CONSUMERS {
+            let obligation = Obligation {
+                contract: CONTRACT.into(),
+                realm: realm.into(),
+                target: b.world.d1().into(),
+                state: ObligationState::Open,
+                round: 1,
+            };
+            out_kind(&flow, DEV, &obligation).await.unwrap();
+            b.task(realm, TaskRole::Adapt, Some(obligation.key())).await;
+        }
+        b
+    }
+
+    pub async fn task(&self, realm: &str, role: TaskRole, obligation: Option<String>) {
+        let task = Task {
+            realm: realm.into(),
+            contract: CONTRACT.into(),
+            target: self.world.d1().into(),
+            role,
+            round: 1,
+            open_to: OpenTo::Owner,
+            obligation,
+            brief: TaskBrief {
+                objective: "do it".into(),
+                ..TaskBrief::default()
+            },
+            base_hint: None,
+            fixture: None,
+        };
+        let flow = self.handle(names::FLOW);
+        out_kind(&flow, DEV, &task).await.unwrap();
+    }
+
+    pub fn handle(&self, name: &str) -> Handle {
+        self.kernel.handle(name).unwrap()
+    }
+
+    pub fn config(&self, realm: &str) -> MergeConfig {
+        MergeConfig {
+            evidence_timeout: Duration::from_secs(10),
+            retry_after: NOW,
+            poll: Duration::from_millis(20),
+            ..MergeConfig::new(realm, self.world.space_id())
+        }
+    }
+
+    pub fn actor(&self, realm: &str) -> Actor {
+        self.actor_with(self.config(realm))
+    }
+
+    pub fn actor_with(&self, config: MergeConfig) -> Actor {
+        let name = names::merge_actor(&config.realm);
+        let key = self.world.key(&name).unwrap().clone();
+        self.actor_with_key(config, key)
+    }
+
+    pub fn actor_with_key(&self, config: MergeConfig, key: KeyPair) -> Actor {
+        MergeActor::new(
+            self.handle(&names::merge_actor(&config.realm)),
+            self.world.blobs().clone(),
+            key,
+            self.world.root_public(),
+            config,
+        )
+    }
+
+    // --- rules ----------------------------------------------------------------------
+
+    /// The last revision.
+    pub async fn rev(&self) -> u64 {
+        let flow = self.handle(names::FLOW);
+        flow.scan(&Task::template(), 0).await.unwrap().rev
+    }
+
+    /// Publishes the next trust policy, changed by `edit`.
+    pub async fn trust(&self, edit: impl FnOnce(&mut TrustPolicy)) {
+        let mut trust = self.verifier().await.trust_policy().clone();
+        trust.version += 1;
+        edit(&mut trust);
+        let version = trust.version;
+        let root = self.world.key(names::ROOT).unwrap();
+        let envelope = sign_statement(&Statement::new(trust).unwrap(), root).unwrap();
+        let tuple = mas_vocab::kinds::TrustPolicy { version, envelope };
+        let admin = self.handle(names::ADMIN);
+        out_kind(&admin, DEV, &tuple).await.unwrap();
+    }
+
+    /// Revokes a key for everything from `rev` on.
+    pub async fn revoke(&self, name: &str, rev: u64) {
+        let key_id = self.world.key(name).unwrap().key_id();
+        self.trust(|t| {
+            t.revoked.push(Revocation {
+                key_id,
+                distrust_from_rev: rev,
+            })
+        })
+        .await;
+    }
+
+    /// A verifier with the newest trust policy.
+    pub async fn verifier(&self) -> Verifier {
+        let mut verifier = self.world.verifier().clone();
+        let mut all = self.all::<mas_vocab::kinds::TrustPolicy>().await;
+        all.sort_by_key(|t| t.version);
+        for t in all {
+            verifier.update(&t.item.envelope).unwrap();
+        }
+        verifier
+    }
+
+    /// The realm's first policy, changed by `edit`, as version 2 and signed by the owner.
+    pub fn next_policy(
+        &self,
+        realm: &str,
+        edit: impl FnOnce(&mut Policy),
+    ) -> mas_vocab::kinds::Policy {
+        let realm = self.world.realm(realm).unwrap();
+        let mut policy = realm.policy.clone();
+        policy.version = 2;
+        edit(&mut policy);
+        let key = self.world.key(&names::owner(&realm.tuple.owner)).unwrap();
+        mas_vocab::kinds::Policy::sign(&policy, key).unwrap()
+    }
+
+    /// Publishes [`Self::next_policy`].
+    pub async fn repolicy(&self, realm: &str, edit: impl FnOnce(&mut Policy)) {
+        let policy = self.next_policy(realm, edit);
+        let owner = &self.world.realm(realm).unwrap().tuple.owner;
+        let owner = self.handle(&names::owner(owner));
+        out_kind(&owner, DEV, &policy).await.unwrap();
+    }
+
+    pub async fn expect_merge(&self, realm: &str) -> CommitId {
+        match one(&self.actor(realm)).await {
+            Outcome::Merged { candidate } => candidate,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    // --- worker ---------------------------------------------------------------------
+
+    /// Claims the realm's task and offers a patch that writes `path`. Returns its id.
+    pub async fn offer(&self, person: &str, realm: &str, path: &str) -> u64 {
+        let agent = self.handle(&names::agent(person));
+        let template = Task::template().realm(realm);
+        let claimed = agent
+            .claim(&template, Duration::from_secs(60), NOW)
+            .await
+            .unwrap()
+            .expect("a task");
+        let task = Task::from_tuple(&claimed.tuple.tuple).unwrap();
+        let patch = self.patch(person, &task, path).await;
+        self.send(person, &patch, Some(&claimed)).await
+    }
+
+    pub async fn send(&self, person: &str, patch: &Patch, task: Option<&Claimed>) -> u64 {
+        let agent = self.handle(&names::agent(person));
+        let step = task.map_or(Step::new(), |t| Step::new().guard(t.consume()));
+        let step = step.out_kind(DEV, patch).unwrap();
+        let commit = agent.step(&step, NOW).await.unwrap().unwrap();
+        assert!(commit.outs[0].created);
+        commit.outs[0].tuple.id()
+    }
+
+    /// A signed patch for a task, on the current head.
+    pub async fn patch(&self, person: &str, task: &Task, path: &str) -> Patch {
+        let base = self.head(&task.realm).await;
+        let scratch = tempfile::tempdir_in(self.dir.path()).unwrap();
+        let ws = scratch.path().join("ws");
+        let url = &self.world.realm(&task.realm).unwrap().tuple.repo_url;
+        let git = Git::new();
+        git.clone_at(url, &base, &ws).await.unwrap();
+        let file = ws.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, format!("# {person} round {}\n", task.round)).unwrap();
+        let diff = git.diff_workspace(&ws, &base).await.unwrap();
+        let digest = self.world.blobs().put(&diff.diff).await.unwrap();
+        let statement = mas_trust::Patch {
+            realm: task.realm.clone(),
+            base: base.to_string(),
+            diff: digest.clone(),
+            task: task.key(),
+            author: person.into(),
+        };
+        let key = self.world.key(&names::agent(person)).unwrap();
+        Patch {
+            realm: task.realm.clone(),
+            contract: task.contract.clone(),
+            target: task.target.clone(),
+            author: person.into(),
+            role: task.role,
+            round: task.round,
+            base,
+            diff: digest,
+            task: task.key(),
+            envelope: sign_statement(&Statement::new(statement).unwrap(), key).unwrap(),
+            summary: String::new(),
+            // A lie the merge actor must not fall for.
+            touched: vec!["README.md".into()],
+        }
+    }
+
+    // --- runner ---------------------------------------------------------------------
+
+    pub fn runner(&self, answer: impl Fn(&VerifyRequest) -> Answer + Send + 'static) -> Runner {
+        let space = self.handle(names::RUNNER);
+        let world = self.world.clone();
+        Runner(tokio::spawn(async move {
+            loop {
+                let any = VerifyRequest::template();
+                let lease = Duration::from_secs(60);
+                let Ok(claimed) = space.claim(&any, lease, lease).await else {
+                    return;
+                };
+                let Some(claimed) = claimed else { continue };
+                let request = VerifyRequest::from_tuple(&claimed.tuple.tuple).unwrap();
+                let evidence = evidence(&world, &request, &answer(&request));
+                let step = Step::new().guard(claimed.consume());
+                let step = step.out_kind(DEV, &evidence).unwrap();
+                space.step(&step, NOW).await.unwrap().unwrap();
+            }
+        }))
+    }
+
+    // --- what is there --------------------------------------------------------------
+
+    pub async fn all<T: Kind>(&self) -> Vec<Typed<T>> {
+        let flow = self.handle(names::FLOW);
+        let found = scan_kind(&flow, &T::template(), 1000).await.unwrap();
+        assert!(found.malformed.is_empty());
+        found.items
+    }
+
+    pub async fn head(&self, realm: &str) -> CommitId {
+        let t = &self.world.realm(realm).unwrap().tuple;
+        let head = Git::new().branch_head(&t.repo_url, &t.branch).await;
+        head.unwrap().unwrap()
+    }
+
+    /// How often the realm's branch has been moved since the world was made.
+    pub fn moves(&self, realm: &str) -> usize {
+        let url = &self.world.realm(realm).unwrap().tuple.repo_url;
+        let log = Path::new(url.as_str()).join("logs/refs/heads/main");
+        std::fs::read_to_string(log).map_or(0, |s| s.lines().count())
+    }
+
+    pub async fn obligation(&self, realm: &str) -> (ObligationState, u32) {
+        let all = self.all::<Obligation>().await;
+        let o = all.iter().find(|o| o.realm == realm).unwrap();
+        (o.state, o.round)
+    }
+
+    pub async fn records(&self, realm: &str) -> Vec<Typed<MergeRecord>> {
+        let mut all = self.all::<MergeRecord>().await;
+        all.retain(|r| r.realm == realm);
+        all
+    }
+
+    pub async fn tasks(&self, realm: &str) -> Vec<Typed<Task>> {
+        let mut all = self.all::<Task>().await;
+        all.retain(|r| r.realm == realm);
+        all
+    }
+
+    /// Waits until requests for verification are out.
+    pub async fn requested(&self) {
+        let flow = self.handle(names::FLOW);
+        let found = flow
+            .rd(&VerifyRequest::template(), Duration::from_secs(10))
+            .await;
+        found.unwrap().expect("a request");
+    }
+}
+
+/// Processes one patch, which must be there.
+pub async fn one(actor: &Actor) -> Outcome {
+    let cancel = CancellationToken::new();
+    let report = actor.process_one(NOW, &cancel).await.unwrap();
+    report.expect("a patch").outcome
+}
+
+/// Asserts a rejection and returns its explanation.
+pub fn rejected(outcome: Outcome, want: &str) -> String {
+    match outcome {
+        Outcome::Rejected { reason, detail, .. } if reason == want => detail,
+        other => panic!("expected a rejection for {want}: {other:?}"),
+    }
+}
+
+/// Asserts a deferral and returns what stood in the way.
+pub fn deferred(outcome: Outcome) -> String {
+    match outcome {
+        Outcome::Deferred { why } => why,
+        other => panic!("expected a deferral: {other:?}"),
+    }
+}
+
+/// Stops an actor at a checkpoint.
+pub fn crash_at(actor: Actor, at: Checkpoint) -> Actor {
+    use std::ops::ControlFlow::{Break, Continue};
+    actor.with_checkpoints(move |c| if c == at { Break(()) } else { Continue(()) })
+}
+
+pub fn evidence(world: &DemoWorld, r: &VerifyRequest, answer: &Answer) -> Evidence {
+    let Answer::Signed(expected) = truth(r) else {
+        unreachable!()
+    };
+    let (result, key, subject) = match answer {
+        Answer::Signed(result) => (*result, names::RUNNER, &r.subject),
+        Answer::Forged(key) => (expected, key.as_str(), &r.subject),
+        Answer::Misplaced(commit) => (expected, names::RUNNER, commit),
+    };
+    let (kit, tree) = match &r.kit {
+        KitSelector::PreExisting => {
+            let of = |what: &str| Digest::of_bytes(format!("{what} {} {}", r.realm, r.tests_from));
+            let kit = KitRef {
+                manifest_digest: of("kit"),
+                role: "pre-existing".into(),
+                oracle: OracleClass::PreExisting,
+                author: names::RUNNER.into(),
+            };
+            (kit, of("tree"))
+        }
+        KitSelector::Manifest(digest) => {
+            let kit = world.kits().all().into_iter().find(|k| k.digest == *digest);
+            let kit = kit.unwrap();
+            let kit_ref = KitRef {
+                manifest_digest: kit.digest.clone(),
+                role: kit.role.clone(),
+                oracle: kit.oracle,
+                author: kit.author.clone(),
+            };
+            (kit_ref, kit.tree.clone())
+        }
+    };
+    let passed = result == TestResult::Passed;
+    let test = |name: &str| format!("test_it.T.{name}");
+    let at = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+    let statement = Statement::test_execution(
+        &r.realm,
+        subject.as_str(),
+        TestExecution {
+            result,
+            audience: Audience {
+                space_id: world.space_id().into(),
+            },
+            runner: RunnerIdentity {
+                identity: names::RUNNER.into(),
+                trust_domain: mas_demo::TRUST_DOMAIN.into(),
+            },
+            phase: r.phase,
+            kit: kit.clone(),
+            tests: TestsRef {
+                tree_digest: tree,
+                source_commit: r.tests_from.to_string(),
+            },
+            fixture: r.fixture.clone(),
+            lineage: Lineage {
+                contract: r.contract.clone(),
+                target: r.target.clone(),
+            },
+            discharges: r.obligation.clone().map(|obligation| Discharges {
+                obligation,
+                attempt: 1,
+            }),
+            base: BaseRef {
+                commit: r.base.to_string(),
+            },
+            runs: RunCounts {
+                n: r.runs,
+                passed: if passed { r.runs } else { 0 },
+            },
+            non_vacuity: NonVacuityCounts {
+                declared: 2,
+                executed: 2,
+                skipped: 0,
+            },
+            passed_tests: if passed {
+                vec![test("a"), test("b")]
+            } else {
+                vec![test("a")]
+            },
+            failed_tests: if passed { vec![] } else { vec![test("b")] },
+            policy: r.policy.clone().map(|digest| PolicyRef { digest }),
+            log: LogRef { rev: 1 },
+            started_at: at,
+            finished_at: at,
+        },
+    );
+    let envelope = sign_statement(&statement, world.key(key).unwrap()).unwrap();
+    Evidence {
+        request: r.clone(),
+        result,
+        statement: envelope.statement_digest().unwrap(),
+        kit_manifest: kit.manifest_digest,
+        envelope,
+        log: Digest::of_bytes("log"),
+    }
+}

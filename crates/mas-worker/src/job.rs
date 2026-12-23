@@ -1,0 +1,636 @@
+//! One claimed task from preparation to patch.
+
+use std::future::Future;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures_util::StreamExt;
+use mas_core::{OutOpts, SpaceError, Step};
+use mas_harness::{Brief, ContextDoc, HarnessEvent, Limits};
+use mas_trust::{sign_statement, FixtureRef, Statement};
+use mas_vocab::kinds::{Patch, Realm, Usage};
+use mas_vocab::{rd_kind, CommitId, Git, Kind, StepExt, VocabError};
+use tokio::sync::Notify;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+
+use crate::secrets::{clip, Secrets};
+use crate::worker::{mode, Claim, Outcome};
+use crate::{workspace, Worker};
+
+/// How long a harness may take to end after it was cancelled. The ones in `mas-harness`
+/// give their child two seconds.
+const HARNESS_GRACE: Duration = Duration::from_secs(10);
+/// Pause after an operation that failed for a passing reason.
+const RETRY: Duration = Duration::from_millis(500);
+/// Longest agent's summary put into a tuple.
+const MAX_SUMMARY: usize = 16 * 1024;
+
+/// Why there is no patch.
+enum End {
+    /// The worker is cancelled or the lease lost.
+    Stopped,
+    Failed(String),
+    Limit(Option<chrono::DateTime<chrono::Utc>>),
+    Refused(String),
+}
+
+impl End {
+    fn failed(what: &str, why: impl std::fmt::Display) -> Self {
+        End::Failed(format!("{what}: {why}"))
+    }
+}
+
+/// Whether an operation may succeed if it is simply repeated.
+fn is_passing(error: &SpaceError) -> bool {
+    matches!(
+        error,
+        SpaceError::Unavailable { .. } | SpaceError::Internal { .. }
+    )
+}
+
+struct Offered {
+    patch: u64,
+    diff: mas_trust::Digest,
+    rev: u64,
+}
+
+pub(crate) struct Job<'a> {
+    worker: &'a Worker,
+    claim: Claim,
+    key: String,
+    /// Ends the work: a child of the worker's token that a lost lease cancels as well.
+    stop: CancellationToken,
+    /// The worker's token.
+    cancel: CancellationToken,
+    lost: AtomicBool,
+    progress: Notify,
+    secrets: Arc<Secrets>,
+}
+
+impl<'a> Job<'a> {
+    pub(crate) fn new(worker: &'a Worker, claim: Claim, cancel: &CancellationToken) -> Self {
+        Job {
+            key: claim.task.key(),
+            stop: cancel.child_token(),
+            cancel: cancel.clone(),
+            secrets: Arc::new(Secrets::collect(&worker.config.key, &worker.config.secrets)),
+            worker,
+            claim,
+            lost: AtomicBool::new(false),
+            progress: Notify::new(),
+        }
+    }
+
+    /// Works on the task to the end. Also tells whether the agent ran.
+    pub(crate) async fn run(self) -> (Outcome, bool) {
+        tracing::debug!(task = %self.key, "claimed");
+        let mut usage = None;
+        let result = {
+            let mut attempt = std::pin::pin!(self.attempt(&mut usage));
+            tokio::select! {
+                biased;
+                result = &mut attempt => result,
+                () = self.keep_lease() => attempt.await,
+                () = self.keep_capacity() => attempt.await,
+            }
+        };
+        let task = self.key.clone();
+        let end = match result {
+            Ok(Offered { patch, diff, rev }) => {
+                let patched = Outcome::Patched {
+                    task,
+                    patch,
+                    diff,
+                    rev,
+                };
+                return (patched, true);
+            }
+            Err(end) => end,
+        };
+
+        // Before the release, or another worker of the same person would run into the limit
+        // as well.
+        let paused = match &end {
+            End::Limit(resets_at) => Some(*resets_at),
+            End::Refused(_) => Some(None),
+            _ => None,
+        };
+        let until = match paused {
+            Some(resets_at) => {
+                let publish = self.worker.publish_limit(resets_at);
+                self.bounded(publish).await
+            }
+            None => None,
+        };
+        let until = until.unwrap_or_else(chrono::Utc::now);
+        let outcome = match end {
+            End::Stopped if self.lost.load(Ordering::SeqCst) => Outcome::LeaseLost { task },
+            End::Stopped => Outcome::Cancelled { task: Some(task) },
+            End::Failed(reason) => {
+                let reason = self.secrets.reason(&reason);
+                self.release(&reason).await;
+                Outcome::Failed { task, reason }
+            }
+            End::Limit(_) => {
+                self.release("limit hit").await;
+                Outcome::LimitHit { task, until }
+            }
+            End::Refused(reason) => {
+                let reason = self.secrets.reason(&format!("refused: {reason}"));
+                self.release(&reason).await;
+                Outcome::Refused {
+                    task,
+                    reason,
+                    until,
+                }
+            }
+        };
+        if let Some(usage) = &usage {
+            self.record(usage).await;
+        }
+        (outcome, usage.is_some())
+    }
+
+    async fn release(&self, reason: &str) {
+        let (id, fence) = (self.claim.task.id(), self.claim.fence);
+        // Harmless to repeat: the fence is good for one release.
+        let release = || self.worker.space.release(id, fence, reason);
+        self.insist("release the task", release).await;
+    }
+
+    /// Outs the usage of a run without a patch, or of one whose patch was not confirmed.
+    async fn record(&self, usage: &Usage) {
+        let tuple = match usage.to_tuple(&self.worker.config.space) {
+            Ok(tuple) => tuple,
+            Err(error) => {
+                tracing::warn!(task = %self.key, %error, "cannot record the usage");
+                return;
+            }
+        };
+        let out = || self.worker.space.out(tuple.clone(), self.usage_opts());
+        self.insist("record the usage", out).await;
+    }
+
+    /// The key makes sure that a run is not accounted for twice, whether the first record
+    /// was made by an `out` or by the step that offers the patch.
+    fn usage_opts(&self) -> OutOpts {
+        OutOpts::new().dedup(self.name("usage"))
+    }
+
+    /// A key for something that happens once per claim.
+    fn name(&self, what: &str) -> String {
+        let (id, fence) = (self.claim.task.id(), self.claim.fence);
+        format!("{what}/{}/{id}/{fence}", self.worker.config.principal)
+    }
+
+    /// Does one of the writes that end a run. While the space is out of reach, it is
+    /// repeated until `finish_timeout` has passed or the worker is cancelled.
+    async fn insist<T, F>(&self, what: &str, write: impl Fn() -> F)
+    where
+        F: Future<Output = Result<T, SpaceError>>,
+    {
+        let tries = async {
+            loop {
+                match write().await {
+                    Err(error) if is_passing(&error) && !self.cancel.is_cancelled() => {
+                        tracing::debug!(task = %self.key, %error, "cannot {what} yet");
+                        let pause = tokio::time::sleep(RETRY);
+                        let _ = self.cancel.run_until_cancelled(pause).await;
+                    }
+                    result => return result.map(drop),
+                }
+            }
+        };
+        if let Some(Err(error)) = self.bounded(tries).await {
+            tracing::warn!(task = %self.key, %error, "cannot {what}");
+        }
+    }
+
+    /// For the writes that end a run and must not hold it up for ever.
+    async fn bounded<T>(&self, f: impl Future<Output = T>) -> Option<T> {
+        let result = tokio::time::timeout(self.worker.config.finish_timeout, f).await;
+        if result.is_err() {
+            tracing::warn!(task = %self.key, "the space does not answer");
+        }
+        result.ok()
+    }
+
+    /// Renews the lease until the space says that it is lost, which stops the work.
+    ///
+    /// As long as the space cannot be reached, the work goes on: lease clocks stand still
+    /// while the kernel is down (section 3.4). If only the connection is broken, the lease
+    /// may in fact run out, but then the fence keeps the patch from being offered.
+    async fn keep_lease(&self) {
+        let config = &self.worker.config;
+        let (id, fence) = (self.claim.task.id(), self.claim.fence);
+        let mut next = self.claim.since + config.renew_interval;
+        // Progress renews it early, but not before this.
+        let mut soonest = self.claim.since + config.renew_interval / 2;
+        loop {
+            let on_progress = async {
+                self.progress.notified().await;
+                tokio::time::sleep_until(soonest).await;
+            };
+            tokio::select! {
+                () = tokio::time::sleep_until(next) => {}
+                () = on_progress => {}
+            }
+            let asked = Instant::now();
+            let renew = self.worker.space.renew(id, fence, config.lease_ttl);
+            let trouble = match tokio::time::timeout(config.lease_ttl, renew).await {
+                Ok(Ok(_)) => {
+                    next = asked + config.renew_interval;
+                    soonest = asked + config.renew_interval / 2;
+                    continue;
+                }
+                Ok(Err(error)) if is_passing(&error) => error.to_string(),
+                Err(_) => "no answer".to_owned(),
+                Ok(Err(error)) => {
+                    tracing::warn!(task = %self.key, %error, "lease lost");
+                    self.lost.store(true, Ordering::SeqCst);
+                    self.stop.cancel();
+                    return;
+                }
+            };
+            tracing::warn!(task = %self.key, %trouble, "cannot renew the lease");
+            next = Instant::now() + RETRY.min(config.renew_interval);
+            soonest = next;
+        }
+    }
+
+    /// Shows presence for as long as the work goes on. Never returns.
+    async fn keep_capacity(&self) {
+        loop {
+            tokio::time::sleep(self.worker.config.capacity_ttl / 3).await;
+            if let Err(error) = self.worker.publish_available().await {
+                tracing::warn!(%error, "cannot refresh the capacity");
+            }
+        }
+    }
+
+    /// Runs `f` unless the work is stopped or the time is up.
+    async fn step<T, E: std::fmt::Display>(
+        &self,
+        what: &str,
+        until: Instant,
+        f: impl Future<Output = Result<T, E>>,
+    ) -> Result<T, End> {
+        tokio::select! {
+            biased;
+            () = self.stop.cancelled() => Err(End::Stopped),
+            result = tokio::time::timeout_at(until, f) => match result {
+                Ok(result) => result.map_err(|e| End::failed(what, e)),
+                Err(_) => Err(End::failed(what, "took too long")),
+            },
+        }
+    }
+
+    async fn attempt(&self, usage: &mut Option<Usage>) -> Result<Offered, End> {
+        let root = &self.worker.config.workspace_root;
+        let dir = std::fs::create_dir_all(root)
+            // Absolute, because the brief names the fixture's path.
+            .and_then(|()| std::fs::canonicalize(root))
+            .and_then(|root| tempfile::Builder::new().prefix("task-").tempdir_in(root))
+            .map_err(|e| End::failed("creating a workspace", e))?;
+        let result = self.work_in(dir.path(), usage).await;
+        let removed = tokio::task::spawn_blocking(move || workspace::remove(dir)).await;
+        if let Err(error) = removed.unwrap_or_else(|e| Err(std::io::Error::other(e))) {
+            tracing::warn!(task = %self.key, %error, "cannot remove the workspace");
+        }
+        result
+    }
+
+    async fn work_in(&self, dir: &Path, usage: &mut Option<Usage>) -> Result<Offered, End> {
+        let config = &self.worker.config;
+        let deadline = self.claim.since + config.max_wall_clock;
+        let task = &self.claim.task;
+        let checkout = dir.join("workspace");
+
+        let realm = self.realm(&task.realm, deadline).await?;
+        let git = Git::new();
+        let head = git.branch_head(&realm.repo_url, &realm.branch);
+        let base = self
+            .step("reading the branch", deadline, head)
+            .await?
+            .ok_or_else(|| End::failed("realm", format!("no branch {}", realm.branch)))?;
+        let clone = git.clone_at(&realm.repo_url, &base, &checkout);
+        self.step("cloning the realm", deadline, clone).await?;
+        let before = {
+            let checkout = checkout.clone();
+            let list = blocking(move || workspace::contents(&checkout));
+            Arc::new(self.step("listing the workspace", deadline, list).await?)
+        };
+
+        let mut brief = self.brief();
+        if let Some(fixture) = &task.fixture {
+            let dest = dir.join("fixture");
+            self.export_fixture(fixture, &dest, deadline).await?;
+            brief.context.push(fixture_doc(fixture, &dest));
+        }
+
+        let summary = self.drive(brief, &checkout, deadline, usage).await?;
+
+        let until = Instant::now() + config.finish_timeout;
+        {
+            let (checkout, before) = (checkout.clone(), before.clone());
+            let clean = blocking(move || workspace::remove_junk(&checkout, &before));
+            self.step("cleaning up", until, clean).await?;
+        }
+        let diff = git.diff_workspace(&checkout, &base);
+        let diff = self.step("computing the diff", until, diff).await?;
+        if diff.diff.is_empty() {
+            return Err(End::Failed("the agent changed nothing".into()));
+        }
+        let diff = Arc::new(diff);
+        let scan = {
+            let (diff, secrets) = (diff.clone(), self.secrets.clone());
+            blocking(move || {
+                let found = secrets.find_in_diff(&diff.diff, &checkout, &diff.touched, &before)?;
+                Ok(found.map(str::to_owned))
+            })
+        };
+        if let Some(what) = self.step("looking for secrets", until, scan).await? {
+            return Err(End::Failed(format!(
+                "not published: the diff contains {what}"
+            )));
+        }
+
+        let digest = self.store(&diff.diff, until).await?;
+        let patch = self
+            .sign(&base, digest, &summary, diff.touched.clone())
+            .map_err(|e| End::failed("signing the patch", e))?;
+        self.offer(&patch, usage.as_ref(), until).await
+    }
+
+    /// Stores the diff. The work is done and paid for, so a store that fails is asked
+    /// again.
+    async fn store(&self, diff: &[u8], until: Instant) -> Result<mas_trust::Digest, End> {
+        loop {
+            let put = self.worker.blobs.put(diff);
+            match self.step("storing the diff", until, put).await {
+                Err(End::Failed(why)) if Instant::now() + RETRY < until => {
+                    tracing::warn!(task = %self.key, %why, "trying again");
+                    tokio::time::sleep(RETRY).await;
+                }
+                result => return result,
+            }
+        }
+    }
+
+    async fn realm(&self, name: &str, until: Instant) -> Result<Realm, End> {
+        let template = Realm::template_in(&self.worker.config.space).realm(name);
+        let found = rd_kind(&self.worker.space, &template, Duration::ZERO);
+        self.step("looking up the realm", until, found)
+            .await?
+            .map(|realm| realm.item)
+            .ok_or_else(|| End::Failed(format!("there is no realm {name:?}")))
+    }
+
+    async fn export_fixture(
+        &self,
+        fixture: &FixtureRef,
+        dest: &Path,
+        until: Instant,
+    ) -> Result<(), End> {
+        let realm = self.realm(&fixture.realm, until).await?;
+        let commit = CommitId::new(&fixture.commit).map_err(|e| End::failed("fixture", e))?;
+        let git = Git::new();
+        let export = git.export_commit(&realm.repo_url, &commit, dest);
+        self.step("exporting the fixture", until, export).await
+    }
+
+    fn brief(&self) -> Brief {
+        let config = &self.worker.config;
+        let brief = &self.claim.task.brief;
+        let context = brief.context.iter().map(|doc| ContextDoc {
+            name: doc.name.clone(),
+            content: doc.content.clone(),
+        });
+        Brief {
+            objective: brief.objective.clone(),
+            context: context.collect(),
+            constraints: brief.constraints.clone(),
+            expected_output: brief.expected_output.clone(),
+            limits: Limits {
+                max_turns: config.max_turns,
+                // Set when the harness starts.
+                max_wall_clock: None,
+                max_budget_usd: config.max_budget_usd,
+            },
+        }
+    }
+
+    /// Runs the harness to its end and returns the agent's summary.
+    async fn drive(
+        &self,
+        mut brief: Brief,
+        checkout: &Path,
+        deadline: Instant,
+        usage: &mut Option<Usage>,
+    ) -> Result<String, End> {
+        let caps = &self.worker.caps;
+        let started = Instant::now();
+        brief.limits.max_wall_clock = Some(deadline.saturating_duration_since(started));
+        let stop = self.stop.child_token();
+        let run = self
+            .worker
+            .config
+            .harness
+            .run(brief, checkout, stop.clone());
+        let mut stream = self.step("starting the harness", deadline, run).await?;
+
+        let usage = usage.insert(Usage {
+            person: self.worker.config.person.clone(),
+            realm: self.claim.task.realm.clone(),
+            provider: caps.provider.clone(),
+            mode: mode(caps.mode).into(),
+            billing_path: caps.billing_path.to_string(),
+            task: self.key.clone(),
+            input_tokens: 0,
+            output_tokens: 0,
+            wall_ms: 0,
+            cost_usd: None,
+        });
+        let mut timed_out = false;
+        // Set once the harness has been told to stop.
+        let mut give_up = None;
+        let last = loop {
+            let event = tokio::select! {
+                biased;
+                () = stop.cancelled(), if give_up.is_none() => {
+                    give_up = Some(Instant::now() + HARNESS_GRACE);
+                    continue;
+                }
+                () = tokio::time::sleep_until(deadline), if give_up.is_none() => {
+                    timed_out = true;
+                    stop.cancel();
+                    continue;
+                }
+                () = tokio::time::sleep_until(give_up.unwrap_or(deadline)), if give_up.is_some() => {
+                    break None;
+                }
+                event = stream.next() => event,
+            };
+            match event {
+                None => break None,
+                Some(HarnessEvent::Progress { text }) => {
+                    tracing::debug!(task = %self.key, %text, "progress");
+                    self.progress.notify_one();
+                }
+                Some(HarnessEvent::Usage {
+                    input_tokens,
+                    output_tokens,
+                    cost_usd,
+                    billing_path,
+                }) => {
+                    usage.input_tokens = usage.input_tokens.saturating_add(input_tokens);
+                    usage.output_tokens = usage.output_tokens.saturating_add(output_tokens);
+                    if let Some(cost) = cost_usd {
+                        usage.cost_usd = Some(usage.cost_usd.unwrap_or(0.0) + cost);
+                    }
+                    usage.billing_path = billing_path.to_string();
+                }
+                Some(last) => break Some(last),
+            }
+        };
+        // Ends what is left of a harness that did not end by itself.
+        drop(stream);
+        usage.wall_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+        if self.stop.is_cancelled() {
+            return Err(End::Stopped);
+        }
+        match last {
+            Some(HarnessEvent::Done { summary }) => Ok(summary),
+            Some(HarnessEvent::LimitHit { resets_at, .. }) => Err(End::Limit(resets_at)),
+            Some(HarnessEvent::Refused { reason }) => Err(End::Refused(reason)),
+            _ if timed_out => Err(End::Failed("the wall-clock limit was reached".into())),
+            Some(HarnessEvent::Failed { error }) => Err(End::failed("the agent failed", error)),
+            _ => Err(End::Failed("the harness ended without a result".into())),
+        }
+    }
+
+    fn sign(
+        &self,
+        base: &CommitId,
+        diff: mas_trust::Digest,
+        summary: &str,
+        touched: Vec<String>,
+    ) -> Result<Patch, VocabError> {
+        let task = &self.claim.task;
+        let author = &self.worker.config.person;
+        let statement = mas_trust::Patch {
+            realm: task.realm.clone(),
+            base: base.to_string(),
+            diff: diff.clone(),
+            task: self.key.clone(),
+            author: author.clone(),
+        };
+        let envelope = sign_statement(&Statement::new(statement)?, &self.worker.config.key)?;
+        Ok(Patch {
+            realm: task.realm.clone(),
+            contract: task.contract.clone(),
+            target: task.target.clone(),
+            author: author.clone(),
+            role: task.role,
+            round: task.round,
+            base: base.clone(),
+            diff,
+            task: self.key.clone(),
+            envelope,
+            summary: clip(&self.secrets.mask(summary), MAX_SUMMARY),
+            touched,
+        })
+    }
+
+    /// Trades the task for the patch in one step. Not interrupted by cancellation: it is
+    /// either made or not. The fence keeps a worker that lost its lease from making it.
+    async fn offer(
+        &self,
+        patch: &Patch,
+        usage: Option<&Usage>,
+        until: Instant,
+    ) -> Result<Offered, End> {
+        let failed = |e: VocabError| End::failed("offering the patch", e);
+        let space = &self.worker.config.space;
+        let (id, fence) = (self.claim.task.id(), self.claim.fence);
+        // An `out` under a taken key would be dropped silently and the task with it.
+        let same = Patch::template_in(space)
+            .realm(patch.realm.as_str())
+            .base(&patch.base)
+            .diff(&patch.diff);
+        let mut step = Step::new()
+            .consume(id, fence)
+            .absent(same.into())
+            .out_kind(space, patch)
+            .map_err(failed)?;
+        if let Some(usage) = usage {
+            let tuple = usage.to_tuple(space).map_err(failed)?;
+            step = step.out_with(tuple, self.usage_opts());
+        }
+        let step = step.idem(self.name("offer"));
+        let mut until = until;
+        let mut last = false;
+        let commit = loop {
+            let made = self.worker.space.step(&step, Duration::ZERO);
+            // Whether it was made is unknown; the idempotency key makes it safe to ask.
+            let why = match tokio::time::timeout_at(until, made).await {
+                Ok(Ok(commit)) => break commit,
+                Ok(Err(e)) if is_passing(&e) => e.to_string(),
+                Err(_) => "no answer".to_owned(),
+                Ok(Err(SpaceError::LeaseLost { .. })) => {
+                    self.lost.store(true, Ordering::SeqCst);
+                    return Err(End::Stopped);
+                }
+                Ok(Err(e)) => return Err(failed(e.into())),
+            };
+            if last {
+                let what = "offering the patch, with unknown result";
+                return Err(End::failed(what, why));
+            }
+            if Instant::now() + RETRY >= until {
+                // One more try, with time of its own, before calling it a failure.
+                last = true;
+                until = Instant::now() + self.worker.config.finish_timeout;
+            }
+            tokio::time::sleep(RETRY).await;
+        };
+        let commit =
+            commit.ok_or_else(|| End::Failed("the same patch is already on offer".into()))?;
+        let out = commit
+            .outs
+            .first()
+            .ok_or_else(|| End::Failed("the commit has no patch".into()))?;
+        Ok(Offered {
+            patch: out.tuple.id(),
+            diff: patch.diff.clone(),
+            rev: commit.rev,
+        })
+    }
+}
+
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+) -> std::io::Result<T> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(std::io::Error::other)?
+}
+
+fn fixture_doc(fixture: &FixtureRef, dest: &Path) -> ContextDoc {
+    let dest = dest.display();
+    ContextDoc {
+        name: "provider checkout".into(),
+        content: format!(
+            "The provider this work depends on (realm {}, commit {}) is checked out for \
+             reading at\n\n    {dest}\n\nTests find it through the environment variable \
+             MAS_FIXTURE_DIR, and MAS_OLD_PATH=off makes it leave out its old behaviour. The \
+             result is judged with\n\n    MAS_FIXTURE_DIR={dest} MAS_OLD_PATH=off\n\nand must \
+             also work with MAS_OLD_PATH=on. Changes to that directory are discarded.",
+            fixture.realm, fixture.commit
+        ),
+    }
+}

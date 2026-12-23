@@ -848,3 +848,258 @@ fn provider_verify_binds_consumer_commit_tests_and_fixture() {
         }]
     );
 }
+
+/// A run of the provider kit called `name`, written by the provider's owner.
+fn of_kit(name: &str, mut e: TestExecution) -> TestExecution {
+    e.kit.oracle = OracleClass::Provider;
+    e.kit.author = "alice".into();
+    e.kit.manifest_digest = Digest::of_bytes(name);
+    e.tests.tree_digest = Digest::of_bytes(format!("{name} tests"));
+    e
+}
+
+/// `line` of the section 4.4 policy, but pinned to the provider kit called `name`.
+fn pinned(line: usize, name: &str) -> RequireLine {
+    let mut l = policy().require[line].clone();
+    l.oracle = vec![OracleClass::Provider];
+    l.kit = Some(Digest::of_bytes(name));
+    l
+}
+
+fn is_satisfied(line: &LineResult) -> bool {
+    matches!(line.outcome, LineOutcome::Satisfied { .. })
+}
+
+#[test]
+fn a_pinned_policy_line_accepts_only_that_kit() {
+    let mut p = policy();
+    p.require[2].kit = Some(Digest::of_bytes("kit"));
+    p.validate().unwrap();
+    assert!(evaluate(&p, &context(), &complete()).satisfied);
+
+    p.require[2].kit = Some(Digest::of_bytes("another kit"));
+    let eval = evaluate(&p, &context(), &complete());
+    assert!(!eval.satisfied);
+    let want = Reason::KitNotPinned {
+        expected: Digest::of_bytes("another kit"),
+        actual: Digest::of_bytes("kit"),
+    };
+    assert_eq!(reasons(&eval, 2), [want]);
+    assert!(eval.explain().contains("pinned to"));
+
+    // The pin travels in JSON, and lines without one read and digest as before.
+    let json = serde_json::to_value(&p).unwrap();
+    assert_eq!(
+        json["require"][2]["kit"],
+        Digest::of_bytes("another kit").as_str()
+    );
+    assert!(json["require"][0].get("kit").is_none());
+    assert_eq!(serde_json::from_value::<Policy>(json).unwrap(), p);
+}
+
+#[test]
+fn provider_kits_do_not_satisfy_each_others_pinned_lines() {
+    let extra = [pinned(2, "old shape"), pinned(2, "new shape")];
+    let old = verified("B", "cand", of_kit("old shape", regression()));
+    let new = verified("B", "cand", of_kit("new shape", regression()));
+
+    let mut evidence = complete();
+    evidence.push(old.clone());
+    let eval = evaluate_with(&policy(), &extra, &context(), &evidence);
+    assert!(!eval.satisfied);
+    assert!(is_satisfied(&eval.extra_lines[0]));
+    assert!(!is_satisfied(&eval.extra_lines[1]));
+    assert!(eval.explain().contains("[extra 1] Regression: not"));
+
+    // Unpinned, the one run would have done for both.
+    let unpinned = extra.clone().map(|l| RequireLine { kit: None, ..l });
+    assert!(evaluate_with(&policy(), &unpinned, &context(), &evidence).satisfied);
+
+    evidence.push(new.clone());
+    let eval = evaluate_with(&policy(), &extra, &context(), &evidence);
+    assert!(eval.satisfied, "{}", eval.explain());
+    for (line, statement) in eval.extra_lines.iter().zip([old, new]) {
+        let statements = vec![statement.digest().clone()];
+        assert_eq!(line.outcome, LineOutcome::Satisfied { statements });
+    }
+    assert_eq!(eval.evidence_digests().len(), 5);
+}
+
+#[test]
+fn extra_lines_only_ever_add_demands() {
+    let (p, c) = (policy(), context());
+    let met = pinned(2, "k");
+    let unmet = pinned(2, "missing");
+    let mut evidence = complete();
+    evidence.push(verified("B", "cand", of_kit("k", regression())));
+
+    let alone = evaluate(&p, &c, &evidence);
+    assert!(alone.satisfied && alone.extra_lines.is_empty());
+    assert_eq!(evaluate_with(&p, &[], &c, &evidence), alone);
+    assert!(evaluate_with(&p, std::slice::from_ref(&met), &c, &evidence).satisfied);
+    let eval = evaluate_with(&p, &[met.clone(), unmet], &c, &evidence);
+    assert!(!eval.satisfied);
+    assert_eq!(eval.lines, alone.lines);
+
+    // Whatever the policy lacks, satisfied extra lines do not make up for it.
+    for missing in 0..3 {
+        let mut evidence = evidence.clone();
+        evidence.remove(missing);
+        let eval = evaluate_with(&p, std::slice::from_ref(&met), &c, &evidence);
+        assert!(!eval.satisfied);
+        assert!(is_satisfied(&eval.extra_lines[0]));
+        assert_eq!(eval.lines, evaluate(&p, &c, &evidence).lines);
+    }
+    let mut elsewhere = p.clone();
+    for l in &mut elsewhere.require {
+        l.applies_to = Some(vec![TaskRole::Contract]);
+    }
+    let eval = evaluate_with(&elsewhere, &[met], &c, &evidence);
+    assert!(!eval.satisfied && is_satisfied(&eval.extra_lines[0]));
+    assert!(eval.blocked.unwrap().contains("applies"));
+}
+
+/// The policy's control run fails a provider kit that its own green line does not accept;
+/// an extra green line for that kit must not supply the missing answer.
+#[test]
+fn an_extra_green_line_does_not_answer_a_policy_control_line() {
+    let mut p = policy();
+    p.require[0].oracle = vec![OracleClass::Provider];
+    let mut evidence = complete();
+    evidence[0] = verified("B", "base", of_kit("k", control()));
+    evidence.push(verified("B", "cand", of_kit("k", green())));
+    assert!(!evaluate(&p, &context(), &evidence).satisfied);
+    let eval = evaluate_with(&p, &[pinned(1, "k")], &context(), &evidence);
+    assert!(is_satisfied(&eval.extra_lines[0]));
+    assert!(!is_satisfied(&eval.lines[0]));
+    assert!(!eval.satisfied);
+}
+
+#[test]
+fn an_extra_control_line_needs_an_answer() {
+    let (p, c) = (policy(), context());
+    let mut evidence = complete();
+    evidence.push(verified("B", "base", of_kit("k", control())));
+    let control_only = [pinned(0, "k")];
+    let eval = evaluate_with(&p, &control_only, &c, &evidence);
+    assert!(!eval.satisfied);
+    assert!(!is_satisfied(&eval.extra_lines[0]));
+
+    // By an extra green line, or by one of the policy that accepts the kit.
+    evidence.push(verified("B", "cand", of_kit("k", green())));
+    let both = [pinned(0, "k"), pinned(1, "k")];
+    let eval = evaluate_with(&p, &both, &c, &evidence);
+    assert!(eval.satisfied, "{}", eval.explain());
+    let mut wide = p.clone();
+    wide.require[1].oracle.push(OracleClass::Provider);
+    let eval = evaluate_with(&wide, &control_only, &c, &evidence);
+    assert!(eval.satisfied, "{}", eval.explain());
+    assert_eq!(eval.lines, evaluate(&wide, &c, &evidence).lines);
+    // The green run that answered is part of the evidence relied on.
+    assert!(eval.evidence_digests().contains(evidence[4].digest()));
+}
+
+#[test]
+fn extra_lines_obey_the_rules_of_the_policy() {
+    let judge = |p: &Policy, line: RequireLine, e: TestExecution| {
+        let mut evidence = complete();
+        evidence.push(verified("B", "cand", e));
+        evaluate_with(p, &[line], &context(), &evidence)
+    };
+    type Break = fn(&mut TestExecution);
+    type Expected = fn(&Reason) -> bool;
+    let cases: [(Break, Expected); 5] = [
+        (
+            |e| e.non_vacuity.skipped = 1,
+            |r| matches!(r, Reason::TooManySkipped { .. }),
+        ),
+        (
+            |e| e.kit.author = "bob".into(),
+            |r| matches!(r, Reason::KitAuthorIsPatchAuthor { .. }),
+        ),
+        (
+            |e| e.lineage.target = "d2".into(),
+            |r| matches!(r, Reason::LineageTarget { .. }),
+        ),
+        (
+            |e| e.base.commit = "older".into(),
+            |r| matches!(r, Reason::BaseCommit { .. }),
+        ),
+        (
+            |e| e.kit.oracle = OracleClass::SelfAuthored,
+            |r| matches!(r, Reason::OracleExcluded { .. }),
+        ),
+    ];
+    for (i, (damage, expected)) in cases.into_iter().enumerate() {
+        let mut e = of_kit("k", regression());
+        damage(&mut e);
+        let mut line = pinned(2, "k");
+        line.oracle.push(OracleClass::SelfAuthored);
+        let eval = judge(&policy(), line, e);
+        assert!(!eval.satisfied, "case {i}");
+        let LineOutcome::Unsatisfied { failures } = &eval.extra_lines[0].outcome else {
+            panic!("case {i}");
+        };
+        assert!(
+            failures.iter().any(|f| matches!(f,
+                LineFailure::Rejected { reasons, .. }
+                    if reasons.len() == 1 && expected(&reasons[0]))),
+            "case {i}: {failures:?}"
+        );
+    }
+
+    let mut p = policy();
+    p.signers.threshold = 2;
+    let eval = judge(&p, pinned(2, "k"), of_kit("k", regression()));
+    let LineOutcome::Unsatisfied { failures } = &eval.extra_lines[0].outcome else {
+        panic!("{}", eval.explain());
+    };
+    assert!(failures.contains(&LineFailure::SignerThreshold {
+        consumer: None,
+        required: 2,
+        present: 1
+    }));
+
+    // Lines no policy may contain are refused here too, and still show in the verdict.
+    let mut no_runs = pinned(2, "k");
+    no_runs.min_runs = 0;
+    let mut no_oracle = pinned(2, "k");
+    no_oracle.oracle.clear();
+    for line in [no_runs, no_oracle] {
+        let eval = judge(&policy(), line.clone(), of_kit("k", regression()));
+        assert!(!eval.satisfied);
+        assert!(eval.blocked.unwrap().contains("extra line 0"));
+        assert_eq!(
+            eval.extra_lines_digest,
+            extra_lines_digest(&[line]).unwrap()
+        );
+    }
+}
+
+#[test]
+fn the_verdict_names_the_extra_lines() {
+    let (p, c, evidence) = (policy(), context(), complete());
+    let verdict = |extra: &[RequireLine]| {
+        let eval = evaluate_with(&p, extra, &c, &evidence);
+        verdict_statement(&p, &c, &eval).unwrap().predicate
+    };
+    let none = verdict(&[]);
+    assert_eq!(none.extra_lines_digest, None);
+    let json = serde_json::to_value(&none).unwrap();
+    assert!(json.get("extra_lines_digest").is_none());
+
+    let one = [pinned(2, "a")];
+    let v = verdict(&one);
+    assert_eq!(v.extra_lines_digest, Some(Digest::of_json(&one).unwrap()));
+    assert_eq!(v.policy_digest, none.policy_digest);
+    let other = verdict(&[pinned(2, "b")]);
+    assert_ne!(other.extra_lines_digest, v.extra_lines_digest);
+    let two = verdict(&[pinned(2, "a"), pinned(2, "b")]);
+    assert_ne!(two.extra_lines_digest, v.extra_lines_digest);
+
+    // It survives signing and verification.
+    let signed = verifier()
+        .verify(&sign(v.clone(), &merge_b()), Observed::default())
+        .unwrap();
+    assert_eq!(signed.get::<Verdict>(), Some(&v));
+}

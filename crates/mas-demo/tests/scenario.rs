@@ -1,0 +1,251 @@
+//! The scenario's writes against a real kernel under default-deny rules.
+
+use mas_core::{Space, SpaceError, Verb};
+use mas_demo::{names, repo_fixtures_dir, DemoError, DemoOptions, DemoWorld, CONTRACT};
+use mas_kernel::{Handle, Kernel};
+use mas_trust::{is_patch_author_admitted, Admission, DelegationRefusal, TaskRole, Verifier};
+use mas_vocab::kinds::*;
+use mas_vocab::{out_kind, scan_kind, Kind, SignedKind, Typed, VocabError, DEFAULT_SPACE};
+use tempfile::TempDir;
+
+struct Setup {
+    _dir: TempDir,
+    world: DemoWorld,
+    kernel: Kernel,
+}
+
+impl Setup {
+    async fn new(options: DemoOptions) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let world = DemoWorld::create(&repo_fixtures_dir(), dir.path(), options)
+            .await
+            .unwrap();
+        let config = world.kernel_config();
+        assert!(!config.open_mode);
+        let kernel = Kernel::in_memory(config).unwrap();
+        world.seed(|p| kernel.handle(p)).await.unwrap();
+        Setup {
+            _dir: dir,
+            world,
+            kernel,
+        }
+    }
+
+    fn handle(&self, name: &str) -> Handle {
+        self.kernel.handle(name).unwrap()
+    }
+
+    fn owner(&self, person: &str) -> Handle {
+        self.handle(&names::owner(person))
+    }
+
+    async fn all<T: Kind>(&self) -> Vec<Typed<T>> {
+        let flow = self.handle(names::FLOW);
+        let snapshot = scan_kind(&flow, &T::template(), 100).await.unwrap();
+        assert!(snapshot.malformed.is_empty());
+        snapshot.items
+    }
+
+    /// Every tuple of a signed kind verifies with what the hub observed.
+    async fn verify_all<T: SignedKind>(&self, count: usize) {
+        let items = self.all::<T>().await;
+        assert_eq!(items.len(), count, "{}", T::KIND);
+        for item in items {
+            item.verify(self.world.verifier()).unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn seeding_writes_the_starting_state_as_the_right_principals() {
+    let s = Setup::new(DemoOptions::default()).await;
+    let realms = s.all::<Realm>().await;
+    let names: Vec<_> = realms.iter().map(|r| r.realm.as_str()).collect();
+    assert_eq!(names, ["a", "b", "c", "d"]);
+    for r in &realms {
+        assert_eq!(r.envelope.author, names::owner(&r.owner));
+        assert_eq!(r.envelope.owner.as_deref(), Some(r.owner.as_str()));
+        assert_eq!(r.item, s.world.realm(&r.realm).unwrap().tuple);
+    }
+    let lineage = s.all::<Lineage>().await;
+    assert_eq!(lineage.len(), 1);
+    assert_eq!(lineage[0].head, s.world.d0());
+    let consumers: Vec<_> = s.all::<Dependency>().await;
+    let consumers: Vec<_> = consumers.iter().map(|d| d.realm.as_str()).collect();
+    assert_eq!(consumers, ["b", "c", "d"]);
+
+    // A verifier that knows only the root key gets the rest from the space.
+    let trust = s.all::<TrustPolicy>().await;
+    assert_eq!(trust.len(), 1);
+    assert_eq!(trust[0].envelope.author, names::ADMIN);
+    let verifier = Verifier::new(s.world.root_public(), &trust[0].item.envelope).unwrap();
+    assert_eq!(verifier.trust_policy(), s.world.verifier().trust_policy());
+    s.verify_all::<Policy>(4).await;
+    s.verify_all::<TestKit>(3).await;
+
+    // Again: nothing changes.
+    let rev = s.kernel.rev().await.unwrap();
+    s.world.seed(|p| s.kernel.handle(p)).await.unwrap();
+    assert_eq!(s.kernel.rev().await.unwrap(), rev);
+}
+
+#[tokio::test]
+async fn a_dependency_can_be_left_out() {
+    let s = Setup::new(DemoOptions {
+        omit_dependencies: vec!["c".into()],
+        ..DemoOptions::default()
+    })
+    .await;
+    let consumers = s.all::<Dependency>().await;
+    let consumers: Vec<_> = consumers.iter().map(|d| d.realm.as_str()).collect();
+    assert_eq!(consumers, ["b", "d"]);
+    assert_eq!(s.all::<Realm>().await.len(), 4);
+}
+
+#[tokio::test]
+async fn an_agent_may_write_neither_policy_nor_evidence() {
+    let s = Setup::new(DemoOptions::default()).await;
+    let agent = s.handle(&names::agent("alice"));
+    let who = agent.principal().clone();
+    assert_eq!(who.owner.as_deref(), Some("alice"));
+    assert!(who.provider.is_some());
+
+    // Genuine content; it is the principal that is wrong.
+    let policy = &s.world.provider().signed_policy;
+    let mut evidence = mas_core::Tuple::new(DEFAULT_SPACE, Evidence::KIND);
+    evidence.payload = policy.to_tuple(DEFAULT_SPACE).unwrap().payload;
+    let results = [
+        out_kind(&agent, DEFAULT_SPACE, policy).await,
+        agent
+            .out(evidence.clone(), Default::default())
+            .await
+            .map_err(VocabError::from),
+        // Nor does an owner write evidence.
+        s.owner("alice")
+            .out(evidence, Default::default())
+            .await
+            .map_err(VocabError::from),
+    ];
+    for result in results {
+        assert!(
+            matches!(
+                result,
+                Err(VocabError::Space(SpaceError::Denied {
+                    verb: Verb::Out,
+                    ..
+                }))
+            ),
+            "{result:?}"
+        );
+    }
+    // The same through the scenario: only an owner can move the lineage.
+    let proposal = s.world.propose_change(&agent).await;
+    assert!(matches!(
+        proposal,
+        Err(DemoError::Vocab(VocabError::Space(
+            SpaceError::Denied { .. }
+        )))
+    ));
+    assert!(s.world.propose_change(&s.owner("alice")).await.is_ok());
+    assert!(matches!(
+        s.kernel.handle("owner-eve"),
+        Err(SpaceError::UnknownPrincipal { .. })
+    ));
+}
+
+#[tokio::test]
+async fn a_change_is_proposed_once() {
+    let s = Setup::new(DemoOptions::default()).await;
+    let alice = s.owner("alice");
+    let commit = s.world.propose_change(&alice).await.unwrap().unwrap();
+    assert!(commit.outs.iter().all(|o| o.created));
+    assert!(s.world.propose_change(&alice).await.unwrap().is_none());
+
+    let lineage = s.all::<Lineage>().await;
+    assert_eq!(lineage.len(), 1);
+    assert_eq!(lineage[0].head, s.world.d1());
+    let changes = s.all::<Change>().await;
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].item, s.world.change());
+    let tasks = s.all::<Task>().await;
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].role, TaskRole::Expand);
+    assert_eq!(
+        tasks[0].key(),
+        format!("a/expand/{CONTRACT}/{}/1", s.world.d1())
+    );
+    assert_eq!(tasks[0].base_hint.as_ref(), Some(&s.world.provider().head));
+}
+
+#[tokio::test]
+async fn alice_may_patch_realm_d_outside_its_tests() {
+    let s = Setup::new(DemoOptions::default()).await;
+    let policy = &s.world.realm("d").unwrap().policy;
+    let dave = s.owner("dave");
+    let out = s.world.delegate(&dave, "d", "alice").await.unwrap();
+    assert!(out.created);
+    s.verify_all::<Delegation>(1).await;
+
+    let tuple = &s.all::<Delegation>().await[0];
+    let now = tuple.observed().time.unwrap();
+    let verified = [tuple.verify(s.world.verifier()).unwrap()];
+    assert_eq!(verified[0].signers()[0].subject, "dave");
+    let admit = |author, touched: &[&str]| {
+        is_patch_author_admitted(policy, author, &verified, now, CONTRACT, touched)
+    };
+    let source = "label_printer/__init__.py";
+    assert!(matches!(admit("alice", &[source]), Admission::Delegated(_)));
+    let test = "tests/test_label_printer.py";
+    let Admission::Refused(why) = admit("alice", &[source, test]) else {
+        panic!("a patch to the tests was admitted");
+    };
+    assert_eq!(
+        why[0].1,
+        DelegationRefusal::PathsOutsideAllowlist(vec![test.into()])
+    );
+    assert!(!admit("bob", &[source]).is_admitted());
+    // The paths meant are paths that exist.
+    let service = repo_fixtures_dir().join("service-d");
+    assert!(service.join(source).is_file() && service.join(test).is_file());
+}
+
+#[tokio::test]
+async fn a_question_is_asked_by_an_agent_and_closed_by_an_owner() {
+    let s = Setup::new(DemoOptions::default()).await;
+    let carol = s.handle(&names::agent("carol"));
+    let (w, alice) = (&s.world, s.owner("alice"));
+    let locus = "quantity-type";
+    let asked = w.ask_question(&carol, locus, "Can it be negative?").await;
+    assert!(asked.unwrap().created);
+    assert!(w.close_question(&carol, locus, "No.").await.is_err());
+    assert!(w
+        .close_question(&alice, "other", "No.")
+        .await
+        .unwrap()
+        .is_none());
+    let closed = w.close_question(&alice, locus, "No.").await.unwrap();
+    assert!(closed.is_some());
+    let questions = s.all::<Question>().await;
+    assert_eq!(questions.len(), 1);
+    assert_eq!(questions[0].state, IssueState::Closed);
+    assert_eq!(questions[0].text, "Can it be negative?");
+    assert_eq!(questions[0].answer.as_deref(), Some("No."));
+    assert!(w
+        .close_question(&alice, locus, "No.")
+        .await
+        .unwrap()
+        .is_none());
+}
+
+/// Actors run on multi-threaded runtimes, so the futures must be `Send`.
+#[allow(dead_code)]
+fn futures_are_send(world: &DemoWorld, kernel: &Kernel, space: &Handle) {
+    fn send<T: Send>(_: T) {}
+    let dir = repo_fixtures_dir();
+    send(DemoWorld::create(&dir, &dir, DemoOptions::default()));
+    send(world.seed(|p| kernel.handle(p)));
+    send(world.propose_change(space));
+    send(world.delegate(space, "d", "alice"));
+    send(world.ask_question(space, "x", "y"));
+    send(world.close_question(space, "x", "y"));
+}

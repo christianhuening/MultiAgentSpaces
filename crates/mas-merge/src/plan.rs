@@ -1,0 +1,391 @@
+//! Which evidence a patch needs (section 11.4).
+
+use mas_core::Space;
+use mas_trust::{
+    ConsumerRef, EvaluationContext, FixtureRef, FixtureRun, Lineage, OnOff, OracleClass, Phase,
+    RequireLine, Role, SubjectSelector, TaskRole, TestResult,
+};
+use mas_vocab::kinds::{self, Obligation, ObligationState, VerifyRequest};
+use mas_vocab::{BlobStore, CommitId, Kind, KitSelector};
+
+use crate::config::{reason, Halt};
+use crate::rules::Rules;
+use crate::MergeActor;
+
+/// Everything needed to ask for and judge the evidence on one candidate.
+pub(crate) struct Plan {
+    pub requests: Vec<VerifyRequest>,
+    pub context: EvaluationContext,
+    /// Lines the change adds to the policy.
+    pub extra: Vec<RequireLine>,
+}
+
+fn applies(line: &RequireLine, role: TaskRole) -> bool {
+    line.applies_to.as_ref().map_or(true, |r| r.contains(&role))
+}
+
+/// States in which an obligation can still be proven.
+pub(crate) fn provable(state: ObligationState) -> bool {
+    matches!(state, ObligationState::Open | ObligationState::Stalled)
+}
+
+/// A deferral because of a line that no request can answer. Judging a patch by it would turn
+/// down every patch, whatever its author does.
+fn unanswerable(name: &str, why: impl std::fmt::Display) -> Halt {
+    Halt::Defer(format!("{name} cannot be answered: {why}"))
+}
+
+/// A `control` line needs a `green` line over the same tests as soon as there are any green
+/// lines (section 4.4).
+fn check_pairs(controls: &[Line], greens: &[Line]) -> Result<(), Halt> {
+    let is = |l: &&Line, phase, expect| l.line.phase == phase && l.line.expect == expect;
+    let mut greens = greens
+        .iter()
+        .filter(|l| is(l, Phase::Green, TestResult::Passed))
+        .peekable();
+    if greens.peek().is_none() {
+        return Ok(());
+    }
+    let mut controls = controls
+        .iter()
+        .filter(|l| is(l, Phase::Control, TestResult::Failed));
+    match controls.find(|c| !greens.clone().any(|g| g.line.kit == c.line.kit)) {
+        Some(control) => {
+            let why = "no green line is about the same kit";
+            Err(unanswerable(&control.name, why))
+        }
+        None => Ok(()),
+    }
+}
+
+/// Adds a request, or raises the runs of the one that asks for the same.
+fn add(requests: &mut Vec<VerifyRequest>, new: VerifyRequest) {
+    let same = requests.iter_mut().find(|r| {
+        let runs = r.runs;
+        **r == VerifyRequest {
+            runs,
+            ..new.clone()
+        }
+    });
+    match same {
+        Some(r) => r.runs = r.runs.max(new.runs),
+        None => requests.push(new),
+    }
+}
+
+/// A line that applies to the patch, with a name for messages.
+#[derive(Clone)]
+struct Line<'a> {
+    name: String,
+    line: &'a RequireLine,
+}
+
+fn applicable<'a>(what: &str, lines: &'a [RequireLine], role: TaskRole) -> Vec<Line<'a>> {
+    let lines = lines.iter().enumerate().filter(|(_, l)| applies(l, role));
+    lines
+        .map(|(i, line)| Line {
+            name: format!("{what} [{i}] ({:?})", line.phase),
+            line,
+        })
+        .collect()
+}
+
+impl<S: Space, B: BlobStore> MergeActor<S, B> {
+    /// Turns every applicable line of the policy and the change into requests. Defers if
+    /// there is a line that evidence cannot satisfy.
+    ///
+    /// `landed` says that the branch has the candidate already, so that the obligation may
+    /// be settled.
+    pub(crate) async fn plan(
+        &self,
+        rules: &Rules,
+        patch: &kinds::Patch,
+        candidate: &CommitId,
+        landed: bool,
+    ) -> Result<Plan, Halt> {
+        let own = &self.config.realm;
+        let (contract, target) = (&patch.contract, &patch.target);
+        let Some(change) = self.change(&rules.verifier, contract, target).await? else {
+            return Err(Halt::Defer(format!(
+                "no change of {contract} to {target} by the owner of its provider"
+            )));
+        };
+        let adapting = patch.role == TaskRole::Adapt;
+        if !adapting && change.realm != *own {
+            return Err(Halt::reject(
+                reason::NOT_PROVIDER,
+                format!("{contract} is provided by realm {}", change.realm),
+            ));
+        }
+        let signers = &rules.policy.signers;
+        if signers.threshold > 1 {
+            // A request is consumed by the runner that answers it.
+            return Err(Halt::Defer(format!(
+                "the policy wants {} signers per line, but each request gets one answer",
+                signers.threshold
+            )));
+        }
+        if !signers.roles.contains(&Role::Runner) {
+            let why = "the policy does not accept the signature of a runner";
+            return Err(Halt::Defer(why.into()));
+        }
+
+        // The provider commit evidence must be about. The provider's own patches are judged
+        // with the candidate as the provider.
+        let mut obligation = None;
+        let fixture = if adapting {
+            obligation = Some(if landed {
+                mas_vocab::obligation_key(contract, own)
+            } else {
+                self.provable_obligation(patch).await?
+            });
+            let (verifier, role) = (&rules.verifier, TaskRole::Expand);
+            let expanded = self
+                .merged(verifier, &change.realm, role, contract, target)
+                .await?;
+            let Some(provider) = expanded.first() else {
+                return Err(Halt::Defer(format!(
+                    "realm {} has not merged its expand patch",
+                    change.realm
+                )));
+            };
+            FixtureRef {
+                realm: provider.realm.clone(),
+                commit: provider.candidate.to_string(),
+            }
+        } else {
+            FixtureRef {
+                realm: own.clone(),
+                commit: candidate.to_string(),
+            }
+        };
+        let consumers = match patch.role {
+            TaskRole::Contract => self.consumers(rules, patch).await?,
+            _ => Vec::new(),
+        };
+
+        let extra = change.require.lines(patch.role).to_vec();
+        let lines = applicable("line", &rules.policy.require, patch.role);
+        let mut all = lines.clone();
+        all.extend(applicable("the change's line", &extra, patch.role));
+        if lines.is_empty() {
+            let role = patch.role;
+            let why = format!("the policy has no line for {role:?} patches");
+            return Err(Halt::Defer(why));
+        }
+        check_pairs(&lines, &lines)?;
+        check_pairs(&all[lines.len()..], &all)?;
+        if patch.role == TaskRole::Contract {
+            // Consumers' runs cannot tell a removal from a change that does nothing, and
+            // the kit cannot tell whether consumers still work (section 6 step 6). Without
+            // a rule for both, nothing would hold the patch to them.
+            if !lines.iter().any(|l| l.line.phase == Phase::ProviderVerify) {
+                let why = "the policy has no provider-verify line for contract patches";
+                return Err(Halt::Defer(why.into()));
+            }
+            if all.len() == lines.len() {
+                let why = "the change pins no kit that shows the removal";
+                return Err(Halt::Defer(why.into()));
+            }
+        }
+
+        let mut requests = Vec::new();
+        for (i, Line { name, line }) in all.iter().enumerate() {
+            if i >= lines.len() && line.kit.is_none() {
+                return Err(unanswerable(name, "it pins no kit"));
+            }
+            let kit = self.kit(rules, &change, name, line).await?;
+            let subject = match line.subject {
+                SubjectSelector::Base => &patch.base,
+                SubjectSelector::Candidate => candidate,
+            };
+            // Tests of the realm itself, as of the base.
+            let request = VerifyRequest {
+                realm: own.clone(),
+                subject: subject.clone(),
+                phase: line.phase,
+                kit,
+                tests_from: patch.base.clone(),
+                base: patch.base.clone(),
+                fixture: None,
+                contract: contract.clone(),
+                target: target.clone(),
+                role: patch.role,
+                obligation: obligation.clone(),
+                runs: line.min_runs.max(1),
+                policy: Some(rules.policy_digest.clone()),
+            };
+            if line.phase == Phase::ProviderVerify {
+                if consumers.is_empty() {
+                    return Err(unanswerable(name, "there is no consumer to verify"));
+                }
+                for record in &consumers {
+                    let request = VerifyRequest {
+                        realm: record.realm.clone(),
+                        subject: record.candidate.clone(),
+                        tests_from: record.candidate.clone(),
+                        base: record.base.clone(),
+                        fixture: Some(FixtureRun {
+                            realm: own.clone(),
+                            commit: subject.to_string(),
+                            old_path: line.fixture_old_path.unwrap_or(OnOff::On),
+                        }),
+                        ..request.clone()
+                    };
+                    add(&mut requests, request);
+                }
+                continue;
+            }
+            let old_path = match line.fixture_old_path {
+                Some(setting) => Some(setting),
+                // Section 11.4: only the regression run gets the old behaviour.
+                None if adapting && line.phase != Phase::Regression => Some(OnOff::Off),
+                None if adapting => Some(OnOff::On),
+                // A removal must hold even where the old behaviour could be had.
+                None if line.kit.is_some() => Some(OnOff::On),
+                None => None,
+            };
+            let fixture = old_path.map(|old_path| FixtureRun {
+                realm: fixture.realm.clone(),
+                commit: fixture.commit.clone(),
+                old_path,
+            });
+            add(&mut requests, VerifyRequest { fixture, ..request });
+        }
+
+        let context = EvaluationContext {
+            space_id: self.config.space_id.clone(),
+            realm: own.clone(),
+            role: patch.role,
+            base: patch.base.to_string(),
+            candidate: candidate.to_string(),
+            patch_author: patch.author.clone(),
+            obligation,
+            lineage: Lineage {
+                contract: contract.clone(),
+                target: target.clone(),
+            },
+            fixture: Some(fixture),
+            consumers: consumers
+                .into_iter()
+                .map(|r| ConsumerRef {
+                    realm: r.realm,
+                    commit: r.candidate.to_string(),
+                })
+                .collect(),
+        };
+        Ok(Plan {
+            requests,
+            context,
+            extra,
+        })
+    }
+
+    /// Key of the obligation an adapt patch would discharge.
+    async fn provable_obligation(&self, patch: &kinds::Patch) -> Result<String, Halt> {
+        let found = self.obligation(&patch.contract).await?;
+        let Some(obligation) = found else {
+            return Err(Halt::Defer(format!(
+                "no obligation to adapt to {}",
+                patch.contract
+            )));
+        };
+        if obligation.target != patch.target || !provable(obligation.state) {
+            return Err(Halt::reject(
+                reason::OBLIGATION_SETTLED,
+                format!(
+                    "the obligation is {} for target {}",
+                    obligation.state, obligation.target
+                ),
+            ));
+        }
+        Ok(obligation.key())
+    }
+
+    /// The realm's obligation towards a contract.
+    pub(crate) async fn obligation(
+        &self,
+        contract: &str,
+    ) -> Result<Option<mas_vocab::Typed<Obligation>>, crate::MergeError> {
+        let template = Obligation::template_in(&self.config.space)
+            .contract(contract)
+            .realm(&self.config.realm);
+        Ok(self.all(&template).await?.pop())
+    }
+
+    /// The kit to answer a line with: the realm's own tests, or the one it pins, provided
+    /// that is published by the contract's provider, which is the only sort the runner takes.
+    async fn kit(
+        &self,
+        rules: &Rules,
+        change: &kinds::Change,
+        name: &str,
+        line: &RequireLine,
+    ) -> Result<KitSelector, Halt> {
+        let (kit, oracle) = match &line.kit {
+            None => (KitSelector::PreExisting, OracleClass::PreExisting),
+            Some(digest) => {
+                let template = kinds::TestKit::template_in(&self.config.space).digest(digest);
+                // Evidence repeats only the oracle class, not whose kit it was.
+                let usable = self.all(&template).await?.into_iter().any(|kit| {
+                    kit.verify(&rules.verifier).is_ok()
+                        && kit.oracle == OracleClass::Provider
+                        && kit.realm == change.realm
+                });
+                if !usable {
+                    let why = format!("no usable test kit {digest} by realm {}", change.realm);
+                    return Err(unanswerable(name, why));
+                }
+                (KitSelector::Manifest(digest.clone()), OracleClass::Provider)
+            }
+        };
+        let excluded = &rules.policy.independence.exclude_oracles;
+        if !line.oracle.contains(&oracle) || excluded.contains(&oracle) {
+            let why = format!("the policy does not accept the oracle class {oracle:?} there");
+            return Err(unanswerable(name, why));
+        }
+        Ok(kit)
+    }
+
+    /// The merge records of all consumers. None may still have to adapt.
+    async fn consumers(
+        &self,
+        rules: &Rules,
+        patch: &kinds::Patch,
+    ) -> Result<Vec<kinds::MergeRecord>, Halt> {
+        let template = Obligation::template_in(&self.config.space)
+            .contract(&patch.contract)
+            .target(&patch.target);
+        let mut records = Vec::new();
+        for obligation in self.all(&template).await? {
+            if ObligationState::BLOCKING.contains(&obligation.state) {
+                return Err(Halt::Defer(format!(
+                    "realm {} still depends on the old behaviour: its obligation is {}",
+                    obligation.realm, obligation.state
+                )));
+            }
+            if obligation.state != ObligationState::Proven {
+                continue;
+            }
+            let merged = self
+                .merged(
+                    &rules.verifier,
+                    &obligation.realm,
+                    TaskRole::Adapt,
+                    &patch.contract,
+                    &patch.target,
+                )
+                .await?;
+            match merged.into_iter().next_back() {
+                Some(record) => records.push(record.item),
+                None => {
+                    return Err(Halt::Defer(format!(
+                        "no valid merge record for realm {}",
+                        obligation.realm
+                    )))
+                }
+            }
+        }
+        Ok(records)
+    }
+}

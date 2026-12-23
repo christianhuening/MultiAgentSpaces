@@ -9,6 +9,7 @@
 //!    holding one is proof that the signature, role, expiry and revocation checks passed;
 //! 3. [`evaluate`] decides, from a realm [`Policy`], an [`EvaluationContext`] and
 //!    verified evidence, whether a candidate may land, explaining every line.
+//!    [`evaluate_with`] does the same with further lines from a contract owner's change.
 //!
 //! [`is_patch_author_admitted`] and [`forbidden_paths`] cover the checks on the patch
 //! itself; [`verdict_statement`] and [`merge_record_statement`] build what the merge
@@ -31,8 +32,9 @@ pub use digest::{canonical_json, Digest};
 pub use dsse::{pae, DsseEnvelope, DsseSignature, IN_TOTO_PAYLOAD_TYPE};
 pub use error::{SignatureRejection, TrustError};
 pub use evaluate::{
-    bundle_digest, evaluate, merge_record_statement, verdict_statement, ConsumerRef, Evaluation,
-    EvaluationContext, LineFailure, LineOutcome, LineResult, Reason,
+    bundle_digest, evaluate, evaluate_with, extra_lines_digest, merge_record_statement,
+    verdict_statement, ConsumerRef, Evaluation, EvaluationContext, LineFailure, LineOutcome,
+    LineResult, Reason,
 };
 pub use keys::{KeyId, KeyPair, PublicKey};
 pub use policy::{

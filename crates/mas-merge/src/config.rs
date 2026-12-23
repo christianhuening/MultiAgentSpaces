@@ -1,0 +1,203 @@
+use std::time::Duration;
+
+use mas_core::SpaceError;
+use mas_trust::TrustError;
+use mas_vocab::{BlobError, CommitId, GitError, VocabError, DEFAULT_SPACE};
+
+/// Settings of a [`crate::MergeActor`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeConfig {
+    /// The realm it merges for.
+    pub realm: String,
+    /// Identifier of the kernel's space, which evidence must name as its audience.
+    pub space_id: String,
+    /// Name of the tuple space.
+    pub space: String,
+    /// Length of the lease on a patch. Renewed after each third of it, so the kernel must
+    /// not cap leases below that.
+    pub lease: Duration,
+    /// How long to wait for the evidence on one patch before giving the patch back. The
+    /// rules are read again whenever evidence arrives and at least every
+    /// [`MergeConfig::poll`].
+    pub evidence_timeout: Duration,
+    /// Limit on each git operation.
+    pub git_timeout: Duration,
+    /// How long this actor leaves a patch alone after giving it back undecided.
+    pub retry_after: Duration,
+    /// Longest wait between two looks for work that became available without a new tuple,
+    /// such as a patch whose lease ran out; also the pause after an error.
+    pub poll: Duration,
+    /// Time between two reconciler passes of [`crate::MergeActor::run`].
+    pub reconcile_every: Duration,
+    /// Rounds of a task. A patch rejected in this round exhausts the work instead of
+    /// reopening it.
+    pub max_rounds: u32,
+}
+
+impl MergeConfig {
+    /// Defaults for a realm and the identifier of the kernel's space.
+    pub fn new(realm: impl Into<String>, space_id: impl Into<String>) -> Self {
+        MergeConfig {
+            realm: realm.into(),
+            space_id: space_id.into(),
+            space: DEFAULT_SPACE.into(),
+            lease: Duration::from_secs(60),
+            evidence_timeout: Duration::from_secs(600),
+            git_timeout: Duration::from_secs(300),
+            retry_after: Duration::from_secs(30),
+            poll: Duration::from_secs(5),
+            reconcile_every: Duration::from_secs(60),
+            max_rounds: 3,
+        }
+    }
+}
+
+/// Codes this crate adds to [`mas_vocab::kinds::reason`].
+pub mod reason {
+    pub use mas_vocab::kinds::reason::*;
+    /// An expand or contract patch for a contract another realm provides.
+    pub const NOT_PROVIDER: &str = "not-provider";
+    /// The obligation the patch would discharge is no longer open: it is proven, waived or
+    /// exhausted, or is about another version. The work is not reopened.
+    pub const OBLIGATION_SETTLED: &str = "obligation-settled";
+    /// Leases on the patch kept running out, so the space gave it up before there was a
+    /// decision.
+    pub const GIVEN_UP: &str = "given-up";
+}
+
+/// What became of one patch or merge intent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Report {
+    /// Id of the patch tuple.
+    pub patch: u64,
+    /// What became of it.
+    pub outcome: Outcome,
+}
+
+/// See [`Report`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// The branch is at (or already past) the candidate, and the merge is on record.
+    Merged {
+        /// The candidate commit.
+        candidate: CommitId,
+    },
+    /// Turned down for good; a `rejection` says so.
+    Rejected {
+        /// Code, see [`reason`].
+        reason: String,
+        /// Explanation.
+        detail: String,
+        /// What happens to the work.
+        next: Next,
+    },
+    /// No decision was possible, for example because evidence is missing or a problem is
+    /// open. The patch was given back and will be tried again.
+    Deferred {
+        /// What stood in the way.
+        why: String,
+    },
+    /// The lease was lost, so whoever claims the patch next decides. Unless the decision
+    /// had already been made, nothing was written.
+    LeaseLost,
+    /// Cancelled; the patch was given back.
+    Cancelled,
+}
+
+/// What follows from a rejection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Next {
+    /// A task for another round is out.
+    Reopened {
+        /// Its round.
+        round: u32,
+    },
+    /// That was the last round: a problem is open and the obligation, if any, exhausted.
+    Exhausted,
+    /// Nothing: offering the patch consumed no task, another patch answers for that task,
+    /// or the obligation is settled or in another round.
+    Nothing,
+}
+
+/// Points at which a merge can be interrupted, in order. For tests and demonstrations of
+/// crash recovery, see [`crate::MergeActor::with_checkpoints`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Checkpoint {
+    /// The candidate is published.
+    Published,
+    /// The verification requests are out.
+    Requested,
+    /// Verdict and merge intent are out; the branch has not moved.
+    Decided,
+    /// The branch has moved; the merge is not on record.
+    Pushed,
+}
+
+/// Why the merge actor could not do its work.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum MergeError {
+    /// The space refused or failed an operation.
+    #[error(transparent)]
+    Space(#[from] SpaceError),
+    /// A tuple could not be written or read.
+    #[error(transparent)]
+    Vocab(#[from] VocabError),
+    /// The repository could not be read or written.
+    #[error(transparent)]
+    Git(#[from] GitError),
+    /// The blob store failed.
+    #[error(transparent)]
+    Blob(#[from] BlobError),
+    /// A statement could not be made.
+    #[error(transparent)]
+    Trust(#[from] TrustError),
+    /// Something the actor needs is not in the space, or not in order.
+    #[error("not ready: {0}")]
+    NotReady(String),
+    /// Others kept changing the same tuples.
+    #[error("could not {0}: the tuples involved kept changing")]
+    Contended(&'static str),
+    /// Stopped at a checkpoint, as if it had crashed there: leases are still held.
+    #[error("stopped at checkpoint {0:?}")]
+    Stopped(Checkpoint),
+}
+
+impl MergeError {
+    /// Whether a lease presented with an operation was no longer held.
+    pub(crate) fn is_lease_lost(&self) -> bool {
+        matches!(
+            self,
+            MergeError::Space(SpaceError::LeaseLost { .. })
+                | MergeError::Vocab(VocabError::Space(SpaceError::LeaseLost { .. }))
+        )
+    }
+}
+
+/// Why the judgement of a patch ended early.
+pub(crate) enum Halt {
+    /// The patch is at fault.
+    Reject {
+        reason: &'static str,
+        detail: String,
+    },
+    /// Not decidable now.
+    Defer(String),
+    /// Something failed.
+    Fail(MergeError),
+}
+
+impl Halt {
+    pub(crate) fn reject(reason: &'static str, detail: impl ToString) -> Self {
+        Halt::Reject {
+            reason,
+            detail: detail.to_string(),
+        }
+    }
+}
+
+impl<E: Into<MergeError>> From<E> for Halt {
+    fn from(e: E) -> Self {
+        Halt::Fail(e.into())
+    }
+}

@@ -1,0 +1,37 @@
+[package]
+name = "mas-server"
+description = "HTTP/JSON front end over a MultiAgentSpaces kernel, with a blob store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "query", "tokio"] }
+hex = "0.4"
+http-body-util = "0.1"
+mas-core = { path = "../mas-core", version = "0.1.0" }
+mas-kernel = { path = "../mas-kernel", version = "0.1.0" }
+serde = { version = "1", features = ["derive"] }
+# Payload floats must survive the trip unchanged.
+serde_json = { version = "1", features = ["float_roundtrip"] }
+sha2 = "0.10"
+socket2 = { version = "0.6", features = ["all"] }
+subtle = "2"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
+toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
+tracing = "0.1"
+
+[dev-dependencies]
+mas-client = { path = "../mas-client" }
+mas-vocab = { path = "../mas-vocab" }
+reqwest = { version = "0.12", default-features = false }
+tokio = { version = "1", features = ["io-util", "rt-multi-thread"] }
+tower = { version = "0.5", features = ["util"] }

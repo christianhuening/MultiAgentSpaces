@@ -1,0 +1,523 @@
+//! Claiming requests, keeping their leases and completing them.
+
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use mas_core::{Claimed, Constraint, MetaKey, Range, Space, SpaceError, Step, Template};
+use mas_trust::{Digest, KeyPair, Role, TestResult, TrustPolicy, Verifier};
+use mas_vocab::kinds::{self, VerifyRequest};
+use mas_vocab::{scan_kind, BlobStore, Kind, StepExt, Typed, VocabError, DEFAULT_SPACE};
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+
+use crate::adapter::Sandbox;
+use crate::execute::{Product, Trouble};
+use crate::process::hide_own_memory;
+
+/// Bounds one attempt at completing a request or giving it back.
+pub(crate) const CALL_TIMEOUT: Duration = Duration::from_secs(5);
+/// Requests looked through for one that is not waiting for its retry.
+const SCAN_LIMIT: usize = 1000;
+
+/// Settings of a [`Runner`].
+#[derive(Debug, Clone)]
+pub struct RunnerConfig {
+    /// Tuple space the requests are in.
+    pub space: String,
+    /// Identifier of the kernel's space, the audience of the evidence.
+    pub space_id: String,
+    /// Lease time of a request. It is renewed three times as often.
+    pub lease: Duration,
+    /// How long [`Runner::run_once`] waits for a request.
+    pub claim_wait: Duration,
+    /// Wall-clock limit of one run of a kit, and of listing its tests.
+    pub run_timeout: Duration,
+    /// Limit for fetching everything a request needs, listing included.
+    pub prepare_timeout: Duration,
+    /// Most runs a request may ask for.
+    pub max_runs: u32,
+    /// Most output kept per run, in bytes.
+    pub log_limit: usize,
+    /// How long a request is left alone after it could not be carried out. Doubles each
+    /// time, up to `retry_max`.
+    pub retry_base: Duration,
+    /// Upper bound of that time.
+    pub retry_max: Duration,
+    /// Python interpreter. A bare name is looked up in the runner's own `PATH`.
+    pub python: PathBuf,
+    /// `PATH` given to the tests.
+    pub test_path: OsString,
+    /// Where checkouts are made. Must exist.
+    pub work_dir: PathBuf,
+}
+
+impl RunnerConfig {
+    /// Defaults for the space with the given identifier.
+    pub fn new(space_id: impl Into<String>) -> Self {
+        RunnerConfig {
+            space: DEFAULT_SPACE.into(),
+            space_id: space_id.into(),
+            lease: Duration::from_secs(60),
+            claim_wait: Duration::from_secs(30),
+            run_timeout: Duration::from_secs(300),
+            prepare_timeout: Duration::from_secs(600),
+            max_runs: 100,
+            log_limit: 1 << 20,
+            retry_base: Duration::from_secs(2),
+            retry_max: Duration::from_secs(300),
+            python: "python3".into(),
+            test_path: "/usr/local/bin:/usr/bin:/bin".into(),
+            work_dir: std::env::temp_dir(),
+        }
+    }
+}
+
+/// Why a runner cannot be set up.
+#[derive(Debug, thiserror::Error)]
+pub enum RunnerError {
+    /// Nobody would accept what it signs.
+    #[error("the trust policy lists key {0} not as a runner's")]
+    NotARunnerKey(String),
+    /// The key has expired or is revoked.
+    #[error("the trust policy no longer accepts key {key_id}: {why}")]
+    KeyNotAccepted {
+        /// The key.
+        key_id: String,
+        /// What is wrong with it.
+        why: String,
+    },
+    /// The interpreter is missing.
+    #[error("no program {} found", .0.display())]
+    NoPython(PathBuf),
+    /// The directory for checkouts is unusable.
+    #[error("work directory {}: {source}", .path.display())]
+    WorkDir {
+        /// The directory.
+        path: PathBuf,
+        /// The cause.
+        source: std::io::Error,
+    },
+}
+
+/// A request that was claimed, and what became of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Processed {
+    /// Id of the request tuple.
+    pub request: u64,
+    /// What became of it.
+    pub outcome: Outcome,
+}
+
+/// How the processing of a request ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// The request was consumed and evidence published.
+    Evidence {
+        /// What was observed.
+        result: TestResult,
+        /// Digest of the signed statement.
+        statement: Digest,
+    },
+    /// The request was given back, or will be when its lease runs out. Nothing was
+    /// published, with the exception described at [`Outcome::LeaseLost`].
+    Released {
+        /// Why.
+        reason: String,
+    },
+    /// The lease was lost, so the result was discarded. Nothing was published, unless the
+    /// space stopped answering while the evidence was handed in: if it does not answer
+    /// again before the runner is cancelled or the lease has run out, the runner cannot
+    /// tell. The evidence is then in the space or the request is, never both.
+    LeaseLost,
+}
+
+/// Failures of a request and when to try it again.
+struct Retry {
+    failures: u32,
+    at: Instant,
+}
+
+/// Executes `verify-request`s and signs `evidence`. See the crate documentation.
+///
+/// Its requests are processed one at a time; use several runners for more.
+pub struct Runner {
+    pub(crate) space: Arc<dyn Space>,
+    pub(crate) blobs: Arc<dyn BlobStore>,
+    pub(crate) key: KeyPair,
+    pub(crate) identity: String,
+    /// Has the newest trust policy found so far.
+    verifier: Mutex<Verifier>,
+    pub(crate) config: RunnerConfig,
+    pub(crate) sandbox: Sandbox,
+    retries: Mutex<HashMap<u64, Retry>>,
+}
+
+impl Runner {
+    /// Sets up a runner. `key` must be a runner's key according to the verifier's trust
+    /// policy, neither expired nor revoked, not even from a later revision on. The policy
+    /// also supplies the runner's identity and trust domain. Newer trust policies are
+    /// picked up from the space.
+    ///
+    /// On Linux this makes the whole process non-dumpable, so that the code it tests cannot
+    /// read the key from its memory.
+    pub fn new(
+        space: Arc<dyn Space>,
+        blobs: Arc<dyn BlobStore>,
+        key: KeyPair,
+        verifier: Verifier,
+        mut config: RunnerConfig,
+    ) -> Result<Self, RunnerError> {
+        hide_own_memory();
+        let id = key.key_id();
+        let identity = verifier
+            .trust_policy()
+            .keys
+            .iter()
+            .find(|k| k.key_id == id && k.role == Role::Runner)
+            .map(|k| k.subject.clone())
+            .ok_or_else(|| RunnerError::NotARunnerKey(id.to_string()))?;
+        if let Some(why) = key_trouble(verifier.trust_policy(), &key, &identity, None) {
+            return Err(RunnerError::KeyNotAccepted {
+                key_id: id.to_string(),
+                why,
+            });
+        }
+        config.python = find_program(&config.python).ok_or(RunnerError::NoPython(config.python))?;
+        // Tests change their working directory; the paths they are given must not move.
+        config.work_dir =
+            std::fs::canonicalize(&config.work_dir).map_err(|source| RunnerError::WorkDir {
+                path: config.work_dir.clone(),
+                source,
+            })?;
+        let sandbox = Sandbox {
+            python: config.python.clone(),
+            path: config.test_path.clone(),
+            work_dir: config.work_dir.clone(),
+            timeout: config.run_timeout,
+            log_limit: config.log_limit,
+        };
+        Ok(Runner {
+            space,
+            blobs,
+            key,
+            identity,
+            verifier: Mutex::new(verifier),
+            config,
+            sandbox,
+            retries: Mutex::default(),
+        })
+    }
+
+    /// The settings in force.
+    pub fn config(&self) -> &RunnerConfig {
+        &self.config
+    }
+
+    /// Processes requests until cancelled. While the space is unreachable it keeps trying;
+    /// it fails only if the runner cannot go on: the space refuses it, for example for lack
+    /// of permission, or the trust policy no longer accepts its key. The latter is
+    /// [`SpaceError::Invalid`].
+    pub async fn run(&self, cancel: &CancellationToken) -> Result<(), SpaceError> {
+        while !cancel.is_cancelled() {
+            match self.run_once(cancel).await {
+                Ok(Some(done)) => {
+                    tracing::info!(request = done.request, outcome = ?done.outcome, "processed");
+                }
+                Ok(None) => {}
+                Err(
+                    error @ (SpaceError::Unavailable { .. }
+                    | SpaceError::Internal { .. }
+                    | SpaceError::Limit { .. }),
+                ) => {
+                    tracing::warn!(%error, "cannot claim a request");
+                    tokio::select! {
+                        () = cancel.cancelled() => {}
+                        () = tokio::time::sleep(self.config.retry_base) => {}
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    /// Waits up to `claim_wait` for a request and processes it. `None` if there was none or
+    /// the runner was cancelled while waiting. Claims nothing and fails with
+    /// [`SpaceError::Invalid`] if the trust policy no longer accepts the runner's key.
+    pub async fn run_once(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<Option<Processed>, SpaceError> {
+        let next = async {
+            self.check_key(self.refresh_trust().await?)?;
+            self.next().await
+        };
+        let claimed = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Ok(None),
+            claimed = next => claimed?,
+        };
+        match claimed {
+            Some(claimed) => Ok(Some(self.process(claimed, cancel).await)),
+            None => Ok(None),
+        }
+    }
+
+    /// Adopts the newest trust policy in the space that the root signed, and returns the
+    /// revision of the look at it. There is no way back to an older one.
+    pub(crate) async fn refresh_trust(&self) -> Result<u64, SpaceError> {
+        let template = kinds::TrustPolicy::template_in(&self.config.space);
+        let found = scan_kind(&*self.space, &template, SCAN_LIMIT).await;
+        let mut found = found.map_err(|e| match e {
+            VocabError::Space(e) => e,
+            e => SpaceError::internal(e.to_string()),
+        })?;
+        found.items.sort_by_key(|t| t.version);
+        let mut verifier = self.lock_verifier();
+        for policy in &found.items {
+            if let Err(error) = verifier.update(&policy.item.envelope) {
+                tracing::debug!(id = policy.id(), %error, "ignoring a trust policy");
+            }
+        }
+        Ok(found.rev)
+    }
+
+    /// Whether what the runner signs now, to be published after revision `rev`, will be
+    /// accepted.
+    pub(crate) fn check_key(&self, rev: u64) -> Result<(), SpaceError> {
+        let verifier = self.lock_verifier();
+        let trust = verifier.trust_policy();
+        match key_trouble(trust, &self.key, &self.identity, Some(rev)) {
+            None => Ok(()),
+            Some(why) => Err(SpaceError::invalid(format!(
+                "the trust policy no longer accepts the runner's key: {why}"
+            ))),
+        }
+    }
+
+    /// The verifier with the newest trust policy known.
+    pub(crate) fn verifier(&self) -> Verifier {
+        self.lock_verifier().clone()
+    }
+
+    fn lock_verifier(&self) -> std::sync::MutexGuard<'_, Verifier> {
+        // An update takes effect completely or not at all.
+        self.verifier.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Claims the oldest request that is not waiting for its retry.
+    async fn next(&self) -> Result<Option<Claimed>, SpaceError> {
+        let any = Template::from(VerifyRequest::template_in(&self.config.space));
+        let (lease, wait) = (self.config.lease, self.config.claim_wait);
+        let now = Instant::now();
+        let waiting: HashMap<u64, Instant> = {
+            let mut retries = self.lock_retries();
+            // Forget those somebody else must have dealt with.
+            retries.retain(|_, r| r.at + self.config.retry_max * 2 > now);
+            let waiting = retries.iter().filter(|(_, r)| r.at > now);
+            waiting.map(|(id, r)| (*id, r.at)).collect()
+        };
+        let (Some(newest), Some(next)) = (waiting.keys().max(), waiting.values().min()) else {
+            return self.space.claim(&any, lease, wait).await;
+        };
+        let open = any.clone().leased(false);
+        for request in self.space.scan(&open, SCAN_LIMIT).await?.tuples {
+            if !waiting.contains_key(&request.id()) {
+                let this = any.clone().id(request.id());
+                let claimed = self.space.claim(&this, lease, Duration::ZERO).await?;
+                if claimed.is_some() {
+                    return Ok(claimed);
+                }
+            }
+        }
+        // New requests have higher ids. Whatever else becomes claimable is found next time.
+        let min = i64::try_from(newest.saturating_add(1)).ok();
+        let newer = any.meta(MetaKey::Id, Constraint::Range(Range { min, max: None }));
+        let wait = wait.min(next.saturating_duration_since(now));
+        self.space.claim(&newer, lease, wait).await
+    }
+
+    /// Processes a request claimed with the runner's principal: the evidence is published,
+    /// or the request released, or the lease lost.
+    pub async fn process(&self, claimed: Claimed, cancel: &CancellationToken) -> Processed {
+        let id = claimed.id();
+        let attempt = claimed.tuple.envelope.attempt.saturating_add(1);
+        let work = async {
+            let request = Typed::<VerifyRequest>::try_from(claimed.tuple.clone())?;
+            self.execute(&request, attempt).await
+        };
+        // Whichever branch wins, the others are dropped; that kills running tests.
+        let result = tokio::select! {
+            biased;
+            () = cancel.cancelled() => None,
+            () = self.keep_lease(&claimed) => {
+                return Processed { request: id, outcome: Outcome::LeaseLost };
+            }
+            result = work => Some(result),
+        };
+        let outcome = match result {
+            None => {
+                self.release(&claimed, "the runner is stopping".into())
+                    .await
+            }
+            Some(Ok(product)) => match self.complete(&claimed, &product, cancel).await {
+                Ok(outcome) => outcome,
+                Err(trouble) => self.put_off(&claimed, trouble).await,
+            },
+            Some(Err(trouble)) => self.put_off(&claimed, trouble).await,
+        };
+        if !matches!(outcome, Outcome::Released { .. }) {
+            self.lock_retries().remove(&id);
+        }
+        Processed {
+            request: id,
+            outcome,
+        }
+    }
+
+    /// Renews the lease; returns when it is lost.
+    async fn keep_lease(&self, claimed: &Claimed) {
+        let lease = self.config.lease;
+        let mut held_until = Instant::now() + lease;
+        let mut pause = lease / 3;
+        loop {
+            tokio::time::sleep(pause).await;
+            let now = Instant::now();
+            let renew = self.space.renew(claimed.id(), claimed.fence, lease);
+            match tokio::time::timeout_at(held_until, renew).await {
+                Ok(Ok(_)) => {
+                    held_until = now + lease;
+                    pause = lease / 3;
+                }
+                Ok(Err(SpaceError::LeaseLost { .. })) | Err(_) => return,
+                // Perhaps it works again before the lease runs out.
+                Ok(Err(error)) => {
+                    tracing::warn!(request = claimed.id(), %error, "cannot renew the lease");
+                    if Instant::now() >= held_until {
+                        return;
+                    }
+                    pause = lease / 10;
+                }
+            }
+        }
+    }
+
+    /// Consumes the request and publishes the evidence in one step. While the space does not
+    /// answer it tries again, until the lease must have run out or the runner is cancelled.
+    async fn complete(
+        &self,
+        claimed: &Claimed,
+        product: &Product,
+        cancel: &CancellationToken,
+    ) -> Result<Outcome, Trouble> {
+        let space = &self.config.space;
+        // An attempt without an answer may have been committed; with the same key it is not
+        // done twice.
+        let mut step = Step::new()
+            .consume(claimed.id(), claimed.fence)
+            .out_kind(space, &product.evidence)?
+            .idem(format!("evidence/{}/{}", claimed.id(), claimed.fence));
+        if let Some(kit) = &product.kit {
+            step = step.out_kind(space, kit)?;
+        }
+        let deadline = Instant::now() + self.config.lease;
+        loop {
+            let commit = self.space.step(&step, Duration::ZERO);
+            let error = match tokio::time::timeout(CALL_TIMEOUT, commit).await {
+                Ok(Ok(Some(_))) => {
+                    return Ok(Outcome::Evidence {
+                        result: product.evidence.result,
+                        statement: product.evidence.statement.clone(),
+                    })
+                }
+                Ok(Ok(None)) | Ok(Err(SpaceError::LeaseLost { .. })) => {
+                    return Ok(Outcome::LeaseLost)
+                }
+                Ok(Err(error @ SpaceError::Unavailable { .. })) => error,
+                Ok(Err(error)) => return Err(error.into()),
+                Err(_) => SpaceError::unavailable("no answer"),
+            };
+            if cancel.is_cancelled() || Instant::now() >= deadline {
+                return Err(error.into());
+            }
+            tokio::select! {
+                () = cancel.cancelled() => {}
+                () = tokio::time::sleep(self.config.lease / 10) => {}
+            }
+        }
+    }
+
+    /// Releases a request that could not be carried out and leaves it alone for a while.
+    async fn put_off(&self, claimed: &Claimed, trouble: Trouble) -> Outcome {
+        {
+            let mut retries = self.lock_retries();
+            let retry = retries.entry(claimed.id()).or_insert(Retry {
+                failures: 0,
+                at: Instant::now(),
+            });
+            let factor = 1u32.checked_shl(retry.failures).unwrap_or(u32::MAX);
+            let pause = self.config.retry_base.saturating_mul(factor);
+            retry.at = Instant::now() + pause.min(self.config.retry_max);
+            retry.failures = retry.failures.saturating_add(1);
+        }
+        self.release(claimed, trouble.to_string()).await
+    }
+
+    async fn release(&self, claimed: &Claimed, reason: String) -> Outcome {
+        let reason: String = reason.chars().take(1000).collect();
+        let release = self.space.release(claimed.id(), claimed.fence, &reason);
+        match tokio::time::timeout(CALL_TIMEOUT, release).await {
+            Ok(Err(SpaceError::LeaseLost { .. })) => return Outcome::LeaseLost,
+            Ok(Err(error)) => {
+                tracing::warn!(request = claimed.id(), %error, "cannot release the request");
+            }
+            Ok(Ok(())) | Err(_) => {}
+        }
+        Outcome::Released { reason }
+    }
+
+    fn lock_retries(&self) -> std::sync::MutexGuard<'_, HashMap<u64, Retry>> {
+        // A panic elsewhere cannot leave the map half-changed.
+        self.retries.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Why statements signed with `key` now would not be accepted as those of the runner
+/// `identity`. `rev` is the revision they would follow; without one, any revocation counts.
+fn key_trouble(
+    trust: &TrustPolicy,
+    key: &KeyPair,
+    identity: &str,
+    rev: Option<u64>,
+) -> Option<String> {
+    let id = key.key_id();
+    let Some(entry) = trust
+        .keys
+        .iter()
+        .find(|k| k.key_id == id && k.role == Role::Runner && k.subject == identity)
+    else {
+        return Some(format!(
+            "it is not listed as the key of runner {identity:?}"
+        ));
+    };
+    if let Some(end) = entry.not_after.filter(|end| chrono::Utc::now() > *end) {
+        return Some(format!("it expired at {}", end.to_rfc3339()));
+    }
+    let revoked = trust.revoked.iter().find(|r| {
+        r.key_id == id && rev.map_or(true, |rev| rev.saturating_add(1) >= r.distrust_from_rev)
+    });
+    revoked.map(|r| format!("it is revoked from revision {} on", r.distrust_from_rev))
+}
+
+/// The absolute path of a program given by path or by name.
+fn find_program(program: &Path) -> Option<PathBuf> {
+    if program.components().count() > 1 {
+        return std::path::absolute(program).ok().filter(|p| p.is_file());
+    }
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|dir| dir.join(program))
+        .find(|p| p.is_absolute() && p.is_file())
+}

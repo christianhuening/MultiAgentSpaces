@@ -1,0 +1,101 @@
+//! The realm policies and the evidence the change demands of the provider itself.
+
+use mas_trust::{
+    Digest, HumanApproval, Independence, NonVacuity, OnOff, OracleClass, Phase, Policy,
+    RequireLine, SignerRule, SubjectSelector, TaskRole, TestResult,
+};
+use mas_vocab::kinds::ChangeRequire;
+
+use crate::{DemoKits, TEST_DIR};
+
+fn line(
+    phase: Phase,
+    subject: SubjectSelector,
+    fixture_old_path: Option<OnOff>,
+    expect: TestResult,
+) -> RequireLine {
+    RequireLine {
+        phase,
+        oracle: vec![OracleClass::PreExisting],
+        subject,
+        fixture_old_path,
+        expect,
+        min_runs: 1,
+        applies_to: None,
+        kit: None,
+    }
+}
+
+fn policy(realm: &str, owner: &str, require: Vec<RequireLine>) -> Policy {
+    Policy {
+        realm: realm.into(),
+        version: 1,
+        signers: SignerRule::default(),
+        require,
+        non_vacuity: NonVacuity::default(),
+        independence: Independence::default(),
+        patch_from: vec![owner.into()],
+        forbid_paths: vec![format!("{TEST_DIR}/**")],
+        human_approval: HumanApproval::None,
+    }
+}
+
+/// The policy of section 4.4.
+pub(crate) fn consumer(realm: &str, owner: &str) -> Policy {
+    use SubjectSelector::{Base, Candidate};
+    let (on, off) = (Some(OnOff::On), Some(OnOff::Off));
+    let green = RequireLine {
+        min_runs: 2,
+        ..line(Phase::Green, Candidate, off, TestResult::Passed)
+    };
+    let require = vec![
+        line(Phase::Control, Base, off, TestResult::Failed),
+        green,
+        line(Phase::Regression, Candidate, on, TestResult::Passed),
+    ];
+    policy(realm, owner, require)
+}
+
+/// The provider's own tests for every patch, and its consumers' for the removal.
+pub(crate) fn provider(realm: &str, owner: &str) -> Policy {
+    use SubjectSelector::Candidate;
+    let consumers = RequireLine {
+        applies_to: Some(vec![TaskRole::Contract]),
+        ..line(Phase::ProviderVerify, Candidate, None, TestResult::Passed)
+    };
+    let require = vec![
+        line(Phase::Regression, Candidate, None, TestResult::Passed),
+        consumers,
+    ];
+    Policy {
+        // The provider's kits and patches share an owner. Independence comes from the
+        // consumers' runs.
+        independence: Independence {
+            kit_author_ne_patch_author: false,
+            ..Independence::default()
+        },
+        ..policy(realm, owner, require)
+    }
+}
+
+/// Which provider kits the provider's own two patches must pass (demo/fixtures/README.md).
+pub(crate) fn change_require(kits: &DemoKits) -> ChangeRequire {
+    let pinned = |kit: &Digest, old_path| RequireLine {
+        oracle: vec![OracleClass::Provider],
+        kit: Some(kit.clone()),
+        ..line(
+            Phase::Green,
+            SubjectSelector::Candidate,
+            old_path,
+            TestResult::Passed,
+        )
+    };
+    ChangeRequire {
+        expand: vec![
+            pinned(&kits.v2.digest, Some(OnOff::On)),
+            pinned(&kits.v2.digest, Some(OnOff::Off)),
+            pinned(&kits.v1.digest, Some(OnOff::On)),
+        ],
+        contract: vec![pinned(&kits.qty_removed.digest, None)],
+    }
+}

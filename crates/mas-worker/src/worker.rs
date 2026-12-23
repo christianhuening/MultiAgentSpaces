@@ -1,0 +1,692 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use mas_core::{Constraint, OutOpts, Space, SpaceError, Step, Template, Value};
+use mas_harness::{Caps, Mode};
+use mas_trust::Digest;
+use mas_vocab::kinds::{Capacity, CapacityState, Delegation, OpenTo, Task};
+use mas_vocab::{scan_kind, BlobStore, Kind, TemplateOf, Typed, VocabError};
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+
+use crate::job::Job;
+use crate::WorkerConfig;
+
+/// Tuples looked at in one scan.
+const SCAN: usize = 1000;
+/// Longest pause between two tries of a failing task.
+const MAX_BACKOFF: Duration = Duration::from_secs(60 * 60);
+/// The same if the agent never ran, which costs nothing and is nobody's fault but that of
+/// a service that will be back.
+const MAX_IDLE_BACKOFF: Duration = Duration::from_secs(5 * 60);
+/// How long a cancelled worker waits for the answer to a claim, in order to give it back.
+const CLAIM_GRACE: Duration = Duration::from_secs(5);
+/// How often a write that lost a race is tried.
+const RACES: usize = 5;
+
+const NOW: Duration = Duration::ZERO;
+
+/// Why a worker cannot go on looking for work. What goes wrong with a task it has claimed
+/// is an [`Outcome`] instead.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum WorkerError {
+    /// The configuration makes no sense.
+    #[error("worker configuration: {0}")]
+    Config(String),
+    /// The space refused or failed an operation.
+    #[error(transparent)]
+    Vocab(#[from] VocabError),
+}
+
+impl From<SpaceError> for WorkerError {
+    fn from(e: SpaceError) -> Self {
+        WorkerError::Vocab(e.into())
+    }
+}
+
+impl WorkerError {
+    /// Whether trying again is pointless until somebody changes a configuration.
+    fn is_permanent(&self) -> bool {
+        matches!(
+            self,
+            WorkerError::Config(_)
+                | WorkerError::Vocab(VocabError::Space(
+                    SpaceError::Denied { .. } | SpaceError::UnknownPrincipal { .. }
+                ))
+        )
+    }
+}
+
+/// How one look for work ended. Tasks are named by their key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Outcome {
+    /// There was nothing to do.
+    Idle,
+    /// The person's capacity is in state `limit`, so nothing was claimed.
+    Limited {
+        /// When that ends.
+        until: DateTime<Utc>,
+    },
+    /// The worker was cancelled.
+    Cancelled {
+        /// The task it was working on. Its lease is left to expire. A task claimed at
+        /// the last moment is given back instead and not mentioned.
+        task: Option<String>,
+    },
+    /// The task was consumed and a patch offered.
+    Patched {
+        /// The task.
+        task: String,
+        /// Id of the `patch` tuple.
+        patch: u64,
+        /// Blob with the diff.
+        diff: Digest,
+        /// Revision of the commit that consumed the task.
+        rev: u64,
+    },
+    /// The attempt failed and the task was released.
+    Failed {
+        /// The task.
+        task: String,
+        /// What went wrong, as given on release. If the space did not confirm the patch
+        /// in time, it says that the result is unknown: the patch may be on offer.
+        reason: String,
+    },
+    /// A limit of the account or provider ended the run; the task was released.
+    LimitHit {
+        /// The task.
+        task: String,
+        /// Until when the worker claims nothing.
+        until: DateTime<Utc>,
+    },
+    /// The model declined the task, which was released.
+    Refused {
+        /// The task.
+        task: String,
+        /// The model's reason.
+        reason: String,
+        /// Until when the worker claims nothing.
+        until: DateTime<Utc>,
+    },
+    /// The task's lease was lost during the run. Nothing was offered.
+    LeaseLost {
+        /// The task.
+        task: String,
+    },
+}
+
+/// A person's realm agent. See the crate documentation.
+pub struct Worker {
+    pub(crate) config: WorkerConfig,
+    pub(crate) space: Arc<dyn Space>,
+    pub(crate) blobs: Arc<dyn BlobStore>,
+    pub(crate) caps: Caps,
+    state: Mutex<State>,
+}
+
+#[derive(Default)]
+struct State {
+    /// By task id.
+    failures: HashMap<u64, Failures>,
+    limited: Option<(Instant, DateTime<Utc>)>,
+    /// When the capacity was last published.
+    published: Option<Instant>,
+}
+
+/// Failed attempts at one task.
+#[derive(Clone, Copy)]
+struct Failures {
+    /// Those in which the agent ran. Only these cost anything and count towards
+    /// `max_failures`.
+    runs: u32,
+    /// Those since the last of them that ended before the agent could start.
+    starts: u32,
+    retry_at: Instant,
+}
+
+/// What a look at the space found.
+enum Look {
+    Limited(DateTime<Utc>),
+    Open {
+        /// Worth claiming, best first.
+        tasks: Vec<Typed<Task>>,
+        /// From before the look: what happens afterwards must wake the worker up.
+        rev: u64,
+    },
+}
+
+pub(crate) struct Claim {
+    pub(crate) task: Typed<Task>,
+    pub(crate) fence: u64,
+    /// Taken before the claim.
+    pub(crate) since: Instant,
+}
+
+impl Worker {
+    /// A worker acting through `space`, a handle for the principal of the configuration
+    /// (role `agent`), and storing diffs in `blobs`.
+    pub fn new(
+        config: WorkerConfig,
+        space: Arc<dyn Space>,
+        blobs: Arc<dyn BlobStore>,
+    ) -> Result<Self, WorkerError> {
+        config.check().map_err(WorkerError::Config)?;
+        let worker = Worker {
+            caps: config.harness.caps(),
+            config,
+            space,
+            blobs,
+            state: Mutex::default(),
+        };
+        // Finds names that cannot be part of tuples.
+        worker
+            .capacity(CapacityState::Available, None)
+            .to_tuple(&worker.config.space)
+            .map_err(|e| WorkerError::Config(e.to_string()))?;
+        Ok(worker)
+    }
+
+    /// Works until cancelled. Trouble with the space is waited out, unless it denies the
+    /// worker something, which is an error.
+    pub async fn run(&self, cancel: CancellationToken) -> Result<(), WorkerError> {
+        while !cancel.is_cancelled() {
+            match self.work_one(Duration::from_secs(60 * 60), &cancel).await {
+                Ok(Outcome::Idle) => {}
+                Ok(outcome) => {
+                    tracing::info!(principal = %self.config.principal, ?outcome, "worker");
+                }
+                Err(error) if error.is_permanent() => return Err(error),
+                Err(error) => {
+                    tracing::warn!(principal = %self.config.principal, %error, "worker");
+                    let pause = tokio::time::sleep(self.config.poll_interval);
+                    let _ = cancel.run_until_cancelled(pause).await;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Waits up to `timeout` for a task and works on it. The timeout does not limit the
+    /// work itself; with zero, the worker looks exactly once.
+    pub async fn work_one(
+        &self,
+        timeout: Duration,
+        cancel: &CancellationToken,
+    ) -> Result<Outcome, WorkerError> {
+        let cancelled = Outcome::Cancelled { task: None };
+        let started = Instant::now();
+        loop {
+            if cancel.is_cancelled() {
+                return Ok(cancelled);
+            }
+            let look = match cancel.run_until_cancelled(self.look()).await {
+                None => return Ok(cancelled),
+                Some(look) => look?,
+            };
+            if let Look::Open { tasks, .. } = &look {
+                for task in tasks {
+                    let claim = self.claim(task, cancel).await?;
+                    match claim {
+                        Some(claim) if cancel.is_cancelled() => {
+                            self.give_back(&claim).await;
+                            return Ok(cancelled);
+                        }
+                        Some(claim) => return Ok(self.work_on(claim, cancel).await),
+                        None if cancel.is_cancelled() => return Ok(cancelled),
+                        // It is backing off or somebody else was faster.
+                        None => {}
+                    }
+                }
+            }
+            let wait = timeout
+                .saturating_sub(started.elapsed())
+                .min(self.config.poll_interval);
+            let from_rev = match look {
+                Look::Limited(until) if wait.is_zero() => return Ok(Outcome::Limited { until }),
+                Look::Open { .. } if wait.is_zero() => return Ok(Outcome::Idle),
+                Look::Limited(_) => None,
+                Look::Open { rev, .. } => Some(rev),
+            };
+            let pause = async {
+                match from_rev {
+                    None => tokio::time::sleep(wait).await,
+                    Some(rev) => {
+                        let tasks = Task::template_in(&self.config.space);
+                        self.space.events(&tasks, rev, 1, wait).await?;
+                    }
+                }
+                Ok::<_, SpaceError>(())
+            };
+            match cancel.run_until_cancelled(pause).await {
+                None => return Ok(cancelled),
+                Some(result) => result?,
+            }
+        }
+    }
+
+    /// Claims a task. A claim that is just being made is not dropped on cancellation: if
+    /// the space grants it, somebody has to know, or the lease has to run out.
+    async fn claim(
+        &self,
+        task: &Typed<Task>,
+        cancel: &CancellationToken,
+    ) -> Result<Option<Claim>, WorkerError> {
+        let since = Instant::now();
+        let this = task.this();
+        let mut claim = self.space.claim(&this, self.config.lease_ttl, NOW);
+        let claimed = tokio::select! {
+            biased;
+            claimed = &mut claim => claimed?,
+            () = cancel.cancelled() => match tokio::time::timeout(CLAIM_GRACE, claim).await {
+                Ok(Ok(claimed)) => claimed,
+                _ => None,
+            },
+        };
+        Ok(claimed.map(|claimed| Claim {
+            task: Typed {
+                envelope: claimed.tuple.envelope,
+                ..task.clone()
+            },
+            fence: claimed.fence,
+            since,
+        }))
+    }
+
+    /// Releases a task on which no work was done.
+    async fn give_back(&self, claim: &Claim) {
+        let release = self
+            .space
+            .release(claim.task.id(), claim.fence, "the worker was cancelled");
+        match tokio::time::timeout(CLAIM_GRACE, release).await {
+            Ok(Ok(())) => {}
+            failed => tracing::warn!(id = claim.task.id(), ?failed, "cannot release the task"),
+        }
+    }
+
+    async fn work_on(&self, claim: Claim, cancel: &CancellationToken) -> Outcome {
+        let id = claim.task.id();
+        let (outcome, ran) = Job::new(self, claim, cancel).run().await;
+        let mut state = self.state();
+        match &outcome {
+            Outcome::Failed { .. } | Outcome::Refused { .. } => {
+                let before = state.failures.get(&id).copied();
+                let failures = Failures::after(before, ran, self.config.failure_backoff);
+                state.failures.insert(id, failures);
+            }
+            _ => {}
+        }
+        outcome
+    }
+
+    /// One pass: refreshes the capacity and lists the tasks worth claiming.
+    async fn look(&self) -> Result<Look, WorkerError> {
+        if let Some(until) = self.limited().await? {
+            return Ok(Look::Limited(until));
+        }
+        let due = self.config.capacity_ttl / 3;
+        let published = self.state().published;
+        if published.map_or(true, |at| at.elapsed() >= due) {
+            if let Some(until) = self.publish_available().await? {
+                return Ok(Look::Limited(until));
+            }
+        }
+
+        let any = || Task::template_in(&self.config.space);
+        let mut templates = Vec::new();
+        if !self.config.realms.is_empty() {
+            let realms = self.config.realms.iter().map(Value::from).collect();
+            templates.push(any().realm(Constraint::In(realms)));
+        }
+        for d in self.delegations().await? {
+            templates.push(
+                any()
+                    .realm(d.realm.as_str())
+                    .contract(d.contract.as_str())
+                    .open_to(OpenTo::Delegates),
+            );
+        }
+
+        let mut rev = None;
+        let mut tasks = Vec::new();
+        let mut seen = HashSet::new();
+        let mut complete = true;
+        for template in templates {
+            let snapshot = scan_kind(&self.space, &template, SCAN).await?;
+            rev.get_or_insert(snapshot.rev);
+            complete &= !snapshot.truncated;
+            for bad in snapshot.malformed {
+                tracing::warn!(id = bad.stored.id(), error = %bad.error, "malformed task");
+            }
+            for task in snapshot.items {
+                seen.insert(task.id());
+                if task.envelope.lease.is_none() && !self.is_left_alone(task.id()) {
+                    tasks.push(task);
+                }
+            }
+        }
+        if complete {
+            self.state().failures.retain(|id, _| seen.contains(id));
+        }
+        let rev = match rev {
+            Some(rev) => rev,
+            // Nobody to work for at present.
+            None => self.space.scan(&any(), 0).await?.rev,
+        };
+        Ok(Look::Open { tasks, rev })
+    }
+
+    /// Delegations to this person that hold, as far as the worker can tell.
+    async fn delegations(&self) -> Result<Vec<Typed<Delegation>>, WorkerError> {
+        let mine = Delegation::template_in(&self.config.space).grantee(self.config.person.as_str());
+        let found = scan_kind(&self.space, &mine, SCAN).await?.items;
+        Ok(found
+            .into_iter()
+            .filter(|d| !self.config.realms.contains(&d.realm))
+            .filter(|d| match self.check_delegation(d) {
+                Ok(()) => true,
+                Err(why) => {
+                    tracing::warn!(id = d.id(), realm = %d.realm, %why, "delegation ignored");
+                    false
+                }
+            })
+            .collect())
+    }
+
+    /// Saves the person from working for nothing. The merge actor is what enforces
+    /// delegations.
+    fn check_delegation(&self, delegation: &Typed<Delegation>) -> Result<(), String> {
+        let Some(verifier) = &self.config.verifier else {
+            return Ok(());
+        };
+        let verified = delegation.verify(verifier).map_err(|e| e.to_string())?;
+        match verified.get::<mas_trust::Delegation>() {
+            Some(d) if Utc::now() < d.expires_at => Ok(()),
+            Some(d) => Err(format!("it expired at {}", d.expires_at)),
+            None => Err("it is no delegation".into()),
+        }
+    }
+
+    fn is_left_alone(&self, id: u64) -> bool {
+        self.state()
+            .failures
+            .get(&id)
+            .is_some_and(|f| f.runs >= self.config.max_failures || Instant::now() < f.retry_at)
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    // --- capacity ---------------------------------------------------------------------------
+
+    fn capacity(&self, state: CapacityState, resets_at: Option<DateTime<Utc>>) -> Capacity {
+        Capacity {
+            person: self.config.person.clone(),
+            mode: mode(self.caps.mode).into(),
+            provider: self.caps.provider.clone(),
+            state,
+            resets_at,
+        }
+    }
+
+    /// This person's capacity in this mode: one tuple, shared by all workers of the person.
+    fn capacity_template(&self) -> TemplateOf<Capacity> {
+        Capacity::template_in(&self.config.space)
+            .person(self.config.person.as_str())
+            .mode(mode(self.caps.mode))
+    }
+
+    /// A limit that concerns this worker.
+    fn limit_template(&self) -> TemplateOf<Capacity> {
+        self.capacity_template()
+            .provider(self.caps.provider.as_str())
+            .state(CapacityState::Limit)
+    }
+
+    /// Until when nothing may be claimed: a limit this worker ran into, or one another
+    /// worker of the person published.
+    async fn limited(&self) -> Result<Option<DateTime<Utc>>, WorkerError> {
+        {
+            let mut state = self.state();
+            match state.limited {
+                Some((end, until)) if Instant::now() < end => return Ok(Some(until)),
+                _ => state.limited = None,
+            }
+        }
+        let found = self.space.rd(&self.limit_template(), NOW).await?;
+        Ok(found.map(|stored| self.end_of_limit(&stored)))
+    }
+
+    fn end_of_limit(&self, stored: &mas_core::Stored) -> DateTime<Utc> {
+        stored
+            .envelope
+            .expires_at
+            .and_then(|t| DateTime::from_timestamp_millis(t.0))
+            .unwrap_or_else(|| Utc::now() + self.config.limit_default)
+    }
+
+    /// Publishes or refreshes `available`. Leaves a limit in place, whose end it returns.
+    pub(crate) async fn publish_available(&self) -> Result<Option<DateTime<Utc>>, WorkerError> {
+        let not_limited = self
+            .capacity_template()
+            .state([CapacityState::Available, CapacityState::Busy]);
+        let new = self.capacity(CapacityState::Available, None);
+        let there = self
+            .replace_capacity(not_limited, &new, self.config.capacity_ttl)
+            .await?;
+        self.state().published = Some(Instant::now());
+        // The tuple's key does not include the provider, so a limit at another provider is
+        // in the way of the news, but not of the work.
+        Ok(there
+            .filter(|stored| stored.tuple.get_str("provider") == Some(&self.caps.provider))
+            .map(|stored| self.end_of_limit(&stored)))
+    }
+
+    /// Stops claiming, here at once and through the space also in the person's other
+    /// workers. Returns when it ends, which is later than asked for if a longer limit is
+    /// known.
+    pub(crate) async fn publish_limit(&self, resets_at: Option<DateTime<Utc>>) -> DateTime<Utc> {
+        let now = Utc::now();
+        let ttl = limit_ttl(resets_at, now, &self.config);
+        let until = now + ttl;
+        let mut until = self.pause(until);
+        let new = self.capacity(CapacityState::Limit, resets_at);
+        match self.replace_by_limit(&new, ttl, until).await {
+            Ok(None) => {}
+            Ok(Some(longer)) => until = self.pause(longer),
+            Err(error) => tracing::warn!(%error, "cannot publish the limit"),
+        }
+        // Say `available` again as soon as it is over.
+        self.state().published = None;
+        until
+    }
+
+    /// Claims nothing until then, or until the end of a longer pause, which is returned.
+    fn pause(&self, until: DateTime<Utc>) -> DateTime<Utc> {
+        let mut state = self.state();
+        match state.limited {
+            Some((_, longer)) if longer >= until => longer,
+            _ => {
+                let rest = (until - Utc::now()).to_std().unwrap_or_default();
+                state.limited = Some((Instant::now() + rest, until));
+                until
+            }
+        }
+    }
+
+    /// Replaces the person's capacity, unless it is a limit at the same provider that
+    /// lasts beyond `until`: then it stays, and its end is returned.
+    async fn replace_by_limit(
+        &self,
+        new: &Capacity,
+        ttl: Duration,
+        until: DateTime<Utc>,
+    ) -> Result<Option<DateTime<Utc>>, WorkerError> {
+        let tuple = new.to_tuple(&self.config.space)?;
+        let opts = OutOpts {
+            dedup: new.dedup_key(),
+            ..OutOpts::new().ttl(ttl)
+        };
+        for _ in 0..RACES {
+            let Some(old) = self.space.rd(&self.capacity_template(), NOW).await? else {
+                if self.space.out(tuple.clone(), opts.clone()).await?.created {
+                    return Ok(None);
+                }
+                continue;
+            };
+            let end = self.end_of_limit(&old);
+            if self.limit_template().matches(&old) && end > until {
+                return Ok(Some(end));
+            }
+            let step = Step::new()
+                .take(Template::new(&self.config.space, Capacity::KIND).id(old.id()))
+                .out_with(tuple.clone(), opts.clone());
+            if self.space.step(&step, NOW).await?.is_some() {
+                return Ok(None);
+            }
+        }
+        tracing::warn!("other workers keep changing the capacity");
+        Ok(None)
+    }
+
+    /// Replaces what matches `old`, if anything. Returns the tuple that is in the way.
+    async fn replace_capacity(
+        &self,
+        old: TemplateOf<Capacity>,
+        new: &Capacity,
+        ttl: Duration,
+    ) -> Result<Option<mas_core::Stored>, WorkerError> {
+        let tuple = new.to_tuple(&self.config.space)?;
+        let opts = OutOpts {
+            dedup: new.dedup_key(),
+            ..OutOpts::new().ttl(ttl)
+        };
+        let step = Step::new()
+            .take(old.clone().into())
+            .out_with(tuple.clone(), opts.clone());
+        for _ in 0..RACES {
+            if self.space.step(&step, NOW).await?.is_some() {
+                return Ok(None);
+            }
+            let out = self.space.out(tuple.clone(), opts.clone()).await?;
+            if out.created {
+                return Ok(None);
+            }
+            // One that does match appeared after the step.
+            if !old.matches(&out.tuple) {
+                return Ok(Some(out.tuple));
+            }
+        }
+        tracing::warn!("other workers keep changing the capacity");
+        Ok(None)
+    }
+}
+
+impl Failures {
+    fn after(before: Option<Self>, ran: bool, backoff: Duration) -> Self {
+        let (runs, starts) = before.map_or((0, 0), |f| (f.runs, f.starts));
+        let (runs, starts) = if ran {
+            (runs.saturating_add(1), 0)
+        } else {
+            (runs, starts.saturating_add(1))
+        };
+        let (count, max) = if ran {
+            (runs, MAX_BACKOFF)
+        } else {
+            (starts, MAX_IDLE_BACKOFF)
+        };
+        let factor = 1u32.checked_shl(count - 1).unwrap_or(u32::MAX);
+        let pause = backoff.saturating_mul(factor).min(max);
+        Failures {
+            runs,
+            starts,
+            retry_at: Instant::now() + pause,
+        }
+    }
+}
+
+/// How long a limit is respected: until it resets, within bounds.
+fn limit_ttl(
+    resets_at: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+    config: &WorkerConfig,
+) -> Duration {
+    resets_at
+        .and_then(|t| (t - now).to_std().ok())
+        // Over already, although the provider just refused: it does not know either.
+        .filter(|d| !d.is_zero())
+        .map_or(config.limit_default, |d| d.max(Duration::from_secs(1)))
+        .min(config.limit_max)
+}
+
+/// The value recorded in tuples.
+pub(crate) fn mode(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Api => "api",
+        Mode::Seat => "seat",
+        Mode::Mock => "mock",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mas_harness::MockHarness;
+    use mas_trust::KeyPair;
+
+    fn config() -> WorkerConfig {
+        let harness = Arc::new(MockHarness::from_fn(|_, _| Vec::new()));
+        WorkerConfig::new(
+            "bob",
+            "agent-bob",
+            KeyPair::generate(),
+            ["b"],
+            "/tmp",
+            harness,
+        )
+    }
+
+    #[test]
+    fn limits_end_within_bounds() {
+        let config = config();
+        let now = Utc::now();
+        let ttl = |secs: i64| {
+            let at = now + chrono::TimeDelta::seconds(secs);
+            limit_ttl(Some(at), now, &config)
+        };
+        assert_eq!(ttl(3600), Duration::from_secs(3600));
+        assert_eq!(ttl(i64::from(u32::MAX)), config.limit_max);
+        assert_eq!(ttl(-5), config.limit_default);
+        assert_eq!(limit_ttl(None, now, &config), config.limit_default);
+    }
+
+    #[test]
+    fn only_runs_count_as_failures() {
+        let backoff = Duration::from_secs(5);
+        let mut f = None;
+        for _ in 0..100 {
+            f = Some(Failures::after(f, false, backoff));
+        }
+        let g = f.unwrap();
+        assert_eq!((g.runs, g.starts), (0, 100));
+        assert!(g.retry_at <= Instant::now() + MAX_IDLE_BACKOFF);
+        let g = Failures::after(f, true, backoff);
+        assert_eq!((g.runs, g.starts), (1, 0));
+        assert!(g.retry_at <= Instant::now() + backoff);
+    }
+
+    #[test]
+    fn refuses_senseless_configurations() {
+        config().check().unwrap();
+        let mut c = config();
+        c.renew_interval = c.lease_ttl;
+        assert!(c.check().is_err());
+        let mut c = config();
+        c.poll_interval = Duration::ZERO;
+        assert!(c.check().is_err());
+    }
+}

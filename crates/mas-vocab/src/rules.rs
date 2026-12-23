@@ -1,0 +1,171 @@
+//! The default permission table.
+
+use mas_core::{Rule, Verb};
+
+/// Role names of kernel principals. (Key roles in the trust policy are separate; the hub's
+/// permissions keep order, they are not evidence.)
+pub mod roles {
+    /// Operator who installs the root-signed trust policy.
+    pub const ADMIN: &str = "admin";
+    /// Owner of one or more realms or contracts.
+    pub const OWNER: &str = "owner";
+    /// A person's coding agent (worker).
+    pub const AGENT: &str = "agent";
+    /// Trusted test runner.
+    pub const RUNNER: &str = "runner";
+    /// A realm's merge actor.
+    pub const MERGE_ACTOR: &str = "merge-actor";
+    /// The deterministic flow rules.
+    pub const FLOW: &str = "flow";
+    /// All of them.
+    pub const ALL: [&str; 6] = [ADMIN, OWNER, AGENT, RUNNER, MERGE_ACTOR, FLOW];
+}
+
+/// Who may do what in `space`: the "Written by" columns of section 5 and the loops of
+/// sections 6 and 11.5 to 11.7.
+///
+/// Every role may read everything and raise questions and problems. The kernel knows
+/// roles, not realms: these rules do not stop an owner or merge actor from touching
+/// another realm's tuples. Signatures do, for everything that decides a merge, but not for
+/// the fields in [`crate::SignedKind::UNBOUND`]: a merge actor can republish another
+/// realm's genuine merge record under another role, contract or target.
+pub fn standard_rules(space: &str) -> Vec<Rule> {
+    use roles::*;
+    use Verb::{Claim, Out, Take};
+
+    let table: &[(&str, &[Verb], &[&str])] = &[
+        (ADMIN, &[Out], &["trust-policy"]),
+        // Versioned, or records that others rely on: only ever added.
+        (
+            OWNER,
+            &[Out],
+            &["policy", "change", "test-kit", "supersede"],
+        ),
+        // Replaced or withdrawn by taking the old state.
+        (
+            OWNER,
+            &[Out, Take],
+            &["realm", "delegation", "lineage", "dependency"],
+        ),
+        // Proposing a change outs the provider's expand task in the same step (section 6).
+        (OWNER, &[Out], &["task"]),
+        // Answering and settling.
+        (OWNER, &[Take], &["question", "problem"]),
+        (AGENT, &[Claim], &["task"]),
+        (AGENT, &[Out], &["patch", "usage"]),
+        (AGENT, &[Out, Take], &["capacity"]),
+        (RUNNER, &[Claim], &["verify-request"]),
+        (RUNNER, &[Out], &["evidence", "test-kit"]),
+        (MERGE_ACTOR, &[Claim], &["patch"]),
+        (
+            MERGE_ACTOR,
+            &[Out],
+            &[
+                "verify-request",
+                "verdict",
+                "merge-record",
+                "rejection",
+                "task",
+            ],
+        ),
+        // The reconciler withdraws an intent whose merge did not happen.
+        (MERGE_ACTOR, &[Out, Take], &["merge-intent", "obligation"]),
+        (FLOW, &[Out, Take], &["obligation", "task"]),
+        (FLOW, &[Out], &["verify-request"]),
+    ];
+
+    let mut rules = Vec::new();
+    for role in roles::ALL {
+        rules.push(Rule::role(role, space, "*", [Verb::Read]));
+        for kind in ["question", "problem"] {
+            rules.push(Rule::role(role, space, kind, [Out]));
+        }
+    }
+    for (role, verbs, kinds) in table {
+        for kind in *kinds {
+            rules.push(Rule::role(*role, space, *kind, *verbs));
+        }
+    }
+    rules
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kinds;
+    use mas_core::Principal;
+
+    /// Kind, then the roles that may out, take and claim it.
+    type Row = (
+        &'static str,
+        &'static [&'static str],
+        &'static [&'static str],
+        &'static [&'static str],
+    );
+
+    /// Per kind: who may out, take and claim it. Mirrors sections 5 and 11.2.
+    #[test]
+    fn every_kind_has_exactly_the_intended_writers() {
+        use roles::*;
+        let any: &'static [&'static str] = &ALL;
+        let want: &[Row] = &[
+            ("realm", &[OWNER], &[OWNER], &[]),
+            ("trust-policy", &[ADMIN], &[], &[]),
+            ("policy", &[OWNER], &[], &[]),
+            ("delegation", &[OWNER], &[OWNER], &[]),
+            ("lineage", &[OWNER], &[OWNER], &[]),
+            ("change", &[OWNER], &[], &[]),
+            ("dependency", &[OWNER], &[OWNER], &[]),
+            (
+                "obligation",
+                &[MERGE_ACTOR, FLOW],
+                &[MERGE_ACTOR, FLOW],
+                &[],
+            ),
+            ("task", &[OWNER, MERGE_ACTOR, FLOW], &[FLOW], &[AGENT]),
+            ("test-kit", &[OWNER, RUNNER], &[], &[]),
+            ("patch", &[AGENT], &[], &[MERGE_ACTOR]),
+            ("verify-request", &[MERGE_ACTOR, FLOW], &[], &[RUNNER]),
+            ("evidence", &[RUNNER], &[], &[]),
+            ("verdict", &[MERGE_ACTOR], &[], &[]),
+            ("merge-intent", &[MERGE_ACTOR], &[MERGE_ACTOR], &[]),
+            ("merge-record", &[MERGE_ACTOR], &[], &[]),
+            ("rejection", &[MERGE_ACTOR], &[], &[]),
+            ("question", any, &[OWNER], &[]),
+            ("problem", any, &[OWNER], &[]),
+            ("supersede", &[OWNER], &[], &[]),
+            ("capacity", &[AGENT], &[AGENT], &[]),
+            ("usage", &[AGENT], &[], &[]),
+        ];
+        assert_eq!(want.iter().map(|w| w.0).collect::<Vec<_>>(), kinds::ALL);
+
+        let rules = standard_rules("dev");
+        for (kind, out, take, claim) in want {
+            for (verb, who) in [
+                (Verb::Read, any),
+                (Verb::Out, *out),
+                (Verb::Take, *take),
+                (Verb::Claim, *claim),
+            ] {
+                let may = |role: &&str| {
+                    let p = Principal::new("p", *role);
+                    rules.iter().any(|r| r.permits(&p, verb, "dev", kind))
+                };
+                let got: Vec<&str> = ALL.iter().copied().filter(may).collect();
+                assert_eq!(got, *who, "{verb} {kind}");
+            }
+        }
+    }
+
+    #[test]
+    fn other_roles_and_spaces_get_nothing() {
+        let rules = standard_rules("dev");
+        let may = |role, verb, space| {
+            let p = Principal::new("p", role);
+            rules.iter().any(|r| r.permits(&p, verb, space, "task"))
+        };
+        assert!(!may("anon", Verb::Read, "dev"));
+        assert!(!may(roles::OWNER, Verb::Read, "other"));
+        assert!(may(roles::OWNER, Verb::Read, "dev"));
+    }
+}

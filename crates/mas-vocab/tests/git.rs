@@ -1,0 +1,539 @@
+//! The git helpers against real repositories in temporary directories.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use mas_core::Timestamp;
+use mas_vocab::{tree_digest, Advance, BranchName, CommitId, Git, GitError, RelPath, RepoUrl};
+use tempfile::TempDir;
+
+const AT: Timestamp = Timestamp(1_700_000_000_999);
+const BINARY: &[u8] = &[0, 159, 146, 150, 0, 255, b'\n', 13];
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", "t")
+        .env("GIT_AUTHOR_EMAIL", "t@t")
+        .env("GIT_AUTHOR_DATE", "1600000000 +0000")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@t")
+        .env("GIT_COMMITTER_DATE", "1600000000 +0000")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim_end().to_owned()
+}
+
+fn write(root: &Path, files: &[(&str, &[u8])]) {
+    for (rel, content) in files {
+        let path = root.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+}
+
+struct Repo {
+    tmp: TempDir,
+    url: RepoUrl,
+    main: BranchName,
+    base: CommitId,
+}
+
+impl Repo {
+    fn path(&self, name: &str) -> PathBuf {
+        self.tmp.path().join(name)
+    }
+    fn bare(&self) -> PathBuf {
+        self.path("b.git")
+    }
+
+    async fn new() -> Repo {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        write(
+            &src,
+            &[
+                ("app/main.py", b"qty = 1\n"),
+                ("app/old.py", b"old\n"),
+                ("tests/test_a.py", b"assert True\n"),
+                // Would falsify an export made with `git archive` or a checkout.
+                (
+                    ".gitattributes",
+                    b"app/old.py export-ignore\n*.py eol=crlf\n",
+                ),
+                (".gitignore", b"*.log\n"),
+                ("debug.log", b"ignored"),
+                ("app/__pycache__/main.pyc", b"ignored"),
+            ],
+        );
+        let bare = tmp.path().join("b.git");
+        let main = BranchName::new("main").unwrap();
+        let base = Git::new()
+            .init_bare_from_dir(&src, &bare, &main)
+            .await
+            .unwrap();
+        let url = RepoUrl::new(bare.to_str().unwrap()).unwrap();
+        Repo {
+            tmp,
+            url,
+            main,
+            base,
+        }
+    }
+
+    /// Clones, lets `edit` loose, and returns the diff.
+    async fn diff(&self, name: &str, edit: impl FnOnce(&Path)) -> mas_vocab::WorkspaceDiff {
+        let ws = self.path(name);
+        Git.clone_at(&self.url, &self.base, &ws).await.unwrap();
+        edit(&ws);
+        Git.diff_workspace(&ws, &self.base).await.unwrap()
+    }
+
+    async fn candidate(&self, name: &str, content: &[u8]) -> CommitId {
+        let d = self
+            .diff(name, |ws| write(ws, &[("app/main.py", content)]))
+            .await;
+        let c = Git
+            .build_candidate(&self.url, "B", &self.base, &d.diff, AT)
+            .await
+            .unwrap();
+        Git.publish(&c).await.unwrap();
+        c.commit
+    }
+}
+
+#[tokio::test]
+async fn init_is_deterministic_and_branch_heads_are_found() {
+    let (a, b) = (Repo::new().await, Repo::new().await);
+    assert_eq!(a.base, b.base);
+    let head = Git.branch_head(&a.url, &a.main).await.unwrap();
+    assert_eq!(head.as_ref(), Some(&a.base));
+    assert_eq!(
+        git(&a.bare(), &["ls-tree", "-r", "--name-only", "main"]),
+        ".gitattributes\n.gitignore\napp/main.py\napp/old.py\ntests/test_a.py"
+    );
+    // A ref that merely ends in the name asked for is not it.
+    let trap = "refs/heads/x/refs/heads/other";
+    git(&a.bare(), &["update-ref", trap, a.base.as_str()]);
+    let other = BranchName::new("other").unwrap();
+    assert_eq!(Git.branch_head(&a.url, &other).await.unwrap(), None);
+    // Not into something that exists.
+    let (src, bare) = (a.path("src"), a.bare());
+    let again = Git.init_bare_from_dir(&src, &bare, &a.main).await;
+    assert!(again.is_err());
+}
+
+#[tokio::test]
+async fn existence_checks() {
+    let r = Repo::new().await;
+    let none = CommitId::new("0123456789012345678901234567890123456789").unwrap();
+    let dir = |p| RelPath::new(p).unwrap();
+    assert!(Git.commit_exists(&r.url, &r.base).await.unwrap());
+    assert!(!Git.commit_exists(&r.url, &none).await.unwrap());
+    let gone = RepoUrl::new("/nonexistent/x.git").unwrap();
+    assert!(matches!(
+        Git.commit_exists(&gone, &r.base).await,
+        Err(GitError::Command { .. })
+    ));
+    assert!(Git.branch_head(&gone, &r.main).await.is_err());
+    for (path, want) in [("tests", true), ("nope", false), ("app/main.py", false)] {
+        let got = Git.dir_exists(&r.url, &r.base, &dir(path)).await.unwrap();
+        assert_eq!(got, want, "{path}");
+    }
+    assert!(matches!(
+        Git.dir_exists(&r.url, &none, &dir("tests")).await,
+        Err(GitError::CommitNotFound(_))
+    ));
+    // The id of a tree is not a commit.
+    let tree = git(&r.bare(), &["rev-parse", "main^{tree}"]);
+    let tree = CommitId::new(tree).unwrap();
+    assert!(!Git.commit_exists(&r.url, &tree).await.unwrap());
+}
+
+#[tokio::test]
+async fn diff_covers_untracked_binary_deleted_and_renamed_files() {
+    let r = Repo::new().await;
+    let edit = |ws: &Path| {
+        write(
+            ws,
+            &[
+                ("new/file.txt", b"hello\n"),
+                ("new/blob.bin", BINARY),
+                ("app/w\u{fc}rfel datei.py", b"x\n"),
+                ("run.log", b"ignored by the repository"),
+                ("tests/__pycache__/t.pyc", b"ignored always"),
+            ],
+        );
+        fs::rename(ws.join("app/old.py"), ws.join("app/renamed.py")).unwrap();
+        // What an agent does to its own repository has no influence.
+        write(ws, &[(".git/info/exclude", b"new/\n")]);
+        git(ws, &["add", "new/file.txt", "-f"]);
+        git(ws, &["commit", "-qm", "agent"]);
+        git(ws, &["config", "diff.external", "false"]);
+    };
+    let d = r.diff("ws", edit).await;
+    assert_eq!(
+        d.touched,
+        [
+            "app/old.py",
+            "app/renamed.py",
+            "app/w\u{fc}rfel datei.py",
+            "new/blob.bin",
+            "new/file.txt"
+        ]
+    );
+    let c = Git
+        .build_candidate(&r.url, "B", &r.base, &d.diff, AT)
+        .await
+        .unwrap();
+    assert_eq!(c.touched, d.touched);
+    Git.publish(&c).await.unwrap();
+    let out = r.path("out");
+    Git.export_commit(&r.url, &c.commit, &out).await.unwrap();
+    assert_eq!(fs::read(out.join("new/blob.bin")).unwrap(), BINARY);
+    assert_eq!(fs::read(out.join("new/file.txt")).unwrap(), b"hello\n");
+    assert!(!out.join("app/old.py").exists());
+
+    let clean = r.diff("clean", |_| {}).await;
+    assert!(clean.diff.is_empty() && clean.touched.is_empty());
+}
+
+#[tokio::test]
+async fn candidates_are_reproducible() {
+    let r = Repo::new().await;
+    let edit = |ws: &Path| write(ws, &[("app/main.py", b"quantity = 1\n")]);
+    let (one, two) = (r.diff("one", edit).await, r.diff("two", edit).await);
+    assert_eq!(one, two);
+    let build = |realm: &'static str, at| {
+        let (url, base, diff) = (&r.url, &r.base, &one.diff);
+        async move { Git.build_candidate(url, realm, base, diff, at).await }
+    };
+    let a = build("B", AT).await.unwrap();
+    let b = build("B", AT).await.unwrap();
+    assert_eq!(a.commit, b.commit);
+    assert_ne!(a.commit, build("C", AT).await.unwrap().commit);
+    let later = build("B", Timestamp(AT.0 + 1000)).await.unwrap();
+    assert_ne!(a.commit, later.commit);
+    assert!(build("B>\n", AT).await.is_err());
+    // Not published yet; then twice.
+    assert!(!Git.commit_exists(&r.url, &a.commit).await.unwrap());
+    Git.publish(&a).await.unwrap();
+    Git.publish(&b).await.unwrap();
+    let name = format!("refs/mas/candidates/{}", a.commit);
+    let bare = r.bare();
+    assert_eq!(git(&bare, &["rev-parse", &name]), a.commit.as_str());
+    assert_eq!(
+        git(&bare, &["show", "-s", "--format=%an|%cn|%at|%ct|%P", &name]),
+        format!("mas-merge B|mas-merge B|1700000000|1700000000|{}", r.base)
+    );
+    assert_eq!(git(&bare, &["rev-parse", "main"]), r.base.as_str());
+}
+
+/// A manual clock often starts at 0, and git reads small numbers as something else than
+/// seconds unless told.
+#[tokio::test]
+async fn candidates_can_have_any_time_from_1970_on() {
+    let r = Repo::new().await;
+    let d = r
+        .diff("ws", |ws| write(ws, &[("app/main.py", b"1\n")]))
+        .await;
+    let build = |at| Git.build_candidate(&r.url, "B", &r.base, &d.diff, Timestamp(at));
+    for ms in [0, 1_000_000, 86_400_000, 99_999_999_000, 100_000_000_000] {
+        let c = build(ms).await.unwrap_or_else(|e| panic!("{ms}: {e}"));
+        Git.publish(&c).await.unwrap();
+        let shown = git(
+            &r.bare(),
+            &["show", "-s", "--format=%at %ct", c.commit.as_str()],
+        );
+        assert_eq!(shown, format!("{0} {0}", ms / 1000));
+    }
+    assert!(matches!(build(-1).await, Err(GitError::Invalid(_))));
+}
+
+#[tokio::test]
+async fn attributes_do_not_change_content_on_the_way() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    let files: [(&str, &[u8]); 5] = [
+        ("legacy.txt", b"one\r\ntwo\r\n"),
+        ("unix.bat", b"one\ntwo\n"),
+        ("id.c", b"$Id: something$\n"),
+        ("wide.u16", b"plain\n"),
+        (
+            ".gitattributes",
+            b"*.txt text\n*.bat text eol=crlf\n*.c ident\n*.u16 text working-tree-encoding=UTF-16\n",
+        ),
+    ];
+    write(&src, &files);
+    let main = BranchName::new("main").unwrap();
+    let bare = tmp.path().join("b.git");
+    let base = Git.init_bare_from_dir(&src, &bare, &main).await.unwrap();
+    let url = RepoUrl::new(bare.to_str().unwrap()).unwrap();
+    let ws = tmp.path().join("ws");
+    Git.clone_at(&url, &base, &ws).await.unwrap();
+    for (name, content) in files {
+        assert_eq!(fs::read(ws.join(name)).unwrap(), content, "{name}");
+    }
+    // An agent that did nothing has changed nothing, in its own eyes too.
+    let none = Git.diff_workspace(&ws, &base).await.unwrap();
+    assert_eq!(none.touched, [""; 0]);
+    assert!(none.diff.is_empty());
+    assert_eq!(git(&ws, &["status", "--porcelain"]), "");
+
+    // Nor is what it writes converted.
+    write(&ws, &[("new.txt", b"a\r\nb\n")]);
+    let d = Git.diff_workspace(&ws, &base).await.unwrap();
+    assert_eq!(d.touched, ["new.txt"]);
+    let c = Git
+        .build_candidate(&url, "B", &base, &d.diff, AT)
+        .await
+        .unwrap();
+    Git.publish(&c).await.unwrap();
+    let out = tmp.path().join("out");
+    Git.export_commit(&url, &c.commit, &out).await.unwrap();
+    assert_eq!(fs::read(out.join("new.txt")).unwrap(), b"a\r\nb\n");
+}
+
+/// What the workspace diff leaves out is what tree digests leave out.
+#[tokio::test]
+async fn only_bytecode_is_missing_from_a_diff() {
+    let r = Repo::new().await;
+    let edit = |ws: &Path| {
+        write(
+            ws,
+            &[
+                ("x.pyc/evil.py", b"x\n"),
+                ("app/y.pyc/deep/evil.py", b"x\n"),
+                ("x.pyc/stale.pyc", b"x"),
+                ("x.pyc/__pycache__/any", b"x"),
+                ("app/stale.pyc", b"x"),
+            ],
+        );
+    };
+    let d = r.diff("ws", edit).await;
+    assert_eq!(d.touched, ["app/y.pyc/deep/evil.py", "x.pyc/evil.py"]);
+}
+
+#[tokio::test]
+async fn bad_diffs_are_told_apart() {
+    let r = Repo::new().await;
+    let build = |diff: Vec<u8>| {
+        let (url, base) = (&r.url, &r.base);
+        async move { Git.build_candidate(url, "B", base, &diff, AT).await }
+    };
+    assert!(matches!(build(vec![]).await, Err(GitError::EmptyDiff)));
+    let garbage = build(b"not a diff".to_vec()).await;
+    assert!(matches!(garbage, Err(GitError::DoesNotApply(_))));
+    let new_file = |path: &str, mode: &str| {
+        format!(
+            "diff --git a/{path} b/{path}\nnew file mode {mode}\n--- /dev/null\n+++ b/{path}\n@@ -0,0 +1 @@\n+x\n"
+        )
+        .into_bytes()
+    };
+    assert!(build(new_file("fine", "100644")).await.is_ok());
+    for path in ["../evil", ".git/hooks/x", "a/../../evil", "/etc/evil"] {
+        let result = build(new_file(path, "100644")).await;
+        assert!(
+            matches!(result, Err(GitError::DoesNotApply(_))),
+            "{path}: {result:?}"
+        );
+    }
+    let link = build(new_file("tests", "120000")).await;
+    assert!(link.is_err());
+    let link = build(new_file("link", "120000")).await;
+    assert!(
+        matches!(link, Err(GitError::Unsupported { .. })),
+        "{link:?}"
+    );
+}
+
+#[tokio::test]
+async fn advancing_is_a_compare_and_swap() {
+    let r = Repo::new().await;
+    let first = r.candidate("one", b"1\n").await;
+    let second = r.candidate("two", b"2\n").await;
+    let advance = |to: &CommitId| {
+        let (url, main, base, to) = (&r.url, &r.main, &r.base, to.clone());
+        async move { Git.advance_branch(url, main, base, &to).await }
+    };
+    // Both race from the same base: exactly one wins.
+    let (a, b) = tokio::join!(advance(&first), advance(&second));
+    let (won, lost, loser) = if a.is_ok() {
+        (&first, b, &second)
+    } else {
+        (&second, a, &first)
+    };
+    match lost {
+        Err(GitError::BranchMoved {
+            expected, actual, ..
+        }) => {
+            assert_eq!(expected, r.base);
+            assert_eq!(actual.as_ref(), Some(won));
+        }
+        other => panic!("{other:?}"),
+    }
+    let head = || async { Git.branch_head(&r.url, &r.main).await.unwrap() };
+    assert_eq!(head().await.as_ref(), Some(won));
+    // Repeating the winner is recognised, repeating the loser still fails.
+    assert_eq!(advance(won).await.unwrap(), Advance::AlreadyThere);
+    assert!(advance(loser).await.is_err());
+    assert_eq!(head().await.as_ref(), Some(won));
+
+    // Going back is not advancing.
+    let back = Git.advance_branch(&r.url, &r.main, won, &r.base).await;
+    assert!(matches!(back, Err(GitError::Invalid(_))));
+    let absent = BranchName::new("absent").unwrap();
+    let absent = Git.advance_branch(&r.url, &absent, &r.base, won).await;
+    assert!(matches!(
+        absent,
+        Err(GitError::BranchMoved { actual: None, .. })
+    ));
+}
+
+#[tokio::test]
+async fn export_and_overlay_give_the_committed_trees() {
+    let r = Repo::new().await;
+    let edit = |ws: &Path| {
+        write(
+            ws,
+            &[
+                ("app/main.py", b"quantity = 1\n"),
+                ("tests/test_a.py", b"cheat\n"),
+                ("tests/test_extra.py", b"cheat\n"),
+            ],
+        )
+    };
+    let d = r.diff("ws", edit).await;
+    let c = Git
+        .build_candidate(&r.url, "B", &r.base, &d.diff, AT)
+        .await
+        .unwrap();
+    Git.publish(&c).await.unwrap();
+
+    let out = r.path("out");
+    Git.export_commit(&r.url, &r.base, &out).await.unwrap();
+    assert!(!out.join(".git").exists());
+    // Raw content, whatever .gitattributes says.
+    assert_eq!(fs::read(out.join("app/main.py")).unwrap(), b"qty = 1\n");
+    assert_eq!(fs::read(out.join("app/old.py")).unwrap(), b"old\n");
+    let again = Git.export_commit(&r.url, &r.base, &out).await;
+    assert!(again.is_err(), "the directory is not fresh");
+
+    let subject = r.path("subject");
+    Git.export_commit(&r.url, &c.commit, &subject)
+        .await
+        .unwrap();
+    let tests = RelPath::new("tests").unwrap();
+    assert_ne!(
+        tree_digest(&subject.join("tests")).unwrap(),
+        tree_digest(&out.join("tests")).unwrap()
+    );
+    Git.overlay_dir(&r.url, &r.base, &tests, &subject)
+        .await
+        .unwrap();
+    assert_eq!(
+        tree_digest(&subject.join("tests")).unwrap(),
+        tree_digest(&out.join("tests")).unwrap()
+    );
+    assert!(!subject.join("tests/test_extra.py").exists());
+    assert_eq!(
+        fs::read(subject.join("app/main.py")).unwrap(),
+        b"quantity = 1\n"
+    );
+    let nope = RelPath::new("nope").unwrap();
+    assert!(matches!(
+        Git.overlay_dir(&r.url, &r.base, &nope, &subject).await,
+        Err(GitError::DirNotFound { .. })
+    ));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn links_neither_leave_nor_enter_a_tree() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let r = Repo::new().await;
+    let outside = r.path("outside");
+    write(&outside, &[("test_a.py", b"precious")]);
+
+    // A commit with a link, made by hand.
+    let ws = r.path("ws");
+    Git.clone_at(&r.url, &r.base, &ws).await.unwrap();
+    symlink(&outside, ws.join("link")).unwrap();
+    assert!(matches!(
+        Git.diff_workspace(&ws, &r.base).await,
+        Err(GitError::Unsupported { .. })
+    ));
+    git(&ws, &["add", "-A"]);
+    git(&ws, &["commit", "-qm", "link"]);
+    let commit = CommitId::new(git(&ws, &["rev-parse", "HEAD"])).unwrap();
+    git(&ws, &["push", "-q", r.url.as_str(), "HEAD:refs/heads/link"]);
+    let out = r.path("out");
+    let result = Git.export_commit(&r.url, &commit, &out).await;
+    assert!(matches!(result, Err(GitError::Unsupported { .. })));
+
+    // Overlaying does not write through a link in the export.
+    let root = r.path("root");
+    fs::create_dir(&root).unwrap();
+    symlink(&outside, root.join("tests")).unwrap();
+    let tests = RelPath::new("tests").unwrap();
+    Git.overlay_dir(&r.url, &r.base, &tests, &root)
+        .await
+        .unwrap();
+    assert!(root.join("tests/test_a.py").is_file());
+    assert_eq!(fs::read(outside.join("test_a.py")).unwrap(), b"precious");
+
+    // The executable bit survives a patch.
+    let ws = r.path("exec");
+    Git.clone_at(&r.url, &r.base, &ws).await.unwrap();
+    write(&ws, &[("run.sh", b"#!/bin/sh\n")]);
+    fs::set_permissions(ws.join("run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+    let d = Git.diff_workspace(&ws, &r.base).await.unwrap();
+    let c = Git
+        .build_candidate(&r.url, "B", &r.base, &d.diff, AT)
+        .await
+        .unwrap();
+    Git.publish(&c).await.unwrap();
+    let out = r.path("exec-out");
+    Git.export_commit(&r.url, &c.commit, &out).await.unwrap();
+    let mode = fs::metadata(out.join("run.sh")).unwrap().permissions();
+    assert_ne!(mode.mode() & 0o100, 0);
+}
+
+/// The helpers take validated types only, so hostile strings never get as far as a git
+/// command line.
+#[test]
+fn hostile_refs_cannot_be_expressed() {
+    for bad in ["--upload-pack=touch /tmp/x", "-x", "a..b", "main\nx", ""] {
+        assert!(BranchName::new(bad).is_err(), "{bad:?}");
+        assert!(CommitId::new(bad).is_err(), "{bad:?}");
+        assert!(RepoUrl::new(bad).is_err(), "{bad:?}");
+    }
+    assert!(serde_json::from_str::<BranchName>("\"--upload-pack=x\"").is_err());
+}
+
+/// Actors run these on spawned tasks.
+#[test]
+fn futures_are_send() {
+    fn send<T: Send>(_: T) {}
+    let (url, p) = (RepoUrl::new("/x").unwrap(), Path::new("/x"));
+    let c = CommitId::new("0".repeat(40)).unwrap();
+    let (b, d) = (BranchName::new("b").unwrap(), RelPath::new("d").unwrap());
+    send(Git.init_bare_from_dir(p, p, &b));
+    send(Git.branch_head(&url, &b));
+    send(Git.dir_exists(&url, &c, &d));
+    send(Git.export_commit(&url, &c, p));
+    send(Git.overlay_dir(&url, &c, &d, p));
+    send(Git.clone_at(&url, &c, p));
+    send(Git.diff_workspace(p, &c));
+    send(Git.build_candidate(&url, "B", &c, b"", AT));
+    send(Git.advance_branch(&url, &b, &c, &c));
+}

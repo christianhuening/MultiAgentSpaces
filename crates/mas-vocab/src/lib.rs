@@ -1,0 +1,50 @@
+//! What the actors of MultiAgentSpaces share (`docs/ARCHITECTURE.md` sections 5 and 11):
+//! typed tuple kinds, identifiers, the standard permission table, the blob store, tree
+//! digests and kit archives, and git helpers.
+//!
+//! Nothing above this crate builds tuples, digests a test tree or runs git by hand.
+//!
+//! - [`kinds`] has one struct per tuple kind. All implement [`Kind`]; [`TemplateOf`]
+//!   builds templates over their fields, [`Typed`] is one read back from the space, and
+//!   [`out_kind`], [`rd_kind`], [`scan_kind`], [`transition`] and [`StepExt`] move them
+//!   through a [`mas_core::Space`].
+//! - [`standard_rules`] is the default permission table.
+//! - [`BlobStore`] holds what is too large for a tuple.
+//! - [`tree_digest`], [`pack_dir`] and [`unpack_archive`] turn test directories into
+//!   digests and archives and back.
+//! - [`Git`] wraps the system git binary.
+//!
+//! ```
+//! use mas_trust::TaskRole;
+//! use mas_vocab::{kinds::{OpenTo, Task}, Kind, DEFAULT_SPACE};
+//!
+//! let t: mas_core::Template = Task::template()
+//!     .realm("B")
+//!     .role([TaskRole::Adapt, TaskRole::Expand])
+//!     .open_to(OpenTo::Owner)
+//!     .into();
+//! assert_eq!((t.space.as_str(), t.kind.as_str()), (DEFAULT_SPACE, "task"));
+//! ```
+
+mod blob;
+mod field;
+mod git;
+mod ident;
+mod kind;
+pub mod kinds;
+mod rules;
+mod tree;
+
+pub use blob::{BlobError, BlobStore, FsBlobStore, MemBlobStore};
+pub use field::{Field, FieldArg, FieldReader};
+pub use git::{Advance, Candidate, Git, GitError, WorkspaceDiff, CANDIDATE_REF_PREFIX};
+pub use ident::{
+    obligation_key, task_key, BranchName, CommitId, IdentError, KitSelector, RelPath, RepoUrl,
+    NONE, PRE_EXISTING,
+};
+pub use kind::{
+    out_kind, out_kind_with, rd_kind, scan_kind, transition, Kind, Malformed, SignedKind, StepExt,
+    TemplateOf, Typed, TypedSnapshot, VocabError, DEFAULT_SPACE,
+};
+pub use rules::{roles, standard_rules};
+pub use tree::{pack_dir, tree_digest, unpack_archive, TreeError};

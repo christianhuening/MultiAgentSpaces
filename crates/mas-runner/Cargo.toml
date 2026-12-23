@@ -1,0 +1,37 @@
+[package]
+name = "mas-runner"
+description = "The trusted runner of MultiAgentSpaces: executes test kits and signs what it observed"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+getrandom = { version = "0.2", features = ["std"] }
+hex = "0.4"
+mas-core = { path = "../mas-core", version = "0.1.0" }
+mas-trust = { path = "../mas-trust", version = "0.1.0" }
+mas-vocab = { path = "../mas-vocab", version = "0.1.0" }
+nix = { version = "0.30", default-features = false, features = ["process", "signal"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["io-util", "macros", "process", "rt", "time"] }
+tokio-util = "0.7"
+tracing = "0.1"
+
+[dev-dependencies]
+async-trait = "0.1"
+mas-client = { path = "../mas-client" }
+mas-demo = { path = "../mas-demo" }
+mas-kernel = { path = "../mas-kernel" }
+mas-server = { path = "../mas-server" }
+nix = { version = "0.30", default-features = false, features = ["user"] }
+tokio = { version = "1", features = ["net", "rt-multi-thread"] }

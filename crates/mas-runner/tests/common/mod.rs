@@ -1,0 +1,323 @@
+//! A seeded demo world over an in-memory kernel, with the merge actor played by hand.
+#![allow(dead_code)]
+
+use std::path::Path;
+use std::process::Command;
+use std::sync::Arc;
+use std::time::Duration;
+
+use mas_core::{Space, Timestamp};
+use mas_demo::{names, repo_fixtures_dir, DemoOptions, DemoWorld, CONTRACT, PROVIDER};
+use mas_kernel::{Clock, Handle, Kernel, Location, SystemClock};
+use mas_runner::{Outcome, Processed, Runner, RunnerConfig};
+use mas_trust::{
+    sign_statement, Digest, DsseEnvelope, FixtureRun, OnOff, Phase, Statement, TaskRole,
+    TestExecution, TestResult, TrustPolicy, VerifiedStatement,
+};
+use mas_vocab::kinds::{Evidence, MergeRecord, TestKit, VerifyRequest};
+use mas_vocab::{
+    obligation_key, out_kind, scan_kind, CommitId, Git, Kind, KitSelector, Typed, DEFAULT_SPACE,
+};
+use tempfile::TempDir;
+use tokio_util::sync::CancellationToken;
+
+pub struct Setup {
+    pub dir: TempDir,
+    pub world: DemoWorld,
+    pub kernel: Kernel,
+}
+
+/// Evidence as a merge actor sees it: read from the space and verified.
+pub struct Seen {
+    pub tuple: Typed<Evidence>,
+    pub verified: VerifiedStatement,
+}
+
+impl Seen {
+    pub fn run(&self) -> &TestExecution {
+        self.verified.get().unwrap()
+    }
+    pub fn result(&self) -> TestResult {
+        self.run().result
+    }
+}
+
+impl Setup {
+    pub async fn new() -> Self {
+        Self::with_clock(Arc::new(SystemClock::new())).await
+    }
+
+    pub async fn with_clock(clock: Arc<dyn Clock>) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let world = DemoWorld::create(
+            &repo_fixtures_dir(),
+            &dir.path().join("world"),
+            DemoOptions::default(),
+        )
+        .await
+        .unwrap();
+        std::fs::create_dir(dir.path().join("work")).unwrap();
+        let config = world.kernel_config();
+        let kernel = Kernel::open_with_clock(&Location::Memory, config, clock).unwrap();
+        world.seed(|p| kernel.handle(p)).await.unwrap();
+        Setup { dir, world, kernel }
+    }
+
+    pub fn handle(&self, name: &str) -> Handle {
+        self.kernel.handle(name).unwrap()
+    }
+
+    pub fn config(&self) -> RunnerConfig {
+        RunnerConfig {
+            claim_wait: Duration::from_millis(50),
+            run_timeout: Duration::from_secs(20),
+            retry_base: Duration::from_millis(300),
+            work_dir: self.dir.path().join("work"),
+            ..RunnerConfig::new(self.world.space_id())
+        }
+    }
+
+    pub fn runner(&self) -> Runner {
+        self.runner_with(Arc::new(self.handle(names::RUNNER)), self.config())
+    }
+
+    pub fn runner_with(&self, space: Arc<dyn Space>, config: RunnerConfig) -> Runner {
+        Runner::new(
+            space,
+            self.world.blobs().clone(),
+            self.world.key(names::RUNNER).unwrap().clone(),
+            self.world.verifier().clone(),
+            config,
+        )
+        .unwrap()
+    }
+
+    pub fn head(&self, realm: &str) -> CommitId {
+        self.world.realm(realm).unwrap().head.clone()
+    }
+
+    /// Commits what `edit` does to a workspace, as a merge actor would, without moving the
+    /// branch.
+    pub async fn commit(&self, realm: &str, base: &CommitId, edit: impl FnOnce(&Path)) -> CommitId {
+        let url = &self.world.realm(realm).unwrap().tuple.repo_url;
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let git = Git::new();
+        git.clone_at(url, base, &ws).await.unwrap();
+        edit(&ws);
+        let diff = git.diff_workspace(&ws, base).await.unwrap().diff;
+        let at = Timestamp(1_700_000_000_000);
+        let candidate = git
+            .build_candidate(url, realm, base, &diff, at)
+            .await
+            .unwrap();
+        git.publish(&candidate).await.unwrap();
+        candidate.commit
+    }
+
+    pub async fn agent(&self, realm: &str, base: &CommitId, program: &Path) -> CommitId {
+        self.commit(realm, base, |ws| {
+            assert!(Command::new(program)
+                .current_dir(ws)
+                .status()
+                .unwrap()
+                .success());
+        })
+        .await
+    }
+
+    pub async fn expanded(&self) -> CommitId {
+        let base = self.head(PROVIDER);
+        self.agent(PROVIDER, &base, &self.world.agents().expand)
+            .await
+    }
+
+    pub async fn contracted(&self) -> CommitId {
+        let base = self.expanded().await;
+        self.agent(PROVIDER, &base, &self.world.agents().contract)
+            .await
+    }
+
+    /// The provider with this `prov.py`.
+    pub async fn provider(&self, base: &CommitId, prov: &str) -> CommitId {
+        self.commit(PROVIDER, base, |ws| {
+            std::fs::write(ws.join("prov.py"), prov).unwrap();
+        })
+        .await
+    }
+
+    /// Records that the provider's merge actor merged its expand patch.
+    pub async fn merge_expand(&self, candidate: &CommitId) {
+        let base = self.head(PROVIDER);
+        let name = names::merge_actor(PROVIDER);
+        let statement = Statement::new(mas_trust::MergeRecord {
+            realm: PROVIDER.into(),
+            base: base.to_string(),
+            candidate: candidate.to_string(),
+            observed_ref: "refs/heads/main".into(),
+        });
+        let key = self.world.key(&name).unwrap();
+        let record = MergeRecord {
+            realm: PROVIDER.into(),
+            contract: CONTRACT.into(),
+            target: self.world.d1().into(),
+            base,
+            candidate: candidate.clone(),
+            role: TaskRole::Expand,
+            envelope: sign_statement(&statement.unwrap(), key).unwrap(),
+            patch: 1,
+            task: "a/expand".into(),
+        };
+        let merge = self.handle(&name);
+        out_kind(&merge, DEFAULT_SPACE, &record).await.unwrap();
+    }
+
+    /// The next version of the trust policy, signed by the root.
+    pub fn trust_policy(&self, edit: impl FnOnce(&mut TrustPolicy)) -> DsseEnvelope {
+        let mut policy = self.world.verifier().trust_policy().clone();
+        policy.version += 1;
+        edit(&mut policy);
+        let root = self.world.key(names::ROOT).unwrap();
+        sign_statement(&Statement::new(policy).unwrap(), root).unwrap()
+    }
+
+    /// A commit of realm b with these files in `tests/` instead of its own, and its tests
+    /// taken from there.
+    pub async fn with_tests(&self, files: &[(&str, &str)]) -> VerifyRequest {
+        let base = self.head("b");
+        let commit = self
+            .commit("b", &base, |ws| {
+                std::fs::remove_dir_all(ws.join("tests")).unwrap();
+                std::fs::create_dir(ws.join("tests")).unwrap();
+                for (name, content) in files {
+                    std::fs::write(ws.join(name), content).unwrap();
+                }
+            })
+            .await;
+        VerifyRequest {
+            tests_from: commit.clone(),
+            fixture: None,
+            ..self.request("b", &commit, Phase::Regression, None)
+        }
+    }
+
+    /// A request about a consumer with its own tests from its first commit.
+    pub fn request(
+        &self,
+        realm: &str,
+        subject: &CommitId,
+        phase: Phase,
+        fixture: Option<(&CommitId, OnOff)>,
+    ) -> VerifyRequest {
+        let base = self.head(realm);
+        VerifyRequest {
+            realm: realm.into(),
+            subject: subject.clone(),
+            phase,
+            kit: KitSelector::PreExisting,
+            tests_from: base.clone(),
+            base,
+            fixture: fixture.map(|(commit, old_path)| FixtureRun {
+                realm: PROVIDER.into(),
+                commit: commit.to_string(),
+                old_path,
+            }),
+            contract: CONTRACT.into(),
+            target: self.world.d1().into(),
+            role: TaskRole::Adapt,
+            obligation: Some(obligation_key(CONTRACT, realm)),
+            runs: 1,
+            policy: Some(
+                self.world
+                    .realm(realm)
+                    .unwrap()
+                    .signed_policy
+                    .digest
+                    .clone(),
+            ),
+        }
+    }
+
+    /// A request to run a provider kit against a commit of the provider.
+    pub fn kit_request(
+        &self,
+        kit: &Digest,
+        subject: &CommitId,
+        old_path: Option<OnOff>,
+    ) -> VerifyRequest {
+        VerifyRequest {
+            kit: KitSelector::Manifest(kit.clone()),
+            role: TaskRole::Expand,
+            obligation: None,
+            ..self.request(
+                PROVIDER,
+                subject,
+                Phase::Green,
+                old_path.map(|o| (subject, o)),
+            )
+        }
+    }
+
+    /// Outs a request and returns the id of its tuple.
+    pub async fn ask(&self, request: &VerifyRequest) -> u64 {
+        let merge = self.handle(&names::merge_actor(&request.realm));
+        let out = out_kind(&merge, DEFAULT_SPACE, request).await.unwrap();
+        assert!(out.created);
+        out.tuple.id()
+    }
+
+    /// Has a request carried out and returns the evidence.
+    pub async fn verify(&self, request: &VerifyRequest) -> Seen {
+        self.verify_with(&self.runner(), request).await
+    }
+
+    pub async fn verify_with(&self, runner: &Runner, request: &VerifyRequest) -> Seen {
+        let id = self.ask(request).await;
+        let done = runner.run_once(&CancellationToken::new()).await.unwrap();
+        let Some(Processed {
+            request: processed,
+            outcome: Outcome::Evidence { result, statement },
+        }) = done
+        else {
+            panic!("no evidence: {done:?}");
+        };
+        assert_eq!(processed, id);
+        assert!(self.requests().await.is_empty(), "the request is consumed");
+        let merge = self.handle(names::FLOW);
+        let template = request.evidence(DEFAULT_SPACE).unwrap();
+        let mut found = scan_kind(&merge, &template, 10).await.unwrap().items;
+        assert_eq!(found.len(), 1);
+        let tuple = found.remove(0);
+        assert_eq!((tuple.result, &tuple.statement), (result, &statement));
+        let verified = tuple.verify(self.world.verifier()).unwrap();
+        // Nothing of the checkouts is left behind.
+        let left = std::fs::read_dir(self.dir.path().join("work")).unwrap();
+        assert_eq!(left.count(), 0);
+        Seen { tuple, verified }
+    }
+
+    pub async fn all<T: Kind>(&self) -> Vec<Typed<T>> {
+        let flow = self.handle(names::FLOW);
+        let found = scan_kind(&flow, &T::template(), 100).await.unwrap();
+        assert!(found.malformed.is_empty());
+        found.items
+    }
+
+    pub async fn requests(&self) -> Vec<Typed<VerifyRequest>> {
+        self.all().await
+    }
+
+    /// The runner has published nothing.
+    pub async fn assert_nothing_signed(&self) {
+        assert!(self.all::<Evidence>().await.is_empty());
+        for kit in self.all::<TestKit>().await {
+            assert_ne!(kit.envelope.author, names::RUNNER);
+        }
+    }
+
+    pub async fn log(&self, seen: &Seen) -> String {
+        use mas_vocab::BlobStore;
+        let log = self.world.blobs().get(&seen.tuple.log).await.unwrap();
+        String::from_utf8(log).unwrap()
+    }
+}

@@ -48,7 +48,7 @@ pub struct ConsumerRef {
     pub commit: String,
 }
 
-/// The explained decision of [`evaluate`].
+/// The explained decision of [`evaluate`] or [`evaluate_with`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Evaluation {
     /// Whether the candidate may land.
@@ -57,6 +57,13 @@ pub struct Evaluation {
     pub blocked: Option<String>,
     /// One result per `require` line, in policy order.
     pub lines: Vec<LineResult>,
+    /// One result per extra line given to [`evaluate_with`], in the order given.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub extra_lines: Vec<LineResult>,
+    /// [`extra_lines_digest`] of the extra lines, also when the evaluation was blocked;
+    /// `None` if there were none. [`verdict_statement`] puts it in the verdict.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extra_lines_digest: Option<Digest>,
 }
 
 /// Result for one `require` line.
@@ -175,6 +182,9 @@ pub enum Reason {
     /// The line does not accept this oracle class.
     #[error("oracle class {actual:?} is not accepted by this line")]
     OracleNotAccepted { actual: OracleClass },
+    /// The line is pinned to another kit.
+    #[error("kit manifest is {actual}, the line is pinned to {expected}")]
+    KitNotPinned { expected: Digest, actual: Digest },
     /// The policy excludes this oracle class altogether.
     #[error("oracle class {actual:?} is excluded by the independence rule")]
     OracleExcluded { actual: OracleClass },
@@ -223,6 +233,7 @@ impl Evaluation {
         let set: BTreeSet<Digest> = self
             .lines
             .iter()
+            .chain(&self.extra_lines)
             .filter_map(|l| match &l.outcome {
                 LineOutcome::Satisfied { statements } => Some(statements.iter().cloned()),
                 _ => None,
@@ -242,8 +253,10 @@ impl Evaluation {
         if let Some(why) = &self.blocked {
             out.push_str(&format!("  blocked: {why}\n"));
         }
-        for (i, l) in self.lines.iter().enumerate() {
-            out.push_str(&format!("  [{i}] {:?}: ", l.line.phase));
+        let policy = self.lines.iter().enumerate().map(|(i, l)| ("", i, l));
+        let extra = self.extra_lines.iter().enumerate();
+        for (kind, i, l) in policy.chain(extra.map(|(i, l)| ("extra ", i, l))) {
+            out.push_str(&format!("  [{kind}{i}] {:?}: ", l.line.phase));
             match &l.outcome {
                 LineOutcome::Satisfied { statements } => {
                     let s: Vec<_> = statements.iter().map(Digest::as_str).collect();
@@ -311,11 +324,39 @@ pub fn evaluate(
     context: &EvaluationContext,
     evidence: &[VerifiedStatement],
 ) -> Evaluation {
+    evaluate_with(policy, &[], context, evidence)
+}
+
+/// Like [`evaluate`], with extra lines that must be satisfied as well: those a contract
+/// owner's `change` adds for the provider's own patches (section 11.4).
+///
+/// Extra lines are held to the policy's signer, non-vacuity and independence rules and to
+/// the same bindings as its own lines, and an invalid one blocks the evaluation. They can
+/// only add demands. [`Evaluation::lines`] is what [`evaluate`] reports for the policy
+/// alone, and a policy without any applicable line stays unsatisfied. In particular an
+/// extra `green` line does not answer a control line of the policy. An extra `control`
+/// line may be answered by a `green` line of either; if it is one of the policy's, the
+/// answering green statements are listed with the control line.
+pub fn evaluate_with(
+    policy: &Policy,
+    extra_lines: &[RequireLine],
+    context: &EvaluationContext,
+    evidence: &[VerifiedStatement],
+) -> Evaluation {
+    let (digest, digest_error) = match extra_lines_digest(extra_lines) {
+        Ok(digest) => (digest, None),
+        Err(e) => (None, Some(e)),
+    };
     let blocked = |why: String| Evaluation {
         satisfied: false,
         blocked: Some(why),
         lines: Vec::new(),
+        extra_lines: Vec::new(),
+        extra_lines_digest: digest.clone(),
     };
+    if let Some(e) = digest_error {
+        return blocked(e.to_string());
+    }
     if let Err(e) = policy.validate() {
         return blocked(e.to_string());
     }
@@ -329,31 +370,37 @@ pub fn evaluate(
         // Otherwise nobody would count as the patch's author, and any kit as independent.
         return blocked("the patch author is unknown".into());
     }
-    let mut lines: Vec<LineResult> = policy
-        .require
-        .iter()
-        .map(|line| LineResult {
-            line: line.clone(),
-            outcome: evaluate_line(policy, line, context, evidence),
-        })
-        .collect();
-    pair_controls_with_greens(policy, context, evidence, &mut lines);
-    let mut applicable = lines
-        .iter()
-        .filter(|l| l.outcome != LineOutcome::NotApplicable)
-        .peekable();
-    if applicable.peek().is_none() {
-        return Evaluation {
-            satisfied: false,
-            blocked: Some("no require line applies to this work".into()),
-            lines,
-        };
+    for (i, line) in extra_lines.iter().enumerate() {
+        if let Some(why) = line.defect() {
+            return blocked(format!("invalid extra line {i}: {why}"));
+        }
     }
-    let satisfied = applicable.all(|l| matches!(l.outcome, LineOutcome::Satisfied { .. }));
+    let judge = |lines: &[RequireLine], answering: &[LineResult]| {
+        let mut results: Vec<LineResult> = lines
+            .iter()
+            .map(|line| LineResult {
+                line: line.clone(),
+                outcome: evaluate_line(policy, line, context, evidence),
+            })
+            .collect();
+        pair_controls_with_greens(policy, context, evidence, &mut results, answering);
+        results
+    };
+    let lines = judge(&policy.require, &[]);
+    let extra = judge(extra_lines, &lines);
+    let applies = |l: &LineResult| l.outcome != LineOutcome::NotApplicable;
+    let blocked = (!lines.iter().any(applies)).then_some("no require line applies to this work");
+    let satisfied = blocked.is_none()
+        && lines
+            .iter()
+            .chain(&extra)
+            .all(|l| !matches!(l.outcome, LineOutcome::Unsatisfied { .. }));
     Evaluation {
         satisfied,
-        blocked: None,
+        blocked: blocked.map(Into::into),
         lines,
+        extra_lines: extra,
+        extra_lines_digest: digest,
     }
 }
 
@@ -526,11 +573,15 @@ fn evaluate_target(
 /// Runs only once all green lines are satisfied, so that missing green evidence is
 /// reported there and not a second time here. An unanswered control line becomes
 /// unsatisfied; otherwise both lines name the statements that form the pair.
+///
+/// Green lines among `answering` count too but are not changed; if one of them provides
+/// the answer, the control line names both sides of the pair.
 fn pair_controls_with_greens(
     policy: &Policy,
     context: &EvaluationContext,
     evidence: &[VerifiedStatement],
     lines: &mut [LineResult],
+    answering: &[LineResult],
 ) {
     let of = |phase, expect| {
         move |l: &&LineResult| {
@@ -541,11 +592,13 @@ fn pair_controls_with_greens(
     };
     let is_satisfied = |l: &LineResult| matches!(l.outcome, LineOutcome::Satisfied { .. });
     let is_green = of(Phase::Green, TestResult::Passed);
-    if !lines.iter().filter(is_green).all(is_satisfied) {
+    let mut green_lines = lines.iter().chain(answering).filter(is_green);
+    if !green_lines.all(is_satisfied) {
         return;
     }
     let greens: Vec<(usize, Vec<Fit>)> = lines
         .iter()
+        .chain(answering)
         .enumerate()
         .filter(|(_, l)| is_green(l))
         .map(|(i, l)| (i, fits(policy, &l.line, context, None, evidence).0))
@@ -553,6 +606,7 @@ fn pair_controls_with_greens(
     if greens.is_empty() {
         return;
     }
+    let own = lines.len();
     let is_control = of(Phase::Control, TestResult::Failed);
     let mut answers: BTreeMap<usize, BTreeSet<Digest>> = BTreeMap::new();
     for l in lines
@@ -561,8 +615,12 @@ fn pair_controls_with_greens(
     {
         let (controls, _) = fits(policy, &l.line, context, None, evidence);
         l.outcome = match find_pair(&controls, &greens, policy.signers.threshold) {
-            Ok((statements, green_line, green)) => {
-                answers.entry(green_line).or_default().extend(green);
+            Ok((mut statements, green_line, green)) => {
+                if green_line < own {
+                    answers.entry(green_line).or_default().extend(green);
+                } else {
+                    statements.extend(green);
+                }
                 LineOutcome::Satisfied { statements }
             }
             Err(failures) => LineOutcome::Unsatisfied { failures },
@@ -787,6 +845,14 @@ fn mismatches(
             actual: run.kit.oracle,
         });
     }
+    if let Some(expected) = &line.kit {
+        if run.kit.manifest_digest != *expected {
+            why.push(Reason::KitNotPinned {
+                expected: expected.clone(),
+                actual: run.kit.manifest_digest.clone(),
+            });
+        }
+    }
     if policy
         .independence
         .exclude_oracles
@@ -863,7 +929,17 @@ pub fn bundle_digest(statements: &[Digest]) -> Digest {
     Digest::of_bytes(format!("[{}]", items.join(",")))
 }
 
+/// Digest over the canonical JSON array of extra require lines, in the order given, or
+/// `None` if there are none.
+pub fn extra_lines_digest(lines: &[RequireLine]) -> Result<Option<Digest>, TrustError> {
+    if lines.is_empty() {
+        return Ok(None);
+    }
+    Digest::of_json(lines).map(Some)
+}
+
 /// The verdict that follows from an evaluation, ready for [`crate::sign_statement`].
+/// Names the extra lines the evaluation was made with, if any, by their digest.
 pub fn verdict_statement(
     policy: &Policy,
     context: &EvaluationContext,
@@ -874,6 +950,7 @@ pub fn verdict_statement(
         obligation: context.obligation.clone(),
         candidate: context.candidate.clone(),
         policy_digest: policy.digest()?,
+        extra_lines_digest: evaluation.extra_lines_digest.clone(),
         bundle_digest: bundle_digest(&evaluation.evidence_digests()),
         satisfied: evaluation.satisfied,
     })

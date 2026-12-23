@@ -1,0 +1,30 @@
+[package]
+name = "mas-vocab"
+description = "Typed tuple kinds, standard permissions, blob store, tree digests and git helpers shared by all MultiAgentSpaces actors"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[dependencies]
+async-trait = "0.1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
+hex = "0.4"
+mas-core = { path = "../mas-core", version = "0.1.0" }
+mas-trust = { path = "../mas-trust", version = "0.1.0" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tar = { version = "0.4", default-features = false }
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "process", "rt"] }
+
+[dev-dependencies]
+mas-kernel = { path = "../mas-kernel", version = "0.1.0" }
+tokio = { version = "1", features = ["rt-multi-thread"] }

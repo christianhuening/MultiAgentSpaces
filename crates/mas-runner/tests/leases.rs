@@ -1,0 +1,517 @@
+//! Requests that cannot be carried out, lost leases and cancellation.
+
+mod common;
+
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use common::Setup;
+use mas_core::*;
+use mas_demo::{names, PROVIDER};
+use mas_kernel::{Handle, ManualClock};
+use mas_runner::{Outcome, Processed, Runner, RunnerConfig, RunnerError};
+use mas_trust::{
+    Digest, KitManifest, OracleClass, Revocation, Role, TestResult, TrustPolicy, TrustedKey,
+    Verifier,
+};
+use mas_vocab::kinds::{self, Evidence, TestKit, VerifyRequest};
+use mas_vocab::{out_kind, BlobStore, DEFAULT_SPACE};
+use tokio_util::sync::CancellationToken;
+
+async fn once(runner: &Runner) -> Option<Processed> {
+    runner.run_once(&CancellationToken::new()).await.unwrap()
+}
+
+/// A request whose test creates `marker` and then takes its time.
+async fn slow(s: &Setup) -> (VerifyRequest, std::path::PathBuf) {
+    let marker = s.dir.path().join("running");
+    let body = format!(
+        "import time, unittest
+class T(unittest.TestCase):
+    def test_slow(self):
+        open({:?}, 'w').close()
+        time.sleep(2)
+",
+        marker.to_str().unwrap()
+    );
+    (s.with_tests(&[("tests/test_x.py", &body)]).await, marker)
+}
+
+async fn appears(path: &std::path::Path) {
+    while !path.exists() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn unacceptable_kits_are_refused_without_blocking_others() {
+    let s = Setup::new().await;
+    let expanded = s.expanded().await;
+    let good = s.world.kits().v2.clone();
+    let blobs = s.world.blobs();
+    let alice = s.world.key(&names::owner("alice")).unwrap();
+    let bob = s.world.key(&names::owner("bob")).unwrap();
+    let manifest = |name: &str, realm: &str| KitManifest {
+        name: name.into(),
+        role: "new-shape".into(),
+        oracle: OracleClass::Provider,
+        realm: Some(realm.into()),
+        framework: "python-unittest".into(),
+        test_dir: "tests".into(),
+        tree_digest: good.tree.clone(),
+        declared_tests: Vec::new(),
+        network: "none".into(),
+    };
+    let other = s.world.kits().v1.archive.clone();
+    let garbage = blobs.put(b"not an archive").await.unwrap();
+    let nowhere = Digest::of_bytes("nowhere");
+    let archive = &good.archive;
+    let independent = KitManifest {
+        oracle: OracleClass::Independent,
+        realm: None,
+        ..manifest("independent", PROVIDER)
+    };
+    let kits = [
+        (
+            manifest("other-tree", PROVIDER),
+            "alice",
+            alice,
+            &other,
+            "tree digest",
+        ),
+        (
+            manifest("garbage", PROVIDER),
+            "alice",
+            alice,
+            &garbage,
+            "archive",
+        ),
+        (
+            manifest("missing", PROVIDER),
+            "alice",
+            alice,
+            &nowhere,
+            "not found",
+        ),
+        (
+            manifest("no-authority", PROVIDER),
+            "bob",
+            bob,
+            archive,
+            "signature",
+        ),
+        (
+            manifest("no-provider", "b"),
+            "bob",
+            bob,
+            archive,
+            "does not provide",
+        ),
+        (independent, "bob", bob, archive, "not a provider kit"),
+    ];
+    let mut config = s.config();
+    config.retry_base = Duration::from_secs(60);
+    let runner = s.runner_with(Arc::new(s.handle(names::RUNNER)), config);
+    let mut waiting = 0;
+    for (manifest, author, key, archive, why) in kits {
+        let realm = manifest.realm.clone().unwrap_or(PROVIDER.into());
+        let kit = TestKit::sign(&manifest, &realm, author, archive.clone(), key).unwrap();
+        let owner = s.handle(&names::owner(author));
+        out_kind(&owner, DEFAULT_SPACE, &kit).await.unwrap();
+        let id = s
+            .ask(&s.kit_request(&kit.digest, &expanded, Some(mas_trust::OnOff::On)))
+            .await;
+        let Some(Processed {
+            request,
+            outcome: Outcome::Released { reason },
+        }) = once(&runner).await
+        else {
+            panic!("{} was not refused", manifest.name);
+        };
+        assert_eq!(request, id);
+        assert!(reason.contains(why), "{}: {reason}", manifest.name);
+        waiting += 1;
+        assert_eq!(s.requests().await.len(), waiting);
+    }
+    s.assert_nothing_signed().await;
+    assert!(s.requests().await.iter().all(|r| r.envelope.attempt == 0));
+
+    // All of them wait for their retry; a newer request does not have to.
+    assert_eq!(once(&runner).await, None);
+    let id = s
+        .ask(&s.kit_request(&good.digest, &expanded, Some(mas_trust::OnOff::On)))
+        .await;
+    let done = once(&runner).await.unwrap();
+    assert_eq!(done.request, id);
+    assert!(matches!(done.outcome, Outcome::Evidence { .. }));
+    // Nor does an older one that somebody else gave back.
+    let one = s.requests().await[0].id();
+    let fresh = s.runner();
+    assert_eq!(once(&fresh).await.unwrap().request, one);
+}
+
+#[tokio::test]
+async fn infrastructure_errors_release_and_are_retried() {
+    let s = Setup::new().await;
+    let request = s.request(
+        PROVIDER,
+        &s.head(PROVIDER),
+        mas_trust::Phase::Regression,
+        None,
+    );
+    let id = s.ask(&request).await;
+    let runner = s.runner();
+    let repo = s.world.work_dir().join("repos/a.git");
+    let away = s.world.work_dir().join("away");
+    std::fs::rename(&repo, &away).unwrap();
+    let done = once(&runner).await.unwrap();
+    assert!(matches!(done.outcome, Outcome::Released { .. }), "{done:?}");
+    s.assert_nothing_signed().await;
+    std::fs::rename(&away, &repo).unwrap();
+    // Not at once, but later.
+    assert_eq!(once(&runner).await, None);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let done = once(&runner).await.unwrap();
+    assert_eq!(done.request, id);
+    assert!(matches!(
+        done.outcome,
+        Outcome::Evidence {
+            result: TestResult::Passed,
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn tests_that_cannot_be_listed_and_missing_interpreters_are_no_evidence() {
+    let s = Setup::new().await;
+    let id = s
+        .ask(
+            &s.with_tests(&[("tests/test_x.py", "import os\nos._exit(0)\n")])
+                .await,
+        )
+        .await;
+    let done = once(&s.runner()).await.unwrap();
+    assert_eq!(done.request, id);
+    let Outcome::Released { reason } = done.outcome else {
+        panic!("{done:?}");
+    };
+    assert!(reason.contains("cannot be listed"), "{reason}");
+
+    let broken = |python: &str| {
+        let mut config = s.config();
+        config.python = python.into();
+        config
+    };
+    let done = once(&s.runner_with(Arc::new(s.handle(names::RUNNER)), broken("/bin/false")))
+        .await
+        .unwrap();
+    let Outcome::Released { reason } = done.outcome else {
+        panic!("{done:?}");
+    };
+    assert!(reason.contains("did not start"), "{reason}");
+    s.assert_nothing_signed().await;
+
+    let new = |key: &str, config: RunnerConfig| {
+        Runner::new(
+            Arc::new(s.handle(names::RUNNER)),
+            s.world.blobs().clone(),
+            s.world.key(key).unwrap().clone(),
+            s.world.verifier().clone(),
+            config,
+        )
+        .err()
+    };
+    assert!(matches!(
+        new(names::RUNNER, broken("no-such-python")),
+        Some(RunnerError::NoPython(_))
+    ));
+    assert!(matches!(
+        new(&names::owner("alice"), s.config()),
+        Some(RunnerError::NotARunnerKey(_))
+    ));
+}
+
+/// A connection with faults.
+struct Faulty {
+    inner: Handle,
+    /// Says that every renewal worked without doing any.
+    deaf: bool,
+    /// Steps still to be carried out without an answer.
+    swallow: AtomicUsize,
+}
+
+impl Faulty {
+    fn new(inner: Handle, deaf: bool, swallow: usize) -> Arc<Self> {
+        Arc::new(Faulty {
+            inner,
+            deaf,
+            swallow: swallow.into(),
+        })
+    }
+}
+
+#[async_trait]
+impl Space for Faulty {
+    async fn out(&self, tuple: Tuple, opts: OutOpts) -> Result<OutResult> {
+        self.inner.out(tuple, opts).await
+    }
+    async fn rd(&self, t: &Template, timeout: Duration) -> Result<Option<Stored>> {
+        self.inner.rd(t, timeout).await
+    }
+    async fn scan(&self, t: &Template, limit: usize) -> Result<Snapshot> {
+        self.inner.scan(t, limit).await
+    }
+    async fn events(&self, t: &Template, from: u64, n: usize, d: Duration) -> Result<EventBatch> {
+        self.inner.events(t, from, n, d).await
+    }
+    async fn claim(&self, t: &Template, ttl: Duration, d: Duration) -> Result<Option<Claimed>> {
+        self.inner.claim(t, ttl, d).await
+    }
+    async fn renew(&self, id: u64, fence: u64, ttl: Duration) -> Result<Lease> {
+        if !self.deaf {
+            return self.inner.renew(id, fence, ttl).await;
+        }
+        Ok(Lease {
+            holder: names::RUNNER.into(),
+            expires_at: Timestamp(0),
+            fence,
+        })
+    }
+    async fn release(&self, id: u64, fence: u64, reason: &str) -> Result<()> {
+        self.inner.release(id, fence, reason).await
+    }
+    async fn step(&self, step: &Step, timeout: Duration) -> Result<Option<Commit>> {
+        let answer = self.inner.step(step, timeout).await;
+        let less = |n: usize| n.checked_sub(1);
+        match self.swallow.fetch_update(SeqCst, SeqCst, less) {
+            Ok(_) => Err(SpaceError::unavailable("the answer was lost")),
+            Err(_) => answer,
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_result_under_an_expired_lease_is_discarded() {
+    let s = Setup::new().await;
+    let (request, _) = slow(&s).await;
+    s.ask(&request).await;
+    let mut config = s.config();
+    config.lease = Duration::from_millis(900);
+    let runner = s.runner_with(
+        Faulty::new(s.handle(names::RUNNER), true, 0),
+        config.clone(),
+    );
+    let done = once(&runner).await.unwrap();
+    assert_eq!(done.outcome, Outcome::LeaseLost);
+    s.assert_nothing_signed().await;
+    assert_eq!(s.requests().await[0].envelope.attempt, 1);
+
+    // With renewals, the same lease time is enough.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let runner = s.runner_with(Arc::new(s.handle(names::RUNNER)), config);
+    let done = once(&runner).await.unwrap();
+    assert!(matches!(done.outcome, Outcome::Evidence { .. }), "{done:?}");
+    // The evidence says it was the second attempt.
+    let evidence = s.all::<Evidence>().await;
+    let verified = evidence[0].verify(s.world.verifier()).unwrap();
+    let run = verified.get::<mas_trust::TestExecution>().unwrap();
+    assert_eq!(run.discharges.as_ref().unwrap().attempt, 2);
+}
+
+#[tokio::test]
+async fn losing_the_lease_stops_the_tests() {
+    let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+    let s = Setup::with_clock(clock.clone()).await;
+    let (request, marker) = slow(&s).await;
+    s.ask(&request).await;
+    let mut config = s.config();
+    config.lease = Duration::from_millis(600);
+    let runner = s.runner_with(Arc::new(s.handle(names::RUNNER)), config);
+    let lose = async {
+        appears(&marker).await;
+        clock.advance(Duration::from_secs(5));
+        s.kernel.tick().await.unwrap();
+    };
+    let (done, ()) = tokio::join!(once(&runner), lose);
+    assert_eq!(done.unwrap().outcome, Outcome::LeaseLost);
+    s.assert_nothing_signed().await;
+    let left = std::fs::read_dir(s.dir.path().join("work")).unwrap();
+    assert_eq!(left.count(), 0);
+}
+
+#[tokio::test]
+async fn cancelling_releases_the_request_at_once() {
+    let s = Setup::new().await;
+    let (request, marker) = slow(&s).await;
+    s.ask(&request).await;
+    let runner = s.runner();
+    let cancel = CancellationToken::new();
+    let stop = async {
+        appears(&marker).await;
+        cancel.cancel();
+        std::time::Instant::now()
+    };
+    let (done, at) = tokio::join!(runner.run(&cancel), stop);
+    done.unwrap();
+    assert!(at.elapsed() < Duration::from_millis(1500));
+    s.assert_nothing_signed().await;
+    let request = &s.requests().await[0];
+    assert!(request.envelope.lease.is_none());
+    assert_eq!(request.envelope.attempt, 0);
+}
+
+#[tokio::test]
+async fn the_loop_serves_every_realm_and_stops_while_waiting() {
+    let s = Setup::new().await;
+    for realm in ["a", "b", "c", "d"] {
+        let provider = s.head(PROVIDER);
+        let fixture = (realm != PROVIDER).then_some((&provider, mas_trust::OnOff::On));
+        let request = s.request(realm, &s.head(realm), mas_trust::Phase::Regression, fixture);
+        s.ask(&request).await;
+    }
+    let mut config = s.config();
+    config.claim_wait = Duration::from_secs(60);
+    let runner = Arc::new(s.runner_with(Arc::new(s.handle(names::RUNNER)), config));
+    let cancel = CancellationToken::new();
+    let task = tokio::spawn({
+        let (runner, cancel) = (runner.clone(), cancel.clone());
+        async move { runner.run(&cancel).await }
+    });
+    let mut evidence = Vec::new();
+    while evidence.len() < 4 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        evidence = s.all::<Evidence>().await;
+    }
+    assert!(evidence.iter().all(|e| e.result == TestResult::Passed));
+    cancel.cancel();
+    let stopped = tokio::time::timeout(Duration::from_secs(1), task).await;
+    stopped.unwrap().unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_runner_without_permission_gives_up() {
+    let s = Setup::new().await;
+    let runner = s.runner_with(Arc::new(s.handle(names::FLOW)), s.config());
+    let error = runner.run(&CancellationToken::new()).await.unwrap_err();
+    assert!(matches!(error, SpaceError::Denied { .. }));
+}
+
+#[tokio::test]
+async fn a_completion_without_an_answer_is_repeated_and_counts_once() {
+    let s = Setup::new().await;
+    let request = s.request(
+        PROVIDER,
+        &s.head(PROVIDER),
+        mas_trust::Phase::Regression,
+        None,
+    );
+    s.ask(&request).await;
+    let mut config = s.config();
+    config.lease = Duration::from_secs(3);
+    let space = Faulty::new(s.handle(names::RUNNER), false, 2);
+    let done = once(&s.runner_with(space.clone(), config.clone())).await;
+    let evidence = s.all::<Evidence>().await;
+    assert_eq!(evidence.len(), 1);
+    let Some(Outcome::Evidence { statement, .. }) = done.map(|d| d.outcome) else {
+        panic!("no evidence reported");
+    };
+    assert_eq!(statement, evidence[0].statement);
+    assert!(s.requests().await.is_empty());
+    assert_eq!(space.swallow.load(SeqCst), 0);
+
+    // Stopped while no answer comes: it was published, and the runner cannot know.
+    s.ask(&VerifyRequest { runs: 2, ..request }).await;
+    let space = Faulty::new(s.handle(names::RUNNER), false, usize::MAX);
+    let runner = s.runner_with(space, config);
+    let cancel = CancellationToken::new();
+    let stop = async {
+        while s.all::<Evidence>().await.len() < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        cancel.cancel();
+    };
+    let (done, ()) = tokio::join!(runner.run_once(&cancel), stop);
+    assert_eq!(done.unwrap().unwrap().outcome, Outcome::LeaseLost);
+    assert_eq!(s.all::<Evidence>().await.len(), 2);
+    assert!(s.requests().await.is_empty());
+}
+
+fn own_key<'a>(s: &Setup, policy: &'a mut TrustPolicy) -> &'a mut TrustedKey {
+    let id = s.world.key(names::RUNNER).unwrap().key_id();
+    policy.keys.iter_mut().find(|k| k.key_id == id).unwrap()
+}
+
+fn revoke(s: &Setup, policy: &mut TrustPolicy, distrust_from_rev: u64) {
+    policy.revoked.push(Revocation {
+        key_id: s.world.key(names::RUNNER).unwrap().key_id(),
+        distrust_from_rev,
+    });
+}
+
+/// A runner that starts with this trust policy.
+fn trusting(
+    s: &Setup,
+    edit: impl FnOnce(&mut TrustPolicy),
+) -> std::result::Result<Runner, RunnerError> {
+    Runner::new(
+        Arc::new(s.handle(names::RUNNER)),
+        s.world.blobs().clone(),
+        s.world.key(names::RUNNER).unwrap().clone(),
+        Verifier::new(s.world.root_public(), &s.trust_policy(edit)).unwrap(),
+        s.config(),
+    )
+}
+
+#[tokio::test]
+async fn a_key_that_is_no_longer_accepted_signs_nothing() {
+    let s = Setup::new().await;
+    let now = chrono::Utc::now;
+    let past = now() - Duration::from_secs(60);
+    for refused in [
+        trusting(&s, |p| own_key(&s, p).not_after = Some(past)),
+        trusting(&s, |p| revoke(&s, p, 1)),
+    ] {
+        assert!(matches!(refused, Err(RunnerError::KeyNotAccepted { .. })));
+    }
+
+    // It expires during the run.
+    let (request, _) = slow(&s).await;
+    let id = s.ask(&request).await;
+    let soon = now() + Duration::from_millis(1500);
+    let runner = trusting(&s, |p| own_key(&s, p).not_after = Some(soon)).unwrap();
+    let done = once(&runner).await.unwrap();
+    let Outcome::Released { reason } = done.outcome else {
+        panic!("{done:?}");
+    };
+    assert!(reason.contains("expired"), "{reason}");
+    s.assert_nothing_signed().await;
+    // From then on it leaves requests to others.
+    let error = runner.run(&CancellationToken::new()).await.unwrap_err();
+    assert!(error.to_string().contains("expired"), "{error}");
+    let request = &s.requests().await[0];
+    assert_eq!((request.id(), &request.envelope.lease), (id, &None));
+
+    // Replaced or revoked by a newer trust policy, which the runner finds in the space.
+    let runner = s.runner();
+    let admin = s.handle(names::ADMIN);
+    let publish = |envelope: mas_trust::DsseEnvelope, version| {
+        let policy = kinds::TrustPolicy { version, envelope };
+        let admin = &admin;
+        async move { out_kind(admin, DEFAULT_SPACE, &policy).await.unwrap() }
+    };
+    publish(s.trust_policy(|p| revoke(&s, p, 1)), 2).await;
+    let error = runner.run(&CancellationToken::new()).await.unwrap_err();
+    assert!(error.to_string().contains("revoked"), "{error}");
+    let other = s.trust_policy(|p| {
+        p.version = 3;
+        own_key(&s, p).role = Role::Agent;
+    });
+    publish(other, 3).await;
+    let error = runner.run(&CancellationToken::new()).await.unwrap_err();
+    assert!(error.to_string().contains("not listed"), "{error}");
+    s.assert_nothing_signed().await;
+    assert_eq!(s.requests().await[0].id(), id);
+}

@@ -90,6 +90,23 @@ pub struct RequireLine {
     /// `provider-verify` of its `contract` patch only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub applies_to: Option<Vec<TaskRole>>,
+    /// Manifest digest of the one kit that will do; omitted means any kit of an accepted
+    /// oracle class.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kit: Option<Digest>,
+}
+
+impl RequireLine {
+    /// Why no policy may contain this line, if so.
+    pub(crate) fn defect(&self) -> Option<&'static str> {
+        if self.min_runs == 0 {
+            Some("min_runs is zero")
+        } else if self.oracle.is_empty() {
+            Some("a require line accepts no oracle class")
+        } else {
+            None
+        }
+    }
 }
 
 fn one() -> u32 {
@@ -172,11 +189,8 @@ impl Policy {
         if self.signers.roles.is_empty() {
             return bad("no signer roles are accepted");
         }
-        if self.require.iter().any(|l| l.min_runs == 0) {
-            return bad("min_runs is zero");
-        }
-        if self.require.iter().any(|l| l.oracle.is_empty()) {
-            return bad("a require line accepts no oracle class");
+        if let Some(why) = self.require.iter().find_map(RequireLine::defect) {
+            return bad(why);
         }
         glob_set(&self.forbid_paths, true).map(|_| ())
     }

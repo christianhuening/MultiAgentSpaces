@@ -851,6 +851,10 @@ pub struct Verdict {
     pub candidate: String,
     /// [`Policy::digest`] of the policy applied.
     pub policy_digest: Digest,
+    /// [`crate::extra_lines_digest`] of the require lines applied on top of the policy;
+    /// omitted if there were none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_lines_digest: Option<Digest>,
     /// [`crate::bundle_digest`] of the evidence relied on.
     pub bundle_digest: Digest,
     /// The decision.
