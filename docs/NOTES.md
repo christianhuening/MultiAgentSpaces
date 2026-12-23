@@ -85,6 +85,21 @@ Honest limits recorded by the red team:
 | D13 | Kubernetes | Not required; standalone binary | Prototype reach. Later: operator + Postgres; tuples do not belong in etcd (size, churn, query model) | Yes |
 | D14 | Problem identity | `problem` tuples with a canonical dedup key; explicit `supersede` | Premise 4 plus "understanding arrives late" | Yes |
 
+| D15 | Transport and roles of the crates | Everything above the kernel is written against the `Space` trait | The same runner, rules, merge actor and worker run in-process and over HTTP | Keep |
+| D16 | Removal of the old behaviour | Needs a pinned kit that asserts the old field is gone, besides the consumers' runs | Consumer runs cannot tell a removal from a no-op; found by review | Keep |
+| D17 | Stacked breaking changes | Serialised per contract | Fanning out the second change replaced the proven obligations the first removal is checked against | Yes: needs obligations keyed by target |
+| D18 | Merge-actor tuples | No dedup keys; readers select by signature | A stale verdict absorbed by dedup let a branch advance without a valid verdict; found by review | Yes, once permissions are per realm |
+| D19 | Seat-mode CLI | Project-level settings of the target repository are ignored (`--setting-sources user`) | With the real CLI a repository's settings redirected the run to another gateway and token and ran its hooks | Opt-in per worker |
+| D20 | `run_command` of the API harness | Off by default | Without a sandbox it can read the worker's environment and files outside the workspace | Opt-in with a wrapper |
+
+## How the code was built, and what that says about it
+
+Written by coding agents in layers (foundations, services, cross-crate hardening), each
+track by one implementer, then an independent adversarial reviewer, then a fix pass that
+had to reproduce every finding with a failing test first. Reviews found real defects in
+every layer, including ones that defeated the trust argument (see D16, D18). Treat an
+unreviewed change to `mas-kernel`, `mas-trust`, `mas-runner` or `mas-merge` as suspect.
+
 ## Positions taken in discussion that a future agent should know
 
 - **On review** (agreed with the author, with a refinement): removing human diff-reading
