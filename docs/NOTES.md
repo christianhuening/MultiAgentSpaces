@@ -132,6 +132,6 @@ From the scenario design's final section; defaults were assumed for v0.1.
 
 ## Environment notes
 
-- The author asked for these notes to be kept at `knot.huenix.de`. That host was not
-  reachable from the cloud session that wrote this (blocked by the session's network
-  allowlist), so the repository is the canonical copy.
+- The author keeps personal notes at `knot.huenix.de`, which is reachable only from
+  the author's machine or VPN. Agents working from elsewhere document in this
+  repository; the author confirmed that on 2026-12-23.
