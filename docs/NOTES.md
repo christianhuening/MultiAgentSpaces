@@ -1,0 +1,137 @@
+# Notes for future agents: reasoning and decision log
+
+This file records why MultiAgentSpaces looks the way it does. `docs/ARCHITECTURE.md`
+says what is built; this says what was considered, what the author decided, and what
+is still open. Append; do not rewrite history. Dates are UTC.
+
+## How the design came about (2026-12-23)
+
+Three rounds, all preserved under `docs/research/`:
+
+1. **Brainstorm** (`2026-12-23-brainstorm/`): five research briefs (Linda lineage, prior
+   art in LLM agent coordination, Rust ecosystem, API vs subscription consumption, the
+   vulnerability use case), three independent architecture proposals (Linda-purist
+   kernel, cloud-native control plane, federation of principals) and a red-team verdict.
+2. **Author's reframing**: vulnerabilities are only one use case. The target is any
+   engineering work distributed among many people and therefore many repositories,
+   each person using their own agent.
+3. **Scenario design** (`2026-12-23-contract-change/`): three more briefs (signed
+   evidence, contract evolution, TDD integrity with LLM agents), one design, four
+   red-team reviews (trust, test gaming, liveness, premise realism) and a revision.
+
+Verification level of the research: provider terms and a few specifications were read
+from primary pages in those runs; most 2026 industry figures and tool statuses come
+from search summaries and are tagged as such inside the briefs. Re-check before
+relying on any of them.
+
+## The author's fixed premises
+
+Stated by the author in conversation; treat as requirements, not hypotheses.
+
+1. **Specification is always the limiting factor.** It cannot be healed, only organised
+   around. So spec strength is a visible attribute of work, never a precondition.
+2. **Verification is runnable tests, test-first, with signed steps.** One central root
+   of trust per development system; a successful test-suite execution is signed by an
+   identity chaining to that root.
+3. **Human review capacity is not accepted as a gate.** "It defies the purpose of using
+   AI." Human approval may exist only as an optional owner policy.
+4. **Problems are atomic.** If one root cause shows up as two similar problems, that is
+   a modelling/understanding issue, not a work-organisation issue.
+5. **People use their individual agents.** Both API-key and personal-subscription
+   consumption must be supported, the latter by several people who agree to collaborate.
+
+## What the tuple space is for (and the honest limits)
+
+What it buys that queues, issue graphs or a workflow engine do not:
+
+- **Consumer-side associative pull.** A worker states what it can take now; producers
+  name no queue and no worker. This is the only model that fits "work may only be
+  offered to someone's subscription, never pushed".
+- **One atomic guard across mixed state** (`step`): take a task and a lock and require
+  the absence of an open problem, or nothing.
+- **Dataflow blocking instead of a scheduler.** The removal of an old API is one step
+  that simply becomes satisfiable when the last consumer is proven.
+- **One ordered, inspectable log across owners.**
+
+Honest limits recorded by the red team:
+
+- What survives the necessary extensions is "leased claim + atomic step + watch with
+  associative matching". It is Linda-derived, not Linda.
+- Much of the surrounding machinery re-implements existing tools (Pact broker
+  `can-i-deploy`, dependency bots, merge queues, CI attestations). Long term MAS should
+  feed those, not replace them.
+- **Kill criterion** (from the first verdict): if every template in real use is just
+  `kind = X and state = Y`, the system is a queue and should move to Postgres.
+- Published experience (Cursor, Google, Cognition, as summarised in the briefs) says
+  flat self-organising swarms degrade. Hence: many may contribute, writes are
+  single-threaded per realm, and deterministic rules decide what work exists.
+
+## Decisions
+
+| # | Decision | Chosen | Why | Reversible? |
+|---|---|---|---|---|
+| D1 | Destructive `in` | Replaced by leased `claim` with fencing | A crashed agent must not lose the tuple | No (core) |
+| D2 | `inp`/`rdp`, `eval` | Dropped | Absence is only well defined inside an atomic step; the kernel must not spawn LLM work | No |
+| D3 | Tuple shape | `kind` + named typed fields + opaque payload, open matching | Positional tuples break silently when arity changes; LLM-authored tuples need names | Yes, but touches everything |
+| D4 | Expression language in templates | None (no CEL) | Keeps matching indexable and the semantics small | Yes |
+| D5 | Storage | SQLite, single writer, log as source of truth | Zero ops; linearizable by construction; replay-testable | Yes: store sits behind the engine; Postgres later |
+| D6 | Transport | HTTP/JSON with long-polling | Smallest thing that works behind NAT and is debuggable with curl | Yes: gRPC/MCP front ends can be added over the same `Space` trait |
+| D7 | Trust split | Inference federated and untrusted; verification central and trusted | Premise 2 and 5 together; a laptop cannot attest its own test run because the key sits beside the untrusted code | No (core) |
+| D8 | Evidence format | DSSE + in-toto Statement v1, Ed25519 key files | Same bytes can later be signed by Sigstore/SPIFFE identities | Keys: yes. Format: keep |
+| D9 | Merge | Deterministic admission by a per-realm merge actor, two-phase (intent, record) | Premise 3; also lets an absent owner's repo progress on someone else's patch without sharing credentials | No (core) |
+| D10 | Consumer oracle | The consumer's pre-existing tests, taken from the base commit by the runner, run against the real provider fixture | Stops a patch author from writing its own oracle; makes "test-first" a checkable fact (red on base, green on candidate, tests untouched) | Policy-level |
+| D11 | Hub trust | Ordering and availability only; evidence verified offline against a pinned root | Softens the "who operates the hub" question | Partly: `absent()` guards still trust the hub not to withhold |
+| D12 | Subscription mode | Worker spawns the owner's own logged-in, unmodified CLI; never touches credentials; billing path pinned and recorded | Provider terms (see brainstorm `research-consumption.md`) | Must stay |
+| D13 | Kubernetes | Not required; standalone binary | Prototype reach. Later: operator + Postgres; tuples do not belong in etcd (size, churn, query model) | Yes |
+| D14 | Problem identity | `problem` tuples with a canonical dedup key; explicit `supersede` | Premise 4 plus "understanding arrives late" | Yes |
+
+## Positions taken in discussion that a future agent should know
+
+- **On review** (agreed with the author, with a refinement): removing human diff-reading
+  moves the bottleneck to the verifiers. An "army of review agents" fails by correlated
+  error, so the model makes *independence* matchable (who authored the oracle, which
+  person authored the patch) and ranks executed evidence above model opinion.
+- **On subscriptions**: "each person's agent works on things that person participates
+  in" is far closer to ordinary individual use than "people donate capacity to a
+  fleet". It remains each provider's call; terms moved several times in 2026. API mode
+  is the safe default for unattended work.
+- **Envelope provenance (model, provider) is a self-declared claim, not evidence.**
+  Nothing in the trust model may depend on it.
+- **A signature proves the tests ran, not that they are good.** Accepted under premise 1.
+  Test strength should itself become attested later (mutation testing, non-vacuity).
+
+## Cut from the target design for v0.1
+
+Listed in `ARCHITECTURE.md` §10. The most consequential cuts:
+
+- **Runner isolation.** v0.1 uses a fresh directory and a scrubbed environment, not a
+  container. The trust argument is only as strong as that isolation; do not present
+  v0.1 evidence as secure.
+- **Wire-recorded kits and the "old path quiet" observer.** Without them, removal relies
+  on declared dependencies only; an undeclared consumer is not detected.
+- **Contract revision mid-flight** (advancing the lineage head while obligations are
+  open) is designed (revised design §5) but not implemented.
+- **Flake handling.** A flaky test currently just fails a require line.
+
+## Open questions for the author
+
+From the scenario design's final section; defaults were assumed for v0.1.
+
+1. Trust domain across organisations: one root per development system (assumed), or
+   per-organisation roots with joint proofs?
+2. Who sets the minimum evidence: a root-level floor that realms may only tighten
+   (recommended, not yet implemented), or each realm owner alone (v0.1)?
+3. Is removing the old behaviour the provider's right after a deadline, or must each
+   consumer grant it (assumed: consumer-granted; waivers not implemented)?
+4. Runner: own minimal runner (v0.1), or a root-owned reusable CI workflow as the
+   trusted runner?
+5. Delegation: off, standing, or per contract with a path allowlist (assumed: per
+   contract)?
+6. Which tuples need the owner's own key versus the agent's (assumed: policy and
+   delegation need the owner key)?
+
+## Environment notes
+
+- The author asked for these notes to be kept at `knot.huenix.de`. That host was not
+  reachable from the cloud session that wrote this (blocked by the session's network
+  allowlist), so the repository is the canonical copy.
