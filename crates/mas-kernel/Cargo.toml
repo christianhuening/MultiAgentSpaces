@@ -1,0 +1,23 @@
+[package]
+name = "mas-kernel"
+description = "The MultiAgentSpaces tuple space: a deterministic engine over SQLite with an async front"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+async-trait = "0.1"
+mas-core = { path = "../mas-core", version = "0.1.0" }
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+# Payload floats must survive the trip through the log unchanged.
+serde_json = { version = "1", features = ["float_roundtrip"] }
+tokio = { version = "1", features = ["sync"] }
+tracing = "0.1"
+
+[dev-dependencies]
+proptest = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }

@@ -1,0 +1,8 @@
+{
+  "resource": "item",
+  "fields": [
+    {"name": "id", "type": "string"},
+    {"name": "name", "type": "string"},
+    {"name": "qty", "type": "integer"}
+  ]
+}
