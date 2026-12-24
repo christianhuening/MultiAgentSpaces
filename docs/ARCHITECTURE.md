@@ -780,13 +780,14 @@ purpose has a file `keep` in it.
 ## 12. Evidence bundles
 
 `mas evidence export` writes the trust policies, realms (with the addresses of their
-repositories), realm policies, kits, changes,
-dependencies, obligations, patches, delegations, evidence, verdicts and merge records of
-one contract to one file. `mas evidence verify` needs that file and the root public key,
-no hub and no profile. It verifies every signature and that each
-statement was made for the space the bundle names, evaluates the policies again and
-compares the verdicts. `export` leaves statements of other spaces out and says so. A removal needs an earlier merge of every declared consumer, and
-the report lists the consumers covered, including those whose owner's key was revoked since.
+repositories), realm policies, kits, changes, dependencies, obligations, patches,
+delegations, evidence, verdicts and merge records of one contract to one file. `mas
+evidence verify` needs that file and the root public key, no hub and no profile. It
+verifies every signature and that each statement was made for the space the bundle names,
+evaluates the policies again and compares the verdicts. `export` leaves statements of
+other spaces out and says so. A removal needs an earlier merge of every declared consumer,
+and the report lists the consumers covered, including those whose owner's key was revoked
+since.
 
 It does not prove: revisions and times (they are the hub's word), that the tests really
 ran (the runner's word), that a commit is what its patch makes of its base, that all
