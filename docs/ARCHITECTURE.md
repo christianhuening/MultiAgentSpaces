@@ -108,10 +108,11 @@ All operations are issued through a handle bound to an authenticated principal.
 | `out(tuple, opts)` | Insert. `opts`: `dedup` key (unique among live tuples of the same space and kind; on a hit the existing tuple is returned with `created = false`), `ttl`, `max_attempts`, `trace`, `idem`. Permission- and quota-checked; may be refused; never blocks. On a dedup hit, a caller who is neither the author nor allowed to read gets only id, rev, space, kind and dedup key back. |
 | `rd(template, timeout)` | Blocking non-consuming read of one match. A timeout asserts nothing about absence. Sees leased tuples; does not see dead ones unless `meta.dead = true`. |
 | `scan(template, limit)` | Consistent snapshot of all matches plus the revision it was taken at. |
-| `events(template, from_rev, max, timeout)` | Long-poll watch: ordered events with `rev > from_rev` whose tuple matches. Kinds: `out`, `taken`, `claimed`, `released`, `expired`, `dead`, `ttl`. Resumable from any revision. |
+| `events(template, from_rev, max, timeout)` | Long-poll watch: ordered events with `rev > from_rev` whose tuple matches. Kinds: `out`, `taken`, `claimed`, `released`, `failed`, `expired`, `dead`, `ttl`. Resumable from any revision. |
 | `claim(template, ttl, timeout)` | Leased take: sets a lease on one unleased, non-dead match whose `not_before` has passed. The tuple stays visible to `rd`/`scan`, invisible to other claims and takes. Returns the tuple and a fencing token. |
 | `renew(id, fence, ttl)` | Heartbeat. Fails if the lease was lost. |
 | `release(id, fence, reason)` | Voluntary give-back; does not increment `attempt`. |
+| `fail(id, fence, reason)` | The holder gives the tuple back and the attempt counts: the state change of a lease expiry, logged `failed` (and `dead`). Needs the current fence and the right to claim. |
 | `step(guards, ops, idem, timeout)` | The only atomic multi-tuple operation. Blocks until all guards hold at one instant or the timeout passes. |
 
 Step guards:
@@ -140,6 +141,9 @@ single writer makes it well defined.
   `expired`. At `attempt >= max_attempts` the tuple is dead-lettered (`dead = true`,
   logged `dead`); it is no longer claimable or takeable and no longer counts for
   `absent`.
+- `fail` does the same at the holder's request and is logged `failed`; `release` counts
+  nothing. Failed attempts are therefore bounded by `max_attempts` across all workers
+  and restarts.
 - A late `consume`/`holds`/`renew` with a stale fence fails. This is how a worker that
   lost its lease is prevented from committing.
 - **Lease clocks are frozen while the kernel is down.** On restart every lease and
@@ -175,8 +179,8 @@ single writer makes it well defined.
 
 ### 3.7 Invariants the test suite must establish
 
-1. Conservation: under any interleaving of out, claim, renew, release, consume and
-   lease expiry, a tuple is in exactly one of {open, leased, consumed once, dead}.
+1. Conservation: under any interleaving of out, claim, renew, release, fail, consume
+   and lease expiry, a tuple is in exactly one of {open, leased, consumed once, dead}.
 2. Fencing: no operation carrying a stale fence ever commits.
 3. Atomicity: a step either applies all of its takes and outs or none.
 4. Replay: folding the log reproduces the live state.
@@ -196,7 +200,8 @@ Ed25519 throughout. A key id is `ed25519:` plus the hex SHA-256 of the public ke
   `{key_id, public, role, subject, not_after}` with roles `runner`, `owner`,
   `merge-actor`, `agent`; plus `revoked: [{key_id, distrust_from_rev}]`.
 - **Runner key**: signs test-execution statements. Only the runner holds it.
-- **Owner keys** (one per realm owner): sign realm `policy`, `delegation`, `waiver`.
+- **Owner keys** (one per realm owner): sign realm `policy` and `delegation` (a
+  signed `waiver` is planned, not in v0.1).
 - **Merge-actor keys** (one per realm): sign `verdict` and merge records.
 - **Agent keys**: sign patches (authorship claim only; never evidence).
 
@@ -227,7 +232,10 @@ Predicate types:
 | `urn:mas:patch:v0.1` | authoring agent | realm, base commit, diff digest, task id, author person |
 | `urn:mas:test-execution:v0.1` | runner | §4.3 |
 | `urn:mas:verdict:v0.1` | merge actor | realm, obligation, candidate commit, policy digest, bundle digest (hash of the sorted evidence statement digests), satisfied |
-| `urn:mas:merge-record:v0.1` | merge actor | realm, base, candidate, observed ref |
+| `urn:mas:merge-record:v0.1` | merge actor | realm, base, candidate, observed ref, role, lineage {contract, target} |
+
+Readers compare a tuple's matchable fields with the signed ones; a record that
+disagrees counts for nothing.
 
 ### 4.3 Test-execution statement
 
@@ -239,7 +247,7 @@ predicate:
   runner:     {identity, trust_domain}
   phase:      control | green | regression | provider-verify
   kit:        {manifest_digest, role, oracle, author}
-  tests:      {tree_digest, source_commit}     # the tests actually executed
+  tests:      {tree_digest, source_commit?}    # the tests actually executed
   fixture:    {realm, commit, old_path: on|off} | null
   lineage:    {contract, target}
   discharges: {obligation, attempt} | null
@@ -251,6 +259,9 @@ predicate:
   log:        {rev}                            # hub revision the runner observed
   started_at, finished_at
 ```
+
+`tests.source_commit` is mandatory for `pre-existing` kits and absent for published
+kits, whose tests come from the kit archive.
 
 What it proves: the named runner identity executed those tests (by digest), against
 that commit and that provider fixture, and observed that result. What it does not
@@ -282,12 +293,19 @@ A `require` line may pin a kit by manifest digest (`kit`). The contract owner's
 `change` tuple may add pinned lines for the provider's own expand and contract patches
 (§11.4); the merge actor evaluates the realm policy plus those lines.
 
-Each `control` line expecting FAILED must be answered by a `green` line expecting
-PASSED over the same kit manifest and test tree, and every test that failed in control
-must have passed in green. If the context names an obligation, evidence must name it.
+Each `control` line expecting FAILED must be answered by a `green` line expecting PASSED
+**on the candidate**. The two runs may differ in nothing but the patch: same kit
+manifest, same test tree, same setting of the old path (or no fixture in either). Every
+test that failed in control must have passed in green. A policy with a control line that
+none of its green lines could answer is invalid; the same in a change's lines defers the
+patch. If the context names an obligation, evidence must name it.
 A line with `fixture_old_path` needs a provider commit in the context. A `provider` kit
 manifest names the contract owner's realm and must be signed by an owner key of that
 realm. `passed_tests` and `failed_tests` together list each executed test exactly once.
+
+The policy in force is the newest version an owner of the realm signed. If the merge
+actor cannot follow it (invalid, or a rule it does not know), it decides nothing and
+names the policy. It never goes back to an older version, which may be laxer.
 
 `evaluate(policy, context, evidence) -> Evaluation` is a pure function. The context
 gives realm, base, candidate, patch author, obligation and lineage target. Each
@@ -332,10 +350,20 @@ One space, `dev`, in the prototype. `payload` carries the DSSE envelope where "s
 The kinds a merge actor writes carry no dedup key: permissions are per kind, not per
 realm, so another merge actor could occupy the key and a stale tuple would silently
 absorb the genuine one. Uniqueness comes from step guards on the actor's own tuples.
-More than one such tuple per candidate may exist; **readers select by signature and
-author, never by "the newest one"**.
+More than one such tuple per candidate may exist. **Readers first drop what does not
+verify; recency alone means nothing.** Among the valid merge records of one realm, role,
+contract and target, each statement counted once, the newest counts.
+
+Permissions are per role, not per realm. `realm` and `change` tuples therefore count only
+if an owner of the realm they name wrote them, and a change only if that realm provides
+the contract. Flow, merge actor and runner share these checks (`mas-vocab::authority`).
+`status()` lists what does not count under `unverified`.
 
 `obligation.state`: `open` → `proven` | `stalled` | `waived` | `exhausted`.
+Every state but `proven` blocks the removal, and `proven` counts only together with a
+valid merge record. `waived` settles nothing in v0.1, because no owner can sign it; the
+realm can still prove the obligation.
+
 `task.role`: `expand`, `adapt`, `contract`. Large artefacts (diffs, kits, logs) live in a
 content-addressed blob store; tuples carry digests.
 
@@ -370,10 +398,12 @@ Service A changes an API contract in a breaking way; B, C and D consume it.
    A crash between 4 and 6 is repaired by a reconciler that compares `merge-intent`
    with the observed ref. No model and no human takes part in step 5.
 6. **Remove.** The flow rule issues one blocking step:
-   `step{ read(merge-record{realm: A, role: expand, target: d1}), absent(obligation{contract, target: d1, state ∈ {open, stalled, exhausted}}), absent(question{contract, state: open}), absent(problem{state: open}) → out(task{realm: A, role: contract}) }`.
+   `step{ read(merge-record{realm: A, role: expand, target: d1}), absent(obligation{contract, target: d1, state ∈ {open, stalled, waived, exhausted}}), absent(question{contract, state: open}), absent(problem{state: open}) → out(task{realm: A, role: contract}) }`.
    Nothing schedules this; it becomes satisfiable when the last consumer is proven.
    The gate additionally requires that fan-out covers the dependency set as it is now
-   and that every proven consumer's merge is on record.
+   and that every proven consumer's merge is on record. The removal counts as issued
+   only if the flow rules wrote the task; one written by another realm's merge actor
+   neither replaces it nor blocks it.
    A's contract patch is admitted only with `provider-verify` evidence (each consumer's
    merged commit, with its own tests, passing against A's candidate) **and** a pinned
    removal kit that positively asserts the old behaviour is gone. Consumer runs alone
@@ -392,6 +422,10 @@ Complications:
   the status says so.
 - **A worker dies mid-task.** The lease expires, the task returns with `attempt + 1`,
   another worker takes over. The dead worker's late patch carries a stale fence.
+- **A task is worn out.** An adapt task given up after too many failed attempts is put out
+  once more for delegates. If they wear it out too, or if it was the provider's expand or
+  removal task, the flow rule raises the problem `<contract>/given-up:<task key>#<tuple id>`,
+  once per task tuple. Putting the task out again and closing the problem resumes the work.
 - **The contract is under-specified.** A consumer outs a `question`; removal is blocked
   while any question on the contract is open. (Revising the contract mid-flight by
   advancing the lineage head is designed but not in v0.1.)
@@ -422,11 +456,16 @@ trait Harness: Send + Sync {
 }
 enum HarnessEvent {
     Progress { text }, Usage { input_tokens, output_tokens, cost_usd, billing_path },
-    LimitHit { resets_at, kind }, Refused { reason }, Done { summary }, Failed { error },
+    LimitHit { resets_at, kind }, Refused { reason }, Unavailable { error },
+    Done { summary }, Failed { error },
 }
 ```
 
+`Unavailable` means there is no evidence that the model worked at all: provider not
+reachable, login expired, request refused before any answer.
+
 - `MockHarness`: runs a configured command in the workspace. Used by tests and the demo.
+  The command does not inherit provider credentials.
 - `CliHarness` (subscription / seat mode): spawns the owner's own logged-in CLI in
   headless mode (`claude -p … --output-format stream-json --verbose`) in the workspace
   and normalises its NDJSON events. It never reads, stores or forwards credentials, and
@@ -474,7 +513,7 @@ builds tuples by hand.
   `sha256:<hex>`.
 - Obligation key: `<contract>/<realm>` (also its dedup key and the value of
   `discharges.obligation`).
-- Task key: `<realm>/<role>/<contract>/<target>/<round>`.
+- Task key: `<realm>/<role>/<contract>/<target>/<round>`. Rounds count from 1.
 - A tree digest of a test directory is `sha256` over the sorted list of
   `(relative path, sha256 of content)` lines, ignoring `__pycache__/` and `*.pyc`.
 
@@ -495,7 +534,7 @@ builds tuples by hand.
 claims, releases and expiries do not extend it. The first pass that finds an overdue
 task unleased replaces it with `open_to = delegates` and marks the obligation `stalled`
 (the owner may still claim it). A dead-lettered adapt task is replaced the same way at
-once; if the replacement dies too, an open `problem` (`<contract>/given-up:<task>`) is
+once; if the replacement dies too, an open `problem` (`<contract>/given-up:<task key>#<tuple id>`) is
 raised. An open problem blocks merge decisions on the contract and every removal gate
 until an owner closes it.
 
@@ -504,7 +543,11 @@ until an owner closes it.
 - `BlobStore { put(bytes) -> digest, get(digest) -> bytes }`. Filesystem
   implementation in `mas-vocab`; the server exposes `PUT /v1/blobs` and
   `GET /v1/blobs/<digest>` for remote participants. Diffs, kit archives (tar) and test
-  logs are blobs.
+  logs are blobs. A blob whose `put` has returned survives a power failure.
+- git runs with a cleared environment: `PATH`, its own configuration variables, no `HOME`.
+  Commands that talk to a remote also get `SSH_AUTH_SOCK`, `HTTPS_PROXY`, `ALL_PROXY`,
+  `NO_PROXY`, `SSL_CERT_FILE` and `SSL_CERT_DIR`. Access to a remote comes from the ssh
+  agent, `~/.ssh` or `~/.netrc`; credential helpers are not used.
 - Each realm's repository is reachable by the `repo_url` in its `realm` tuple (a local
   bare repository in the demo). Workers and the runner only fetch. Only the merge
   actor pushes: candidates to `refs/mas/candidates/<commit>`, and the branch by
@@ -518,8 +561,11 @@ until an owner closes it.
 
 ### 11.4 Verification requests per work role
 
-`fixture` for consumers is the provider's merged expand commit
-(`merge-record{realm: provider, role: expand, contract, target}`).
+The flow holds a verifier pinned to the root and follows newer root-signed trust
+policies, like every other actor. `fixture` for consumers is the provider's merged expand
+commit: the newest valid `merge-record{realm: provider, role: expand, contract, target}`.
+The flow rules (task fixture), the merge actor and the runner (declared tests in
+`provider-verify`) use the same selection.
 
 | Role | Requests issued by the merge actor |
 |---|---|
@@ -532,7 +578,8 @@ from this table; for the policies above the result is the same. Where a line lea
 old path open, the default is `off` for `control` and `green` of consumers and `on` for
 `regression`, pinned kits and `provider-verify`. A line nobody can answer (an oracle
 class that cannot be supplied, a pinned kit that is not a published provider kit, a
-signer threshold above 1) defers the patch and names the line.
+signer threshold above 1, a `control` line without a `green` line for the same kit, the
+same old-path setting and the candidate) defers the patch and names the line.
 
 For a `pre-existing` kit the runner lists the tests in the test tree, mints a
 deterministic kit manifest (so control and green share one manifest digest), signs it,
@@ -555,7 +602,7 @@ line pinning a published provider kit by manifest digest.
 - The statement follows §4.3; `discharges` is set whenever `obligation != none`;
   for `provider-verify` with a `pre-existing` kit `tests.source_commit` is the subject.
 - In `provider-verify` the declared tests are listed against the provider's **merged
-  expand commit**, not against the candidate, so a candidate cannot shrink the list.
+  expand commit** (the newest valid one), not against the candidate, so a candidate cannot shrink the list.
 - A run that was cut off (timeout, signal, early exit, missing report, altered test
   tree) is `FAILED` and additionally lists a pseudo-test `mas-runner:<why>` as failed.
   No green run can pass a pseudo-test, so such a control never proves anything.
@@ -574,7 +621,7 @@ publish the candidate; out the verify-requests of §11.4 (dedup makes this idemp
 wait for matching `evidence`, verifying each envelope with
 `Observed::at(tuple rev, tuple time)`; evaluate; on success the two-phase merge of §6
 step 5; on a definite failure out a `rejection` and re-open the task with `round + 1`,
-or mark the obligation `exhausted` after `max_rounds` (default 3). It renews its patch
+or mark the obligation `exhausted` after `max_rounds` (default 3, exactly three attempts). It renews its patch
 lease while waiting and gives up cleanly if the lease is lost. Trust policy, realm and
 policy are re-read and authorship and paths re-checked for as long as it waits, and the
 verdict step fails if any of them changed, so a decision is always made by the rules in
@@ -583,6 +630,8 @@ counts as a failure. The verdict on a `contract` patch also requires that no que
 on the contract is open. If one step offers several patches for a task, one of them
 answers for it. A reconciler handles
 `merge-intent` without `merge-record` after a crash by comparing with the branch head.
+Scans have no upper limit: an actor pages through all matches, so tuples that do not
+count cannot hide or block the genuine ones.
 
 ### 11.7 Worker loop
 
@@ -592,6 +641,11 @@ is `open_to = delegates`. For a claimed task: fetch the realm at its branch head
 fresh workspace, materialise the fixture if the brief names one, run the harness with
 the task's brief, renew the lease on progress, and on `Done` compute the diff, store
 it as a blob, sign a Patch statement and out the `patch`, then consume the task in the
-same step. On `LimitHit` or `Refused` it releases the task (no attempt is burned) and
-publishes `capacity{state: limit}` with a TTL. Usage events are summed into one `usage`
-tuple per task. An empty diff is reported as a failed attempt, not as a patch.
+same step. Usage events are summed into one `usage` tuple per run.
+
+- The agent ran and delivered nothing (it failed, changed nothing, reached the wall-clock
+  limit or added a secret): the worker calls `fail` and the attempt counts.
+- `LimitHit`, `Refused`, `Unavailable` or a failure before the agent started: it calls
+  `release`, no attempt is burned. After a limit it publishes `capacity{state: limit}` with
+  a TTL; after an outage it backs off locally. It leaves a task alone after `max_refusals`
+  refusals, a count kept in memory.

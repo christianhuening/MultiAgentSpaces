@@ -84,13 +84,17 @@ Honest limits recorded by the red team:
 | D12 | Subscription mode | Worker spawns the owner's own logged-in, unmodified CLI; never touches credentials; billing path pinned and recorded | Provider terms (see brainstorm `research-consumption.md`) | Must stay |
 | D13 | Kubernetes | Not required; standalone binary | Prototype reach. Later: operator + Postgres; tuples do not belong in etcd (size, churn, query model) | Yes |
 | D14 | Problem identity | `problem` tuples with a canonical dedup key; explicit `supersede` | Premise 4 plus "understanding arrives late" | Yes |
-
 | D15 | Transport and roles of the crates | Everything above the kernel is written against the `Space` trait | The same runner, rules, merge actor and worker run in-process and over HTTP | Keep |
 | D16 | Removal of the old behaviour | Needs a pinned kit that asserts the old field is gone, besides the consumers' runs | Consumer runs cannot tell a removal from a no-op; found by review | Keep |
 | D17 | Stacked breaking changes | Serialised per contract | Fanning out the second change replaced the proven obligations the first removal is checked against | Yes: needs obligations keyed by target |
 | D18 | Merge-actor tuples | No dedup keys; readers select by signature | A stale verdict absorbed by dedup let a branch advance without a valid verdict; found by review | Yes, once permissions are per realm |
 | D19 | Seat-mode CLI | Project-level settings of the target repository are ignored (`--setting-sources user`) | With the real CLI a repository's settings redirected the run to another gateway and token and ran its hooks | Opt-in per worker |
 | D20 | `run_command` of the API harness | Off by default | Without a sandbox it can read the worker's environment and files outside the workspace | Opt-in with a wrapper |
+| D21 | Failed agent runs | The kernel counts them (`fail`), the worker does not | A count kept in a worker's memory is reset by a restart, so tokens could be burned without bound; found by review | Keep |
+| D22 | Provider outage | Not a failed attempt (`Unavailable` → `release`) | An expired login dead-lettered tasks although no model had run; found by review | Keep |
+| D23 | A policy the merge actor cannot follow | The realm stops and names the policy | Falling back to the older version revived laxer rules; found by review | Keep |
+| D24 | Who may speak for a realm | `realm` and `change` count only from an owner of that realm; one shared check for flow, merge actor and runner | Permissions are per role, so any owner could steer or block somebody else's contract; found by review | Until permissions are per realm |
+| D25 | Waivers | Settle nothing in v0.1 | An unsigned waiver let any merge actor open another realm's gate; found by review | Add a signed `waiver` statement when question 3 below is decided |
 
 ## How the code was built, and what that says about it
 
