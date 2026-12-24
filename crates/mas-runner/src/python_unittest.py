@@ -9,8 +9,9 @@ standard input. Before any code under test is imported, the pipe is moved to ano
 descriptor and standard output is pointed at standard error, so whatever that code prints
 ends up in the log.
 
-Code under test shares this process. It can find the descriptor and the token, or replace
-parts of unittest, if it sets out to.
+Code under test shares this process. If parts of unittest are found replaced at the end, the
+report says so. But code that sets out to can find the descriptor and the token, or put back
+what it replaced.
 """
 
 import json
@@ -19,6 +20,20 @@ import sys
 import traceback
 import unittest
 from unittest import util
+
+
+def machinery():
+    """The functions that decide whether a test passes, as (class, name, function)."""
+    modules = (unittest.case, unittest.loader, unittest.result, unittest.suite)
+    classes = [Result] + [
+        value for module in modules for value in vars(module).values()
+        if isinstance(value, type) and value.__module__ == module.__name__
+    ]
+    # Settings such as TestCase.maxDiff are there to be changed.
+    return [
+        (cls, name, value) for cls in classes for name, value in vars(cls).items()
+        if callable(value) or isinstance(value, (classmethod, staticmethod, property))
+    ]
 
 
 def flatten(suite):
@@ -121,6 +136,7 @@ def main():
         while line:
             line = line[write(report, line):]
 
+    parts = machinery()
     sys.argv = [test_dir]
     sys.path.insert(0, os.getcwd())
     emit(event="ready")
@@ -132,6 +148,10 @@ def main():
         emit(event="discovered", tests=ids)
         if mode == "run":
             suite.run(Result(tests, ids, emit, log))
+            for cls, name, value in parts:
+                if vars(cls).get(name) is not value:
+                    emit(event="replaced", what="%s.%s" % (cls.__name__, name))
+                    break
         emit(event="done")
     except BaseException:
         traceback.print_exc(file=log)

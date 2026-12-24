@@ -3,6 +3,7 @@
 
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -41,6 +42,8 @@ pub enum Answer {
     Forged(String),
     /// Signs the expected result, but observed on another commit.
     Misplaced(CommitId),
+    /// Signs that the run was killed at the time limit.
+    CutShort,
 }
 
 /// What the scenario's tests really do.
@@ -320,6 +323,14 @@ impl Bench {
     // --- runner ---------------------------------------------------------------------
 
     pub fn runner(&self, answer: impl Fn(&VerifyRequest) -> Answer + Send + 'static) -> Runner {
+        self.runner_with_log(Digest::of_bytes("log"), answer)
+    }
+
+    pub fn runner_with_log(
+        &self,
+        log: Digest,
+        answer: impl Fn(&VerifyRequest) -> Answer + Send + 'static,
+    ) -> Runner {
         let space = self.handle(names::RUNNER);
         let world = self.world.clone();
         Runner(tokio::spawn(async move {
@@ -331,7 +342,10 @@ impl Bench {
                 };
                 let Some(claimed) = claimed else { continue };
                 let request = VerifyRequest::from_tuple(&claimed.tuple.tuple).unwrap();
-                let evidence = evidence(&world, &request, &answer(&request));
+                let evidence = Evidence {
+                    log: log.clone(),
+                    ..evidence(&world, &request, &answer(&request))
+                };
                 let step = Step::new().guard(claimed.consume());
                 let step = step.out_kind(DEV, &evidence).unwrap();
                 space.step(&step, NOW).await.unwrap().unwrap();
@@ -426,6 +440,7 @@ pub fn evidence(world: &DemoWorld, r: &VerifyRequest, answer: &Answer) -> Eviden
         Answer::Signed(result) => (*result, names::RUNNER, &r.subject),
         Answer::Forged(key) => (expected, key.as_str(), &r.subject),
         Answer::Misplaced(commit) => (expected, names::RUNNER, commit),
+        Answer::CutShort => (TestResult::Failed, names::RUNNER, &r.subject),
     };
     let (kit, tree) = match &r.kit {
         KitSelector::PreExisting => {
@@ -452,7 +467,10 @@ pub fn evidence(world: &DemoWorld, r: &VerifyRequest, answer: &Answer) -> Eviden
     };
     let passed = result == TestResult::Passed;
     let test = |name: &str| format!("test_it.T.{name}");
-    let at = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+    // No two runs are the same statement.
+    static RUNS: AtomicI64 = AtomicI64::new(0);
+    let second = 1_700_000_000 + RUNS.fetch_add(1, Ordering::Relaxed);
+    let at = chrono::DateTime::from_timestamp(second, 0).unwrap();
     let statement = Statement::test_execution(
         &r.realm,
         subject.as_str(),
@@ -490,7 +508,11 @@ pub fn evidence(world: &DemoWorld, r: &VerifyRequest, answer: &Answer) -> Eviden
             },
             non_vacuity: NonVacuityCounts {
                 declared: 2,
-                executed: 2,
+                executed: if matches!(answer, Answer::CutShort) {
+                    3
+                } else {
+                    2
+                },
                 skipped: 0,
             },
             passed_tests: if passed {
@@ -498,7 +520,11 @@ pub fn evidence(world: &DemoWorld, r: &VerifyRequest, answer: &Answer) -> Eviden
             } else {
                 vec![test("a")]
             },
-            failed_tests: if passed { vec![] } else { vec![test("b")] },
+            failed_tests: match answer {
+                Answer::CutShort => vec![test("b"), TestExecution::TIMED_OUT.into()],
+                _ if passed => vec![],
+                _ => vec![test("b")],
+            },
             policy: r.policy.clone().map(|digest| PolicyRef { digest }),
             log: LogRef { rev: 1 },
             started_at: at,

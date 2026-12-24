@@ -38,8 +38,13 @@ async fn touching_the_tests_is_rejected_and_the_task_reopened() {
     assert_eq!((task.round, &task.obligation), (2, &original.obligation));
     assert_eq!(task.base_hint.as_ref(), Some(&base));
     assert_eq!(task.brief.objective, original.brief.objective);
-    let told = task.brief.context.last().unwrap();
-    assert!(told.content.contains("forbidden-path"), "{told:?}");
+    // The next agent learns what was wrong and what had been offered.
+    let told = |name: &str| {
+        let doc = task.brief.context.iter().find(|doc| doc.name == name);
+        doc.unwrap().content.clone()
+    };
+    assert!(told("rejection of round 1").contains("forbidden-path"));
+    assert!(told("rejected patch").contains("+# bob round 1"));
     assert_eq!(b.obligation("b").await, (ObligationState::Open, 2));
     assert_eq!(b.head("b").await, base);
 }
@@ -65,7 +70,80 @@ async fn a_stranger_needs_a_delegation_and_must_stay_within_it() {
 
     b.offer("alice", "d", "label_printer/x.py").await;
     assert!(matches!(one(&d).await, Outcome::Merged { .. }));
-    assert_eq!(b.obligation("d").await, (ObligationState::Proven, 3));
+    // A stranger's patch used up no round of the realm's, a delegate's did.
+    assert_eq!(b.obligation("d").await, (ObligationState::Proven, 2));
+}
+
+/// Any agent may claim any task. That must not use up the rounds of those who can do it, nor go
+/// on for ever.
+#[tokio::test]
+async fn the_patches_of_a_stranger_do_not_exhaust_the_work() {
+    let b = Bench::expanded().await;
+    let actor = b.actor("b");
+    for n in 0..20 {
+        // Without standing, or with somebody else's name on it.
+        if n % 2 == 0 {
+            b.offer("carol", "b", "stock_report/x.py").await;
+            rejected(one(&actor).await, reason::AUTHOR_NOT_ADMITTED);
+        } else {
+            let agent = b.handle(&names::agent("carol"));
+            let any = Task::template().realm("b");
+            let claimed = agent.claim(&any, Duration::from_secs(60), NOW).await;
+            let claimed = claimed.unwrap().unwrap();
+            let task = Task::from_tuple(&claimed.tuple.tuple).unwrap();
+            let patch = Patch {
+                author: "bob".into(),
+                ..b.patch("carol", &task, "stock_report/x.py").await
+            };
+            b.send("carol", &patch, Some(&claimed)).await;
+            rejected(one(&actor).await, reason::BAD_SIGNATURE);
+        }
+        assert_eq!(b.obligation("b").await, (ObligationState::Open, 1), "{n}");
+        assert_eq!(b.tasks("b").await[0].round, 1);
+    }
+    b.offer("carol", "b", "stock_report/x.py").await;
+    rejected(one(&actor).await, reason::AUTHOR_NOT_ADMITTED);
+    assert_eq!(b.obligation("b").await, (ObligationState::Open, 2));
+    let task = b.tasks("b").await.remove(0);
+    assert_eq!(task.round, 2);
+    let docs = task.brief.context.iter().map(|d| d.name.as_str());
+    let docs: Vec<_> = docs.collect();
+    assert_eq!(docs, ["rejection of round 1", "rejected patch"]);
+
+    let _runner = b.runner(truth);
+    b.offer("bob", "b", "stock_report/x.py").await;
+    b.expect_merge("b").await;
+}
+
+/// An owner may write obligations, but only those of his own realms count.
+#[tokio::test]
+async fn the_obligation_a_stranger_wrote_for_a_realm_is_not_its_own() {
+    let b = Bench::expanded().await;
+    let done = Obligation {
+        contract: CONTRACT.into(),
+        realm: "b".into(),
+        target: b.world.d1().into(),
+        state: ObligationState::Proven,
+        round: 1,
+    };
+    let carol = b.handle(&names::owner("carol"));
+    let done = done.to_tuple(DEV).unwrap();
+    carol.out(done, OutOpts::new()).await.unwrap();
+    let _runner = b.runner(truth);
+    b.offer("bob", "b", "stock_report/x.py").await;
+    b.expect_merge("b").await;
+}
+
+/// A withdrawn delegation stays withdrawn, although its signature is as good as before.
+#[tokio::test]
+async fn only_the_owner_can_put_up_a_delegation() {
+    let b = Bench::expanded().await;
+    let delegation = b.world.delegation("d", "alice").unwrap();
+    let alice = b.handle(&names::owner("alice"));
+    out_kind(&alice, DEV, &delegation).await.unwrap();
+    b.offer("alice", "d", "label_printer/x.py").await;
+    let detail = rejected(one(&b.actor("d")).await, reason::AUTHOR_NOT_ADMITTED);
+    assert!(detail.contains("no delegation"), "{detail}");
 }
 
 #[tokio::test]

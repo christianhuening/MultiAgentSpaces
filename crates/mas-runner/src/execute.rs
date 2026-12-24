@@ -16,8 +16,8 @@ use mas_trust::{
 };
 use mas_vocab::kinds::{Evidence, MergeRecord, Realm, TestKit, VerifyRequest};
 use mas_vocab::{
-    pack_dir, scan_kind, scan_pages, tree_digest, unpack_archive, BlobError, CommitId, Git,
-    GitError, Kind, KitSelector, Merges, RelPath, TreeError, VocabError, PRE_EXISTING,
+    pack_dir, realm_by_owner, scan_pages, tree_digest, unpack_archive, BlobError, CommitId, Git,
+    GitError, Kind, KitSelector, Merges, RelPath, TreeError, Typed, VocabError, PRE_EXISTING,
 };
 use tempfile::TempDir;
 
@@ -25,7 +25,7 @@ use crate::adapter::{AdapterError, Framework, Outcome, Problem, Run, Target};
 use crate::files::{self, Contents};
 use crate::runner::{Runner, CALL_TIMEOUT};
 
-/// Merge records read by one scan. All are looked at, however many somebody has forged.
+/// Tuples read by one scan. All are looked at, however many somebody has forged.
 const PAGE: usize = 1_000;
 
 /// Why a request could not be carried out. Says nothing about the subject.
@@ -250,16 +250,15 @@ impl Runner {
         })
     }
 
-    /// The realm's tuple and the revision it was seen at.
+    /// The realm as its owner declared it, and the revision it was seen at.
     async fn realm(&self, name: &str) -> Result<(Realm, u64), Trouble> {
         let template = Realm::template_in(&self.config.space).realm(name);
-        let mut found = scan_kind(&*self.space, &template, 2).await?;
-        if let Some(bad) = found.malformed.pop() {
-            return Err(bad.error.into());
-        }
-        match found.items.pop() {
-            Some(realm) => Ok((realm.item, found.rev)),
-            None => Err(refused(format!("realm {name:?} is unknown"))),
+        let found = scan_pages(&*self.space, &template, PAGE).await?;
+        match realm_by_owner(&self.verifier(), &found.items, name) {
+            Some(realm) => Ok((realm.item.clone(), found.rev)),
+            None => Err(refused(format!(
+                "no realm {name:?} was declared by its owner"
+            ))),
         }
     }
 
@@ -393,7 +392,10 @@ impl Runner {
         })
     }
 
-    /// Checks a published kit and puts it in place of the subject's tests.
+    /// Puts a published kit in place of the subject's tests.
+    ///
+    /// Any owner can publish a tuple about any kit, and where its archive is stands outside
+    /// what is signed. So one that is no good says nothing about the others.
     async fn published(
         &self,
         request: &VerifyRequest,
@@ -401,14 +403,28 @@ impl Runner {
         pristine: &Pristine,
     ) -> Result<(Kit, u64), Trouble> {
         let template = TestKit::template_in(&self.config.space).digest(digest.clone());
-        let mut found = scan_kind(&*self.space, &template, 2).await?;
-        if let Some(bad) = found.malformed.pop() {
-            return Err(bad.error.into());
+        let found = scan_pages(&*self.space, &template, PAGE).await?;
+        let mut trouble = None;
+        for kit in &found.items {
+            match self.unpack(request, kit, pristine).await {
+                Ok((kit, seen)) => return Ok((kit, found.rev.max(seen))),
+                Err(e) => trouble = trouble.or(Some(e)),
+            }
         }
-        let kit = found
-            .items
-            .pop()
-            .ok_or_else(|| refused(format!("kit {digest} is not published")))?;
+        let malformed = found.malformed.into_iter().next().map(|m| m.error.into());
+        Err(trouble
+            .or(malformed)
+            .unwrap_or_else(|| refused(format!("kit {digest} is not published"))))
+    }
+
+    /// Checks a kit and puts it in place of the subject's tests.
+    async fn unpack(
+        &self,
+        request: &VerifyRequest,
+        kit: &Typed<TestKit>,
+        pristine: &Pristine,
+    ) -> Result<(Kit, u64), Trouble> {
+        let digest = &kit.digest;
         let verified = kit.verify(&self.verifier())?;
         let manifest = verified
             .get::<KitManifest>()
@@ -463,7 +479,7 @@ impl Runner {
             source_commit: None,
             minted: None,
         };
-        Ok((kit, found.rev.max(seen)))
+        Ok((kit, seen))
     }
 
     /// Section 4.3: everything is from the request or observed by the runner.

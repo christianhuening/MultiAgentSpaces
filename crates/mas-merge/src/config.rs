@@ -1,7 +1,9 @@
+use std::fmt;
 use std::time::Duration;
 
 use mas_core::SpaceError;
 use mas_trust::TrustError;
+use mas_vocab::kinds::ContextDoc;
 use mas_vocab::{BlobError, CommitId, GitError, VocabError, DEFAULT_SPACE};
 
 /// Settings of a [`crate::MergeActor`].
@@ -30,7 +32,10 @@ pub struct MergeConfig {
     /// Time between two reconciler passes of [`crate::MergeActor::run`].
     pub reconcile_every: Duration,
     /// Rounds of a task, which count from [`mas_vocab::FIRST_ROUND`]: so many patches may be
-    /// rejected. The last rejection exhausts the work instead of reopening it.
+    /// rejected for what they are. The last rejection exhausts the work instead of reopening
+    /// it. A patch turned down for something its author could not help, such as a branch that
+    /// has moved on, or because its author had no business offering it, opens the same round
+    /// again, within reason.
     pub max_rounds: u32,
 }
 
@@ -104,12 +109,37 @@ pub enum Outcome {
     Cancelled,
 }
 
+/// One line for a log or a terminal.
+impl fmt::Display for Outcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Outcome::Merged { candidate } => write!(f, "merged as {candidate}"),
+            Outcome::Rejected {
+                reason,
+                detail,
+                next,
+            } => {
+                let next = match next {
+                    Next::Reopened { round } => format!("round {round} is open"),
+                    Next::Exhausted => "that was the last round".into(),
+                    Next::Nothing => "nothing follows".into(),
+                };
+                let detail = detail.trim_end().replace('\n', "; ");
+                write!(f, "rejected ({reason}), {next}: {detail}")
+            }
+            Outcome::Deferred { why } => write!(f, "given back undecided: {why}"),
+            Outcome::LeaseLost => f.write_str("the lease was lost"),
+            Outcome::Cancelled => f.write_str("given back, the actor stops"),
+        }
+    }
+}
+
 /// What follows from a rejection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Next {
-    /// A task for another round is out.
+    /// The task is out again.
     Reopened {
-        /// Its round.
+        /// Its round; the same one if the rejection does not count.
         round: u32,
     },
     /// That was the last round: a problem is open and the obligation, if any, exhausted.
@@ -164,6 +194,17 @@ pub enum MergeError {
 }
 
 impl MergeError {
+    /// Whether the space refuses this principal, so that trying again is pointless.
+    pub fn is_refused(&self) -> bool {
+        let (MergeError::Space(e) | MergeError::Vocab(VocabError::Space(e))) = self else {
+            return false;
+        };
+        matches!(
+            e,
+            SpaceError::Denied { .. } | SpaceError::UnknownPrincipal { .. }
+        )
+    }
+
     /// Whether a lease presented with an operation was no longer held.
     pub(crate) fn is_lease_lost(&self) -> bool {
         matches!(
@@ -180,6 +221,8 @@ pub(crate) enum Halt {
     Reject {
         reason: &'static str,
         detail: String,
+        /// What helps whoever tries again.
+        context: Vec<ContextDoc>,
     },
     /// Not decidable now.
     Defer(String),
@@ -192,6 +235,7 @@ impl Halt {
         Halt::Reject {
             reason,
             detail: detail.to_string(),
+            context: Vec::new(),
         }
     }
 }

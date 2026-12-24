@@ -3,11 +3,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
 
-use mas_core::{Lease, Space};
-use mas_trust::{Phase, TaskRole, TestResult, Verifier};
-use mas_vocab::kinds::{Evidence, Lineage, ObligationState, OpenTo, VerifyRequest};
-use mas_vocab::{CommitId, Field, Kind, VocabError, DEFAULT_SPACE};
+use mas_core::{EventKind, Lease, Space, Template, Timestamp};
+use mas_trust::{Phase, TaskRole, TestExecution, TestResult, Verifier};
+use mas_vocab::kinds::{Evidence, Lineage, ObligationState, OpenTo, Patch, Task, VerifyRequest};
+use mas_vocab::{one_line, CommitId, Field, Kind, VocabError, DEFAULT_SPACE};
 use serde::Serialize;
 
 use crate::world::{Blocker, Scanner, Unreadable, Unverified, World};
@@ -35,6 +36,8 @@ pub struct Status {
     pub consumers: Vec<RealmStatus>,
     /// Tasks nobody has finished, including those given up after too many attempts.
     pub tasks: Vec<TaskStatus>,
+    /// Patches the merge actors have not decided on.
+    pub patches: Vec<PatchStatus>,
     /// Requests the runner has not answered.
     pub pending: Vec<RequestStatus>,
     /// The newest valid evidence for each realm, role, phase and kit.
@@ -106,6 +109,52 @@ pub struct ObligationStatus {
     pub merged: Option<CommitId>,
 }
 
+/// How often a tuple was claimed and given back without a result, and why the last time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct GivenBack {
+    /// How often, lost leases included.
+    pub times: u32,
+    /// Who did it last.
+    pub by: String,
+    /// The reason given, or what the space noted.
+    pub reason: String,
+}
+
+impl fmt::Display for GivenBack {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let times = match self.times {
+            1 => "once".to_owned(),
+            n => format!("{n} times"),
+        };
+        let reason = self.reason.trim_end().replace('\n', "; ");
+        write!(f, "given back {times}, last by {}: {reason}", self.by)
+    }
+}
+
+/// An undecided patch.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PatchStatus {
+    /// Id of the tuple.
+    pub id: u64,
+    /// Realm it is for.
+    pub realm: String,
+    /// What kind of work.
+    pub role: TaskRole,
+    /// Version aimed at.
+    pub target: String,
+    /// Round of the task it answers.
+    pub round: u32,
+    /// Person whose agent wrote it.
+    pub author: String,
+    /// When it was offered, by the hub's clock.
+    pub offered_at: Timestamp,
+    /// The merge actor that is judging it, until when.
+    pub lease: Option<Lease>,
+    /// How often a merge actor gave it back undecided. The last reason says what it waits
+    /// for.
+    pub given_back: Option<GivenBack>,
+}
+
 /// A task.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct TaskStatus {
@@ -127,6 +176,8 @@ pub struct TaskStatus {
     pub attempt: u32,
     /// After how many it is given up.
     pub max_attempts: u32,
+    /// How often a worker gave it back.
+    pub given_back: Option<GivenBack>,
     /// Whether it was given up. Nobody can claim it any more. The rules replace an adapt
     /// task once, for delegates, under the same key; the old one stays in this list.
     pub dead: bool,
@@ -147,6 +198,8 @@ pub struct RequestStatus {
     pub subject: CommitId,
     /// Name of the runner working on it.
     pub claimed_by: Option<String>,
+    /// How often a runner gave it back.
+    pub given_back: Option<GivenBack>,
 }
 
 /// A test result, signed by a trusted runner. Whether it satisfies a policy is for the merge
@@ -165,6 +218,54 @@ pub struct EvidenceStatus {
     pub subject: CommitId,
     /// What was observed.
     pub result: TestResult,
+    /// Whether the run was cut short, so that `result` says nothing about the tests.
+    pub cut_short: bool,
+}
+
+/// Events read at a time.
+const EVENTS: usize = 1_000;
+
+/// Who gave which of these tuples back, by id. They are of one kind and about one contract.
+async fn given_back<T: Kind>(
+    space: &(impl Space + ?Sized),
+    space_name: &str,
+    contract: &str,
+    ids: BTreeMap<u64, u64>,
+) -> Result<BTreeMap<u64, GivenBack>, VocabError> {
+    let mut found = BTreeMap::<u64, GivenBack>::new();
+    let Some(first) = ids.values().min() else {
+        return Ok(found);
+    };
+    let template = Template::new(space_name, T::KIND).eq("contract", contract);
+    let mut since = first.saturating_sub(1);
+    loop {
+        let batch = space
+            .events(&template, since, EVENTS, Duration::ZERO)
+            .await?;
+        if batch.events.is_empty() {
+            return Ok(found);
+        }
+        since = batch.next_rev;
+        for event in batch.events {
+            let reason = match event.kind {
+                EventKind::Released | EventKind::Failed => event.reason.unwrap_or_default(),
+                EventKind::Expired => "the lease ran out".into(),
+                _ => continue,
+            };
+            let id = event.tuple.id();
+            if !ids.contains_key(&id) {
+                continue;
+            }
+            let times = found.get(&id).map_or(0, |g| g.times);
+            let by = event.lease.map(|l| l.holder).or(event.principal);
+            let last = GivenBack {
+                times: times.saturating_add(1),
+                by: by.unwrap_or_default(),
+                reason,
+            };
+            found.insert(id, last);
+        }
+    }
 }
 
 /// [`status_in`] the space `dev`.
@@ -236,7 +337,7 @@ pub async fn status_in(
         });
     }
 
-    let depending: BTreeSet<_> = world.dependencies.iter().map(|d| &d.realm).collect();
+    let depending: BTreeSet<_> = world.consumers(contract).map(|d| &d.realm).collect();
     let obliged = world.obligations.iter().map(|o| &o.realm);
     let realms: BTreeSet<_> = depending.iter().copied().chain(obliged).collect();
     let consumers = realms.iter().map(|realm| RealmStatus {
@@ -252,7 +353,11 @@ pub async fn status_in(
         }),
     });
 
-    let tasks = world.tasks.iter().map(|t| TaskStatus {
+    let ids = world.tasks.iter().map(|t| (t.id(), t.envelope.rev));
+    let mut back = given_back::<Task>(space, space_name, contract, ids.collect()).await?;
+    let genuine = world.tasks.iter().filter(|t| world.is_genuine(t));
+    let tasks = genuine.map(|t| TaskStatus {
+        given_back: back.remove(&t.id()),
         key: t.key(),
         realm: t.realm.clone(),
         role: t.role,
@@ -265,7 +370,27 @@ pub async fn status_in(
         dead: t.envelope.dead,
     });
 
+    let tasks: Vec<_> = tasks.collect();
+
+    let ids = world.patches.iter().map(|p| (p.id(), p.envelope.rev));
+    let mut back = given_back::<Patch>(space, space_name, contract, ids.collect()).await?;
+    let patches = world.patches.iter().map(|p| PatchStatus {
+        id: p.id(),
+        realm: p.realm.clone(),
+        role: p.role,
+        target: p.target.clone(),
+        round: p.round,
+        author: p.author.clone(),
+        offered_at: p.envelope.created_at,
+        lease: p.envelope.lease.clone(),
+        given_back: back.remove(&p.id()),
+    });
+    let patches: Vec<_> = patches.collect();
+
+    let ids = requests.iter().map(|r| (r.id(), r.envelope.rev));
+    let mut back = given_back::<VerifyRequest>(space, space_name, contract, ids.collect()).await?;
     let pending = requests.into_iter().map(|r| RequestStatus {
+        given_back: back.remove(&r.id()),
         kit: r.item.kit.to_string(),
         realm: r.item.realm,
         role: r.item.role,
@@ -277,11 +402,16 @@ pub async fn status_in(
     // In order of creation, so the newest stays.
     let mut newest = BTreeMap::new();
     for e in evidence {
-        if let Err(error) = e.verify(&verifier) {
-            let r = &e.request;
-            unverified.push(Unverified::new(&e, &r.realm, &r.contract, &error));
-            continue;
-        }
+        let cut_short = match e.verify(&verifier) {
+            Ok(statement) => statement
+                .get::<TestExecution>()
+                .is_some_and(TestExecution::was_cut_short),
+            Err(error) => {
+                let r = &e.request;
+                unverified.push(Unverified::new(&e, &r.realm, &r.contract, &error));
+                continue;
+            }
+        };
         let r = e.item.request;
         let kit = r.kit.to_string();
         newest.insert(
@@ -293,6 +423,7 @@ pub async fn status_in(
                 kit,
                 subject: r.subject,
                 result: e.item.result,
+                cut_short,
             },
         );
     }
@@ -303,7 +434,8 @@ pub async fn status_in(
         head: lineage.into_iter().next().map(|l| l.item.head),
         changes,
         consumers: consumers.collect(),
-        tasks: tasks.collect(),
+        tasks,
+        patches,
         pending: pending.collect(),
         evidence: newest.into_values().collect(),
         questions: world.questions.iter().map(|q| q.locus.clone()).collect(),
@@ -352,40 +484,55 @@ impl fmt::Display for Removal {
 
 impl fmt::Display for Status {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Anybody can choose most of the names and texts, so none may break its line.
+        for line in self.lines() {
+            writeln!(f, "{}", one_line(&line))?;
+        }
+        Ok(())
+    }
+}
+
+impl Status {
+    fn lines(&self) -> Vec<String> {
         let head = self.head.as_deref().map_or("unknown", short);
-        writeln!(
-            f,
+        let mut lines = vec![format!(
             "contract {}: head {head} (rev {})",
             self.contract, self.rev
-        )?;
+        )];
         for c in &self.changes {
-            write!(f, "  change {} -> {}", short(&c.from), short(&c.to))?;
-            match &c.expanded {
-                Some(e) => writeln!(f, ", {} expanded as {}", c.provider, short(e.as_str()))?,
-                None => writeln!(f, ", {} not expanded", c.provider)?,
-            }
-            writeln!(f, "    removal {}", c.removal)?;
+            let expanded = match &c.expanded {
+                Some(e) => format!("{} expanded as {}", c.provider, short(e.as_str())),
+                None => format!("{} not expanded", c.provider),
+            };
+            let (from, to) = (short(&c.from), short(&c.to));
+            lines.push(format!("  change {from} -> {to}, {expanded}"));
+            lines.push(format!("    removal {}", c.removal));
         }
         for r in &self.consumers {
-            write!(f, "  consumer {}", r.realm)?;
+            let mut line = format!("  consumer {}", r.realm);
             if !r.depends {
-                f.write_str(" (dependency withdrawn)")?;
+                line.push_str(" (dependency withdrawn)");
             }
             match &r.obligation {
-                None => writeln!(f, ": no obligation")?,
+                None => line.push_str(": no obligation"),
                 Some(o) => {
-                    write!(f, ": {}, round {}, {}", short(&o.target), o.round, o.state)?;
-                    match &o.merged {
-                        Some(m) => writeln!(f, ", merged as {}", short(m.as_str()))?,
-                        None => writeln!(f)?,
+                    let target = short(&o.target);
+                    line.push_str(&format!(": {target}, round {}, {}", o.round, o.state));
+                    if let Some(m) = &o.merged {
+                        line.push_str(&format!(", merged as {}", short(m.as_str())));
                     }
                 }
             }
+            lines.push(line);
         }
         for t in &self.tasks {
-            write!(
-                f,
-                "  task {} {} {} round {}: open to {}, attempt {}/{}, ",
+            let state = match (&t.lease, t.dead) {
+                (_, true) => "given up".into(),
+                (Some(l), _) => format!("claimed by {}", l.holder),
+                (None, _) => "unclaimed".into(),
+            };
+            lines.push(format!(
+                "  task {} {} {} round {}: open to {}, attempt {}/{}, {state}{}",
                 t.realm,
                 word(&t.role),
                 short(&t.target),
@@ -393,56 +540,80 @@ impl fmt::Display for Status {
                 t.open_to,
                 t.attempt,
                 t.max_attempts,
-            )?;
-            match (&t.lease, t.dead) {
-                (_, true) => writeln!(f, "given up")?,
-                (Some(l), _) => writeln!(f, "claimed by {}", l.holder)?,
-                (None, _) => writeln!(f, "unclaimed")?,
-            }
+                also(&t.given_back),
+            ));
+        }
+        for p in &self.patches {
+            let state = match (&p.lease, &p.given_back) {
+                (Some(l), _) => format!("being judged by {}", l.holder),
+                (None, Some(_)) => "undecided".into(),
+                (None, None) => format!("no merge actor of {} has taken it yet", p.realm),
+            };
+            lines.push(format!(
+                "  patch #{} {} {} {} round {} by {}: {state}{}",
+                p.id,
+                p.realm,
+                word(&p.role),
+                short(&p.target),
+                p.round,
+                p.author,
+                also(&p.given_back),
+            ));
         }
         for r in &self.pending {
-            writeln!(
-                f,
-                "  verify {} {} {} {} with {}: {}",
+            let state = match &r.claimed_by {
+                Some(who) => format!("running at {who}"),
+                None => "waiting for a runner".into(),
+            };
+            lines.push(format!(
+                "  verify {} {} {} {} with {}: {state}{}",
                 r.realm,
                 word(&r.role),
                 word(&r.phase),
                 short(r.subject.as_str()),
                 short(&r.kit),
-                r.claimed_by.as_deref().map_or_else(
-                    || "waiting for a runner".to_owned(),
-                    |who| format!("running at {who}")
-                ),
-            )?;
+                also(&r.given_back),
+            ));
         }
         for e in &self.evidence {
-            writeln!(
-                f,
-                "  evidence {} {} {} {} with {}: {}",
+            let result = if e.cut_short {
+                "cut short, shows nothing".into()
+            } else {
+                e.result.to_string()
+            };
+            lines.push(format!(
+                "  evidence {} {} {} {} with {}: {result}",
                 e.realm,
                 word(&e.role),
                 word(&e.phase),
                 short(e.subject.as_str()),
                 short(&e.kit),
-                e.result,
-            )?;
+            ));
         }
         for q in &self.questions {
-            writeln!(f, "  open question on {q}")?;
+            lines.push(format!("  open question on {q}"));
         }
         for p in &self.problems {
-            writeln!(f, "  open problem {p}")?;
+            lines.push(format!("  open problem {p}"));
         }
         for u in &self.unreadable {
-            writeln!(f, "  unreadable {} tuple {}: {}", u.kind, u.id, u.error)?;
+            lines.push(format!(
+                "  unreadable {} tuple {}: {}",
+                u.kind, u.id, u.error
+            ));
         }
         for u in &self.unverified {
-            writeln!(
-                f,
+            lines.push(format!(
                 "  unverified {} tuple {} by {}, about realm {}: {}",
                 u.kind, u.id, u.author, u.realm, u.error
-            )?;
+            ));
         }
-        Ok(())
+        lines
     }
+}
+
+fn also(given_back: &Option<GivenBack>) -> String {
+    given_back
+        .as_ref()
+        .map_or_else(String::new, |g| format!("; {g}"))
 }

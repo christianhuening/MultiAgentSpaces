@@ -3,13 +3,17 @@
 //! Every actor that decides something by such tuples goes by the rules in this module, so
 //! that all of them come to the same answer.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
-use mas_core::Envelope;
+use mas_core::{Constraint, Envelope, EventKind, Space};
 use mas_trust::{Digest, Role, TaskRole, TrustedKey, Verifier};
 
-use crate::kinds::{Change, MergeRecord, Realm};
-use crate::{roles, Typed, VocabError};
+use crate::kinds::{Change, Dependency, MergeRecord, Realm};
+use crate::{roles, Kind, Typed, VocabError};
+
+/// Events read at a time.
+const EVENTS: usize = 1_000;
 
 /// Whether the hub saw the tuple come from an owner who, by the trust policy, answered for
 /// `realm` at the time.
@@ -52,6 +56,16 @@ fn has_standing(
     })
 }
 
+/// Whether an unsigned tuple about work in `realm`, a `task` or an `obligation`, was written
+/// by somebody whose business that is: the flow rules, an owner of the realm, or the realm's
+/// merge actor, which puts turned-down work out again. Others can write one just as well, but
+/// it counts for nothing.
+pub fn in_charge(verifier: &Verifier, envelope: &Envelope, realm: &str) -> bool {
+    envelope.role == roles::FLOW
+        || written_by_owner(verifier, envelope, realm)
+        || written_by_merge_actor(verifier, envelope, realm)
+}
+
 /// The realm called `name`: the first tuple about it that its owner wrote.
 pub fn realm_by_owner<'a>(
     verifier: &Verifier,
@@ -82,6 +96,91 @@ pub fn check_change(
             Err(format!("realm {name:?} does not provide {contract:?}"))
         }
         Some(_) => Ok(()),
+    }
+}
+
+/// Which realms consume a contract, by the word of their owners.
+///
+/// The hub lets every owner take every dependency, so that one is gone does not say that its
+/// owner withdrew it. The space's history does: **a dependency that an owner of its realm
+/// declared stays in force until the principal that declared it takes it back**, or until it
+/// reaches the time to live it was given.
+#[derive(Debug, Default)]
+pub struct Dependencies {
+    /// Those in force, whether or not the tuple is still there, in the order they were
+    /// declared.
+    pub in_force: Vec<Typed<Dependency>>,
+    /// By the id of a dependency in force whose tuple is gone: the principal that took it.
+    pub taken: BTreeMap<u64, String>,
+    /// Tuples in the space that no owner of the realm they name wrote.
+    pub foreign: Vec<Typed<Dependency>>,
+    /// Highest id of any dependency tuple there has been, readable or not; 0 if there was
+    /// none. For guards against later ones.
+    pub last: u64,
+}
+
+impl Dependencies {
+    /// Reads the history of the dependencies on one contract, or on all.
+    pub async fn read(
+        space: &(impl Space + ?Sized),
+        space_name: &str,
+        verifier: &Verifier,
+        contract: Option<&str>,
+    ) -> Result<Self, VocabError> {
+        let which = contract.map_or(Constraint::Exists, Constraint::from);
+        let template = Dependency::template_in(space_name).contract(which);
+        let mut found = Dependencies::default();
+        let mut live = BTreeMap::<u64, Typed<Dependency>>::new();
+        let mut declared = BTreeMap::<(String, String), Typed<Dependency>>::new();
+        let mut since = 0;
+        loop {
+            let batch = space
+                .events(&template, since, EVENTS, Duration::ZERO)
+                .await?;
+            if batch.events.is_empty() {
+                break;
+            }
+            since = batch.next_rev;
+            for event in batch.events {
+                let id = event.tuple.id();
+                found.last = found.last.max(id);
+                let Ok(d) = Typed::<Dependency>::try_from(event.tuple) else {
+                    continue;
+                };
+                let key = (d.realm.clone(), d.contract.clone());
+                match event.kind {
+                    EventKind::Out => {
+                        if written_by_owner(verifier, &d.envelope, &d.realm) {
+                            declared.insert(key, d.clone());
+                        }
+                        live.insert(id, d);
+                    }
+                    EventKind::Taken | EventKind::Ttl => {
+                        live.remove(&id);
+                        let expired = event.kind == EventKind::Ttl;
+                        if !declared.get(&key).is_some_and(|known| known.id() == id) {
+                            continue;
+                        }
+                        let taker = event.principal.unwrap_or_default();
+                        if expired || taker == d.envelope.author {
+                            declared.remove(&key);
+                        } else {
+                            found.taken.insert(id, taker);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        found.in_force = declared.into_values().collect();
+        found.in_force.sort_by_key(Typed::id);
+        let kept: BTreeSet<u64> = found.in_force.iter().map(Typed::id).collect();
+        found.taken.retain(|id, _| kept.contains(id));
+        found.foreign = live
+            .into_values()
+            .filter(|d| !written_by_owner(verifier, &d.envelope, &d.realm))
+            .collect();
+        Ok(found)
     }
 }
 

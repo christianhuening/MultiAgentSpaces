@@ -36,6 +36,6 @@ mod store;
 
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use config::{Config, Limits};
-pub use engine::{Engine, ReplayReport};
+pub use engine::{check_database, Engine, ReplayReport};
 pub use kernel::{Handle, Kernel};
 pub use store::Location;

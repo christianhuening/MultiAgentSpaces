@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex};
@@ -10,25 +10,52 @@ use mas_trust::{
     PublicKey, VerifiedStatement, Verifier,
 };
 use mas_vocab::kinds::{self, VerifyRequest};
-use mas_vocab::{BlobError, BlobStore, Candidate, Git, GitError, Kind, Typed};
+use mas_vocab::{
+    written_by_owner, BlobError, BlobStore, Candidate, CommitId, Git, GitError, Kind, RepoUrl,
+    Typed,
+};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{reason, Checkpoint, Halt, Outcome};
 use crate::rules::Rules;
-use crate::settle::cut;
+use crate::settle::{cut, Refusal};
 use crate::{MergeConfig, MergeError, Report};
 
 /// Most patches considered for one claim.
 const PATCHES: usize = 1_000;
-/// Longest reason given when releasing a patch.
-const MAX_RELEASE_REASON: usize = 200;
+/// Longest reason given when releasing a patch. It is what tells people what a patch waits
+/// for.
+const MAX_RELEASE_REASON: usize = 1_000;
+/// How long the same trouble is not logged again.
+const QUIET: Duration = Duration::from_secs(60);
 /// Enough to notice that something happened; the evidence itself is read by scans.
 const EVENTS: usize = 1;
 /// How often in one attempt a decision may come too late because the rules have changed.
 const OVERTAKEN: u32 = 20;
 
+/// How long what is under way may still take after cancellation. A space that hangs would
+/// otherwise keep the actor from stopping.
+const LAST_CALLS: Duration = Duration::from_secs(5);
+
 type Hook = Arc<dyn Fn(Checkpoint) -> ControlFlow<()> + Send + Sync>;
+
+/// Does `work` to its end, but drops it if it is still going on some time after
+/// cancellation; then `None`.
+pub(crate) async fn hurry<T>(
+    cancel: &CancellationToken,
+    work: impl Future<Output = T>,
+) -> Option<T> {
+    let too_late = async {
+        cancel.cancelled().await;
+        tokio::time::sleep(LAST_CALLS).await;
+    };
+    tokio::select! {
+        biased;
+        result = work => Some(result),
+        () = too_late => None,
+    }
+}
 
 /// The merge actor of one realm. See the crate documentation.
 ///
@@ -45,6 +72,8 @@ pub struct MergeActor<S, B> {
     pub(crate) verifier: Mutex<Option<Verifier>>,
     /// Patches given back undecided, and when to look at them again.
     deferred: Mutex<HashMap<u64, Instant>>,
+    /// Commits known to be in the history of others, as repository, head and commit.
+    pub(crate) contained: Mutex<HashSet<(RepoUrl, CommitId, CommitId)>>,
     hook: Option<Hook>,
 }
 
@@ -62,6 +91,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             git: Git::new(),
             verifier: Mutex::new(None),
             deferred: Mutex::new(HashMap::new()),
+            contained: Mutex::new(HashSet::new()),
             hook: None,
         }
     }
@@ -105,10 +135,16 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         }
     }
 
+    pub(crate) fn blobs(&self) -> &B {
+        &self.blobs
+    }
+
     /// Reconciles and then processes patches until cancelled. Errors are logged and
-    /// retried; only [`MergeError::Stopped`] is returned.
+    /// retried; only [`MergeError::Stopped`] and a refusal by the space, see
+    /// [`MergeError::is_refused`], are returned.
     pub async fn run(&self, cancel: &CancellationToken) -> Result<(), MergeError> {
         let mut reconcile_at = Instant::now();
+        let mut trouble: Option<(String, Instant)> = None;
         while !cancel.is_cancelled() {
             let result = if Instant::now() >= reconcile_at {
                 reconcile_at = Instant::now() + self.config.reconcile_every;
@@ -120,18 +156,21 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             };
             match result {
                 Ok(reports) => {
+                    trouble = None;
                     for r in reports {
-                        tracing::info!(
-                            realm = self.config.realm,
-                            patch = r.patch,
-                            "{:?}",
-                            r.outcome
-                        );
+                        let realm = &self.config.realm;
+                        tracing::info!(realm, "patch #{} {}", r.patch, r.outcome);
                     }
                 }
                 Err(e @ MergeError::Stopped(_)) => return Err(e),
+                Err(e) if e.is_refused() => return Err(e),
                 Err(e) => {
-                    tracing::warn!(realm = self.config.realm, "{e}");
+                    let e = e.to_string();
+                    let known = |(old, at): &(String, Instant)| *old == e && at.elapsed() < QUIET;
+                    if !trouble.as_ref().is_some_and(known) {
+                        tracing::warn!(realm = self.config.realm, "{e}");
+                        trouble = Some((e, Instant::now()));
+                    }
                     tokio::select! {
                         _ = tokio::time::sleep(self.config.poll) => {}
                         _ = cancel.cancelled() => {}
@@ -203,30 +242,47 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             _ => return Ok(outcome),
         };
         let reason = cut(why.to_owned(), MAX_RELEASE_REASON);
-        let release = self.space.release(claimed.id(), claimed.fence, &reason);
-        if let Err(e) = release.await {
-            // The lease will run out by itself.
-            tracing::debug!(patch = claimed.id(), "releasing: {e}");
-        }
+        hurry(cancel, self.give_back(claimed, &reason, cancel)).await;
         Ok(outcome)
     }
 
-    /// Renews the lease until that fails for good.
+    /// Releases a patch, however long the space takes to answer, unless cancelled.
+    async fn give_back(&self, claimed: &Claimed, reason: &str, cancel: &CancellationToken) {
+        loop {
+            let release = self.space.release(claimed.id(), claimed.fence, reason);
+            match release.await {
+                Ok(()) => return,
+                // Leases stand still while the hub is down, so this one may still be held
+                // when it is back. If it ran out then, that would count as an attempt.
+                Err(e @ SpaceError::Unavailable { .. }) if !cancel.is_cancelled() => {
+                    tracing::warn!(patch = claimed.id(), "giving the patch back: {e}");
+                    let pause = tokio::time::sleep(self.config.poll);
+                    let _ = cancel.run_until_cancelled(pause).await;
+                }
+                Err(e) => {
+                    tracing::debug!(patch = claimed.id(), "releasing: {e}");
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Renews the lease until the space says that it is lost. Silence does not mean that:
+    /// while the hub is down, leases stand still. If it is only out of reach and the lease
+    /// runs out meanwhile, nothing can be decided or recorded under it any more.
     async fn lease_lost(&self, claimed: &Claimed) {
         let ttl = self.config.lease;
-        let mut renewed = Instant::now();
+        let mut pause = ttl / 3;
         loop {
-            tokio::time::sleep(ttl / 3).await;
-            match self.space.renew(claimed.id(), claimed.fence, ttl).await {
-                Ok(_) => renewed = Instant::now(),
+            tokio::time::sleep(pause).await;
+            pause = match self.space.renew(claimed.id(), claimed.fence, ttl).await {
+                Ok(_) => ttl / 3,
                 Err(SpaceError::LeaseLost { .. }) => return,
                 Err(e) => {
                     tracing::warn!(patch = claimed.id(), "renewing the lease: {e}");
-                    if renewed.elapsed() >= ttl {
-                        return;
-                    }
+                    ttl / 10
                 }
-            }
+            };
         }
     }
 
@@ -310,10 +366,18 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         }
         match self.judge(&rules, claimed).await {
             Ok((rules, intent)) => self.land(&rules, &intent, Some(claimed)).await,
-            Err(Halt::Reject { reason, detail }) => {
+            Err(Halt::Reject {
+                reason,
+                detail,
+                context,
+            }) => {
                 let patch = Some(&claimed.tuple);
-                self.reject(&rules, Some(claimed), None, patch, reason, detail)
-                    .await
+                let why = Refusal {
+                    reason,
+                    detail,
+                    context,
+                };
+                self.reject(&rules, Some(claimed), None, patch, why).await
             }
             Err(Halt::Defer(why)) => Ok(Outcome::Deferred { why }),
             Err(Halt::Fail(e)) => Err(e),
@@ -341,7 +405,8 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             .target(&patch.target);
         let mut published = false;
         let mut requested = false;
-        let mut asked: Vec<VerifyRequest> = Vec::new();
+        // Each with the number of useless answers there were at the time.
+        let mut asked: Vec<(VerifyRequest, usize)> = Vec::new();
         let mut overtaken = 0;
         // Waiting takes long, and meanwhile the author's key may be revoked or the policy
         // replaced. So each round goes through all the rules again as they are then.
@@ -365,10 +430,24 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             // Whatever comes after this revision wakes the wait below.
             let seen = self.space.scan(&any, 0).await?.rev;
             let found = self.gather(&rules.verifier, &plan.requests).await?;
-            for request in &found.unproven {
-                if !asked.contains(request) {
+            let evaluation = found.unproven.is_empty().then(|| {
+                let (policy, extra) = (&rules.policy, &plan.extra);
+                evaluate_with(policy, extra, &plan.context, &found.statements())
+            });
+            // Before a patch is blamed for a test that did not pass, the same is run without
+            // the patch.
+            let controls = match &evaluation {
+                Some(e) if !e.satisfied && e.blocked.is_none() => {
+                    self.controls(&rules, &patch, &plan, &found)
+                }
+                _ => Vec::new(),
+            };
+            let controls = self.gather(&rules.verifier, &controls).await?;
+            for (request, useless) in found.unproven.iter().chain(&controls.unproven) {
+                let question = ((*request).clone(), *useless);
+                if !asked.contains(&question) {
                     self.ask(request).await?;
-                    asked.push((*request).clone());
+                    asked.push(question);
                 }
             }
             if !requested {
@@ -376,16 +455,14 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
                 self.checkpoint(Checkpoint::Requested)?;
             }
 
-            if found.unproven.is_empty() {
-                let evaluation =
-                    evaluate_with(&rules.policy, &plan.extra, &plan.context, &found.statements);
+            if let Some(evaluation) = evaluation.filter(|_| controls.unproven.is_empty()) {
                 if let Some(why) = evaluation.blocked {
                     // The policy admits nothing at all, which is not the patch's fault.
                     return Err(Halt::Defer(why));
                 }
                 if !evaluation.satisfied {
-                    let detail = evaluation.explain();
-                    return Err(Halt::reject(reason::POLICY_UNSATISFIED, detail));
+                    let why = evaluation.explain();
+                    return Err(self.blame(&rules, &plan, &found, &controls, why).await?);
                 }
                 let intent = self
                     .decide(
@@ -409,7 +486,12 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return Err(Halt::Defer(found.missing()));
+                let missing = if found.unproven.is_empty() {
+                    &controls
+                } else {
+                    &found
+                };
+                return Err(Halt::Defer(missing.missing()));
             }
             let wait = left.min(self.config.poll);
             self.space.events(&any, seen, EVENTS, wait).await?;
@@ -457,6 +539,29 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         })
     }
 
+    /// The delegations of the realm to a person that are in force.
+    pub(crate) async fn delegations(
+        &self,
+        rules: &Rules,
+        grantee: &str,
+    ) -> Result<Vec<VerifiedStatement>, MergeError> {
+        let template = kinds::Delegation::template_in(&self.config.space)
+            .realm(&self.config.realm)
+            .grantee(grantee);
+        let found = self.all(&template).await?;
+        let found = found
+            .iter()
+            // The signature cannot be taken back, but the tuple can. Whoever puts a withdrawn
+            // delegation up again does not renew it.
+            .filter(|d| written_by_owner(&rules.verifier, &d.envelope, &d.realm))
+            .filter_map(|d| {
+                d.verify(&rules.verifier)
+                    .map_err(|e| tracing::warn!(id = d.id(), "ignoring a delegation: {e}"))
+                    .ok()
+            });
+        Ok(found.collect())
+    }
+
     /// Holds the author and the paths the diff really touches against policy and
     /// delegations.
     async fn admit(
@@ -470,19 +575,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             let detail = format!("the policy forbids touching {}", forbidden.join(", "));
             return Err(Halt::reject(reason::FORBIDDEN_PATH, detail));
         }
-        let template = kinds::Delegation::template_in(&self.config.space)
-            .realm(&patch.realm)
-            .grantee(&patch.author);
-        let delegations: Vec<VerifiedStatement> = self
-            .all(&template)
-            .await?
-            .iter()
-            .filter_map(|d| {
-                d.verify(&rules.verifier)
-                    .map_err(|e| tracing::warn!(id = d.id(), "ignoring a delegation: {e}"))
-                    .ok()
-            })
-            .collect();
+        let delegations = self.delegations(rules, &patch.author).await?;
         // The hub's time of the offer, not this machine's.
         let Some(offered) = patch.observed().time else {
             let why = "the patch has no usable time";

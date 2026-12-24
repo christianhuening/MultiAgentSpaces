@@ -8,16 +8,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::*;
-use mas_core::{EventKind, Space, Template};
+use mas_core::{EventKind, Space, Step, Template};
 use mas_demo::{names, CONTRACT};
 use mas_harness::{
     ApiConfig, ApiHarness, CliBilling, CliHarness, CommandTemplate, Harness, HarnessEvent,
     LimitKind, MockHarness, PlainTextMapper,
 };
-use mas_trust::{Role, Verifier};
-use mas_vocab::kinds::{CapacityState, Delegation, OpenTo, Patch, Task, Usage};
-use mas_vocab::{Git, Kind, DEFAULT_SPACE};
-use mas_worker::{Outcome, Worker, WorkerError, FIXTURE_ENV};
+use mas_trust::{sign_statement, Revocation, Role, Statement, TaskRole, Verifier};
+use mas_vocab::kinds::{CapacityState, Delegation, OpenTo, Patch, Realm, Task, TrustPolicy, Usage};
+use mas_vocab::{out_kind, Git, Kind, DEFAULT_SPACE};
+use mas_worker::{test_env, Outcome, Worker, WorkerConfig, WorkerError};
 use tokio_util::sync::CancellationToken;
 
 const NOW: Duration = Duration::ZERO;
@@ -132,7 +132,11 @@ async fn an_adapt_task_becomes_a_signed_patch() {
     assert_eq!(worker.work_one(NOW, &token()).await.unwrap(), Outcome::Idle);
     let capacity = s.capacity("bob").await.unwrap();
     assert_eq!(capacity.state, CapacityState::Available);
-    assert!(capacity.envelope.expires_at.is_some());
+    // It is refreshed three times as often as it would end, for as long as the worker is
+    // idle, and each refresh stays in the log for ever.
+    let ends = capacity.envelope.expires_at.unwrap().0;
+    let lasts = ends - capacity.envelope.created_at.0;
+    assert!(lasts >= 10 * 60 * 1_000, "{lasts}");
 }
 
 /// The space counts failed runs, whichever worker made them, so neither a restart nor a
@@ -173,7 +177,7 @@ async fn runs_that_deliver_nothing_use_up_the_task() {
 
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
-async fn a_cancelled_worker_leaves_the_task_to_the_next() {
+async fn a_cancelled_worker_gives_the_task_back() {
     let s = Setup::new().await;
     s.out_task("b", OpenTo::Owner).await;
     let mut config = s.config("bob", command(&s.world.agents().slow));
@@ -203,15 +207,16 @@ async fn a_cancelled_worker_leaves_the_task_to_the_next() {
     );
     assert_eq!(s.processes("bob"), Vec::<u32>::new());
     assert!(s.runs("bob").is_empty());
+    // Somebody who stops his worker neither blocks the task nor uses up its attempts.
+    assert_eq!(s.release_reasons().await, vec!["the worker is stopping"]);
     tokio::time::sleep(Duration::from_millis(700)).await;
     assert!(s.capacity("bob").await.is_none(), "presence must end");
-
     let second = s.worker("bob", command(&s.world.agents().adapt));
-    let outcome = second.work_one(Duration::from_secs(10), &token()).await;
+    let outcome = second.work_one(NOW, &token()).await;
     assert!(matches!(outcome.unwrap(), Outcome::Patched { .. }));
     let taken = s.events_of(EventKind::Taken, "task").await;
     assert_eq!(taken.len(), 1);
-    assert_eq!(taken[0].tuple.envelope.attempt, 1);
+    assert_eq!(taken[0].tuple.envelope.attempt, 0);
     assert_eq!(s.all::<Patch>().await.len(), 1);
 }
 
@@ -392,6 +397,196 @@ async fn a_forged_delegation_is_ignored() {
     assert!(matches!(outcome, Outcome::Patched { .. }), "{outcome:?}");
 }
 
+/// Whatever strangers write about the realm: another repository, work of their own, or a
+/// delegation that its owner has withdrawn.
+#[tokio::test(flavor = "multi_thread")]
+async fn tuples_of_strangers_start_no_work() {
+    let s = Setup::new().await;
+    let config = |person: &str| {
+        let mut config = s.config(person, command(&s.world.agents().adapt));
+        config.verifier = Some(s.world.verifier().clone());
+        config
+    };
+    let carol = s.handle(&names::owner("carol"));
+    let own = s.world.realm("b").unwrap().tuple.clone();
+    let moved = Realm {
+        owner: "carol".into(),
+        repo_url: s.world.realm("c").unwrap().tuple.repo_url.clone(),
+        ..own
+    };
+    let gone = Step::new()
+        .take(Realm::template().realm("b").into())
+        .out(moved.to_tuple(DEFAULT_SPACE).unwrap());
+    // The genuine one comes second.
+    carol.step(&gone, NOW).await.unwrap().unwrap();
+    let genuine = s.world.realm("b").unwrap().tuple.clone();
+    out_kind(&s.handle(&names::owner("bob")), DEFAULT_SPACE, &genuine)
+        .await
+        .unwrap();
+
+    let task = s.out_task("b", OpenTo::Owner).await;
+    let theirs = Task {
+        contract: "theirs".into(),
+        obligation: None,
+        ..task.clone()
+    };
+    out_kind(&carol, DEFAULT_SPACE, &theirs).await.unwrap();
+    let bob = s.worker_with("bob", config("bob"));
+    let outcome = bob.work_one(NOW, &token()).await.unwrap();
+    assert!(
+        matches!(&outcome, Outcome::Patched { task: t, .. } if *t == task.key()),
+        "{outcome:?}"
+    );
+    let patch = s.all::<Patch>().await.remove(0);
+    assert_eq!(patch.base, s.world.realm("b").unwrap().head);
+
+    let bob = s.worker_with(
+        "bob",
+        WorkerConfig {
+            patch_wait: NOW,
+            ..config("bob")
+        },
+    );
+    assert_eq!(bob.work_one(NOW, &token()).await.unwrap(), Outcome::Idle);
+
+    s.out_task("d", OpenTo::Delegates).await;
+    let delegation = s.world.delegation("d", "alice").unwrap();
+    let alice = s.handle(&names::owner("alice"));
+    out_kind(&alice, DEFAULT_SPACE, &delegation).await.unwrap();
+    let alice = s.worker_with("alice", config("alice"));
+    assert_eq!(alice.work_one(NOW, &token()).await.unwrap(), Outcome::Idle);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_newer_trust_policy_is_followed() {
+    let s = Setup::new().await;
+    let dave = s.handle(&names::owner("dave"));
+    s.world.delegate(&dave, "d", "alice").await.unwrap();
+    let mut config = s.config("alice", command(&s.world.agents().adapt));
+    config.verifier = Some(s.world.verifier().clone());
+    let alice = s.worker_with("alice", config);
+    assert_eq!(alice.work_one(NOW, &token()).await.unwrap(), Outcome::Idle);
+
+    let mut trust = s.world.verifier().trust_policy().clone();
+    trust.version += 1;
+    trust.revoked.push(Revocation {
+        key_id: s.world.key(&names::owner("dave")).unwrap().key_id(),
+        distrust_from_rev: 1,
+    });
+    let version = trust.version;
+    let root = s.world.key(names::ROOT).unwrap();
+    let envelope = sign_statement(&Statement::new(trust).unwrap(), root).unwrap();
+    let policy = TrustPolicy { version, envelope };
+    out_kind(&s.handle(names::ADMIN), DEFAULT_SPACE, &policy)
+        .await
+        .unwrap();
+    s.out_task("d", OpenTo::Delegates).await;
+    assert_eq!(alice.work_one(NOW, &token()).await.unwrap(), Outcome::Idle);
+}
+
+/// Two changes at once: the second patch would be made for a commit that the first is about
+/// to replace.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_patch_that_is_being_judged_holds_back_the_next() {
+    let s = Setup::new().await;
+    let first = s.out_task("b", OpenTo::Owner).await;
+    let second = Task {
+        contract: "other".into(),
+        obligation: None,
+        ..first.clone()
+    };
+    s.out(&second).await;
+    let work = |config: WorkerConfig| {
+        let worker = s.worker_with("bob", config);
+        async move { worker.work_one(NOW, &token()).await.unwrap() }
+    };
+    let adapt = || s.config("bob", shell("echo $$ > stamp"));
+    assert!(matches!(work(adapt()).await, Outcome::Patched { .. }));
+    assert_eq!(work(adapt()).await, Outcome::Idle);
+    // Not for ever, though.
+    let impatient = WorkerConfig {
+        patch_wait: Duration::from_millis(1),
+        ..adapt()
+    };
+    let outcome = work(impatient).await;
+    assert!(
+        matches!(&outcome, Outcome::Patched { task, .. } if *task == second.key()),
+        "{outcome:?}"
+    );
+    // Nor once the patches are decided.
+    let third = Task {
+        contract: "third".into(),
+        ..second
+    };
+    s.out(&third).await;
+    assert_eq!(work(adapt()).await, Outcome::Idle);
+    let merge = s.handle(&names::merge_actor("b"));
+    let any = Patch::template().into();
+    while let Some(patch) = merge
+        .claim(&any, Duration::from_secs(9), NOW)
+        .await
+        .unwrap()
+    {
+        let decided = Step::new().consume(patch.id(), patch.fence);
+        merge.step(&decided, NOW).await.unwrap().unwrap();
+    }
+    assert!(matches!(work(adapt()).await, Outcome::Patched { .. }));
+}
+
+/// An agent whose CLI lets it start `python3` and nothing else can still run the tests as the
+/// runner will.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_agent_is_told_how_to_test_and_can() {
+    let s = Setup::new().await;
+    s.out_task("b", OpenTo::Owner).await;
+    // Runs the script if the brief says how to test, and expects this output of it.
+    let agent = |script: String| {
+        MockHarness::from_fn(move |brief, workspace| {
+            let told = "run `python3 ../check.py`";
+            let told = brief.constraints.iter().any(|c| c.contains(told));
+            assert!(told, "{brief:?}");
+            let done = std::process::Command::new("/bin/sh")
+                .args(["-c", &script])
+                .current_dir(workspace)
+                .status();
+            match done.unwrap().success() {
+                true => Vec::new(),
+                false => vec![HarnessEvent::Failed {
+                    error: "script".into(),
+                }],
+            }
+        })
+    };
+    let script = "set -eu
+         python3 ../check.py > proof
+         grep -q MAS_OLD_PATH=on proof; grep -q MAS_OLD_PATH=off proof
+         grep -q 'all passed' proof
+         echo 'raise KeyError' >> stock_report/__init__.py
+         if python3 ../check.py > /dev/null; then exit 1; fi";
+    let outcome = s.worker("bob", agent(script.into()));
+    let outcome = outcome.work_one(NOW, &token()).await.unwrap();
+    assert!(matches!(outcome, Outcome::Patched { .. }), "{outcome:?}");
+
+    // The provider is its own provider.
+    let task = Task {
+        role: TaskRole::Expand,
+        realm: "a".into(),
+        obligation: None,
+        fixture: None,
+        ..s.task("a", OpenTo::Owner)
+    };
+    s.out(&task).await;
+    let expand = s.world.agents().expand.display().to_string();
+    let script = format!(
+        "set -eu; '{expand}'
+         python3 ../check.py > proof; grep -q MAS_OLD_PATH=on proof
+         if grep -q MAS_OLD_PATH=off proof; then exit 1; fi"
+    );
+    let outcome = s.worker("alice", agent(script));
+    let outcome = outcome.work_one(NOW, &token()).await.unwrap();
+    assert!(matches!(outcome, Outcome::Patched { .. }), "{outcome:?}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn owned_realms_come_first() {
     let s = Setup::new().await;
@@ -402,6 +597,31 @@ async fn owned_realms_come_first() {
     let worker = s.worker("bob", command(&s.world.agents().adapt));
     let outcome = worker.work_one(NOW, &token()).await.unwrap();
     assert!(matches!(outcome, Outcome::Patched { task, .. } if task == own.key()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_role_can_have_a_harness_of_its_own() {
+    let s = Setup::new().await;
+    s.out_task("b", OpenTo::Owner).await;
+    let mut config = s.config("bob", command(&s.world.agents().noop));
+    let adapt = command(&s.world.agents().adapt).usage(7, 3);
+    config
+        .harness_by_role
+        .insert(TaskRole::Adapt, Arc::new(adapt));
+    let worker = s.worker_with("bob", config);
+    let outcome = worker.work_one(NOW, &token()).await.unwrap();
+    assert!(matches!(outcome, Outcome::Patched { .. }), "{outcome:?}");
+    assert_eq!(s.all::<Usage>().await[0].input_tokens, 7);
+
+    // One worker, one capacity.
+    let mut config = s.config("bob", command(&s.world.agents().noop));
+    let paid = CliHarness::claude("/bin/false", CliBilling::Seat);
+    config
+        .harness_by_role
+        .insert(TaskRole::Adapt, Arc::new(paid));
+    let space = Arc::new(s.handle(&names::agent("bob")));
+    let refused = Worker::new(config, space, s.blobs());
+    assert!(matches!(refused, Err(WorkerError::Config(_))));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -480,7 +700,9 @@ async fn the_wall_clock_limit_ends_a_run() {
 async fn the_same_patch_is_not_offered_twice() {
     let s = Setup::new().await;
     let first = s.out_task("b", OpenTo::Owner).await;
-    let worker = s.worker("bob", command(&s.world.agents().adapt));
+    let mut config = s.config("bob", command(&s.world.agents().adapt));
+    config.patch_wait = NOW;
+    let worker = s.worker_with("bob", config);
     let outcome = worker.work_one(NOW, &token()).await.unwrap();
     assert!(matches!(outcome, Outcome::Patched { .. }));
     s.out(&first.with_round(2)).await;
@@ -748,6 +970,30 @@ async fn a_failure_is_reported_once_the_space_answers_again() {
     assert_eq!(s.all::<Usage>().await.len(), 1);
 }
 
+/// Neither the task it would give back nor the usage it would record keeps a worker from
+/// stopping when nobody answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_space_that_hangs_does_not_keep_the_worker_from_stopping() {
+    let s = Setup::new().await;
+    s.out_task("b", OpenTo::Owner).await;
+    let space = Faulty::new(s.handle(&names::agent("bob")), Renewals::Work);
+    let mut config = s.config("bob", command(&s.world.agents().noop));
+    config.harness = Arc::new(Endless);
+    let worker = s.worker_on(config, space.clone());
+    let cancel = token();
+    let run = tokio::spawn({
+        let cancel = cancel.clone();
+        async move { worker.work_one(NOW, &cancel).await }
+    });
+    until("the claim", || space.claims.load(Ordering::SeqCst) > 0).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    space.hangs.store(true, Ordering::SeqCst);
+    cancel.cancel();
+    let outcome = tokio::time::timeout(Duration::from_secs(8), run).await;
+    let outcome = outcome.unwrap().unwrap().unwrap();
+    assert!(matches!(outcome, Outcome::Cancelled { .. }), "{outcome:?}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_patch_whose_confirmation_is_lost_is_found_again() {
     let s = Setup::new().await;
@@ -929,7 +1175,7 @@ async fn a_cli_gets_the_fixture_but_no_credentials() {
         CliBilling::Seat,
         Arc::new(|| Box::<PlainTextMapper>::default()),
     );
-    for (name, value) in FIXTURE_ENV {
+    for (name, value) in test_env(TaskRole::Adapt) {
         cli = cli.env(name, value).env_keep(name);
     }
     let mut config = s.config("bob", command(&s.world.agents().noop));

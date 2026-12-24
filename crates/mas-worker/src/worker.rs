@@ -1,13 +1,16 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use mas_core::{Constraint, OutOpts, Space, SpaceError, Step, Template, Value};
 use mas_harness::{Caps, Mode};
-use mas_trust::Digest;
-use mas_vocab::kinds::{Capacity, CapacityState, Delegation, OpenTo, Task};
-use mas_vocab::{scan_kind, BlobStore, Kind, TemplateOf, Typed, VocabError};
+use mas_trust::{Digest, Verifier};
+use mas_vocab::kinds::{Capacity, CapacityState, Delegation, OpenTo, Patch, Task, TrustPolicy};
+use mas_vocab::{
+    in_charge, scan_kind, written_by_owner, BlobStore, Kind, TemplateOf, Typed, VocabError,
+};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -49,7 +52,7 @@ impl From<SpaceError> for WorkerError {
 
 impl WorkerError {
     /// Whether trying again is pointless until somebody changes a configuration.
-    fn is_permanent(&self) -> bool {
+    pub fn is_permanent(&self) -> bool {
         matches!(
             self,
             WorkerError::Config(_)
@@ -73,8 +76,9 @@ pub enum Outcome {
     },
     /// The worker was cancelled.
     Cancelled {
-        /// The task it was working on. Its lease is left to expire. A task claimed at
-        /// the last moment is given back instead and not mentioned.
+        /// The task it was working on. It was given back, unless the space could not be
+        /// reached; then its lease runs out. One claimed at the last moment is given back as
+        /// well, but not mentioned.
         task: Option<String>,
     },
     /// The task was consumed and a patch offered.
@@ -121,12 +125,42 @@ pub enum Outcome {
     },
 }
 
+/// One line for a log or a terminal.
+impl fmt::Display for Outcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let pause = "claiming nothing until";
+        match self {
+            Outcome::Idle => f.write_str("nothing to do"),
+            Outcome::Limited { until } => write!(f, "out of capacity, {pause} {until}"),
+            Outcome::Cancelled { task: None } => f.write_str("stopped"),
+            Outcome::Cancelled { task: Some(task) } => write!(f, "stopped while working on {task}"),
+            Outcome::Patched {
+                task, patch, diff, ..
+            } => write!(f, "offered patch #{patch} for {task} (diff {diff})"),
+            Outcome::Failed { task, reason } => write!(f, "no patch for {task}: {reason}"),
+            Outcome::LimitHit { task, until } => {
+                write!(f, "hit a usage limit on {task}, {pause} {until}")
+            }
+            Outcome::Refused {
+                task,
+                reason,
+                until,
+            } => write!(f, "no patch for {task}: {reason}; {pause} {until}"),
+            Outcome::LeaseLost { task } => {
+                write!(f, "lost the lease on {task}; the work is discarded")
+            }
+        }
+    }
+}
+
 /// A person's realm agent. See the crate documentation.
 pub struct Worker {
     pub(crate) config: WorkerConfig,
     pub(crate) space: Arc<dyn Space>,
     pub(crate) blobs: Arc<dyn BlobStore>,
     pub(crate) caps: Caps,
+    /// Has the newest trust policy found so far.
+    verifier: Mutex<Option<Verifier>>,
     state: Mutex<State>,
 }
 
@@ -179,6 +213,7 @@ impl Worker {
         config.check().map_err(WorkerError::Config)?;
         let worker = Worker {
             caps: config.harness.caps(),
+            verifier: Mutex::new(config.verifier.clone()),
             config,
             space,
             blobs,
@@ -197,13 +232,13 @@ impl Worker {
     pub async fn run(&self, cancel: CancellationToken) -> Result<(), WorkerError> {
         while !cancel.is_cancelled() {
             match self.work_one(Duration::from_secs(60 * 60), &cancel).await {
-                Ok(Outcome::Idle) => {}
+                Ok(Outcome::Idle | Outcome::Cancelled { task: None }) => {}
                 Ok(outcome) => {
-                    tracing::info!(principal = %self.config.principal, ?outcome, "worker");
+                    tracing::info!(principal = %self.config.principal, "{outcome}");
                 }
                 Err(error) if error.is_permanent() => return Err(error),
                 Err(error) => {
-                    tracing::warn!(principal = %self.config.principal, %error, "worker");
+                    tracing::warn!(principal = %self.config.principal, "trying again: {error}");
                     let pause = tokio::time::sleep(self.config.poll_interval);
                     let _ = cancel.run_until_cancelled(pause).await;
                 }
@@ -340,6 +375,9 @@ impl Worker {
             }
         }
 
+        self.refresh_trust().await?;
+        let verifier = self.verifier();
+        let judged = self.realms_with_a_patch().await?;
         let any = || Task::template_in(&self.config.space);
         let mut templates = Vec::new();
         if !self.config.realms.is_empty() {
@@ -368,7 +406,15 @@ impl Worker {
             }
             for task in snapshot.items {
                 seen.insert(task.id());
-                if task.envelope.lease.is_none() && !self.is_left_alone(task.id()) {
+                let genuine = verifier
+                    .as_ref()
+                    .map_or(true, |v| in_charge(v, &task.envelope, &task.realm));
+                if !genuine {
+                    tracing::debug!(id = task.id(), "ignoring a task written by a stranger");
+                } else if task.envelope.lease.is_none()
+                    && !judged.contains(&task.realm)
+                    && !self.is_left_alone(task.id())
+                {
                     tasks.push(task);
                 }
             }
@@ -387,11 +433,12 @@ impl Worker {
     /// Delegations to this person that hold, as far as the worker can tell.
     async fn delegations(&self) -> Result<Vec<Typed<Delegation>>, WorkerError> {
         let mine = Delegation::template_in(&self.config.space).grantee(self.config.person.as_str());
+        let verifier = self.verifier();
         let found = scan_kind(&self.space, &mine, SCAN).await?.items;
         Ok(found
             .into_iter()
             .filter(|d| !self.config.realms.contains(&d.realm))
-            .filter(|d| match self.check_delegation(d) {
+            .filter(|d| match check_delegation(verifier.as_ref(), d) {
                 Ok(()) => true,
                 Err(why) => {
                     tracing::warn!(id = d.id(), realm = %d.realm, %why, "delegation ignored");
@@ -401,18 +448,48 @@ impl Worker {
             .collect())
     }
 
-    /// Saves the person from working for nothing. The merge actor is what enforces
-    /// delegations.
-    fn check_delegation(&self, delegation: &Typed<Delegation>) -> Result<(), String> {
-        let Some(verifier) = &self.config.verifier else {
+    /// Realms in which a patch of this worker is waiting for its verdict, unless it has been
+    /// waiting for long.
+    async fn realms_with_a_patch(&self) -> Result<BTreeSet<String>, WorkerError> {
+        let mine = Patch::template_in(&self.config.space).author(self.config.person.as_str());
+        let found = scan_kind(&self.space, &mine, SCAN).await?;
+        let since = Utc::now()
+            .timestamp_millis()
+            .saturating_sub(i64::try_from(self.config.patch_wait.as_millis()).unwrap_or(i64::MAX));
+        Ok(found
+            .items
+            .into_iter()
+            .filter(|p| p.envelope.author == self.config.principal)
+            .filter(|p| p.envelope.created_at.0 > since)
+            .map(|p| p.item.realm)
+            .collect())
+    }
+
+    /// Adopts the newest trust policy in the space that the root signed. There is no way back
+    /// to an older one.
+    async fn refresh_trust(&self) -> Result<(), WorkerError> {
+        if self.config.verifier.is_none() {
             return Ok(());
-        };
-        let verified = delegation.verify(verifier).map_err(|e| e.to_string())?;
-        match verified.get::<mas_trust::Delegation>() {
-            Some(d) if Utc::now() < d.expires_at => Ok(()),
-            Some(d) => Err(format!("it expired at {}", d.expires_at)),
-            None => Err("it is no delegation".into()),
         }
+        let policies = TrustPolicy::template_in(&self.config.space);
+        let mut found = scan_kind(&self.space, &policies, SCAN).await?.items;
+        found.sort_by_key(|t| t.version);
+        // An update takes effect completely or not at all.
+        let mut verifier = self.verifier.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(verifier) = verifier.as_mut() {
+            for policy in &found {
+                if let Err(error) = verifier.update(&policy.item.envelope) {
+                    tracing::debug!(id = policy.id(), %error, "ignoring a trust policy");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The verifier with the newest trust policy known.
+    pub(crate) fn verifier(&self) -> Option<Verifier> {
+        let verifier = self.verifier.lock().unwrap_or_else(PoisonError::into_inner);
+        verifier.clone()
     }
 
     fn is_left_alone(&self, id: u64) -> bool {
@@ -611,6 +688,26 @@ impl Returned {
             starts,
             retry_at: Instant::now() + pause,
         }
+    }
+}
+
+/// Saves the person from working for nothing. The merge actor is what enforces delegations.
+fn check_delegation(
+    verifier: Option<&Verifier>,
+    delegation: &Typed<Delegation>,
+) -> Result<(), String> {
+    let Some(verifier) = verifier else {
+        return Ok(());
+    };
+    let verified = delegation.verify(verifier).map_err(|e| e.to_string())?;
+    if !written_by_owner(verifier, &delegation.envelope, &delegation.realm) {
+        // The signature cannot be taken back, but the tuple can.
+        return Err("it was not put up by the realm's owner".into());
+    }
+    match verified.get::<mas_trust::Delegation>() {
+        Some(d) if Utc::now() < d.expires_at => Ok(()),
+        Some(d) => Err(format!("it expired at {}", d.expires_at)),
+        None => Err("it is no delegation".into()),
     }
 }
 

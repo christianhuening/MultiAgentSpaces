@@ -163,6 +163,12 @@ async fn merge_records_that_do_not_count_block_nothing() {
     assert_eq!(tick.unverified.len(), 2);
     assert_eq!(tick.removals.len(), 1);
     let task = s.tasks(Contract).await.remove(0);
+    // No test looks at a file that describes the contract, so the agent has to be told.
+    let told = task.brief.constraints.join("\n");
+    assert!(
+        told.contains("take the old behaviour out of that as well"),
+        "{told}"
+    );
     let list = &task.brief.context.last().unwrap().content;
     assert!(list.contains(commit(0xb1).as_str()), "{list}");
     assert!(!list.contains(commit(2).as_str()), "{list}");
@@ -1049,31 +1055,20 @@ async fn one_impossible_task_does_not_hold_up_the_others() {
     assert!(tick.failures[0].contains("limit"), "{tick}");
 }
 
-/// The merge actors of all realms may write obligations. Nothing the owner has signed says
-/// that a realm was let off.
+/// Nothing the owner has signed says that a realm was let off.
 #[tokio::test]
 async fn a_waiver_nobody_signed_settles_nothing() {
     let s = Setup::fanned_out().await;
     s.prove("b", commit(1)).await;
     s.prove("c", commit(2)).await;
-    let old = s.obligation("d").await;
-    let stranger = s.handle(&names::merge_actor("b"));
-    transition(
-        &stranger,
-        &old,
-        &old.with_state(ObligationState::Waived),
-        NOW,
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    s.set("d", ObligationState::Waived).await;
     let waived = s.obligation("d").await;
     let tick = s.tick().await;
     assert!(tick.is_idle(), "{tick}");
     assert_eq!(ids(&tick.unverified), [waived.id()]);
     let u = &tick.unverified[0];
     assert_eq!((u.kind.as_str(), u.realm.as_str()), ("obligation", "d"));
-    assert_eq!(u.author, "merge-b");
+    assert_eq!(u.author, "merge-d");
 
     // The task goes the way of any other, and the obligation can be proven.
     s.clock.advance(STALL);
@@ -1139,21 +1134,22 @@ fn forged_removal(s: &Setup) -> Task {
 async fn a_removal_task_by_somebody_else_does_not_replace_the_genuine_one() {
     // It is waiting, held by an agent, worked off, or given up.
     for state in ["waiting", "held", "gone", "dead"] {
-        let s = Setup::new().await;
+        let s = Setup::without(&["d"]).await;
         let stranger = s.handle(&names::merge_actor("b"));
         let forged = forged_removal(&s);
         out_kind(&stranger, DEFAULT_SPACE, &forged).await.unwrap();
         match state {
             "held" => drop(s.claim("bob", "a", Contract).await),
-            "gone" => s.work_off("bob", "a", Contract).await,
+            "gone" => s.waste("bob", "a", Contract).await,
             "dead" => use_up_task(&s, "bob", "a", Contract, true).await,
             _ => {}
         }
         s.expand().await;
         let tick = s.tick().await;
-        assert_eq!(tick.fanned_out.len(), 3, "{state}");
+        assert_eq!(tick.fanned_out.len(), 2, "{state}");
         assert!(tick.problems.is_empty(), "{state}: nobody was late");
-        s.prove_all().await;
+        s.prove("b", commit(0xb0)).await;
+        s.prove("c", commit(0xb1)).await;
         let tick = s.tick().await;
         assert_eq!(tick.removals, [forged.key()], "{state}");
         let mut tasks = s.tasks(Contract).await;
@@ -1161,7 +1157,7 @@ async fn a_removal_task_by_somebody_else_does_not_replace_the_genuine_one() {
         assert_eq!(tasks.len(), 1, "{state}");
         assert!(!tasks[0].brief.objective.is_empty());
         assert!(s.tick().await.is_idle(), "{state}");
-        s.depend("dave", "e").await;
+        s.depend("dave", "d").await;
         assert_eq!(s.tick().await.problems.len(), 1, "{state}: now it is late");
     }
 }
@@ -1210,4 +1206,167 @@ async fn a_merge_record_without_a_contract_is_reported() {
         (tick.unreadable[0].id, &tick.unreadable[0].contract),
         (id, &None)
     );
+}
+
+/// Any merge actor may take any obligation and write another one.
+#[tokio::test]
+async fn what_a_stranger_does_to_an_obligation_is_undone() {
+    for state in ["taken", "exhausted", "elsewhere", "proven"] {
+        let s = Setup::fanned_out().await;
+        s.prove("b", commit(1)).await;
+        s.set("d", ObligationState::Stalled).await;
+        for realm in ["b", "c", "d"] {
+            let other = if realm == "b" { "c" } else { "b" };
+            let stranger = s.handle(&names::merge_actor(other));
+            let old = s.obligation(realm).await;
+            let mut step = Step::new().take(old.this());
+            let new = match state {
+                "taken" => None,
+                "exhausted" => Some(old.with_state(ObligationState::Exhausted).with_round(3)),
+                "proven" => Some(old.with_state(ObligationState::Proven)),
+                _ => Some(Obligation {
+                    target: "elsewhere".into(),
+                    ..old.item.clone()
+                }),
+            };
+            if let Some(new) = &new {
+                step = step.out_kind(DEFAULT_SPACE, new).unwrap();
+            }
+            stranger.step(&step, NOW).await.unwrap().unwrap();
+        }
+        let tick = s.tick().await;
+        let keys = ["inventory/b", "inventory/c", "inventory/d"];
+        assert_eq!(tick.restored, keys, "{state}");
+        assert!(tick.fanned_out.is_empty() && tick.removals.is_empty());
+        for (realm, state) in [
+            ("b", ObligationState::Proven),
+            ("c", ObligationState::Open),
+            ("d", ObligationState::Stalled),
+        ] {
+            let o = s.obligation(realm).await;
+            assert_eq!((o.state, o.round), (state, FIRST_ROUND), "{realm}");
+            assert_eq!(o.target, s.world.d1());
+        }
+        assert_eq!(s.tasks(Adapt).await.len(), 3);
+        assert!(s.tick().await.is_idle());
+    }
+}
+
+/// Any owner may take any dependency. Only what the realm's own owner withdraws is withdrawn.
+#[tokio::test]
+async fn a_dependency_somebody_else_took_stays_in_force() {
+    let s = Setup::new().await;
+    let take = |realm: &str| Step::new().take(Dependency::template().realm(realm).into());
+    // Before the fan-out, and for good measure under the key of the one that is gone.
+    let mallory = s.owner("bob");
+    let step = take("c").out_kind(
+        DEFAULT_SPACE,
+        &Dependency {
+            realm: "c".into(),
+            contract: CONTRACT.into(),
+        },
+    );
+    mallory.step(&step.unwrap(), NOW).await.unwrap().unwrap();
+    s.expand().await;
+    let tick = s.tick().await;
+    assert_eq!(tick.fanned_out.len(), 3, "{tick}");
+    let told: Vec<_> = tick.unverified.iter().map(|u| &*u.author).collect();
+    assert_eq!(told, ["owner-bob", "owner-carol"]);
+    assert!(tick.unverified[1].error.contains("owner-bob"));
+
+    // Withdrawn by its owner: the realm is let go, together with its task.
+    let dave = s.owner("dave");
+    dave.step(&take("d"), NOW).await.unwrap().unwrap();
+    let tick = s.tick().await;
+    assert_eq!(tick.withdrawn, ["inventory/d"]);
+    assert!(s.tasks(Adapt).await.iter().all(|t| t.realm != "d"));
+    s.prove("b", commit(1)).await;
+    assert!(s.tick().await.is_idle());
+    s.prove("c", commit(2)).await;
+    assert_eq!(s.tick().await.removals.len(), 1);
+}
+
+/// Unless somebody is at work: then what comes of it is taken first.
+#[tokio::test]
+async fn a_dependency_withdrawn_during_the_work_waits_for_its_end() {
+    let s = Setup::fanned_out().await;
+    let (agent, claimed) = s.claim("dave", "d", Adapt).await;
+    let gone = Step::new().take(Dependency::template().realm("d").into());
+    s.owner("dave").step(&gone, NOW).await.unwrap().unwrap();
+    assert!(s.tick().await.is_idle());
+    agent
+        .release(claimed.id(), claimed.fence, "enough")
+        .await
+        .unwrap();
+    assert_eq!(s.tick().await.withdrawn, ["inventory/d"]);
+    assert_eq!(s.all::<Obligation>().await.len(), 2);
+}
+
+/// Any owner may declare a dependency for a realm that is not theirs, or that does not exist.
+#[tokio::test]
+async fn a_dependency_declared_by_somebody_else_makes_nobody_wait() {
+    let s = Setup::without(&["c", "d"]).await;
+    s.depend("bob", "nowhere").await;
+    s.depend("bob", "c").await;
+    s.expand().await;
+    let tick = s.tick().await;
+    assert_eq!(tick.fanned_out, ["inventory/b"]);
+    assert_eq!(tick.unverified.len(), 2);
+    s.prove("b", commit(1)).await;
+    assert_eq!(s.tick().await.removals.len(), 1);
+}
+
+/// Any agent may consume any task, and any merge actor any patch.
+#[tokio::test]
+async fn work_that_was_made_to_disappear_is_put_out_again() {
+    let s = Setup::new().await;
+    let original = task_of(&s, "a", Expand).await;
+    s.waste("bob", "a", Expand).await;
+    assert_eq!(s.tick().await.restored, [original.key()]);
+    let again = task_of(&s, "a", Expand).await;
+    assert_eq!(again.item, original.item);
+    s.work_off("alice", "a", Expand).await;
+    assert!(s.tick().await.is_idle(), "a patch is being judged");
+    s.consume_patch("b", "a").await;
+    assert_eq!(s.tick().await.restored, [original.key()]);
+
+    s.expand().await;
+    s.tick().await;
+    let original = task_of(&s, "c", Adapt).await;
+    s.waste("bob", "c", Adapt).await;
+    assert_eq!(s.tick().await.restored, [original.key()]);
+    // In a later round it is a task for that round.
+    let o = s.obligation("c").await;
+    let actor = s.handle(&names::merge_actor("c"));
+    transition(&actor, &o, &o.with_round(2), NOW)
+        .await
+        .unwrap()
+        .unwrap();
+    let step = Step::new()
+        .take(task_of(&s, "c", Adapt).await.this())
+        .out_kind(DEFAULT_SPACE, &original.with_round(2))
+        .unwrap();
+    s.flow().step(&step, NOW).await.unwrap().unwrap();
+    s.work_off("carol", "c", Adapt).await;
+    s.consume_patch("b", "c").await;
+    let tick = s.tick().await;
+    assert_eq!(tick.restored, [original.with_round(2).key()]);
+    assert_eq!(task_of(&s, "c", Adapt).await.brief, original.brief);
+
+    s.prove_all().await;
+    s.tick().await;
+    let original = task_of(&s, "a", Contract).await;
+    s.waste("bob", "a", Contract).await;
+    assert_eq!(s.tick().await.restored, [original.key()]);
+    // Turned down in the last round, it is not lost but given up.
+    s.work_off("alice", "a", Contract).await;
+    s.consume_patch("a", "a").await;
+    let problem = Problem {
+        key: Problem::key_for(CONTRACT, &format!("exhausted:{}", original.key())),
+        state: IssueState::Closed,
+        text: String::new(),
+    };
+    let actor = s.handle(&names::merge_actor("a"));
+    out_kind(&actor, DEFAULT_SPACE, &problem).await.unwrap();
+    assert!(s.tick().await.is_idle());
 }

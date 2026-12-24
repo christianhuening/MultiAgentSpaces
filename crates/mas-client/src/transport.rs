@@ -192,6 +192,11 @@ fn refusal(status: StatusCode, body: &[u8]) -> Failure {
         Some(o) => format!("the server answered {status}: {}", o.message),
         None => format!("the server answered {status}"),
     };
+    if status == StatusCode::UNAUTHORIZED {
+        // The hub does not know whose token it is, and neither does the client.
+        let name = "(this token is not known to the server)".into();
+        return Failure::Final(SpaceError::UnknownPrincipal { name });
+    }
     // Not from a mas-server but from something in front of it.
     if status.is_server_error()
         || matches!(

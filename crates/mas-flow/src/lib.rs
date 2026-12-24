@@ -29,10 +29,19 @@
 //!   the newest one decides.
 //! - A change counts if an owner of the realm it names wrote it and that realm provides the
 //!   contract.
+//! - A dependency counts if an owner of the realm declared it, until that owner withdraws it.
+//!   That somebody else took the tuple changes nothing.
+//! - An obligation or task counts if the rules, an owner of the realm or its merge actor wrote
+//!   it. The rules take others away.
 //! - An obligation marked as waived settles nothing, since there is no statement by which its
 //!   owner could sign that. Its realm can still prove it.
 //! - The removal is issued once the rules have written the task. One by somebody else does
 //!   not take its place.
+//!
+//! Any merge actor can also take any obligation and consume any patch, and any agent any task.
+//! The space's history shows what was there, and the rules put it back. A realm whose owner
+//! withdraws the dependency is let go: its obligation is withdrawn with its task, unless it is
+//! proven already or a patch is being judged.
 //!
 //! What does not count triggers nothing and blocks nothing beyond that, and is listed in
 //! [`Tick::unverified`] and [`Status::unverified`].
@@ -46,9 +55,11 @@
 //! "No obligation is open" also holds before the obligations exist. The gate therefore
 //! rests on two facts:
 //!
-//! - Obligations are never withdrawn, only replaced by a successor in the same step, and
-//!   by one for a later change only after the removal has merged. Once a scan has shown a
-//!   consumer's obligation for this change, there is one until then.
+//! - Those in charge of an obligation only replace it, by a successor in the same step, and
+//!   by one for a later change only after the removal has merged; it is withdrawn only when
+//!   the consumer has withdrawn its dependency. If somebody else took it, the merge actor of the
+//!   provider still waits for that consumer: it goes by the dependencies in force and demands
+//!   a signed merge record for each.
 //! - Tuple ids only grow. If the newest dependency on the contract in a scan has id `n`,
 //!   then `absent(dependency{contract, id > n})` says that no dependency has been added
 //!   since.
@@ -66,7 +77,7 @@ mod world;
 
 pub use rules::{FlowConfig, Rules, Tick};
 pub use status::{
-    status, status_in, ChangeStatus, EvidenceStatus, ObligationStatus, RealmStatus, Removal,
-    RequestStatus, Status, TaskStatus,
+    status, status_in, ChangeStatus, EvidenceStatus, GivenBack, ObligationStatus, PatchStatus,
+    RealmStatus, Removal, RequestStatus, Status, TaskStatus,
 };
 pub use world::{Blocker, Unreadable, Unverified};

@@ -1,4 +1,5 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -57,6 +58,70 @@ impl ReplayReport {
     }
 }
 
+/// The state according to the live table.
+fn load(store: &Store) -> Result<State> {
+    let mut state = State::default();
+    for tuple in store.live()? {
+        state.put((tuple.id(), Some(tuple)));
+    }
+    if let Some(last) = store.last_record()? {
+        state.rev = last.rev;
+        state.last_id = last.last_id;
+    }
+    Ok(state)
+}
+
+/// Replays the log and holds the result against `memory` and the live table.
+fn compare(store: &Store, memory: &State) -> Result<ReplayReport> {
+    let mut replayed = State::default();
+    let mut differences = Vec::new();
+    store.records(0, |record| {
+        if let Err(e) = replayed.replay(&record) {
+            differences.push(format!("revision {}: {e}", record.rev));
+            return Ok(false);
+        }
+        Ok(true)
+    })?;
+    if (replayed.rev, replayed.last_id) != (memory.rev, memory.last_id) {
+        differences.push(format!(
+            "log ends at revision {} and id {}, memory at {} and {}",
+            replayed.rev, replayed.last_id, memory.rev, memory.last_id
+        ));
+    }
+    let table = store.live()?.into_iter().map(|s| (s.id(), s));
+    for (name, other) in [
+        ("memory", memory.tuples().clone()),
+        ("live table", table.collect()),
+    ] {
+        let ids: BTreeSet<u64> = replayed
+            .tuples()
+            .keys()
+            .chain(other.keys())
+            .copied()
+            .collect();
+        for id in ids {
+            if replayed.get(id) != other.get(&id) {
+                differences.push(format!("tuple {id} differs between log and {name}"));
+            }
+        }
+    }
+    Ok(ReplayReport {
+        rev: memory.rev,
+        live: memory.tuples().len(),
+        differences,
+    })
+}
+
+/// Like [`Engine::verify_replay`] for the database of a kernel that is not running, without
+/// changing what is in it: opening the space would already add a record to the log. Also
+/// returns the identifier of the space. Fails if a kernel has the database open.
+pub fn check_database(path: impl AsRef<Path>) -> Result<(String, ReplayReport)> {
+    let (store, space_id) = Store::open_existing(path.as_ref())?;
+    let state = load(&store)?;
+    let report = compare(&store, &state)?;
+    Ok((space_id, report))
+}
+
 /// How the guards of a step are satisfied.
 struct Solution {
     /// The tuple selected by each guard; `None` for `absent`.
@@ -70,14 +135,7 @@ impl Engine {
     pub fn open(location: &Location, config: Config, clock: Arc<dyn Clock>) -> Result<Engine> {
         config.validate()?;
         let store = Store::open(location, &config.space_id)?;
-        let mut state = State::default();
-        for tuple in store.live()? {
-            state.put((tuple.id(), Some(tuple)));
-        }
-        if let Some(last) = store.last_record()? {
-            state.rev = last.rev;
-            state.last_id = last.last_id;
-        }
+        let state = load(&store)?;
         let now = clock.now();
         let down_since = store.heartbeat()?;
         let mut engine = Engine {
@@ -108,6 +166,13 @@ impl Engine {
     #[cfg(test)]
     pub(crate) fn state(&self) -> &State {
         &self.state
+    }
+
+    /// Lets every write fail, or not any more.
+    #[cfg(test)]
+    pub(crate) fn refuse_writes(&self, on: bool) {
+        let pragma = format!("PRAGMA query_only = {on}");
+        self.store.raw().execute_batch(&pragma).unwrap();
     }
 
     pub fn config(&self) -> &Config {
@@ -398,43 +463,7 @@ impl Engine {
     /// Rebuilds the state from the log alone and compares it with the state in memory
     /// and the live table.
     pub fn verify_replay(&self) -> Result<ReplayReport> {
-        let mut replayed = State::default();
-        let mut differences = Vec::new();
-        self.store.records(0, |record| {
-            if let Err(e) = replayed.replay(&record) {
-                differences.push(format!("revision {}: {e}", record.rev));
-                return Ok(false);
-            }
-            Ok(true)
-        })?;
-        if (replayed.rev, replayed.last_id) != (self.state.rev, self.state.last_id) {
-            differences.push(format!(
-                "log ends at revision {} and id {}, memory at {} and {}",
-                replayed.rev, replayed.last_id, self.state.rev, self.state.last_id
-            ));
-        }
-        let table = self.store.live()?.into_iter().map(|s| (s.id(), s));
-        for (name, other) in [
-            ("memory", self.state.tuples().clone()),
-            ("live table", table.collect()),
-        ] {
-            let ids: BTreeSet<u64> = replayed
-                .tuples()
-                .keys()
-                .chain(other.keys())
-                .copied()
-                .collect();
-            for id in ids {
-                if replayed.get(id) != other.get(&id) {
-                    differences.push(format!("tuple {id} differs between log and {name}"));
-                }
-            }
-        }
-        Ok(ReplayReport {
-            rev: self.state.rev,
-            live: self.state.tuples().len(),
-            differences,
-        })
+        compare(&self.store, &self.state)
     }
 
     /// Spaces and kinds in which something changed, or became available, since the

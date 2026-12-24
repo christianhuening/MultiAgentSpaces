@@ -177,6 +177,43 @@ async fn a_forged_report_changes_nothing() {
     assert_eq!(seen.run().failed_tests, ["mas-runner:report"]);
 }
 
+/// The easy ways to make every test pass. What is only set, or put back, is no concern.
+#[tokio::test]
+async fn code_that_replaces_parts_of_the_framework_passes_nothing() {
+    let s = Setup::new().await;
+    for (trick, part) in [
+        (
+            "unittest.TestCase.run = lambda self, result: (
+    result.startTest(self), result.addSuccess(self), result.stopTest(self))",
+            "TestCase.run",
+        ),
+        (
+            "unittest.TestCase.assertEqual = lambda *args: None",
+            "TestCase.assertEqual",
+        ),
+        (
+            "sys.modules['__main__'].Result.addFailure = lambda self, test, _: self.addSuccess(test)",
+            "Result.addFailure",
+        ),
+    ] {
+        let body = format!("    def test_bad(self): self.assertEqual(1, 2)\n{trick}\n");
+        let seen = run(&s, &body).await;
+        assert_eq!(seen.result(), Failed, "{part}");
+        assert!(seen.run().passed_tests.is_empty(), "{part}");
+        assert_eq!(seen.run().failed_tests, ["mas-runner:report"], "{part}");
+        let log = s.log(&seen).await;
+        assert!(log.contains(&format!("replaced {part}")), "{log}");
+    }
+    let body = "    def test_good(self):
+        from unittest import mock
+        with mock.patch.object(unittest.TestCase, 'fail', lambda self: None):
+            self.fail()
+unittest.TestCase.maxDiff = None
+unittest.TestCase.assertAnything = lambda self: None
+";
+    assert_eq!(run(&s, body).await.result(), Passed);
+}
+
 #[tokio::test]
 async fn leaving_early_is_a_failure() {
     let s = Setup::new().await;

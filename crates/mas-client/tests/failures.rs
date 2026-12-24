@@ -138,6 +138,14 @@ async fn answers_from_something_else_than_the_server() {
         assert_eq!(matches!(e, SpaceError::Invalid { .. }), !transient, "{e}");
         assert!(!e.to_string().contains("tok"), "{e}");
     }
+    // An unknown token: those who go on trying for ever must be able to tell.
+    let unknown = r#"{"code":"unauthorized","message":"the bearer token is not known"}"#;
+    for body in [unknown, "<html>"] {
+        let server = Scripted::new(vec![(401, body.into())]).await;
+        let e = server.client().rd(&t(), Duration::ZERO).await.unwrap_err();
+        assert!(matches!(e, SpaceError::UnknownPrincipal { .. }), "{e}");
+        assert_eq!(server.requests(), 1);
+    }
     let server = Scripted::new(vec![(200, "<html>".into())]).await;
     let e = server.client().info().await.unwrap_err();
     assert!(matches!(e, SpaceError::Unavailable { .. }), "{e}");

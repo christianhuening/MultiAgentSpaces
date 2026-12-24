@@ -1,0 +1,50 @@
+[package]
+name = "mas-cli"
+description = "The `mas` command: hub, actors, owner moves, evidence bundles and the demo"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[[bin]]
+name = "mas"
+path = "src/main.rs"
+
+[dependencies]
+async-trait = "0.1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
+clap = { version = "4", features = ["derive", "env"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+getrandom = "0.2"
+hex = "0.4"
+mas-client = { path = "../mas-client", version = "0.1.0" }
+mas-core = { path = "../mas-core", version = "0.1.0" }
+mas-demo = { path = "../mas-demo", version = "0.1.0" }
+mas-flow = { path = "../mas-flow", version = "0.1.0" }
+mas-harness = { path = "../mas-harness", version = "0.1.0" }
+mas-kernel = { path = "../mas-kernel", version = "0.1.0" }
+mas-merge = { path = "../mas-merge", version = "0.1.0" }
+mas-runner = { path = "../mas-runner", version = "0.1.0" }
+mas-server = { path = "../mas-server", version = "0.1.0" }
+mas-trust = { path = "../mas-trust", version = "0.1.0" }
+mas-vocab = { path = "../mas-vocab", version = "0.1.0" }
+mas-worker = { path = "../mas-worker", version = "0.1.0" }
+nix = { version = "0.30", default-features = false, features = ["fs", "process", "signal"] }
+serde = { version = "1", features = ["derive"] }
+# Payload floats must survive the trip unchanged.
+serde_json = { version = "1", features = ["float_roundtrip"] }
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-util = "0.7"
+toml = { version = "1", default-features = false, features = ["display", "parse", "serde", "std"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["ansi", "chrono", "fmt", "std"] }
+
+[dev-dependencies]
+wiremock = "0.6"

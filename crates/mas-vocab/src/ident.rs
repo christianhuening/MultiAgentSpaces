@@ -20,7 +20,7 @@ const MAX_NAME_BYTES: usize = 200;
 pub struct IdentError {
     /// The type of identifier.
     pub what: &'static str,
-    /// The offending value, shortened.
+    /// The offending value, shortened and without the user part of a URL.
     pub value: String,
     /// The rule it breaks.
     pub why: &'static str,
@@ -28,9 +28,16 @@ pub struct IdentError {
 
 impl IdentError {
     fn new(what: &'static str, value: &str, why: &'static str) -> Self {
+        // Errors end up in logs, so what may be a password in a URL must not be in them.
+        let shown = match (value.split_once("://"), value.rfind('@')) {
+            (Some((scheme, _)), Some(at)) if at > scheme.len() => {
+                format!("{scheme}://...{}", &value[at..])
+            }
+            _ => value.to_owned(),
+        };
         IdentError {
             what,
-            value: value.chars().take(100).collect(),
+            value: shown.chars().take(100).collect(),
             why,
         }
     }
@@ -167,9 +174,15 @@ fn check_url(s: &str) -> Result<(), &'static str> {
     if s.contains(char::is_whitespace) {
         return Err("contains whitespace");
     }
-    let (scheme, rest) = s
-        .split_once("://")
-        .ok_or("neither an absolute path nor a URL")?;
+    let Some((scheme, rest)) = s.split_once("://") else {
+        // What `git clone` takes as well and hosting services show.
+        return Err(match s.split_once(':') {
+            Some((host, path)) if !host.is_empty() && !host.contains('/') && !path.is_empty() => {
+                "written like for scp: write it as ssh://user@host/path"
+            }
+            _ => "neither an absolute path nor a URL",
+        });
+    };
     let authority = rest.split('/').next().unwrap_or("");
     match scheme {
         "file" if rest.starts_with('/') => Ok(()),
@@ -206,7 +219,7 @@ fn check_rel_path(s: &str) -> Result<(), &'static str> {
 /// Checks a name used in keys: realm, contract, version, person and the like. It must not
 /// be empty, longer than 200 bytes, or contain `/` (which separates the parts of a key)
 /// or control characters.
-pub(crate) fn check_name(s: &str) -> Result<(), &'static str> {
+pub fn check_name(s: &str) -> Result<(), &'static str> {
     if s.is_empty() {
         Err("is empty")
     } else if s.len() > MAX_NAME_BYTES {
@@ -346,6 +359,26 @@ mod tests {
             "https://h/ b",
         ] {
             assert!(RepoUrl::new(bad).is_err(), "{bad}");
+        }
+        // The form hosting services show is the one people try first.
+        let e = RepoUrl::new("git@example.org:team/b.git").unwrap_err();
+        assert!(e.to_string().contains("ssh://user@host/path"), "{e}");
+    }
+
+    #[test]
+    fn a_refused_url_does_not_show_its_credentials() {
+        for bad in [
+            "https://user:hunter2@h/b",
+            "https://hunter2@h/b",
+            "http://user:hunter2@h/b",
+            "ssh://user:hunter2@/b",
+            "ssh://user:hunter2@h/ b",
+            "https://user:hunter2/x@h@/ b",
+        ] {
+            let e = RepoUrl::new(bad).unwrap_err();
+            let told = format!("{e} {e:?}");
+            assert!(!told.contains("hunter2"), "{told}");
+            assert!(told.contains("/b") || told.contains("/ b"), "{told}");
         }
     }
 

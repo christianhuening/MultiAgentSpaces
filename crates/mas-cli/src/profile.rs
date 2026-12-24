@@ -1,0 +1,312 @@
+//! What one participant needs to take part: a single TOML file.
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use mas_trust::PublicKey;
+use serde::{Deserialize, Serialize};
+
+use crate::files::{check_private, create_private};
+use crate::span::Span;
+use crate::{Error, Result};
+
+/// The bearer token of a principal. Its `Debug` output does not show it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Token(String);
+
+impl Token {
+    /// Wraps a token.
+    pub fn new(token: impl Into<String>) -> Self {
+        Token(token.into())
+    }
+
+    /// The token itself, for an `Authorization` header or a search for leaks.
+    pub fn reveal(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Token {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Token(…)")
+    }
+}
+
+/// A participant: who it is, where the hub is and what it trusts.
+///
+/// ```toml
+/// url = "https://hub.example.org"
+/// token = "…"
+/// principal = "agent-bob"
+/// person = "bob"                  # for workers
+/// space_id = "acme-dev"
+/// key = "agent-bob.json"          # if it signs; relative to this file
+/// root = "9f86d081…"              # the pinned root public key, 64 hex digits
+/// realms = ["billing"]
+///
+/// [worker]                        # optional, like [runner], [merge] and [flow]
+/// lease = "2m"
+/// ```
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Profile {
+    /// Base URL of the hub.
+    pub url: String,
+    /// Bearer token that identifies the principal to the hub.
+    pub token: Token,
+    /// The principal the token belongs to. Checked against what the hub says.
+    pub principal: String,
+    /// The person behind the principal, as in the trust policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person: Option<String>,
+    /// Identifier of the hub's space, which evidence names as its audience. Checked against
+    /// what the hub says.
+    pub space_id: String,
+    /// Name of the tuple space.
+    #[serde(default = "default_space")]
+    pub space: String,
+    /// Key file this participant signs with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<PathBuf>,
+    /// The root public key. Everything signed is verified against it, so it has to come from
+    /// somebody trustworthy and not from the hub.
+    pub root: PublicKey,
+    /// Realms this participant answers for.
+    #[serde(default)]
+    pub realms: Vec<String>,
+    /// Settings for `mas run worker`.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub worker: WorkerTuning,
+    /// Settings for `mas run runner`.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub runner: RunnerTuning,
+    /// Settings for `mas run merge`.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub merge: MergeTuning,
+    /// Settings for `mas run flow`.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub flow: FlowTuning,
+}
+
+fn default_space() -> String {
+    mas_vocab::DEFAULT_SPACE.into()
+}
+
+fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
+}
+
+/// Declares a table of optional settings. What is absent has the default of the library.
+macro_rules! tuning {
+    ($(#[$doc:meta])* $name:ident { $($(#[$fdoc:meta])* $field:ident: $ty:ty,)* }) => {
+        $(#[$doc])*
+        #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+        #[serde(default, deny_unknown_fields)]
+        pub struct $name {
+            $($(#[$fdoc])*
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub $field: Option<$ty>,)*
+        }
+    };
+}
+
+tuning! {
+    /// Settings of a worker; see `mas_worker::WorkerConfig`.
+    WorkerTuning {
+        /// How long a task stays claimed without renewal.
+        lease: Span,
+        /// How often the lease is renewed; a third of `lease` if absent.
+        renew_every: Span,
+        /// Longest time between two looks for work.
+        poll: Span,
+        /// Longest time for one task.
+        max_wall_clock: Span,
+        /// Most model turns per task.
+        max_turns: u32,
+        /// Most US dollars per task.
+        max_budget_usd: f64,
+        /// Longest time for storing and offering a patch.
+        finish_timeout: Span,
+        /// Pause after a limit without a known end.
+        limit_pause: Span,
+        /// Where checkouts are made; a fresh temporary directory if absent.
+        work_dir: PathBuf,
+    }
+}
+
+tuning! {
+    /// Settings of a runner; see `mas_runner::RunnerConfig`.
+    RunnerTuning {
+        /// How long a request stays claimed without renewal.
+        lease: Span,
+        /// Longest wait for a request in one go.
+        poll: Span,
+        /// Longest time for one run of a test kit.
+        run_timeout: Span,
+        /// Longest time for fetching repositories and kits.
+        prepare_timeout: Span,
+        /// Python interpreter. If it is started by a wrapper, for example to confine the
+        /// tests, the path of the wrapper.
+        python: PathBuf,
+        /// `PATH` given to the tests.
+        test_path: String,
+        /// Where checkouts are made; a fresh temporary directory if absent.
+        work_dir: PathBuf,
+    }
+}
+
+tuning! {
+    /// Settings of a merge actor; see `mas_merge::MergeConfig`.
+    MergeTuning {
+        /// How long a patch stays claimed without renewal.
+        lease: Span,
+        /// Longest wait between two looks at the space.
+        poll: Span,
+        /// How long to wait for the evidence on a patch before giving it back.
+        evidence_timeout: Span,
+        /// How long a patch that was given back is left alone.
+        retry_after: Span,
+        /// Time between two passes of the reconciler.
+        reconcile_every: Span,
+        /// Rounds of a task before a person has to look at it.
+        max_rounds: u32,
+    }
+}
+
+tuning! {
+    /// Settings of the flow rules; see `mas_flow::FlowConfig`.
+    FlowTuning {
+        /// How long an unclaimed task waits for its owner before delegates may take it.
+        stall_after: Span,
+        /// Longest wait before the rules are applied anyway.
+        resync: Span,
+        /// Pause after the hub could not be reached.
+        retry_pause: Span,
+    }
+}
+
+/// A parser's message without the values it quotes: one may be a token in the wrong place.
+pub(crate) fn without_values(message: &str) -> String {
+    let mut parts = message.split('"');
+    let mut shown = parts.next().unwrap_or_default().to_owned();
+    while let Some(_quoted) = parts.next() {
+        shown.push_str("(a value)");
+        shown.push_str(parts.next().unwrap_or_default());
+    }
+    shown
+}
+
+impl Profile {
+    /// Reads a profile. Refuses a file that others may read, since it holds a token. A
+    /// relative key path is relative to the profile's directory. Error messages do not
+    /// repeat values from the file.
+    pub fn load(path: &Path) -> Result<Self> {
+        check_private(path)?;
+        let text = std::fs::read_to_string(path).map_err(Error::io(path))?;
+        let mut profile: Profile = toml::from_str(&text).map_err(|e| {
+            let line = e.span().map(|s| {
+                let before = text.bytes().take(s.start);
+                before.filter(|b| *b == b'\n').count() + 1
+            });
+            let line = line.map_or(String::new(), |n| format!(" line {n}:"));
+            Error::new(format!(
+                "{}:{line} {}",
+                path.display(),
+                without_values(e.message())
+            ))
+        })?;
+        if let Some(dir) = path.parent() {
+            profile.key = profile.key.map(|key| dir.join(key));
+        }
+        Ok(profile)
+    }
+
+    /// Writes a new file with mode 0600.
+    pub fn save(&self, path: &Path) -> Result<()> {
+        let text = toml::to_string(self).map_err(|e| {
+            Error::new(format!(
+                "cannot write a profile: {}",
+                without_values(&e.to_string())
+            ))
+        })?;
+        create_private(path, text.as_bytes())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mas_trust::KeyPair;
+    use std::time::Duration;
+
+    fn profile() -> Profile {
+        Profile {
+            url: "http://127.0.0.1:1".into(),
+            token: Token::new("tok-secret"),
+            principal: "agent-bob".into(),
+            person: Some("bob".into()),
+            space_id: "s".into(),
+            space: default_space(),
+            key: Some("k.json".into()),
+            root: KeyPair::from_seed([1; 32]).public(),
+            realms: vec!["b".into()],
+            worker: WorkerTuning {
+                lease: Some(Span(Duration::from_secs(5))),
+                ..Default::default()
+            },
+            runner: RunnerTuning::default(),
+            merge: MergeTuning::default(),
+            flow: FlowTuning::default(),
+        }
+    }
+
+    #[test]
+    fn round_trip_and_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("p.toml");
+        let written = profile();
+        written.save(&path).unwrap();
+        assert!(written.save(&path).is_err(), "never overwrites");
+        let read = Profile::load(&path).unwrap();
+        assert_eq!(read.key, Some(dir.path().join("k.json")));
+        assert_eq!(
+            Profile {
+                key: written.key.clone(),
+                ..read
+            },
+            written
+        );
+        assert!(!format!("{written:?}").contains("tok-secret"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+            let open = std::fs::Permissions::from_mode(0o640);
+            std::fs::set_permissions(&path, open).unwrap();
+            let error = Profile::load(&path).unwrap_err().to_string();
+            assert!(error.contains("chmod 600"), "{error}");
+        }
+    }
+
+    #[test]
+    fn errors_do_not_repeat_the_token() {
+        let dir = tempfile::tempdir().unwrap();
+        for (i, text) in [
+            "url = \"u\"\nrealms = \"tok-secret\"\n",
+            "url = \"u\"\n\"tok-secret\n",
+            "token = \"tok-secret\"\ntoken = \"tok-secret\"\n",
+            "url = tok-secret\n",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let path = dir.path().join(format!("{i}.toml"));
+            create_private(&path, text.as_bytes()).unwrap();
+            let error = Profile::load(&path).unwrap_err().to_string();
+            assert!(!error.contains("tok-secret"), "{error}");
+            assert!(error.contains("line"), "{error}");
+        }
+    }
+}

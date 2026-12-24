@@ -5,14 +5,14 @@ use std::fmt;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
-use mas_core::{Constraint, Envelope, Guard, MetaKey, Range, Space, Step, Stored, Template};
+use mas_core::{Constraint, EventKind, Guard, MetaKey, Range, Space, Step, Stored, Template};
 use mas_trust::{TaskRole, Verifier};
 use mas_vocab::kinds::{
-    Change, Dependency, IssueState, MergeRecord, Obligation, ObligationState, Problem, Question,
-    Realm, Task, TrustPolicy,
+    Change, Dependency, IssueState, MergeRecord, Obligation, ObligationState, Patch, Problem,
+    Question, Realm, Task, TrustPolicy,
 };
 use mas_vocab::{
-    check_change, roles, scan_kind, written_by_merge_actor, written_by_owner, Kind, Merges,
+    check_change, in_charge, roles, scan_kind, written_by_owner, Dependencies, Kind, Merges,
     TemplateOf, Typed, VocabError,
 };
 use serde::Serialize;
@@ -40,7 +40,11 @@ pub struct Unreadable {
 /// - a merge record or evidence that no key trusted to speak for the realm has signed as it
 ///   stands, or whose key was revoked since;
 /// - a change that was not proposed by an owner of a realm that provides the contract;
-/// - an obligation marked as waived: there is no statement by which its owner could sign that.
+/// - an obligation marked as waived: there is no statement by which its owner could sign that;
+/// - a dependency, obligation or task that neither the realm's owner nor, for the latter two,
+///   the flow rules or the realm's merge actor wrote.
+///
+/// A dependency that somebody other than its owner took away is listed too. It stays in force.
 ///
 /// The hub's permissions know roles, not realms, so an owner or merge actor of any realm may
 /// have written it.
@@ -178,12 +182,20 @@ pub(crate) struct World {
     last_merge: u64,
     /// Changes and merge records that do not count, and waivers.
     pub unverified: Vec<Unverified>,
-    pub dependencies: Vec<Typed<Dependency>>,
+    pub dependencies: Dependencies,
+    /// Those written by somebody in charge of the realm.
     pub obligations: Vec<Typed<Obligation>>,
-    /// Includes dead-lettered ones.
+    /// The others. They count for nothing, but can be in the way.
+    pub foreign_obligations: Vec<Typed<Obligation>>,
+    /// Id of the last obligation seen, readable or not.
+    last_obligation: u64,
+    /// Whoever wrote them. Includes dead-lettered ones.
     pub tasks: Vec<Typed<Task>>,
     /// Id of the last task seen, readable or not.
     last_task: u64,
+    /// Undecided, whoever wrote them. Includes dead-lettered ones, which the merge actor turns
+    /// down.
+    pub patches: Vec<Typed<Patch>>,
     /// Open ones.
     pub questions: Vec<Typed<Question>>,
     /// Open ones, about any contract.
@@ -294,12 +306,33 @@ impl World {
                 .iter()
                 .map(|(m, e)| Unverified::new(m, &m.realm, &m.contract, e)),
         );
-        let dependencies = scan
-            .all(Dependency::template_in(name).contract(which()))
+        // Unreadable ones can only be found among those that are there.
+        scan.all(Dependency::template_in(name).contract(which()))
             .await?;
+        let dependencies = Dependencies::read(space, name, &verifier, contract).await?;
+        unverified.extend(dependencies.foreign.iter().map(|d| {
+            let why = "not declared by an owner of the realm";
+            Unverified::new(d, &d.realm, &d.contract, why)
+        }));
+        unverified.extend(dependencies.in_force.iter().filter_map(|d| {
+            let taker = dependencies.taken.get(&d.id())?;
+            let why = format!(
+                "taken away by {taker}, who did not declare it; it stays in force until its \
+                 owner declares and withdraws it"
+            );
+            Some(Unverified::new(d, &d.realm, &d.contract, why))
+        }));
         let obligations = scan
             .all(Obligation::template_in(name).contract(which()))
             .await?;
+        let last_obligation = scan.last(&obligations);
+        let (obligations, foreign_obligations): (Vec<_>, Vec<_>) = obligations
+            .into_iter()
+            .partition(|o| in_charge(&verifier, &o.envelope, &o.realm));
+        unverified.extend(foreign_obligations.iter().map(|o| {
+            let why = "written by nobody in charge of the realm";
+            Unverified::new(o, &o.realm, &o.contract, why)
+        }));
         unverified.extend(
             obligations
                 .iter()
@@ -314,6 +347,19 @@ impl World {
             .meta(MetaKey::Dead, Constraint::Exists);
         let tasks = scan.all(tasks).await?;
         let last_task = scan.last(&tasks);
+        unverified.extend(
+            tasks
+                .iter()
+                .filter(|t| !in_charge(&verifier, &t.envelope, &t.realm))
+                .map(|t| {
+                    let why = "written by nobody in charge of the realm";
+                    Unverified::new(t, &t.realm, &t.contract, why)
+                }),
+        );
+        let patches = Patch::template_in(name)
+            .contract(which())
+            .meta(MetaKey::Dead, Constraint::Exists);
+        let patches = scan.all(patches).await?;
         let questions = Question::template_in(name)
             .contract(which())
             .state(IssueState::Open);
@@ -332,8 +378,11 @@ impl World {
             unverified,
             dependencies,
             obligations,
+            foreign_obligations,
+            last_obligation,
             tasks,
             last_task,
+            patches,
             questions,
             problems,
             unreadable: scan.unreadable,
@@ -373,14 +422,85 @@ impl World {
         contract: &'a str,
     ) -> impl Iterator<Item = &'a Typed<Dependency>> {
         self.dependencies
+            .in_force
             .iter()
             .filter(move |d| d.contract == contract)
+    }
+
+    /// Whether the tuple of a dependency in force is still there.
+    pub fn is_there(&self, dependency: &Typed<Dependency>) -> bool {
+        !self.dependencies.taken.contains_key(&dependency.id())
     }
 
     pub fn obligation(&self, contract: &str, realm: &str) -> Option<&Typed<Obligation>> {
         self.obligations
             .iter()
             .find(|o| o.contract == contract && o.realm == realm)
+    }
+
+    /// Matches declarations by a realm these scans missed.
+    pub fn newer_dependency(&self, contract: &str, realm: &str) -> Template {
+        Dependency::template_in(&self.space)
+            .contract(contract)
+            .realm(realm)
+            .meta(MetaKey::Id, after(self.dependencies.last))
+            .into()
+    }
+
+    /// Matches obligations of a realm these scans missed.
+    pub fn newer_obligation(&self, contract: &str, realm: &str) -> Template {
+        Obligation::template_in(&self.space)
+            .contract(contract)
+            .realm(realm)
+            .meta(MetaKey::Id, after(self.last_obligation))
+            .into()
+    }
+
+    /// The last obligation somebody in charge wrote for a realm that has none now. Those in
+    /// charge replace it in one step, so then somebody else took it.
+    pub async fn former_obligation(
+        &self,
+        space: &(impl Space + ?Sized),
+        contract: &str,
+        realm: &str,
+    ) -> Result<Option<Typed<Obligation>>, VocabError> {
+        let template = Obligation::template_in(&self.space)
+            .contract(contract)
+            .realm(realm);
+        self.last_out(space, &template, realm, 0).await
+    }
+
+    /// The last tuple of its kind that somebody in charge of the realm wrote after `since`.
+    async fn last_out<T: Kind>(
+        &self,
+        space: &(impl Space + ?Sized),
+        template: &Template,
+        realm: &str,
+        mut since: u64,
+    ) -> Result<Option<Typed<T>>, VocabError> {
+        let mut last = None;
+        loop {
+            let batch = space
+                .events(template, since, EVENTS, Duration::ZERO)
+                .await?;
+            if batch.events.is_empty() {
+                return Ok(last);
+            }
+            since = batch.next_rev;
+            for event in batch.events {
+                if event.kind == EventKind::Out
+                    && in_charge(&self.verifier, &event.tuple.envelope, realm)
+                {
+                    last = Typed::try_from(event.tuple).ok().or(last);
+                }
+            }
+        }
+    }
+
+    /// Whether a change comes before another version of the contract.
+    pub fn is_before(&self, change: &Change, version: &str) -> bool {
+        let of = |v| self.position(&change.contract, v);
+        matches!((of(&change.to), of(version)), (Some(a), Some(b)) if a < b)
     }
 
     /// Position of a version in the contract's chain of changes. A change can only be
@@ -525,7 +645,7 @@ impl World {
     fn nothing_open(&self, change: &Change) -> Step {
         let (contract, to) = (&change.contract, &change.to);
         let space = self.space.as_str();
-        let newest = self.consumers(contract).map(|d| d.id()).max().unwrap_or(0);
+        let newest = self.dependencies.last;
         Step::new()
             .absent(
                 Obligation::template_in(space)
@@ -615,12 +735,64 @@ impl World {
         })
     }
 
-    /// Whether a task for the realm was written by somebody whose business it is: the rules,
-    /// the owner, or the realm's merge actor, which puts turned-down work out again.
-    fn in_charge(&self, envelope: &Envelope, realm: &str) -> bool {
-        envelope.role == roles::FLOW
-            || written_by_owner(&self.verifier, envelope, realm)
-            || written_by_merge_actor(&self.verifier, envelope, realm)
+    /// Whether somebody whose business it is wrote the task.
+    pub fn is_genuine(&self, task: &Typed<Task>) -> bool {
+        in_charge(&self.verifier, &task.envelope, &task.realm)
+    }
+
+    /// The last task for this work, if it was consumed and nothing came of it: there is no
+    /// task, no patch for it is waiting for a decision, and none was turned down for good.
+    /// With it, the guards under which that is still so.
+    ///
+    /// A worker consumes the task and offers its patch in one step, and the merge actor
+    /// consumes the patch together with writing what follows. But any agent may consume any
+    /// task and any merge actor any patch, and then the work would be lost.
+    pub async fn lost_task(
+        &self,
+        space: &(impl Space + ?Sized),
+        change: &Typed<Change>,
+        realm: &str,
+        role: TaskRole,
+    ) -> Result<Option<(Task, Step)>, VocabError> {
+        let (contract, target) = (&change.contract, &change.to);
+        let waiting = self.tasks.iter().any(|t| {
+            (t.realm.as_str(), t.role, &t.contract, &t.target) == (realm, role, contract, target)
+                && !t.envelope.dead
+                && self.is_genuine(t)
+        });
+        let judged = self.patches.iter().any(|p| {
+            (p.realm.as_str(), p.role, &p.contract, &p.target) == (realm, role, contract, target)
+        });
+        if waiting || judged {
+            return Ok(None);
+        }
+        let tasks = Task::template_in(&self.space)
+            .realm(realm)
+            .role(role)
+            .contract(contract)
+            .target(target);
+        let since = change.envelope.rev.saturating_sub(1);
+        let last = self.last_out::<Task>(space, &tasks, realm, since).await?;
+        // One given up after too many attempts is dealt with elsewhere.
+        let Some(last) = last.filter(|l| self.tasks.iter().all(|t| t.id() != l.id())) else {
+            return Ok(None);
+        };
+        let patches = Patch::template_in(&self.space)
+            .realm(realm)
+            .role(role)
+            .contract(contract)
+            .target(target);
+        let exhausted = format!("exhausted:{}", last.key());
+        let guards = Step::new()
+            .absent(tasks.meta(MetaKey::Id, after(self.last_task)).into())
+            .absent(patches.clone().into())
+            .absent(patches.meta(MetaKey::Dead, true).into())
+            .absent(
+                Problem::template_in(&self.space)
+                    .key(Problem::key_for(contract, &exhausted))
+                    .into(),
+            );
+        Ok(Some((last.item, guards)))
     }
 
     /// The provider's task for this kind of work, if it was given up after too many failed
@@ -637,9 +809,7 @@ impl World {
             return Ok(None);
         }
         let tasks = self.provider_tasks(change, role);
-        let last = tasks
-            .filter(|t| self.in_charge(&t.envelope, &t.realm))
-            .max_by_key(|t| t.id());
+        let last = tasks.filter(|t| self.is_genuine(t)).max_by_key(|t| t.id());
         let Some(dead) = last.filter(|t| t.envelope.dead) else {
             return Ok(None);
         };
@@ -655,7 +825,8 @@ impl World {
                 return Ok(Some(dead));
             }
             let again = |t: &Stored| {
-                self.in_charge(&t.envelope, &dead.realm) && Task::from_tuple(&t.tuple).is_ok()
+                in_charge(&self.verifier, &t.envelope, &dead.realm)
+                    && Task::from_tuple(&t.tuple).is_ok()
             };
             if batch.events.iter().any(|e| again(&e.tuple)) {
                 return Ok(None);

@@ -153,9 +153,10 @@ async fn an_intent_overtaken_by_another_commit_is_dropped() {
     let intents = b.all::<MergeIntent>().await;
     assert!(intents.iter().all(|i| i.realm != "b"));
     assert!(b.records("b").await.is_empty());
-    assert_eq!(b.obligation("b").await, (ObligationState::Open, 2));
+    // The same round again: that the branch has moved is nobody's fault.
+    assert_eq!(b.obligation("b").await, (ObligationState::Open, 1));
     let task = b.tasks("b").await.remove(0);
-    assert_eq!((task.round, task.item.base_hint), (2, Some(head)));
+    assert_eq!((task.round, task.item.base_hint), (1, Some(head)));
 
     b.offer("bob", "b", "stock_report/x.py").await;
     b.expect_merge("b").await;
@@ -225,8 +226,8 @@ async fn a_patch_given_up_without_a_decision_is_rejected() {
     let report = reconcile(&b).await;
     assert_eq!(report.patch, patch);
     rejected(report.outcome, reason::GIVEN_UP);
-    assert_eq!(b.tasks("b").await[0].round, 2);
-    assert_eq!(b.obligation("b").await, (ObligationState::Open, 2));
+    assert_eq!(b.tasks("b").await[0].round, 1);
+    assert_eq!(b.obligation("b").await, (ObligationState::Open, 1));
     // Once.
     let again = b.actor("b").reconcile(&CancellationToken::new()).await;
     assert_eq!(again.unwrap(), []);

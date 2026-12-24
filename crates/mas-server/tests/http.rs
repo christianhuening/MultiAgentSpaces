@@ -64,11 +64,11 @@ async fn requests_without_a_known_token_are_refused() {
         .scan(&Template::new("dev", "x"), 1)
         .await
         .unwrap_err();
-    assert!(matches!(e, SpaceError::Invalid { .. }), "{e}");
+    assert!(matches!(e, SpaceError::UnknownPrincipal { .. }), "{e}");
     assert!(!format!("{e} {e:?} {stranger:?}").contains("secret-but-wrong"));
     // The refusal arrives even while the client is busy sending.
     let e = stranger.put_blob(vec![0; 5_000_000]).await.unwrap_err();
-    assert!(matches!(e, SpaceError::Invalid { .. }), "{e}");
+    assert!(matches!(e, SpaceError::UnknownPrincipal { .. }), "{e}");
     assert_eq!(files(server.blobs.path()), 0);
 }
 
@@ -270,6 +270,32 @@ async fn a_server_runs_from_a_file_and_keeps_its_state() {
     let info = ann.info().await.unwrap();
     assert_eq!((info.space_id.as_str(), info.rev), ("from-a-file", 1));
     assert_eq!(ann.get_blob(&digest).await.unwrap().unwrap(), "content");
+    server.shutdown().await.unwrap();
+}
+
+/// A server that is killed while it stores a blob leaves an unfinished file behind.
+#[tokio::test]
+async fn unfinished_blobs_are_removed_at_the_next_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("server.toml");
+    std::fs::write(&file, toml(&token_hash(ANN))).unwrap();
+    let config = ServerConfig::load(&file).unwrap();
+    let blobs = BlobDir::open(&config.blobs).unwrap();
+    let digest = blobs.put(b"content").unwrap();
+    let hex = &digest[7..];
+    let shard = config.blobs.join("sha256").join(&hex[..2]);
+    let unfinished = shard.join(".incoming-Ab12Cd");
+    std::fs::write(&unfinished, "cont").unwrap();
+
+    let server = serve(config.clone()).await.unwrap();
+    assert!(!unfinished.exists());
+    assert_eq!(files(&config.blobs), 1);
+    assert_eq!(blobs.get(&digest).unwrap().unwrap(), b"content");
+
+    // Not by a second server, which finds the database in use: this one may be writing.
+    std::fs::write(&unfinished, "cont").unwrap();
+    assert!(serve(config).await.is_err());
+    assert!(unfinished.exists());
     server.shutdown().await.unwrap();
 }
 

@@ -1,12 +1,14 @@
 //! Which evidence a patch needs (section 11.4).
 
+use std::collections::BTreeSet;
+
 use mas_core::Space;
 use mas_trust::{
     ConsumerRef, EvaluationContext, FixtureRef, FixtureRun, Lineage, OnOff, OracleClass, Phase,
-    RequireLine, Role, SubjectSelector, TaskRole, TestResult,
+    RequireLine, Role, SubjectSelector, TaskRole, TestResult, Verifier,
 };
 use mas_vocab::kinds::{self, Obligation, ObligationState, VerifyRequest};
-use mas_vocab::{BlobStore, CommitId, Kind, KitSelector};
+use mas_vocab::{in_charge, BlobStore, CommitId, Dependencies, Kind, KitSelector, Typed};
 
 use crate::config::{reason, Halt};
 use crate::rules::Rules;
@@ -15,9 +17,30 @@ use crate::MergeActor;
 /// Everything needed to ask for and judge the evidence on one candidate.
 pub(crate) struct Plan {
     pub requests: Vec<VerifyRequest>,
+    /// What the line behind each request expects.
+    expects: Vec<TestResult>,
+    /// Id of the last dependency on the contract that was looked at, if consumers matter.
+    pub last_dependency: Option<u64>,
     pub context: EvaluationContext,
     /// Lines the change adds to the policy.
     pub extra: Vec<RequireLine>,
+}
+
+impl Plan {
+    /// The result a request must have.
+    pub fn expected(&self, request: &VerifyRequest) -> TestResult {
+        let at = self.requests.iter().position(|r| r == request);
+        at.and_then(|i| self.expects.get(i))
+            .copied()
+            .unwrap_or(TestResult::Passed)
+    }
+}
+
+/// A consumer that has adapted, as it is now.
+struct Consumer {
+    realm: String,
+    /// Head of its branch.
+    head: CommitId,
 }
 
 fn applies(line: &RequireLine, role: TaskRole) -> bool {
@@ -78,7 +101,11 @@ fn check_pairs(controls: &[Line], greens: &[Line], role: TaskRole) -> Result<(),
 }
 
 /// Adds a request, or raises the runs of the one that asks for the same.
-fn add(requests: &mut Vec<VerifyRequest>, new: VerifyRequest) {
+fn add(
+    (requests, expects): &mut (Vec<VerifyRequest>, Vec<TestResult>),
+    new: VerifyRequest,
+    expect: TestResult,
+) {
     let same = requests.iter_mut().find(|r| {
         let runs = r.runs;
         **r == VerifyRequest {
@@ -88,7 +115,10 @@ fn add(requests: &mut Vec<VerifyRequest>, new: VerifyRequest) {
     });
     match same {
         Some(r) => r.runs = r.runs.max(new.runs),
-        None => requests.push(new),
+        None => {
+            requests.push(new);
+            expects.push(expect);
+        }
     }
 }
 
@@ -156,7 +186,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             obligation = Some(if landed {
                 mas_vocab::obligation_key(contract, own)
             } else {
-                self.provable_obligation(patch).await?
+                self.provable_obligation(&rules.verifier, patch).await?
             });
             let (verifier, role) = (&rules.verifier, TaskRole::Expand);
             let expanded = self
@@ -178,9 +208,12 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
                 commit: candidate.to_string(),
             }
         };
-        let consumers = match patch.role {
-            TaskRole::Contract => self.consumers(rules, patch).await?,
-            _ => Vec::new(),
+        let (consumers, last_dependency) = match patch.role {
+            TaskRole::Contract => {
+                let (consumers, last) = self.consumers(rules, patch).await?;
+                (consumers, Some(last))
+            }
+            _ => (Vec::new(), None),
         };
 
         let extra = change.require.lines(patch.role).to_vec();
@@ -208,7 +241,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             }
         }
 
-        let mut requests = Vec::new();
+        let mut requests = (Vec::new(), Vec::new());
         for (i, Line { name, line }) in all.iter().enumerate() {
             if i >= lines.len() && line.kit.is_none() {
                 return Err(unanswerable(name, "it pins no kit"));
@@ -238,12 +271,12 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
                 if consumers.is_empty() {
                     return Err(unanswerable(name, "there is no consumer to verify"));
                 }
-                for record in &consumers {
+                for consumer in &consumers {
                     let request = VerifyRequest {
-                        realm: record.realm.clone(),
-                        subject: record.candidate.clone(),
-                        tests_from: record.candidate.clone(),
-                        base: record.base.clone(),
+                        realm: consumer.realm.clone(),
+                        subject: consumer.head.clone(),
+                        tests_from: consumer.head.clone(),
+                        base: consumer.head.clone(),
                         fixture: Some(FixtureRun {
                             realm: own.clone(),
                             commit: subject.to_string(),
@@ -251,7 +284,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
                         }),
                         ..request.clone()
                     };
-                    add(&mut requests, request);
+                    add(&mut requests, request, line.expect);
                 }
                 continue;
             }
@@ -260,7 +293,11 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
                 commit: fixture.commit.clone(),
                 old_path,
             });
-            add(&mut requests, VerifyRequest { fixture, ..request });
+            add(
+                &mut requests,
+                VerifyRequest { fixture, ..request },
+                line.expect,
+            );
         }
 
         let context = EvaluationContext {
@@ -280,20 +317,27 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
                 .into_iter()
                 .map(|r| ConsumerRef {
                     realm: r.realm,
-                    commit: r.candidate.to_string(),
+                    commit: r.head.to_string(),
                 })
                 .collect(),
         };
+        let (requests, expects) = requests;
         Ok(Plan {
             requests,
+            expects,
+            last_dependency,
             context,
             extra,
         })
     }
 
     /// Key of the obligation an adapt patch would discharge.
-    async fn provable_obligation(&self, patch: &kinds::Patch) -> Result<String, Halt> {
-        let found = self.obligation(&patch.contract).await?;
+    async fn provable_obligation(
+        &self,
+        verifier: &Verifier,
+        patch: &kinds::Patch,
+    ) -> Result<String, Halt> {
+        let found = self.obligation(verifier, &patch.contract).await?;
         let Some(obligation) = found else {
             return Err(Halt::Defer(format!(
                 "no obligation to adapt to {}",
@@ -312,15 +356,19 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         Ok(obligation.key())
     }
 
-    /// The realm's obligation towards a contract.
+    /// The realm's obligation towards a contract. One that somebody else wrote does not
+    /// count; the flow rules put the genuine one back.
     pub(crate) async fn obligation(
         &self,
+        verifier: &Verifier,
         contract: &str,
-    ) -> Result<Option<mas_vocab::Typed<Obligation>>, crate::MergeError> {
+    ) -> Result<Option<Typed<Obligation>>, crate::MergeError> {
         let template = Obligation::template_in(&self.config.space)
             .contract(contract)
             .realm(&self.config.realm);
-        Ok(self.all(&template).await?.pop())
+        let mut found = self.all(&template).await?;
+        found.retain(|o| in_charge(verifier, &o.envelope, &o.realm));
+        Ok(found.pop())
     }
 
     /// The kit to answer a line with: the realm's own tests, or the one it pins, provided
@@ -357,43 +405,94 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         Ok(kit)
     }
 
-    /// The merge records of all consumers. None may still have to adapt, and that somebody
-    /// wrote that one need not (`waived`) is not enough: no owner has signed it.
+    /// The consumers a removal is verified against, and the id of the last dependency seen.
+    ///
+    /// They are the realms whose owners declared the dependency and have not withdrawn it, and
+    /// those with an obligation for this version. None may still have to adapt, and that
+    /// somebody wrote that one has, or need not (`waived`), is not enough: each needs a merge
+    /// record signed by its own merge actor.
+    ///
+    /// What they merged may be old by now, and later work may use the old behaviour again. So
+    /// it is the heads of their branches that must work without it.
     async fn consumers(
         &self,
         rules: &Rules,
         patch: &kinds::Patch,
-    ) -> Result<Vec<kinds::MergeRecord>, Halt> {
-        let template = Obligation::template_in(&self.config.space)
-            .contract(&patch.contract)
+    ) -> Result<(Vec<Consumer>, u64), Halt> {
+        let (space, contract) = (&self.config.space, &patch.contract);
+        let verifier = &rules.verifier;
+        // Before the obligations: whatever is declared later is caught by a guard.
+        let dependencies = Dependencies::read(&self.space, space, verifier, Some(contract)).await?;
+        let mut realms: BTreeSet<String> = dependencies
+            .in_force
+            .iter()
+            .map(|d| d.realm.clone())
+            .collect();
+        let template = Obligation::template_in(space)
+            .contract(contract)
             .target(&patch.target);
-        let mut records = Vec::new();
         for obligation in self.all(&template).await? {
+            if !in_charge(verifier, &obligation.envelope, &obligation.realm) {
+                continue;
+            }
             if ObligationState::BLOCKING.contains(&obligation.state) {
                 return Err(Halt::Defer(format!(
                     "realm {} still depends on the old behaviour: its obligation is {}",
                     obligation.realm, obligation.state
                 )));
             }
-            let merged = self
-                .merged(
-                    &rules.verifier,
-                    &obligation.realm,
-                    TaskRole::Adapt,
-                    &patch.contract,
-                    &patch.target,
-                )
-                .await?;
-            match merged {
-                Some(record) => records.push(record),
-                None => {
-                    return Err(Halt::Defer(format!(
-                        "no valid merge record for realm {}",
-                        obligation.realm
-                    )))
-                }
-            }
+            realms.insert(obligation.realm.clone());
         }
-        Ok(records)
+        let mut consumers = Vec::new();
+        for realm in realms {
+            let (role, target) = (TaskRole::Adapt, &patch.target);
+            let merged = self
+                .merged(verifier, &realm, role, contract, target)
+                .await?;
+            let Some(record) = merged else {
+                return Err(Halt::Defer(format!(
+                    "no valid merge record for realm {realm}"
+                )));
+            };
+            let head = self.head_of(rules, &realm, &record.candidate).await?;
+            consumers.push(Consumer { realm, head });
+        }
+        Ok((consumers, dependencies.last))
+    }
+
+    /// Head of another realm's branch, provided it has a commit in its history.
+    async fn head_of(
+        &self,
+        rules: &Rules,
+        name: &str,
+        merged: &CommitId,
+    ) -> Result<CommitId, Halt> {
+        let Some(realm) = self.realm(&rules.verifier, name).await? else {
+            return Err(Halt::Defer(format!(
+                "no realm {name:?} written by its owner"
+            )));
+        };
+        let unreadable =
+            |e| Halt::Defer(format!("cannot read the repository of realm {name}: {e}"));
+        let head = self.git.branch_head(&realm.repo_url, &realm.branch);
+        let Some(head) = self.bounded(head).await.map_err(unreadable)? else {
+            return Err(Halt::Defer(format!(
+                "the repository of realm {name} has no branch {}",
+                realm.branch
+            )));
+        };
+        let known = (realm.repo_url.clone(), head.clone(), merged.clone());
+        let contained = || self.contained.lock().unwrap_or_else(|e| e.into_inner());
+        if head == *merged || contained().contains(&known) {
+            return Ok(head);
+        }
+        let has = self.git.contains(&realm.repo_url, &head, merged);
+        if !self.bounded(has).await.map_err(unreadable)? {
+            return Err(Halt::Defer(format!(
+                "the adaptation of realm {name}, {merged}, is no longer in its branch"
+            )));
+        }
+        contained().insert(known);
+        Ok(head)
     }
 }

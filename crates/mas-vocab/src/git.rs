@@ -153,6 +153,10 @@ const TRANSPORT_ENV: [&str; 9] = [
     "SSL_CERT_DIR",
 ];
 
+/// Actors run unattended, so ssh fails where it would ask for a passphrase, a password or
+/// whether to trust an unknown host, and does not wait long for a host that does not answer.
+const SSH: &str = "ssh -o BatchMode=yes -o ConnectTimeout=15";
+
 /// Runs git. Dropping a future returned by one of the methods kills the git process.
 ///
 /// # Environment
@@ -167,7 +171,8 @@ const TRANSPORT_ENV: [&str; 9] = [
 /// Without `HOME`, ssh and git's HTTP client still find the home directory of the user the
 /// process runs as in the password database. So keys, `known_hosts` and `config` in
 /// `~/.ssh` work, and so does `~/.netrc`. These are the ways to give git access to a remote;
-/// credential helpers, being configuration, are not, and git never asks for a password.
+/// credential helpers, being configuration, are not, and neither git nor ssh ever asks for
+/// anything: a key needs an agent or no passphrase, and the host has to be in `known_hosts`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Git;
 
@@ -275,6 +280,7 @@ impl Call {
             .env("GIT_ATTR_NOSYSTEM", "1")
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_ALLOW_PROTOCOL", "file:https:ssh")
+            .env("GIT_SSH_COMMAND", SSH)
             .env("LC_ALL", "C");
         for setting in &self.configs {
             c.arg("-c").arg(setting);

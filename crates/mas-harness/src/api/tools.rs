@@ -337,6 +337,8 @@ impl Toolbox {
             Some(status) => Ok(format!("{status}\n{}", output.text(&self.secrets))),
             None => {
                 group.finish().await;
+                // Unless it has left the group, it is gone already.
+                let _ = child.start_kill();
                 let _ = child.wait().await;
                 Err(format!(
                     "killed after {timeout:?}\n{}",

@@ -1,6 +1,7 @@
-//! Running one child to the end, or killing it with everything it started.
+//! Running one child to the end, or killing it with everything it started, even if this
+//! process is itself killed.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::process::{ExitStatus, Stdio};
@@ -10,6 +11,8 @@ use nix::sys::signal::{kill, killpg, Signal};
 use nix::unistd::Pid;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
+
+use crate::guard::Guard;
 
 /// How long to read on after the process group is dead. Only matters if a process that
 /// could not be found still holds a pipe.
@@ -49,6 +52,7 @@ impl Captured {
 /// whose value is unique to it. Killed when dropped.
 struct Group {
     leader: Option<Pid>,
+    guard: Guard,
     /// `NAME=value`.
     mark: Vec<u8>,
 }
@@ -106,20 +110,21 @@ pub(crate) async fn run(
 ) -> io::Result<Finished> {
     let mut variable = format!("{}=", mark.0).into_bytes();
     variable.extend_from_slice(mark.1.as_bytes());
+    let guard = Guard::spawn(OsStr::from_bytes(&variable))?;
+    let gone = || io::Error::other("the guard of the process group has ended");
+    let leader = guard.group().ok_or_else(gone)?;
     command
         .env(mark.0, &mark.1)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .process_group(0)
+        .process_group(leader.as_raw())
         .kill_on_drop(true);
     let deadline = tokio::time::Instant::now() + timeout;
     let mut child = command.spawn()?;
     let mut group = Group {
-        leader: child
-            .id()
-            .and_then(|id| i32::try_from(id).ok())
-            .map(Pid::from_raw),
+        leader: Some(leader),
+        guard,
         mark: variable,
     };
     if let Some(mut stdin) = child.stdin.take() {
@@ -145,7 +150,10 @@ pub(crate) async fn run(
             }
         };
         group.kill();
+        // Not covered by the above if it has left the group and its environment.
+        let _ = child.start_kill();
         child.wait().await?;
+        group.guard.reap().await;
         if reading {
             let _ = tokio::time::timeout(DRAIN, read).await;
         }

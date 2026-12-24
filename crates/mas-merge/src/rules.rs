@@ -144,7 +144,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
     }
 
     /// The realm called `name`, if its owner declared it.
-    async fn realm(
+    pub(crate) async fn realm(
         &self,
         verifier: &Verifier,
         name: &str,

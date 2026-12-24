@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use mas_core::*;
-use mas_kernel::{Config, Handle, Kernel, Limits, Location, ManualClock};
+use mas_kernel::{check_database, Config, Handle, Kernel, Limits, Location, ManualClock};
 
 const NOW: Duration = Duration::ZERO;
 const LONG: Duration = Duration::from_secs(20);
@@ -462,4 +462,31 @@ async fn shutdown_and_reopen() {
     assert_eq!(log.len() as u64, k.rev().await.unwrap());
     assert_eq!(log[0].op, "out");
     assert!(k.verify_replay().await.unwrap().is_ok());
+}
+
+#[tokio::test]
+async fn a_database_is_checked_without_a_trace() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("space.db");
+    assert!(check_database(&path).is_err(), "there is none yet");
+    assert!(!path.exists());
+    let k = Kernel::open(&path, Config::open("test")).unwrap();
+    let h = k.handle("anne").unwrap();
+    out(&h, tuple("a")).await;
+    // Something with a clock, which reopening would shift and thereby write to the log.
+    h.claim(&t("a"), ms(60_000), ms(0)).await.unwrap().unwrap();
+    let rev = k.rev().await.unwrap();
+    let error = check_database(&path).unwrap_err();
+    assert!(
+        error.to_string().contains("in use by another process"),
+        "{error}"
+    );
+    k.shutdown().await.unwrap();
+
+    for _ in 0..2 {
+        let (space_id, report) = check_database(&path).unwrap();
+        assert_eq!(space_id, "test");
+        assert!(report.is_ok(), "{report:?}");
+        assert_eq!((report.rev, report.live), (rev, 1));
+    }
 }

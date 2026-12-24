@@ -1,9 +1,10 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use mas_harness::Harness;
-use mas_trust::{KeyPair, Verifier};
+use mas_trust::{KeyPair, TaskRole, Verifier};
 use mas_vocab::DEFAULT_SPACE;
 
 /// Who a worker works for, with what, and how patiently.
@@ -20,13 +21,17 @@ pub struct WorkerConfig {
     pub realms: Vec<String>,
     /// Drives the agent.
     pub harness: Arc<dyn Harness>,
+    /// Used instead of [`Self::harness`] for tasks of these roles. All must have the same
+    /// mode and provider, because a worker has one capacity.
+    pub harness_by_role: BTreeMap<TaskRole, Arc<dyn Harness>>,
     /// Where run directories are made. Should lie outside any git repository and hold
     /// nothing an agent must not read.
     pub workspace_root: PathBuf,
     /// Name of the tuple space.
     pub space: String,
-    /// Checks delegations before the worker relies on them. Without one, the fields of the
-    /// `delegation` tuple are believed.
+    /// Checks who wrote or signed realms, tasks and delegations before the worker relies on
+    /// them. Newer trust policies are picked up from the space. Without one, all tuples are
+    /// believed.
     pub verifier: Option<Verifier>,
     /// How long a task lease lasts without renewal. If the space cannot be reached for
     /// longer, the work goes on nevertheless: only the space can say that a lease is lost.
@@ -44,8 +49,12 @@ pub struct WorkerConfig {
     /// other writes that end a run. Within it, they are repeated if the space or the blob
     /// store cannot be reached. An offer that is still unconfirmed is tried once more.
     pub finish_timeout: Duration,
-    /// Life of the `capacity` tuple; refreshed three times as often.
+    /// Life of the `capacity` tuple; refreshed three times as often. The space never forgets
+    /// a refresh, so an idle worker should not make too many.
     pub capacity_ttl: Duration,
+    /// For how long at most a patch that is not decided keeps this worker from starting
+    /// another task in the same realm.
+    pub patch_wait: Duration,
     /// How long to pause after a refusal, or a limit without a known end.
     pub limit_default: Duration,
     /// Longest pause after a limit, whatever the provider says.
@@ -83,6 +92,7 @@ impl WorkerConfig {
             key,
             realms: realms.into_iter().map(Into::into).collect(),
             harness,
+            harness_by_role: BTreeMap::new(),
             workspace_root: workspace_root.into(),
             space: DEFAULT_SPACE.into(),
             verifier: None,
@@ -92,7 +102,8 @@ impl WorkerConfig {
             max_turns: None,
             max_budget_usd: None,
             finish_timeout: Duration::from_secs(120),
-            capacity_ttl: Duration::from_secs(60),
+            capacity_ttl: Duration::from_secs(15 * 60),
+            patch_wait: Duration::from_secs(5 * 60),
             limit_default: Duration::from_secs(15 * 60),
             limit_max: Duration::from_secs(8 * 24 * 60 * 60),
             poll_interval: Duration::from_secs(5),
@@ -100,6 +111,11 @@ impl WorkerConfig {
             failure_backoff: Duration::from_secs(5),
             secrets: Vec::new(),
         }
+    }
+
+    /// The harness for tasks of a role.
+    pub(crate) fn harness_for(&self, role: TaskRole) -> &Arc<dyn Harness> {
+        self.harness_by_role.get(&role).unwrap_or(&self.harness)
     }
 
     pub(crate) fn check(&self) -> Result<(), String> {
@@ -118,6 +134,15 @@ impl WorkerConfig {
         }
         if self.renew_interval >= self.lease_ttl {
             return Err("renew_interval must be shorter than lease_ttl".into());
+        }
+        let caps = self.harness.caps();
+        for (role, harness) in &self.harness_by_role {
+            let other = harness.caps();
+            if (other.mode, &other.provider) != (caps.mode, &caps.provider) {
+                return Err(format!(
+                    "the harness for {role:?} tasks has another mode or provider"
+                ));
+            }
         }
         if self.max_refusals == 0 {
             return Err("max_refusals is zero".into());

@@ -7,7 +7,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use mas_trust::OnOff;
+use mas_trust::{OnOff, TestExecution};
 use mas_vocab::RelPath;
 use serde::Deserialize;
 use tokio::process::Command;
@@ -94,6 +94,10 @@ enum Event {
         test: String,
         outcome: Outcome,
     },
+    /// Code under test has replaced a part of the framework, which decides what passes.
+    Replaced {
+        what: String,
+    },
     Done,
 }
 
@@ -159,6 +163,7 @@ impl Report {
                     .and_modify(|o| *o = outcome.max(*o))
                     .or_insert(outcome);
             }
+            Event::Replaced { what } => return Err(format!("the tested code replaced {what}")),
             Event::Done if self.discovered.is_some() => self.done = true,
             _ => return Err("the events are out of order".into()),
         }
@@ -206,8 +211,8 @@ impl Problem {
     /// The failed pseudo-test that stands for it. No run can pass it.
     fn test_id(&self) -> &'static str {
         match self {
-            Problem::Timeout => "mas-runner:timeout",
-            Problem::Exited(_) => "mas-runner:exited",
+            Problem::Timeout => TestExecution::TIMED_OUT,
+            Problem::Exited(_) => TestExecution::EXITED,
             Problem::Report(_) => "mas-runner:report",
             Problem::DeclaredTests => "mas-runner:declared-tests",
             Problem::TestTree => "mas-runner:test-tree",

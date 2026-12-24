@@ -13,7 +13,7 @@ use mas_vocab::kinds::{
     Change, Dependency, IssueState, MergeRecord, Obligation, ObligationState, OpenTo, Problem,
     Question, Realm, Task, TrustPolicy,
 };
-use mas_vocab::{Kind, StepExt, Typed, VocabError, DEFAULT_SPACE, FIRST_ROUND};
+use mas_vocab::{one_line, Kind, StepExt, Typed, VocabError, DEFAULT_SPACE, FIRST_ROUND};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
@@ -72,6 +72,12 @@ pub struct Tick {
     pub rev: u64,
     /// Keys of the obligations created, each with its adapt task.
     pub fanned_out: Vec<String>,
+    /// Keys of the obligations and tasks put back that somebody took whose business it was
+    /// not.
+    pub restored: Vec<String>,
+    /// Keys of the obligations and tasks withdrawn: because nobody in charge of the realm had
+    /// written them, or because the realm no longer depends on the contract.
+    pub withdrawn: Vec<String>,
     /// Keys of the tasks opened to delegates, including those created again because the
     /// owner's had been given up after too many failed attempts.
     pub stalled: Vec<String>,
@@ -97,6 +103,8 @@ impl Tick {
     /// Whether the pass changed nothing.
     pub fn is_idle(&self) -> bool {
         self.fanned_out.is_empty()
+            && self.restored.is_empty()
+            && self.withdrawn.is_empty()
             && self.stalled.is_empty()
             && self.removals.is_empty()
             && self.problems.is_empty()
@@ -108,6 +116,8 @@ impl fmt::Display for Tick {
         let mut any = false;
         for (what, keys) in [
             ("new obligation", &self.fanned_out),
+            ("put back", &self.restored),
+            ("withdrawn", &self.withdrawn),
             ("stalled", &self.stalled),
             ("removal task", &self.removals),
             ("problem", &self.problems),
@@ -117,7 +127,7 @@ impl fmt::Display for Tick {
                 if any {
                     f.write_str("; ")?;
                 }
-                write!(f, "{what} {key}")?;
+                write!(f, "{what} {}", one_line(key))?;
                 any = true;
             }
         }
@@ -234,17 +244,23 @@ impl<S: Space> Rules<S> {
         first.map(drop)
     }
 
-    /// One pass over everything: fan-out, then the removal gates, then stalled tasks.
+    /// One pass over everything: tidying up, fan-out, then the removal gates, then lost and
+    /// stalled tasks.
     /// Never waits. What a pass creates is taken up by the next one, so repeat it until
     /// [`Tick::is_idle`] to reach a fixed point.
     pub async fn tick(&self) -> Result<Tick, VocabError> {
-        let world = World::read(&self.space, &self.config.space, None, &self.verifier).await?;
+        let name = &self.config.space;
+        let mut world = World::read(&self.space, name, None, &self.verifier).await?;
         let mut tick = Tick {
             rev: world.rev,
             unreadable: world.unreadable.clone(),
             unverified: world.unverified.clone(),
             ..Tick::default()
         };
+        self.tidy(&world, &mut tick).await?;
+        if !tick.withdrawn.is_empty() {
+            world = World::read(&self.space, name, None, &self.verifier).await?;
+        }
         for change in world.changes.iter().filter(|c| c.breaking) {
             let Some(expand) = world.provider_merge(change, TaskRole::Expand) else {
                 continue;
@@ -263,12 +279,121 @@ impl<S: Space> Rules<S> {
             let done = self.remove(&world, change, expand, &mut tick).await;
             note(&mut tick, format!("removal in {}", change.contract), done)?;
         }
+        for change in &world.changes {
+            let done = self.restore_tasks(&world, change, &mut tick).await;
+            note(
+                &mut tick,
+                format!("putting back work on {}", change.contract),
+                done,
+            )?;
+        }
         self.stall(&world, &mut tick).await?;
         Ok(tick)
     }
 
     async fn step(&self, step: &Step) -> Result<Option<Commit>, VocabError> {
         Ok(self.space.step(step, NOW).await?)
+    }
+
+    /// Takes away what counts for nothing, but would be in the way: the hub keeps one live
+    /// obligation or task per key, whoever wrote it. Then the unproven obligations of realms
+    /// whose owner has withdrawn the dependency, with their tasks.
+    async fn tidy(&self, world: &World, tick: &mut Tick) -> Result<(), VocabError> {
+        // Neither somebody's lease nor a backoff allows a take.
+        let free = |t: &&Typed<Task>| {
+            let e = &t.envelope;
+            !e.dead && e.lease.is_none() && e.not_before.is_none()
+        };
+        for o in &world.foreign_obligations {
+            if self.step(&Step::new().take(o.this())).await?.is_some() {
+                tick.withdrawn.push(o.key());
+            }
+        }
+        let foreign = world.tasks.iter().filter(|t| !world.is_genuine(t));
+        for t in foreign.filter(free) {
+            if self.step(&Step::new().take(t.this())).await?.is_some() {
+                tick.withdrawn.push(t.key());
+            }
+        }
+        for o in &world.obligations {
+            let depends = world.consumers(&o.contract).any(|d| d.realm == o.realm);
+            let judged = world.patches.iter().any(|p| {
+                (&p.realm, &p.contract, p.role) == (&o.realm, &o.contract, TaskRole::Adapt)
+            });
+            if depends || judged || !ObligationState::BLOCKING.contains(&o.state) {
+                continue;
+            }
+            let tasks: Vec<_> = world
+                .tasks
+                .iter()
+                .filter(|t| {
+                    (&t.realm, &t.contract, t.role) == (&o.realm, &o.contract, TaskRole::Adapt)
+                })
+                .filter(|t| !t.envelope.dead)
+                .collect();
+            if !tasks.iter().all(free) {
+                // Somebody works on it. What comes of that is taken as usual.
+                continue;
+            }
+            let step = Step::new()
+                .absent(world.newer_dependency(&o.contract, &o.realm))
+                .take(o.this());
+            let step = tasks.iter().fold(step, |step, t| step.take(t.this()));
+            if self.step(&step).await?.is_some() {
+                tick.withdrawn.push(o.key());
+            }
+        }
+        Ok(())
+    }
+
+    /// Puts tasks out again that were consumed although no patch came of it.
+    async fn restore_tasks(
+        &self,
+        world: &World,
+        change: &Typed<Change>,
+        tick: &mut Tick,
+    ) -> Result<(), VocabError> {
+        let space = &self.space;
+        let mut lost = Vec::new();
+        for role in [TaskRole::Expand, TaskRole::Contract] {
+            if world.provider_merge(change, role).is_none() {
+                if let Some((task, guards)) =
+                    world.lost_task(space, change, &change.realm, role).await?
+                {
+                    let news = world.no_news(change, role);
+                    lost.push((
+                        task,
+                        news.guards
+                            .into_iter()
+                            .fold(guards, |step, g| step.guard(g)),
+                    ));
+                }
+            }
+        }
+        let provable = |o: &&Typed<Obligation>| {
+            (&o.contract, &o.target) == (&change.contract, &change.to)
+                && ObligationState::PROVABLE.contains(&o.state)
+        };
+        for o in world.obligations.iter().filter(provable) {
+            let role = TaskRole::Adapt;
+            if world
+                .merged(&o.realm, role, &o.contract, &o.target)
+                .is_some()
+            {
+                continue;
+            }
+            if let Some((task, guards)) = world.lost_task(space, change, &o.realm, role).await? {
+                lost.push((task.with_round(o.round), guards.read(o.this())));
+            }
+        }
+        for (task, guards) in lost {
+            let step = guards.out_kind(&self.config.space, &task)?;
+            let commit = self.step(&step).await?;
+            if commit.is_some_and(|c| c.outs.iter().any(|o| o.created)) {
+                tick.restored.push(task.key());
+            }
+        }
+        Ok(())
     }
 
     /// Rule 1, for one consumer. The obligation is the record that its fan-out happened:
@@ -288,7 +413,23 @@ impl<S: Space> Rules<S> {
             Duty::Missing => None,
             Duty::Settled(o) => Some(o),
         };
-        let guards = Step::new().read(expand.this()).read(dependency.this());
+        let mut guards = Step::new().read(expand.this());
+        if world.is_there(dependency) {
+            guards = guards.read(dependency.this());
+        }
+        if previous.is_none() {
+            let former = world
+                .former_obligation(&self.space, contract, realm)
+                .await?;
+            if let Some(former) = former {
+                if former.target == change.to {
+                    return self.restore(world, guards, &former, tick).await;
+                }
+                if world.is_before(change, &former.target) {
+                    return Ok(());
+                }
+            }
+        }
 
         // The removal waits for every dependency there is, so one that is not covered now
         // was declared after the removal was issued.
@@ -335,12 +476,7 @@ impl<S: Space> Rules<S> {
         };
         let guards = match previous {
             Some(settled) => guards.take(settled.this()),
-            None => guards.absent(
-                Obligation::template_in(space)
-                    .contract(contract)
-                    .realm(realm)
-                    .into(),
-            ),
+            None => guards.absent(world.newer_obligation(contract, realm)),
         };
         let mut step = guards
             .out_kind(space, &obligation)?
@@ -353,6 +489,30 @@ impl<S: Space> Rules<S> {
             if commit.outs.get(2).is_some_and(|o| o.created) {
                 tick.problems.push(problem.key);
             }
+        }
+        Ok(())
+    }
+
+    /// Puts back an obligation that is gone although nobody in charge replaced it.
+    async fn restore(
+        &self,
+        world: &World,
+        guards: Step,
+        former: &Typed<Obligation>,
+        tick: &mut Tick,
+    ) -> Result<(), VocabError> {
+        let (realm, contract) = (&former.realm, &former.contract);
+        let role = TaskRole::Adapt;
+        let state = match world.merged(realm, role, contract, &former.target) {
+            Some(_) => ObligationState::Proven,
+            None => former.state,
+        };
+        let step = guards
+            .absent(world.newer_obligation(contract, realm))
+            .out_kind(&self.config.space, &former.with_state(state))?;
+        let commit = self.step(&step).await?;
+        if commit.is_some_and(|c| c.outs.iter().any(|o| o.created)) {
+            tick.restored.push(former.key());
         }
         Ok(())
     }

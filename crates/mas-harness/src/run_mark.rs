@@ -40,6 +40,12 @@ impl RunMark {
         }
     }
 
+    /// Name of the variable, which nothing else contains.
+    #[cfg(unix)]
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
     pub(crate) fn apply(&self, command: &mut Command) {
         command.env(&self.name, "1");
     }

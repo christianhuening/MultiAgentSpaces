@@ -79,7 +79,8 @@
 mod adapter;
 mod execute;
 mod files;
+mod guard;
 mod process;
 mod runner;
 
-pub use runner::{Outcome, Processed, Runner, RunnerConfig, RunnerError};
+pub use runner::{interpreter, Outcome, Processed, Runner, RunnerConfig, RunnerError};

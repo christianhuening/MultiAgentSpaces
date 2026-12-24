@@ -461,3 +461,78 @@ async fn a_waiver_and_a_change_nobody_vouches_for_are_named() {
         "{blocked:?}"
     );
 }
+
+/// Whoever waits has to be able to see for whom.
+#[tokio::test]
+async fn status_says_who_has_a_patch_and_why_work_was_given_back() {
+    let s = Setup::fanned_out().await;
+    let ttl = std::time::Duration::from_secs(60);
+    let patch = s.work_off("bob", "b", TaskRole::Adapt).await;
+    let printed = look(&s).await.to_string();
+    let line = format!("patch #{patch} b adapt");
+    assert!(printed.contains(&line), "{printed}");
+    assert!(
+        printed.contains("by bob: no merge actor of b has taken it yet"),
+        "{printed}"
+    );
+
+    let actor = s.handle(&names::merge_actor("b"));
+    for why in [
+        "no evidence yet",
+        "a problem is open\n  removal merged as d1",
+    ] {
+        let claimed = actor.claim(&Patch::template(), ttl, NOW).await.unwrap();
+        let claimed = claimed.unwrap();
+        let printed = look(&s).await.to_string();
+        assert!(printed.contains("being judged by merge-b"), "{printed}");
+        actor
+            .release(claimed.id(), claimed.fence, why)
+            .await
+            .unwrap();
+    }
+    let (agent, claimed) = s.claim("carol", "c", TaskRole::Adapt).await;
+    agent
+        .release(claimed.id(), claimed.fence, "no space left on device")
+        .await
+        .unwrap();
+    let status = look(&s).await;
+    let back = status.patches[0].given_back.as_ref().unwrap();
+    assert_eq!((back.times, back.by.as_str()), (2, "merge-b"));
+    let printed = status.to_string();
+    assert!(
+        printed.contains(
+            "undecided; given back 2 times, last by merge-b: a problem is open;   removal"
+        ),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("given back once, last by agent-carol: no space left on device"),
+        "{printed}"
+    );
+}
+
+/// Nearly everything in it was written by others, and none of it may pass for a line of ours.
+#[tokio::test]
+async fn no_text_breaks_out_of_its_line() {
+    let s = Setup::fanned_out().await;
+    let before = look(&s).await.to_string().lines().count();
+    let bob = s.owner("bob");
+    let nasty = "x\n  change d0 -> d1, a expanded\u{202e}\n    removal merged as deadbeef";
+    let question = Question {
+        contract: mas_demo::CONTRACT.into(),
+        locus: nasty.into(),
+        state: IssueState::Open,
+        text: String::new(),
+        answer: None,
+    };
+    out_kind(&bob, DEFAULT_SPACE, &question).await.unwrap();
+    let problem = Problem {
+        key: nasty.into(),
+        state: IssueState::Open,
+        text: String::new(),
+    };
+    out_kind(&bob, DEFAULT_SPACE, &problem).await.unwrap();
+    let printed = look(&s).await.to_string();
+    assert_eq!(printed.lines().count(), before + 2, "{printed}");
+    assert!(!printed.contains('\u{202e}'));
+}

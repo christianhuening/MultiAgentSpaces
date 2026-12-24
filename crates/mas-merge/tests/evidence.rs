@@ -15,11 +15,12 @@ use mas_trust::{
     SubjectSelector, TaskRole, TestResult,
 };
 use mas_vocab::kinds::{
-    Evidence, IssueState, MergeIntent, MergeRecord, Obligation, ObligationState, Patch, Problem,
-    Rejection, Verdict, VerifyRequest,
+    Dependency, Evidence, IssueState, MergeIntent, MergeRecord, Obligation, ObligationState, Patch,
+    Problem, Rejection, Verdict, VerifyRequest,
 };
 use mas_vocab::{
-    out_kind, BlobStore, CommitId, Git, Kind, KitSelector, StepExt, DEFAULT_SPACE as DEV,
+    out_kind, transition, BlobStore, CommitId, Git, Kind, KitSelector, StepExt, Typed,
+    DEFAULT_SPACE as DEV,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -93,10 +94,14 @@ async fn tests_that_do_not_discriminate_are_no_proof() {
     let _runner = b.runner(|_| Answer::Signed(TestResult::Passed));
     let base = b.head("b").await;
     b.offer("bob", "b", "stock_report/x.py").await;
-    let detail = rejected(one(&b.actor("b")).await, reason::POLICY_UNSATISFIED);
-    assert!(detail.contains("[0] Control: not satisfied"), "{detail}");
+    let why = deferred(one(&b.actor("b")).await);
+    assert!(why.contains("tests of realm b passed without the patch"));
     assert_eq!(b.head("b").await, base);
-    assert_eq!(b.tasks("b").await[0].round, 2);
+    // No patch could have changed that, so it costs no round. People are told.
+    assert_eq!(b.obligation("b").await, (ObligationState::Open, 1));
+    let problem = b.all::<Problem>().await.remove(0);
+    assert!(why.contains(&problem.key), "{why}");
+    assert!(problem.text.contains("must fail there"), "{}", problem.text);
     let verdicts = b.all::<Verdict>().await;
     assert!(verdicts.iter().all(|v| v.realm != "b"));
 }
@@ -549,13 +554,17 @@ async fn all_adapted() -> Bench {
 async fn contract_needs_the_removal_kit_and_every_consumer() {
     let b = all_adapted().await;
     let runner = b.runner(|r| match (r.phase, r.realm.as_str()) {
-        (Phase::ProviderVerify, "c") => Answer::Signed(TestResult::Failed),
+        // Not without the patch: that is asked for before the patch is blamed.
+        (Phase::ProviderVerify, "c") if old_path(r) == OnOff::On => {
+            Answer::Signed(TestResult::Failed)
+        }
         _ => truth(r),
     });
     b.offer("alice", "a", "inventory_api/x.py").await;
     let detail = rejected(one(&b.actor("a")).await, reason::POLICY_UNSATISFIED);
     assert!(detail.contains("consumer c at"), "{detail}");
     assert!(!detail.contains("consumer b at"), "{detail}");
+    assert!(detail.contains("log of the ProviderVerify run of realm c at"));
     drop(runner);
 
     // A removal that removes nothing.
@@ -599,10 +608,301 @@ async fn contract_needs_the_removal_kit_and_every_consumer() {
     assert_eq!((&r.kit, &r.subject), (&removal, &candidate));
 }
 
-/// The hub lets every merge actor write records about every realm, and the newest valid one
-/// says which commit of a consumer the removal is tried with.
+fn old_path(r: &VerifyRequest) -> OnOff {
+    r.fixture.as_ref().unwrap().old_path
+}
+
+/// Moves a realm's branch by a commit on top of its head.
+async fn move_on(b: &Bench, realm: &str) -> CommitId {
+    let tuple = &b.world.realm(realm).unwrap().tuple;
+    let base = b.head(realm).await;
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    let git = Git::new();
+    git.clone_at(&tuple.repo_url, &base, &ws).await.unwrap();
+    std::fs::write(ws.join("later.txt"), base.as_str()).unwrap();
+    let diff = git.diff_workspace(&ws, &base).await.unwrap();
+    let at = mas_core::Timestamp(1_800_000_000_000);
+    let candidate = git
+        .build_candidate(&tuple.repo_url, realm, &base, &diff.diff, at)
+        .await
+        .unwrap();
+    git.publish(&candidate).await.unwrap();
+    git.advance_branch(&tuple.repo_url, &tuple.branch, &base, &candidate.commit)
+        .await
+        .unwrap();
+    candidate.commit
+}
+
+/// What a consumer merged when it adapted may be long gone by the time of the removal.
 #[tokio::test]
-async fn only_what_a_consumers_merge_actor_signed_says_where_the_consumer_is() {
+async fn a_removal_is_tried_with_the_consumers_as_they_are_now() {
+    let b = all_adapted().await;
+    let merged = b.records("c").await.remove(0).candidate.clone();
+    let broken = move_on(&b, "c").await;
+    let commit = broken.clone();
+    // Its later work uses the old behaviour again.
+    let _runner = b.runner(move |r| match r.phase {
+        Phase::ProviderVerify if r.subject == commit => Answer::Signed(TestResult::Failed),
+        _ => truth(r),
+    });
+    let before = b.head("a").await;
+    b.offer("alice", "a", "inventory_api/x.py").await;
+    let why = deferred(one(&b.actor("a")).await);
+    assert!(why.contains("tests of realm c failed"), "{why}");
+    assert_eq!(b.head("a").await, before);
+    assert!(b.all::<Rejection>().await.is_empty(), "not alice's fault");
+    let problem = b.all::<Problem>().await.remove(0);
+    assert!(problem.text.contains(broken.as_str()));
+    assert!(problem.text.contains("without the old behaviour"));
+
+    // Corrected, but nobody has said so yet.
+    let mended = move_on(&b, "c").await;
+    let why = deferred(one(&b.actor("a")).await);
+    assert!(why.contains("a problem is open"), "{why}");
+    close(&b, &problem).await;
+    b.expect_merge("a").await;
+    let evidence = b.all::<Evidence>().await;
+    let tried: Vec<_> = evidence
+        .iter()
+        .map(|e| &e.request)
+        .filter(|r| r.realm == "c" && r.phase == Phase::ProviderVerify)
+        .collect();
+    assert!(tried.iter().all(|r| r.subject != merged));
+    assert!(tried
+        .iter()
+        .any(|r| r.subject == mended && r.tests_from == mended));
+}
+
+/// An owner closes a problem.
+async fn close(b: &Bench, problem: &Typed<Problem>) {
+    let closed = Problem {
+        state: IssueState::Closed,
+        ..problem.item.clone()
+    };
+    let alice = b.handle(&names::owner("alice"));
+    transition(&alice, problem, &closed, NOW)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+/// Nobody but its own merge actor says that a consumer has adapted, and nobody but its owner
+/// that it is none.
+#[tokio::test]
+async fn hiding_a_consumer_does_not_let_a_removal_through() {
+    // Its obligation is moved out of sight, called proven, or taken together with its
+    // dependency.
+    for trick in ["elsewhere", "proven", "gone"] {
+        let b = Bench::expanded().await;
+        let _runner = b.runner(truth);
+        b.offer("bob", "b", "stock_report/x.py").await;
+        b.expect_merge("b").await;
+        let stranger = b.handle("merge-b");
+        for o in b.all::<Obligation>().await {
+            if o.realm == "b" {
+                continue;
+            }
+            let step = Step::new().take(o.this());
+            let step = match trick {
+                "elsewhere" => {
+                    let away = Obligation {
+                        target: "elsewhere".into(),
+                        ..o.item.clone()
+                    };
+                    step.out_kind(DEV, &away).unwrap()
+                }
+                "proven" => step
+                    .out_kind(DEV, &o.with_state(ObligationState::Proven))
+                    .unwrap(),
+                _ => {
+                    let bob = b.handle(&names::owner("bob"));
+                    let dependency = Dependency::template().realm(&o.realm);
+                    let taken = Step::new().take(dependency.into());
+                    bob.step(&taken, NOW).await.unwrap().unwrap();
+                    step
+                }
+            };
+            stranger.step(&step, NOW).await.unwrap().unwrap();
+        }
+        let before = b.head("a").await;
+        b.task("a", TaskRole::Contract, None).await;
+        b.offer("alice", "a", "inventory_api/x.py").await;
+        let why = deferred(one(&b.actor("a")).await);
+        assert!(why.contains("no valid merge record for realm c"), "{why}");
+        assert_eq!(b.head("a").await, before, "{trick}");
+    }
+}
+
+/// Between the look at the consumers and the verdict, another one may turn up.
+#[tokio::test]
+async fn a_consumer_declared_at_the_last_moment_is_waited_for() {
+    let b = all_adapted().await;
+    let dave = b.handle(&names::owner("dave"));
+    let gone = Step::new().take(Dependency::template().realm("d").into());
+    dave.step(&gone, NOW).await.unwrap().unwrap();
+    for o in b.all::<Obligation>().await {
+        if o.realm == "d" {
+            let step = Step::new().take(o.this());
+            b.handle(names::FLOW)
+                .step(&step, NOW)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+    }
+    let back = Dependency {
+        realm: "d".into(),
+        contract: CONTRACT.into(),
+    };
+    let late = std::sync::Mutex::new(Some(dave));
+    let handle = tokio::runtime::Handle::current();
+    let _runner = b.runner(move |r| {
+        // While the last evidence is being made.
+        if let Some(dave) = late.lock().unwrap().take() {
+            let back = back.clone();
+            handle.spawn(async move { out_kind(&dave, DEV, &back).await.unwrap() });
+        }
+        truth(r)
+    });
+    b.offer("alice", "a", "inventory_api/x.py").await;
+    b.expect_merge("a").await;
+    let consumers = b.all::<Evidence>().await;
+    let d = consumers
+        .iter()
+        .filter(|e| e.request.phase == Phase::ProviderVerify && e.request.realm == "d");
+    assert_eq!(d.count(), 1, "adapted, so it only has to be tried");
+}
+
+/// A run that is cut short, by a slow or full machine for example, shows nothing.
+#[tokio::test]
+async fn a_run_cut_short_is_asked_for_again() {
+    let b = Bench::expanded().await;
+    let left = std::sync::atomic::AtomicUsize::new(2);
+    let runner = b.runner(move |r| {
+        let counter = &left;
+        let once_more = || {
+            use std::sync::atomic::Ordering::SeqCst;
+            counter
+                .fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+        };
+        if r.phase == Phase::Control && once_more() {
+            Answer::CutShort
+        } else {
+            truth(r)
+        }
+    });
+    b.offer("bob", "b", "stock_report/x.py").await;
+    b.expect_merge("b").await;
+    let evidence = b.all::<Evidence>().await;
+    let controls = evidence
+        .iter()
+        .filter(|e| e.request.phase == Phase::Control && e.request.realm == "b");
+    assert_eq!(controls.count(), 3);
+    drop(runner);
+
+    // If that happens every time, it is something for people to look at.
+    let runner = b.runner(|r| match r.phase {
+        Phase::Control => Answer::CutShort,
+        _ => truth(r),
+    });
+    b.offer("carol", "c", "reorder/x.py").await;
+    let why = deferred(one(&b.actor("c")).await);
+    assert!(why.contains("tests of realm c were cut short"), "{why}");
+    assert_eq!(b.obligation("c").await, (ObligationState::Open, 1));
+    drop(runner);
+    // Once that is done, all is asked again.
+    let problem = b.all::<Problem>().await.remove(0);
+    close(&b, &problem).await;
+    let _runner = b.runner(truth);
+    b.expect_merge("c").await;
+}
+
+/// The tests of the realm need something the runner does not have, or never passed.
+#[tokio::test]
+async fn tests_that_fail_without_the_patch_too_cost_no_round() {
+    let b = Bench::expanded().await;
+    let runner = b.runner(|_| Answer::Signed(TestResult::Failed));
+    b.offer("bob", "b", "stock_report/x.py").await;
+    let why = deferred(one(&b.actor("b")).await);
+    assert!(why.contains("tests of realm b failed without the patch"));
+    let count = b.all::<Evidence>().await.len();
+    // As long as the problem is open, nothing is run again.
+    deferred(one(&b.actor("b")).await);
+    assert_eq!(b.all::<Evidence>().await.len(), count);
+    assert_eq!(b.obligation("b").await, (ObligationState::Open, 1));
+    drop(runner);
+    let problems = b.all::<Problem>().await;
+    assert_eq!(problems.len(), 1);
+    assert!(problems[0].text.contains("the runner lacks something"));
+    assert!(problems[0].text.contains("test_it.T.b"));
+    close(&b, &problems[0]).await;
+    let _runner = b.runner(truth);
+    b.expect_merge("b").await;
+}
+
+/// The provider's own tests assert the behaviour that is to go, and no patch may touch them.
+#[tokio::test]
+async fn tests_of_the_old_behaviour_cost_the_removal_no_round() {
+    let b = all_adapted().await;
+    let _runner = b.runner(|r| match (r.phase, r.realm.as_str()) {
+        (Phase::Regression, "a") => Answer::Signed(TestResult::Failed),
+        _ => truth(r),
+    });
+    b.repolicy("a", |p| {
+        p.require.push(RequireLine {
+            applies_to: Some(vec![TaskRole::Contract]),
+            phase: Phase::Regression,
+            subject: SubjectSelector::Candidate,
+            expect: TestResult::Passed,
+            fixture_old_path: None,
+            oracle: vec![OracleClass::PreExisting],
+            kit: None,
+            min_runs: 1,
+        })
+    })
+    .await;
+    b.offer("alice", "a", "inventory_api/x.py").await;
+    let why = deferred(one(&b.actor("a")).await);
+    assert!(why.contains("tests of realm a failed"), "{why}");
+    let problem = b.all::<Problem>().await.remove(0);
+    assert!(problem.text.contains("have to be taken out"));
+    assert!(b.all::<Rejection>().await.is_empty());
+    // The same without the patch and without the old behaviour.
+    let evidence = b.all::<Evidence>().await;
+    let last = &evidence.last().unwrap().request;
+    assert_eq!(last.subject, last.base);
+    assert_eq!(old_path(last), OnOff::Off);
+}
+
+/// Whoever tries again gets to see how the tests failed.
+#[tokio::test]
+async fn the_next_round_gets_the_log() {
+    let b = Bench::expanded().await;
+    let log = "x".repeat(20_000) + "AssertionError: 4 != 5";
+    let log = b.world.blobs().put(log.as_bytes()).await.unwrap();
+    let base = b.head("b").await;
+    let _runner = b.runner_with_log(log.clone(), move |r| match r.phase {
+        Phase::Green => Answer::Signed(TestResult::Failed),
+        _ if r.subject == base => truth(r),
+        _ => truth(r),
+    });
+    b.offer("bob", "b", "stock_report/x.py").await;
+    let detail = rejected(one(&b.actor("b")).await, reason::POLICY_UNSATISFIED);
+    assert!(detail.contains(log.as_str()), "{detail}");
+    let task = b.tasks("b").await.remove(0);
+    assert_eq!(task.round, 2);
+    let docs = &task.brief.context;
+    let doc = docs.iter().find(|d| d.name.starts_with("test output: "));
+    let doc = &doc.unwrap().content;
+    assert!(doc.ends_with("AssertionError: 4 != 5"));
+    assert!(doc.len() < 9_000);
+}
+
+/// The hub lets every merge actor write records about every realm.
+#[tokio::test]
+async fn only_what_a_consumers_merge_actor_signed_says_that_it_has_adapted() {
     let b = all_adapted().await;
     let old = b.records("c").await.remove(0).item;
     let commit = |c: char| CommitId::new(c.to_string().repeat(40)).unwrap();
@@ -630,7 +930,6 @@ async fn only_what_a_consumers_merge_actor_signed_says_where_the_consumer_is() {
         let tuple = record.to_tuple(DEV).unwrap();
         async move { actor.out(tuple, Default::default()).await.unwrap() }
     };
-    publish("merge-c", signed("merge-c", commit('1'))).await;
     publish("merge-b", signed("merge-b", commit('2'))).await;
     let renamed = MergeRecord {
         candidate: commit('3'),
@@ -649,7 +948,24 @@ async fn only_what_a_consumers_merge_actor_signed_says_where_the_consumer_is() {
         .filter(|r| r.realm == "c" && r.phase == Phase::ProviderVerify)
         .map(|r| r.subject.clone())
         .collect();
-    assert_eq!(tried, [commit('1')]);
+    assert_eq!(tried, [b.head("c").await]);
+}
+
+/// The newest merge is no longer in the branch: somebody has taken it back by force.
+#[tokio::test]
+async fn a_consumer_that_undid_its_adaptation_holds_the_removal_back() {
+    let b = all_adapted().await;
+    let _runner = b.runner(truth);
+    let tuple = b.world.realm("c").unwrap().tuple.clone();
+    let record = b.records("c").await.remove(0);
+    let done = std::process::Command::new("git")
+        .args(["-C", tuple.repo_url.as_str(), "update-ref"])
+        .args(["refs/heads/main", record.base.as_str()])
+        .status();
+    assert!(done.unwrap().success());
+    b.offer("alice", "a", "inventory_api/x.py").await;
+    let why = deferred(one(&b.actor("a")).await);
+    assert!(why.contains("no longer in its branch"), "{why}");
 }
 
 /// Nor can another realm's merge actor stop this one by writing more than fits in one scan.
@@ -684,8 +1000,7 @@ async fn contract_waits_for_unproven_consumers() {
     assert!(why.contains("obligation is open"), "{why}");
 }
 
-/// Any merge actor may write any obligation, and nothing an owner has signed says that this
-/// one was waived.
+/// Nothing an owner has signed says that this one was waived.
 #[tokio::test]
 async fn a_waiver_frees_no_consumer_and_stops_none() {
     let b = Bench::expanded().await;
@@ -701,7 +1016,7 @@ async fn a_waiver_frees_no_consumer_and_stops_none() {
         ..d.item.clone()
     };
     let step = Step::new().replace(d, &waived).unwrap();
-    let done = b.handle("merge-b").step(&step, NOW).await.unwrap();
+    let done = b.handle("merge-d").step(&step, NOW).await.unwrap();
     assert!(done.is_some());
 
     let before = b.head("a").await;

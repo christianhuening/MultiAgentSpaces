@@ -1,0 +1,313 @@
+//! More moves of an owner: withdrawing a delegation, and getting on after a problem.
+
+use std::time::Duration;
+
+use mas_core::{Commit, Constraint, EventKind, MetaKey, Space, Step, Stored, Template};
+use mas_trust::{Role, TaskRole, Verifier};
+use mas_vocab::kinds::{
+    ContextDoc, Delegation, IssueState, Obligation, ObligationState, Problem, Question, Realm, Task,
+};
+use mas_vocab::{
+    in_charge, realm_by_owner, scan_kind, scan_pages, transition, written_by_merge_actor, Kind,
+    StepExt, Typed,
+};
+
+use crate::participant::Participant;
+use crate::{Error, Result};
+
+const NOW: Duration = Duration::ZERO;
+/// Tuples read in one go.
+const PAGE: usize = 1_000;
+
+/// A realm of the caller, who is accepted as its owner.
+pub(crate) struct OwnRealm {
+    pub(crate) verifier: Verifier,
+    pub(crate) realm: Typed<Realm>,
+}
+
+impl OwnRealm {
+    /// Fails unless the trust policy in the space lets the caller's key speak for the realm
+    /// and the realm is there. What somebody else signs or writes would count for nothing.
+    pub(crate) async fn enter(p: &Participant, realm: &str) -> Result<Self> {
+        let person = p.person()?;
+        let verifier = p.require_verifier().await?;
+        let id = p.key()?.key_id();
+        let trust = verifier.trust_policy();
+        let accepted = trust.keys.iter().any(|k| {
+            k.key_id == id
+                && k.role == Role::Owner
+                && k.subject == person
+                && k.realms.iter().any(|r| r == realm)
+                && !trust.revoked.iter().any(|r| r.key_id == id)
+        });
+        if !accepted {
+            return Err(Error::new(format!(
+                "trust policy version {} does not let {} speak for realm {realm}",
+                trust.version, p.profile.principal
+            )));
+        }
+        let template = Realm::template_in(&p.profile.space).realm(realm);
+        let found = scan_pages(p.space(), &template, PAGE).await?.items;
+        let found = realm_by_owner(&verifier, &found, realm).cloned();
+        let realm = found.ok_or_else(|| {
+            Error::new(format!(
+                "realm {realm} is not in the space; publish it with mas apply"
+            ))
+        })?;
+        Ok(OwnRealm { verifier, realm })
+    }
+}
+
+/// Takes back the permission for `grantee` to offer patches to `realm` for a contract.
+/// Patches that are not merged yet are refused from then on. `false` if there is none.
+pub async fn undelegate(
+    p: &Participant,
+    realm: &str,
+    grantee: &str,
+    contract: &str,
+) -> Result<bool> {
+    OwnRealm::enter(p, realm).await?;
+    let template = Delegation::template_in(&p.profile.space)
+        .realm(realm)
+        .grantee(grantee)
+        .contract(contract);
+    let found = scan_pages(p.space(), &template, PAGE).await?.items;
+    let mut taken = false;
+    for old in &found {
+        let step = Step::new().take(old.this());
+        taken |= p.space().step(&step, NOW).await?.is_some();
+    }
+    Ok(taken)
+}
+
+/// Problems that hold something up, or with `all` the closed ones too.
+pub async fn problems(
+    p: &Participant,
+    contract: Option<&str>,
+    all: bool,
+) -> Result<Vec<Typed<Problem>>> {
+    let mut template = Problem::template_in(&p.profile.space);
+    if let Some(contract) = contract {
+        template = template.key(Constraint::Prefix(format!("{contract}/")));
+    }
+    if !all {
+        template = template.state(IssueState::Open);
+    }
+    Ok(scan_pages(p.space(), &template, PAGE).await?.items)
+}
+
+/// An open problem or question that cannot be read. Such a tuple holds the removal of old
+/// behaviour up like any other, and names nothing by which it could be settled but its id.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Unreadable {
+    /// The tuple.
+    pub stored: Stored,
+    /// Why it cannot be read.
+    pub error: String,
+}
+
+/// All open problems and questions that cannot be read.
+pub async fn unreadable(p: &Participant) -> Result<Vec<Unreadable>> {
+    let name = &p.profile.space;
+    let problems = Problem::template_in(name).state(IssueState::Open);
+    let questions = Question::template_in(name).state(IssueState::Open);
+    let mut found = scan_pages(p.space(), &problems, PAGE).await?.malformed;
+    found.extend(scan_pages(p.space(), &questions, PAGE).await?.malformed);
+    let found = found.into_iter().map(|m| Unreadable {
+        stored: m.stored,
+        error: m.error.to_string(),
+    });
+    Ok(found.collect())
+}
+
+fn tuple_id(problem: &str) -> Option<u64> {
+    problem.trim_start_matches('#').parse().ok()
+}
+
+/// The open problem with this key or tuple id.
+async fn open_problem(p: &Participant, problem: &str) -> Result<Typed<Problem>> {
+    let open = problems(p, None, false).await?;
+    let id = tuple_id(problem);
+    let found = open
+        .into_iter()
+        .find(|o| o.key == problem || Some(o.id()) == id);
+    found.ok_or_else(|| {
+        Error::new(format!(
+            "there is no open problem {problem}. \"mas problem list\" shows them"
+        ))
+    })
+}
+
+fn closed(problem: &Problem, note: Option<&str>) -> Problem {
+    let mut text = problem.text.clone();
+    if let Some(note) = note {
+        text.push_str("\n\nClosed: ");
+        text.push_str(note);
+    }
+    Problem {
+        state: IssueState::Closed,
+        text,
+        ..problem.clone()
+    }
+}
+
+/// Closes a problem, given by its key or the id of its tuple. One that cannot be read, or
+/// such a question, is taken out of the space. Takes an owner.
+pub async fn close_problem(p: &Participant, problem: &str, note: Option<&str>) -> Result<Commit> {
+    let id = tuple_id(problem);
+    let unreadable = unreadable(p).await?;
+    let done = match unreadable.iter().find(|u| Some(u.stored.id()) == id) {
+        Some(u) => {
+            let tuple = Template::new(&p.profile.space, &u.stored.tuple.kind).id(u.stored.id());
+            p.space().step(&Step::new().take(tuple), NOW).await?
+        }
+        None => {
+            let open = open_problem(p, problem).await?;
+            transition(p.space(), &open, &closed(&open, note), NOW).await?
+        }
+    };
+    done.ok_or_else(|| Error::new("somebody else has closed the problem meanwhile"))
+}
+
+/// Puts the task out again that a problem says was worn out, opens the obligation behind it
+/// again if that is exhausted, and closes the problem, all or nothing. Takes the owner of the
+/// task's realm. Returns the new task.
+pub async fn retry(p: &Participant, problem: &str, note: Option<&str>) -> Result<Task> {
+    let open = open_problem(p, problem).await?;
+    let no_task = || {
+        Error::new(format!(
+            "problem {} is not about a worn-out task. If it is settled, close it with mas \
+             problem close",
+            open.key
+        ))
+    };
+    let (_, slug) = open.key.split_once('/').ok_or_else(no_task)?;
+    let mut task = if let Some(rest) = slug.strip_prefix("given-up:") {
+        let (_, id) = rest.rsplit_once('#').ok_or_else(no_task)?;
+        let id: u64 = id.parse().map_err(|_| no_task())?;
+        dead_task(p, id).await?
+    } else if let Some(key) = slug.strip_prefix("exhausted:") {
+        rejected_task(p, key).await?
+    } else {
+        return Err(no_task());
+    };
+    let own = OwnRealm::enter(p, &task.realm).await?;
+    let mut step = Step::new();
+    if slug.starts_with("exhausted:") {
+        // Nobody has told the next agent why the last round failed. Others can raise a
+        // problem, too, but must not write into the brief.
+        if written_by_merge_actor(&own.verifier, &open.envelope, &task.realm) {
+            task.brief.context.push(ContextDoc {
+                name: "rejection of the last round".into(),
+                content: open.text.clone(),
+            });
+        }
+        if task.role == TaskRole::Adapt {
+            let obligation = exhausted(p, &own.verifier, &task).await?;
+            let again = Obligation {
+                state: ObligationState::Open,
+                round: task.round,
+                ..obligation.item.clone()
+            };
+            step = step.replace(&obligation, &again)?;
+        }
+    }
+    if let Some(note) = note {
+        task.brief.constraints.push(note.to_owned());
+    }
+    let done = format!("The task was put out again in round {}.", task.round);
+    let step = step
+        .replace(&open, &closed(&open, Some(&done)))?
+        .out_kind(&p.profile.space, &task)?;
+    let same = Task::template_in(&p.profile.space)
+        .realm(&task.realm)
+        .role(task.role)
+        .contract(&task.contract)
+        .target(&task.target)
+        .round(task.round);
+    // One that is there already would swallow this one, and the note with it.
+    let step = step.absent(same.into());
+    match p.space().step(&step, NOW).await? {
+        Some(_) => Ok(task),
+        None => Err(Error::new(format!(
+            "task {} is there already, or the problem was closed meanwhile",
+            task.key()
+        ))),
+    }
+}
+
+/// The obligation that a task was to discharge, if its rounds are used up.
+async fn exhausted(p: &Participant, verifier: &Verifier, task: &Task) -> Result<Typed<Obligation>> {
+    let template = Obligation::template_in(&p.profile.space)
+        .realm(&task.realm)
+        .contract(&task.contract);
+    let mut found = scan_pages(p.space(), &template, PAGE).await?.items;
+    found.retain(|o| in_charge(verifier, &o.envelope, &o.realm) && o.target == task.target);
+    let what = format!(
+        "the obligation of {} to adapt to version {} of {}",
+        task.realm, task.target, task.contract
+    );
+    match found.pop() {
+        Some(o) if o.state == ObligationState::Exhausted => Ok(o),
+        Some(o) => Err(Error::new(format!(
+            "{what} is {}, so there is nothing to try again. Close the problem with mas problem \
+             close",
+            o.state
+        ))),
+        None => Err(Error::new(format!(
+            "{what} is not in the space. If the realm does not depend on the contract any more, \
+             close the problem with mas problem close"
+        ))),
+    }
+}
+
+async fn dead_task(p: &Participant, id: u64) -> Result<Task> {
+    let id = i64::try_from(id).map_err(|_| Error::new("no such task"))?;
+    let template = Task::template_in(&p.profile.space)
+        .meta(MetaKey::Id, id)
+        .meta(MetaKey::Dead, true);
+    let found = scan_kind(p.space(), &template, 1).await?.items.pop();
+    Ok(found
+        .ok_or_else(|| Error::new(format!("tuple {id} is no task that was given up")))?
+        .item)
+}
+
+/// The task that was rejected in its last round, for one round more. It was consumed, so
+/// only the history has it.
+async fn rejected_task(p: &Participant, key: &str) -> Result<Task> {
+    let missing = || Error::new(format!("the history has no task {key}"));
+    let parts: Vec<&str> = key.split('/').collect();
+    let [realm, _, contract, target, round] = parts[..] else {
+        return Err(missing());
+    };
+    let round: u32 = round.parse().map_err(|_| missing())?;
+    let template = Task::template_in(&p.profile.space)
+        .realm(realm)
+        .contract(contract)
+        .target(target)
+        .round(round);
+    let mut since = 0;
+    let mut last = None;
+    loop {
+        let batch = p
+            .space()
+            .events(&template.clone().into(), since, PAGE, NOW)
+            .await?;
+        let end = batch.events.is_empty();
+        since = batch.next_rev;
+        for event in batch.events {
+            if event.kind != EventKind::Out {
+                continue;
+            }
+            last = Task::from_tuple(&event.tuple.tuple)
+                .ok()
+                .filter(|t| t.key() == key)
+                .or(last);
+        }
+        if end {
+            break;
+        }
+    }
+    let task = last.ok_or_else(missing)?;
+    Ok(task.with_round(round.saturating_add(1)))
+}

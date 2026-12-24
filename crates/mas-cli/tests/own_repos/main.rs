@@ -1,0 +1,758 @@
+//! A group with repositories of its own, from an empty directory to the finished removal:
+//! every step is a command as somebody would type it, every actor a process of its own.
+//!
+//! The provider `catalog` and the consumer `invoice` belong to ann, the consumer `shop` to
+//! ben, who made his keys himself. The contract is `price`, whose field `cents` gives way to
+//! `amount`.
+#![cfg(unix)]
+
+mod group;
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+
+use group::{code, own_files, said, Group, A_MINUTE};
+use mas_cli::Profile;
+use mas_core::{Step, Tuple};
+use mas_trust::KeyPair;
+
+const PROPOSE: [&str; 9] = [
+    "propose",
+    "--contract",
+    "price",
+    "--place",
+    "contract/price.json",
+    "--expand-kit",
+    "price-new",
+    "--expand-kit",
+    "price-old",
+];
+
+impl Group {
+    fn publish_kits(&self) {
+        for (name, role) in [
+            ("price-old", "old-shape"),
+            ("price-new", "new-shape"),
+            ("price-cents-gone", "removal"),
+        ] {
+            let dir = own_files().join("kits").join(name);
+            let kit = [
+                "kit",
+                "publish",
+                dir.to_str().unwrap(),
+                "--realm",
+                "catalog",
+                "--name",
+                name,
+                "--role",
+                role,
+            ];
+            let kit = self.json("owner-ann", &kit);
+            assert_eq!(kit["created"], true);
+            assert_eq!(kit["warnings"].as_array().unwrap().len(), 0, "{kit}");
+        }
+    }
+
+    fn propose(&self, more: &[&str]) -> std::process::Output {
+        let new = own_files().join("price-new.json");
+        let args = [&PROPOSE[..], &["--new", new.to_str().unwrap()], more].concat();
+        self.run("owner-ann", &args)
+    }
+
+    /// Whether the removal of the old behaviour is merged.
+    fn is_finished(&self) -> bool {
+        let found = self.json("admin", &["scan", "merge-record", "role=contract"]);
+        !found["tuples"].as_array().unwrap().is_empty()
+    }
+}
+
+#[test]
+fn from_an_empty_directory_to_the_finished_removal() {
+    let mut g = Group::new();
+    let ben = g.own_keys("ben");
+    g.write_manifest(&ben);
+    g.ok(&["init", "space.toml", "--out", "setup"]);
+    let again = g.mas(&["init", "space.toml", "--out", "setup"]);
+    assert_eq!(code(&again), 1);
+    assert!(said(&again).contains("nothing is ever overwritten"));
+
+    // What an agent may use up is said where it can be limited.
+    let agent = std::fs::read_to_string(g.path("setup/people/ann/agent.toml")).unwrap();
+    let limited = agent.split_once("\n# [worker]\n").unwrap().1;
+    let limited = format!("[worker]\n{}", limited.replace("# ", ""));
+    let limited = agent.clone() + &limited;
+    let limited: Profile = toml::from_str(&limited).unwrap();
+    assert_eq!(limited.worker.max_turns, Some(100));
+    let set = (limited.worker.max_wall_clock, limited.worker.max_budget_usd);
+    assert!(matches!(set, (Some(_), Some(_))), "{set:?}");
+    let owner = std::fs::read_to_string(g.path("setup/people/ann/owner.toml")).unwrap();
+    assert!(!owner.contains("[worker]"));
+
+    // Before the hub runs, and before anything is in the space.
+    let doctor = ["doctor", "--claude-bin"];
+    let claude = own_files().join("agents/fake-claude.sh");
+    let doctor = [&doctor[..], &[claude.to_str().unwrap()]].concat();
+    let ill = g.run("agent-ben", &doctor);
+    assert_eq!(code(&ill), 1);
+    assert!(
+        said(&ill).contains("FAILED   hub: space unavailable"),
+        "{}",
+        said(&ill)
+    );
+    let early = g.mas(&["apply", "space.toml", "--dir", "setup"]);
+    assert_eq!(code(&early), 1);
+    assert!(
+        said(&early).contains("Is the hub running? mas serve"),
+        "{}",
+        said(&early)
+    );
+    g.serve();
+    let ill = g.run("agent-ben", &doctor);
+    assert_eq!(code(&ill), 1);
+    assert!(
+        said(&ill).contains("FAILED   trust policy"),
+        "{}",
+        said(&ill)
+    );
+
+    // The admin and ann apply their parts here, ben his at home.
+    std::fs::rename(g.path("setup/people/ben"), g.path("ben/mas")).unwrap();
+    let applied = g.ok_json(&["apply", "space.toml", "--dir", "setup"]);
+    assert_eq!(applied["done"].as_array().unwrap().len(), 7, "{applied}");
+    let left = applied["left"][0].as_str().unwrap();
+    assert!(left.starts_with("owner-ben: apply shop"), "{left}");
+    let mine = g.json("owner-ben", &["apply", "space.toml"]);
+    assert_eq!(mine["done"].as_array().unwrap().len(), 3, "{mine}");
+    // Again changes nothing.
+    let info = g.json("admin", &["info"]);
+    for applied in [
+        g.ok_json(&["apply", "space.toml", "--dir", "setup"]),
+        g.json("owner-ben", &["apply", "space.toml"]),
+    ] {
+        let done = applied["done"].as_array().unwrap();
+        assert!(done.iter().all(|c| c["changed"] == false), "{applied}");
+    }
+    assert_eq!(g.json("admin", &["info"])["rev"], info["rev"]);
+
+    for who in g.everybody() {
+        let healthy = g.run(&who, &doctor);
+        assert_eq!(code(&healthy), 0, "{who}: {}", said(&healthy));
+        for realm in ["catalog", "invoice", "shop"] {
+            // The runner tries what it will have to run.
+            let tried = said(&healthy).contains(&format!("tests of {realm} with price: "));
+            assert_eq!(tried, who == "runner", "{who}: {}", said(&healthy));
+        }
+    }
+
+    g.publish_kits();
+    let refused = g.propose(&[]);
+    assert_eq!(code(&refused), 1);
+    assert!(
+        said(&refused).contains("will never merge the removal"),
+        "{}",
+        said(&refused)
+    );
+    let removal = ["--removal-kit", "price-cents-gone"];
+    let done = g.propose(&removal);
+    assert_eq!(code(&done), 0, "{}", said(&done));
+    assert!(
+        said(&done).contains("If tests of realm catalog itself"),
+        "{}",
+        said(&done)
+    );
+
+    g.start(&[
+        "flow",
+        "runner",
+        "merge-catalog",
+        "merge-invoice",
+        "merge-shop",
+    ]);
+    g.worker("ann", &["expand", "adapt", "contract"]);
+    g.worker("ben", &["adapt"]);
+    g.until("the removal is merged", A_MINUTE, Group::is_finished);
+    g.stop_actors();
+
+    let now = |realm: &str, file: &str| g.file_on_main(realm, file);
+    assert!(!now("catalog", "prices/__init__.py").contains("cents\""));
+    assert!(now("catalog", "contract/price.json").contains("amount"));
+    assert!(now("invoice", "invoice/__init__.py").contains("Decimal"));
+    assert!(now("shop", "shop/__init__.py").contains("Decimal"));
+    assert_eq!(g.json("admin", &["problem", "list"]), serde_json::json!([]));
+
+    let bundle = g.path("price.bundle.json");
+    let bundle = bundle.to_str().unwrap();
+    let export = ["evidence", "export", "price", "-o", bundle];
+    assert_eq!(code(&g.run("owner-ann", &export)), 0);
+    g.ok(&[
+        "evidence",
+        "verify",
+        bundle,
+        "--root",
+        "setup/root.pub.json",
+    ]);
+    g.nothing_has_leaked();
+}
+
+#[test]
+fn people_join_and_keys_are_revoked() {
+    let mut g = Group::new();
+    let ben = g.own_keys("ben");
+    g.write_manifest(&ben);
+    g.ok(&["init", "space.toml", "--out", "setup"]);
+    g.serve();
+    g.ok(&["apply", "space.toml", "--dir", "setup"]);
+
+    // As told: ben has got his files, and the root key goes offline.
+    std::fs::rename(g.path("setup/people/ben"), g.path("ben/mas")).unwrap();
+    std::fs::rename(g.path("setup/root/root.json"), g.path("offline.json")).unwrap();
+    let agent_of_ann = std::fs::read_to_string(g.path("setup/people/ann/agent.toml")).unwrap();
+
+    // cara joins with a repository.
+    g.repository("shop", "kiosk");
+    g.append(
+        "space.toml",
+        &format!(
+            "[[people]]\nname = \"cara\"\n[[realms]]\nname = \"kiosk\"\nowner = \"cara\"\n\
+         repo = \"{}\"\nconsumes = [\"price\"]\n",
+            g.path("git/kiosk.git").display()
+        ),
+    );
+    let reissue = ["reissue", "space.toml", "--dir", "setup"];
+    let output = g.mas(&reissue);
+    assert_eq!(code(&output), 1);
+    assert!(said(&output).contains("say where it is with --root-key"));
+    let reissue = [&reissue[..], &["--root-key", "offline.json"]].concat();
+    let issued = g.ok_json(&reissue);
+    assert_eq!(issued["version"], 2);
+    let nothing = g.ok_json(&reissue);
+    assert_eq!(nothing["changes"], serde_json::json!([]));
+
+    // The hub does not know her before it has read its new configuration.
+    let early = g.mas(&["apply", "space.toml", "--dir", "setup"]);
+    assert_eq!(code(&early), 1);
+    assert!(
+        said(&early).contains("owner-cara")
+            && said(&early).contains("The hub has to be started again"),
+        "{}",
+        said(&early)
+    );
+    g.serve();
+    // Her part waits for the trust policy that has her key.
+    let early = g.run("owner-cara", &["apply", "space.toml"]);
+    assert_eq!(code(&early), 1);
+    assert!(
+        said(&early).contains("the admin has to publish it first"),
+        "{}",
+        said(&early)
+    );
+    g.json("admin", &["apply", "space.toml"]);
+    g.json("owner-cara", &["apply", "space.toml"]);
+    let doctor = ["doctor", "--harness", "command"];
+    assert_eq!(code(&g.run("agent-cara", &doctor)), 0);
+
+    // Nobody else has got anything new, also not where the files are gone.
+    assert!(!issued.to_string().contains("ben"), "{issued}");
+    assert!(!g.path("setup/people/ben").exists());
+    let still = std::fs::read_to_string(g.path("setup/people/ann/agent.toml")).unwrap();
+    assert_eq!(still, agent_of_ann);
+
+    // cara leaves again. Her part of the space goes first, while she can still speak for it.
+    let with_cara = std::fs::read_to_string(g.path("space.toml")).unwrap();
+    let without = with_cara.split("\n[[people]]\nname = \"cara\"").next();
+    std::fs::write(g.path("space.toml"), without.unwrap()).unwrap();
+    let output = g.mas(&reissue);
+    assert_eq!(code(&output), 1);
+    for who in [
+        "--revoke owner-cara --from-rev",
+        "--revoke agent-cara --from-rev",
+        "--revoke merge-kiosk --from-rev",
+        "mas apply with --withdraw",
+    ] {
+        assert!(said(&output).contains(who), "{}", said(&output));
+    }
+    let kept = g.json("owner-cara", &["apply", "space.toml"]);
+    assert_eq!(kept["done"], serde_json::json!([]));
+    let warning = kept["warnings"][0].as_str().unwrap();
+    assert!(warning.contains("add --withdraw"), "{warning}");
+    let gone = g.ok_json(&["apply", "space.toml", "--dir", "setup", "--withdraw"]);
+    let gone = gone["done"].as_array().unwrap();
+    let gone: Vec<&str> = gone
+        .iter()
+        .filter(|c| c["changed"] == true && c["who"] == "owner-cara")
+        .map(|c| c["what"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        gone,
+        [
+            "kiosk depends on price: withdrawn",
+            "realm kiosk: withdrawn"
+        ]
+    );
+    let from = g.json("admin", &["info"])["rev"].to_string();
+    let mut leave = reissue.clone();
+    for who in ["owner-cara", "agent-cara", "merge-kiosk"] {
+        leave.extend(["--revoke", who]);
+    }
+    leave.extend(["--from-rev", &from]);
+    assert_eq!(g.ok_json(&leave)["version"], 3);
+    g.serve();
+    assert_eq!(g.ok_json(&reissue)["changes"], serde_json::json!([]));
+
+    // ann's machine is lost, and with it the key by which she speaks for two realms.
+    g.json(
+        "owner-ann",
+        &[
+            "delegate",
+            "catalog",
+            "ben",
+            "--contract",
+            "price",
+            "--manifest",
+            "space.toml",
+        ],
+    );
+    let old_profile = std::fs::read_to_string(g.path("setup/people/ann/owner.toml")).unwrap();
+    let output = g.mas(&[&reissue[..], &["--revoke", "owner-anna", "--from-rev", "0"]].concat());
+    assert_eq!(code(&output), 1);
+    assert!(said(&output).contains("there is no owner-anna to revoke"));
+    let revoke = ["--revoke", "owner-ann", "--from-rev", "0"];
+    let issued = g.ok_json(&[&reissue[..], &revoke[..]].concat());
+    assert_eq!(issued["version"], 4);
+    g.serve();
+    let stolen = g.path("stolen.toml");
+    std::fs::write(&stolen, old_profile).unwrap();
+    std::fs::set_permissions(&stolen, PermissionsExt::from_mode(0o600)).unwrap();
+    let output = g.mas(&["--profile", "stolen.toml", "info"]);
+    assert_eq!(code(&output), 1);
+    assert!(
+        said(&output).contains("not known to the server"),
+        "{}",
+        said(&output)
+    );
+    // Her policies are signed again, the realms were hers all along.
+    let applied = g.ok_json(&["apply", "space.toml", "--dir", "setup"]);
+    let changed: Vec<&str> = applied["done"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["changed"] == true)
+        .map(|c| c["what"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        changed,
+        [
+            "trust policy version 4 published",
+            "policy of catalog, version 2, signed and published",
+            "policy of invoice, version 2, signed and published",
+        ]
+    );
+    assert_eq!(code(&g.run("owner-ann", &doctor)), 0);
+
+    // ben has to change what is in his hands: he gets another realm, and has to make a new key.
+    let manifest = std::fs::read_to_string(g.path("space.toml")).unwrap();
+    let more = manifest.replace(
+        "[contracts.price]",
+        &format!(
+            "[[realms]]\nname = \"kiosk\"\nowner = \"ben\"\nrepo = {:?}\n[contracts.price]",
+            g.path("git/kiosk.git")
+        ),
+    );
+    std::fs::write(g.path("space.toml"), more).unwrap();
+    let issued = g.ok_json(&reissue).to_string();
+    for says in [
+        // Not with the token that was withdrawn when cara left.
+        "merge-kiosk: profile with a new token",
+        "owner-ben: its key speaks for kiosk too",
+        "owner-ben: its profile is not here any more",
+        "agent-ben: its profile is not here any more",
+        r#"realms = [\"shop\", \"kiosk\"]"#,
+    ] {
+        assert!(issued.contains(says), "{says}: {issued}");
+    }
+    let revoke = ["--revoke", "agent-ben", "--from-rev", "0"];
+    let output = g.mas(&[&reissue[..], &revoke[..]].concat());
+    assert_eq!(code(&output), 1);
+    assert!(
+        said(&output).contains("make a new one with mas key new"),
+        "{}",
+        said(&output)
+    );
+    g.nothing_has_leaked();
+}
+
+#[test]
+fn an_owner_gets_on_after_trouble() {
+    let mut g = Group::new();
+    let ben = g.own_keys("ben");
+    g.write_manifest(&ben);
+    g.ok(&["init", "space.toml", "--out", "setup"]);
+    g.retry_at_once();
+    g.serve();
+    g.ok(&["apply", "space.toml", "--dir", "setup"]);
+
+    // A delegation, given with the paths of the manifest and taken back.
+    let delegate = ["delegate", "catalog", "ben", "--contract", "price"];
+    let from = ["--manifest", "space.toml"];
+    let first = g.json("owner-ann", &[&delegate[..], &from[..]].concat());
+    assert_eq!(first["replaced"], serde_json::json!([]));
+    // A further one takes its place.
+    let narrower = ["--path", "price/**", "--path", "docs/**"];
+    let second = g.json("owner-ann", &[&delegate[..], &narrower[..]].concat());
+    let first = &first["tuple"]["envelope"]["id"];
+    assert_eq!(second["replaced"], serde_json::json!([first]));
+    let warning = second["warnings"][0].as_str().unwrap();
+    assert!(
+        warning.contains("no file at the head of main matches price/**, docs/**"),
+        "{warning}"
+    );
+    let found = g.json("admin", &["scan", "delegation"]);
+    assert_eq!(found["tuples"].as_array().unwrap().len(), 1);
+    for (grantee, contract, why) in [
+        ("bne", "price", "lists no agent of a person called \"bne\""),
+        ("ben", "prices", "provides a contract called \"prices\""),
+    ] {
+        let wrong = ["delegate", "catalog", grantee, "--contract", contract];
+        let output = g.run("owner-ann", &[&wrong[..], &narrower[..]].concat());
+        assert_eq!(code(&output), 1);
+        assert!(said(&output).contains(why), "{}", said(&output));
+    }
+    let undelegate = ["undelegate", "catalog", "ben", "--contract", "price"];
+    let output = g.run("owner-ben", &undelegate);
+    assert_eq!(code(&output), 1);
+    assert!(
+        said(&output).contains("does not let owner-ben speak for realm catalog"),
+        "{}",
+        said(&output)
+    );
+    assert_eq!(code(&g.run("owner-ann", &undelegate)), 0);
+    assert_eq!(code(&g.run("owner-ann", &undelegate)), 3);
+
+    // A kit that is no use is published, but not without a word.
+    let old = own_files().join("kits/price-old");
+    let old = old.to_str().unwrap();
+    let kit = [
+        "kit", "publish", old, "--realm", "catalog", "--name", "useless",
+    ];
+    let kit = g.json("owner-ann", &[&kit[..], &["--role", "removal"]].concat());
+    let warning = kit["warnings"][0].as_str().unwrap();
+    assert!(warning.contains("cannot tell a removal"), "{warning}");
+
+    // The draft can be edited before it is proposed.
+    g.publish_kits();
+    let removal = ["--removal-kit", "price-cents-gone", "--draft", "draft.json"];
+    let output = g.propose(&removal);
+    assert_eq!(code(&output), 0, "{}", said(&output));
+    assert_eq!(
+        g.json("admin", &["scan", "change"])["tuples"],
+        serde_json::json!([])
+    );
+    g.json("owner-ann", &["propose", "draft.json"]);
+
+    // An agent that wears the first task out.
+    g.start(&["flow"]);
+    g.worker_with("ann", &[("expand", "lazy")]);
+    let open = |g: &Group| g.json("owner-ann", &["problem", "list"]);
+    g.until("the task is given up", A_MINUTE, |g| {
+        open(g) != serde_json::json!([])
+    });
+    g.stop_actors();
+    let problems = open(&g);
+    let problem = &problems[0];
+    assert!(problem["key"]
+        .as_str()
+        .unwrap()
+        .starts_with("price/given-up:catalog/expand/"));
+    let id = problem["id"].to_string();
+    let output = g.run("owner-ben", &["problem", "retry", &id]);
+    assert_eq!(code(&output), 1, "{}", said(&output));
+    let retry = [
+        "problem",
+        "retry",
+        &id,
+        "--note",
+        "Begin with the contract file.",
+    ];
+    g.json("owner-ann", &retry);
+    assert_eq!(open(&g), serde_json::json!([]));
+    assert_eq!(code(&g.run("owner-ann", &retry)), 1, "it is closed");
+    let task = &g.json("admin", &["scan", "task", "role=expand"])["tuples"][0];
+    assert!(task.to_string().contains("Begin with the contract file."));
+
+    // So do a problem and a question that nobody can read. Each has a number.
+    let open_tuple = |kind| Tuple::new("dev", kind).field("state", "open");
+    let nameless = Step::new()
+        .out(open_tuple("problem"))
+        .out(open_tuple("question").field("contract", "price"));
+    g.step("agent-ben", &nameless);
+    let found = open(&g);
+    let kinds: Vec<_> = found.as_array().unwrap().iter().collect();
+    let kinds: Vec<_> = kinds.iter().map(|p| p["unreadable"].as_str()).collect();
+    assert_eq!(kinds, [Some("problem"), Some("question")], "{found}");
+    assert_eq!(found[0]["author"], "agent-ben");
+    let shown = said(&g.run("owner-ann", &["problem", "list"]));
+    assert!(
+        shown.contains("an unreadable problem by agent-ben"),
+        "{shown}"
+    );
+    for unreadable in found.as_array().unwrap() {
+        let id = unreadable["id"].to_string();
+        g.json("owner-ann", &["problem", "close", &id]);
+    }
+    assert_eq!(open(&g), serde_json::json!([]));
+
+    // A question holds the removal back until it is answered.
+    let ask = [
+        "ask",
+        "price",
+        "amount",
+        "Always two digits after the point?",
+    ];
+    g.json("owner-ben", &ask);
+    g.start(&[
+        "flow",
+        "runner",
+        "merge-catalog",
+        "merge-invoice",
+        "merge-shop",
+    ]);
+    g.worker("ann", &["expand", "adapt", "contract"]);
+    g.worker("ben", &["adapt"]);
+    g.until("both consumers are proven", A_MINUTE, |g| {
+        let status = said(&g.run("admin", &["status", "price"]));
+        status.matches(", proven, merged as").count() == 2
+    });
+    assert!(!g.is_finished());
+    let status = said(&g.run("admin", &["status", "price"]));
+    assert!(status.contains("question"), "{status}");
+    let answer = ["close", "price", "amount", "Yes, always."];
+    g.json("owner-ann", &answer);
+    g.until("the removal is merged", A_MINUTE, Group::is_finished);
+    g.stop_actors();
+    g.nothing_has_leaked();
+}
+
+#[test]
+fn a_task_rejected_for_the_last_time_gets_another_round() {
+    let mut g = Group::new();
+    let ben = g.own_keys("ben");
+    g.write_manifest(&ben);
+    g.ok(&["init", "space.toml", "--out", "setup"]);
+    for realm in ["catalog", "shop"] {
+        let profile = format!("setup/merge/{realm}/merge.toml");
+        g.append(&profile, "\n[merge]\nmax_rounds = 1\n");
+    }
+    g.serve();
+    g.ok(&["apply", "space.toml", "--dir", "setup"]);
+    g.publish_kits();
+    let done = g.propose(&["--removal-kit", "price-cents-gone"]);
+    assert_eq!(code(&done), 0, "{}", said(&done));
+
+    g.start(&["runner", "merge-catalog"]);
+    g.worker_with("ann", &[("expand", "wrong")]);
+    let open = |g: &Group| g.json("owner-ann", &["problem", "list", "--contract", "price"]);
+    g.until("the patch is rejected", A_MINUTE, |g| {
+        open(g) != serde_json::json!([])
+    });
+    g.stop_actors();
+    let key = open(&g)[0]["key"].as_str().unwrap().to_owned();
+    assert!(key.starts_with("price/exhausted:catalog/expand/"), "{key}");
+
+    let put_out = g.json("owner-ann", &["problem", "retry", &key]);
+    assert!(
+        put_out["task"].as_str().unwrap().ends_with("/2"),
+        "{put_out}"
+    );
+    g.start(&["runner", "merge-catalog"]);
+    g.worker("ann", &["expand"]);
+    g.until("the patch is merged", A_MINUTE, |g| {
+        let records = g.json("admin", &["scan", "merge-record", "role=expand"]);
+        records["tuples"] != serde_json::json!([])
+    });
+    g.stop_actors();
+    assert_eq!(open(&g), serde_json::json!([]));
+
+    // The same for a consumer, whose obligation is exhausted then.
+    let state = |g: &Group| {
+        let found = g.json("admin", &["scan", "obligation", "realm=shop"]);
+        let fields = &found["tuples"][0]["tuple"]["fields"];
+        (fields["state"].clone(), fields["round"].clone())
+    };
+    g.start(&["flow", "runner", "merge-shop"]);
+    g.worker_with("ben", &[("adapt", "wrong")]);
+    g.until("the adaptation is rejected", A_MINUTE, |g| {
+        open(g) != serde_json::json!([])
+    });
+    g.stop_actors();
+    assert_eq!(state(&g), ("exhausted".into(), 1.into()));
+    let problem = open(&g)[0].clone();
+    let key = problem["key"].as_str().unwrap();
+    assert!(key.starts_with("price/exhausted:shop/adapt/"), "{key}");
+    let output = g.run("owner-ann", &["problem", "retry", key]);
+    assert_eq!(code(&output), 1);
+    assert!(
+        said(&output).contains("does not let owner-ann speak for realm shop"),
+        "{}",
+        said(&output)
+    );
+    g.json("owner-ben", &["problem", "retry", key]);
+    assert_eq!(state(&g), ("open".into(), 2.into()));
+    let task = &g.json("admin", &["scan", "task", "realm=shop"])["tuples"][0];
+    let context = &task["tuple"]["payload"]["brief"]["context"];
+    let reason = problem["text"].as_str().unwrap();
+    assert!(
+        context
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["content"] == reason),
+        "{task}"
+    );
+    g.start(&["flow", "runner", "merge-shop"]);
+    g.worker("ben", &["adapt"]);
+    g.until("the obligation is proven", A_MINUTE, |g| {
+        state(g).0 == "proven"
+    });
+    g.stop_actors();
+    assert_eq!(open(&g), serde_json::json!([]));
+}
+
+/// What would only be noticed when work on a change is under way.
+#[test]
+fn repositories_that_cannot_take_part_are_found_out_before() {
+    let mut g = Group::new();
+    let ben = g.own_keys("ben");
+    g.write_manifest(&ben);
+    g.ok(&["init", "space.toml", "--out", "setup"]);
+    g.serve();
+    // Whoever may declare dependencies may do so for his own realms only.
+    g.json("admin", &["apply", "space.toml"]);
+    let foreign = Tuple::new("dev", "dependency").field("realm", "invoice");
+    let foreign = Step::new().out(foreign.field("contract", "price"));
+    g.step("owner-ben", &foreign);
+    let applied = g.ok_json(&["apply", "space.toml", "--dir", "setup"]);
+    let declared = applied["done"].as_array().unwrap().iter();
+    let mut declared = declared.filter(|c| c["what"] == "invoice depends on price");
+    assert_eq!(declared.next().unwrap()["changed"], true);
+    let found = g.json("admin", &["scan", "dependency", "realm=invoice"]);
+    let found = found["tuples"].as_array().unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0]["envelope"]["author"], "owner-ann");
+
+    let doctor = |g: &Group| {
+        let output = g.run("runner", &["doctor"]);
+        (code(&output), said(&output))
+    };
+    let at_first = g.file_on_main("shop", "tests/test_shop.py");
+    let failing = at_first.replace("30.48", "30.49");
+    g.commit("shop", "tests/test_shop.py", &failing);
+    let (ended, said_so) = doctor(&g);
+    assert_eq!(ended, 1);
+    let line = "FAILED   tests of shop with price: 1 fail without any patch: ";
+    assert!(said_so.contains(line), "{said_so}");
+    assert!(said_so.contains("ShopTest.test_total"), "{said_so}");
+    // The tests of somebody who uses another framework.
+    let functions = "def test_total():\n    assert True\n";
+    g.commit("shop", "tests/test_shop.py", functions);
+    let (ended, said_so) = doctor(&g);
+    assert_eq!(ended, 1);
+    assert!(
+        said_so.contains("FAILED   tests of shop with price: "),
+        "{said_so}"
+    );
+    g.commit("shop", "tests/test_shop.py", &at_first);
+    assert_eq!(doctor(&g).0, 0);
+
+    std::os::unix::fs::symlink("shop", g.path("src/shop/link")).unwrap();
+    g.commit_all("shop");
+    let (ended, said_so) = doctor(&g);
+    assert_eq!(ended, 1);
+    assert!(said_so.contains("FAILED   realm shop: "), "{said_so}");
+    assert!(said_so.contains("symbolic link"), "{said_so}");
+    let refused = g.run("owner-ben", &["apply", "space.toml"]);
+    assert_eq!(code(&refused), 1);
+    assert!(
+        said(&refused).contains("symbolic link"),
+        "{}",
+        said(&refused)
+    );
+}
+
+#[test]
+fn a_setup_is_private_and_mistakes_change_nothing() {
+    let g = Group::new();
+    let ben = g.own_keys("ben");
+    g.write_manifest(&ben);
+    // The only framework there is, said where one would run into it.
+    let manifest = std::fs::read_to_string(g.path("space.toml")).unwrap();
+    let other = manifest.replacen("[[realms]]", "[[realms]]\nframework = \"pytest\"", 1);
+    std::fs::write(g.path("other.toml"), other).unwrap();
+    let output = g.mas(&["init", "other.toml", "--out", "other"]);
+    assert_eq!(code(&output), 1);
+    assert!(
+        said(&output).contains("This version runs python-unittest only"),
+        "{}",
+        said(&output)
+    );
+    assert!(!g.path("other").exists());
+    let other = manifest.replacen("url = \"http://", "url = \"", 1);
+    std::fs::write(g.path("other.toml"), other).unwrap();
+    let output = g.mas(&["init", "other.toml", "--out", "other"]);
+    assert_eq!(code(&output), 1);
+    assert!(
+        said(&output).contains("has to begin with http:// or https://"),
+        "{}",
+        said(&output)
+    );
+
+    g.ok(&["init", "space.toml", "--out", "setup"]);
+    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let mut files = 0;
+    let mut dirs = vec![g.path("setup")];
+    while let Some(dir) = dirs.pop() {
+        assert_eq!(mode(&dir), 0o700, "{}", dir.display());
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+                continue;
+            }
+            files += 1;
+            assert_eq!(mode(&path), 0o600, "{}", path.display());
+        }
+    }
+    assert_eq!(files, 21);
+    assert!(!g.path("setup/people/ben/owner.json").exists());
+    let profile = std::fs::read_to_string(g.path("setup/people/ben/owner.toml")).unwrap();
+    assert!(profile.contains(g.path("ben/owner.json").to_str().unwrap()));
+
+    // A key is never made in the place of another, nor shown if others can read it.
+    let output = g.mas(&["key", "new", "ben/owner.json"]);
+    assert_eq!(code(&output), 1, "{}", said(&output));
+    let key = g.path("ben/owner.json");
+    assert_eq!(KeyPair::load(&key).unwrap().public().to_hex(), ben["owner"]);
+    std::fs::set_permissions(&key, PermissionsExt::from_mode(0o644)).unwrap();
+    let output = g.mas(&["key", "show", "ben/owner.json"]);
+    assert_eq!(code(&output), 1);
+    assert!(said(&output).contains("chmod 600"), "{}", said(&output));
+    std::fs::set_permissions(&key, PermissionsExt::from_mode(0o600)).unwrap();
+
+    // What people have signed with stays theirs unless it is revoked.
+    let changed = manifest.replace(
+        "name = \"invoice\"\nowner = \"ann\"",
+        "name = \"invoice\"\nowner = \"ben\"",
+    );
+    assert_ne!(changed, manifest);
+    std::fs::write(g.path("space.toml"), changed).unwrap();
+    let before = std::fs::read(g.path("setup/operator/trust-policy.json")).unwrap();
+    let output = g.mas(&["reissue", "space.toml", "--dir", "setup"]);
+    assert_eq!(code(&output), 1);
+    assert!(
+        said(&output).contains("--revoke owner-ann"),
+        "{}",
+        said(&output)
+    );
+    let after = std::fs::read(g.path("setup/operator/trust-policy.json")).unwrap();
+    assert_eq!(before, after);
+    g.nothing_has_leaked();
+}

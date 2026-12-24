@@ -1,0 +1,93 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use mas_worker::{Outcome, Worker, WorkerConfig};
+use tokio_util::sync::CancellationToken;
+
+use super::{join, pause, set, Deadline, Ended, Extent, HarnessSpec, WorkDir};
+use crate::participant::Participant;
+use crate::Result;
+
+/// Works on tasks with the agent that `harness` describes, on the account of the profile's
+/// person.
+pub async fn worker(
+    p: &Participant,
+    harness: &HarnessSpec,
+    extent: Extent,
+    cancel: &CancellationToken,
+) -> Result<Ended> {
+    let person = p.person()?;
+    let tuning = &p.profile.worker;
+    let work_dir = WorkDir::open(tuning.work_dir.as_deref(), "worker")?;
+    let mut secrets = harness.secrets();
+    secrets.push(p.profile.token.reveal().to_owned());
+    let harness = harness.build()?;
+    let mut config = WorkerConfig {
+        space: p.profile.space.clone(),
+        harness_by_role: harness.by_role,
+        secrets,
+        max_turns: tuning.max_turns,
+        max_budget_usd: tuning.max_budget_usd,
+        ..WorkerConfig::new(
+            person,
+            &p.profile.principal,
+            p.key()?,
+            &p.profile.realms,
+            work_dir.path(),
+            harness.default,
+        )
+    };
+    set(&mut config.lease_ttl, tuning.lease);
+    if tuning.lease.is_some() {
+        config.renew_interval = config.lease_ttl / 3;
+    }
+    set(&mut config.renew_interval, tuning.renew_every);
+    set(&mut config.poll_interval, tuning.poll);
+    set(&mut config.max_wall_clock, tuning.max_wall_clock);
+    set(&mut config.finish_timeout, tuning.finish_timeout);
+    set(&mut config.limit_default, tuning.limit_pause);
+
+    let what = format!("worker of {person} ({})", harness.name);
+    let Some(()) = join(p, &what, cancel).await? else {
+        return Ok(Ended::Stopped);
+    };
+    let Some(verifier) = p.wait_for_verifier(cancel).await? else {
+        return Ok(Ended::Stopped);
+    };
+    config.verifier = Some(verifier);
+    let space = Arc::new(p.space().clone());
+    let worker = Worker::new(config, space, Arc::new(p.blobs()))?;
+
+    match extent {
+        Extent::Forever => {
+            worker.run(cancel.clone()).await?;
+            Ok(Ended::Stopped)
+        }
+        Extent::Once { wait } => once(&worker, Deadline::after(wait), cancel).await,
+    }
+}
+
+async fn once(worker: &Worker, deadline: Deadline, cancel: &CancellationToken) -> Result<Ended> {
+    loop {
+        let look = deadline.left(Duration::from_secs(60));
+        match worker.work_one(look, cancel).await {
+            Ok(Outcome::Idle | Outcome::Limited { .. } | Outcome::Cancelled { task: None }) => {}
+            Ok(outcome) => {
+                tracing::info!("{outcome}");
+                return Ok(Ended::Worked);
+            }
+            Err(e) if e.is_permanent() => return Err(e.into()),
+            Err(e) => {
+                tracing::warn!("trying again: {e}");
+                pause(cancel).await;
+            }
+        }
+        if cancel.is_cancelled() {
+            return Ok(Ended::Stopped);
+        }
+        if deadline.is_over() {
+            tracing::info!("no task to work on");
+            return Ok(Ended::Idle);
+        }
+    }
+}

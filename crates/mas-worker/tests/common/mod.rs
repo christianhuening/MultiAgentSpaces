@@ -17,7 +17,7 @@ use mas_vocab::kinds::{Capacity, OpenTo, Task, TaskBrief};
 use mas_vocab::{
     obligation_key, out_kind, scan_kind, BlobError, BlobStore, Kind, Typed, DEFAULT_SPACE,
 };
-use mas_worker::{Worker, WorkerConfig, FIXTURE_ENV};
+use mas_worker::{test_env, Worker, WorkerConfig};
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
@@ -157,10 +157,16 @@ impl Setup {
         assert!(out.created);
     }
 
-    /// The adapt task for a consumer, as the flow would write it.
     pub async fn out_task(&self, realm: &str, open_to: OpenTo) -> Task {
+        let task = self.task(realm, open_to);
+        self.out(&task).await;
+        task
+    }
+
+    /// The adapt task for a consumer, as the flow would write it.
+    pub fn task(&self, realm: &str, open_to: OpenTo) -> Task {
         let provider = self.world.provider();
-        let task = Task {
+        Task {
             realm: realm.into(),
             contract: CONTRACT.into(),
             target: self.world.d1().into(),
@@ -177,9 +183,7 @@ impl Setup {
                 realm: provider.tuple.realm.clone(),
                 commit: provider.head.to_string(),
             }),
-        };
-        self.out(&task).await;
-        task
+        }
     }
 
     pub async fn all<T: Kind>(&self) -> Vec<Typed<T>> {
@@ -231,7 +235,7 @@ pub fn token() -> CancellationToken {
 }
 
 fn with_fixture(mut harness: MockHarness) -> MockHarness {
-    for (name, value) in FIXTURE_ENV {
+    for (name, value) in test_env(TaskRole::Adapt) {
         harness = harness.env(name, value);
     }
     harness
@@ -284,6 +288,8 @@ pub struct Faulty {
     renewals: Renewals,
     /// Nothing arrives.
     pub down: AtomicBool,
+    /// Nothing is answered.
+    pub hangs: AtomicBool,
     /// Answers to this many steps with an idempotency key are lost.
     pub lose_steps: AtomicUsize,
     /// This many such steps are never answered.
@@ -307,6 +313,7 @@ impl Faulty {
             inner: RwLock::new(inner),
             renewals,
             down: AtomicBool::new(false),
+            hangs: AtomicBool::new(false),
             lose_steps: AtomicUsize::new(0),
             hang_steps: AtomicUsize::new(0),
             lose_claims: AtomicUsize::new(0),
@@ -320,7 +327,10 @@ impl Faulty {
         *self.inner.write().unwrap() = inner;
     }
 
-    fn inner(&self) -> Result<Handle> {
+    async fn inner(&self) -> Result<Handle> {
+        if self.hangs.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
         if self.down.load(Ordering::SeqCst) {
             return Err(lost());
         }
@@ -335,13 +345,13 @@ fn lost() -> SpaceError {
 #[async_trait]
 impl Space for Faulty {
     async fn out(&self, tuple: Tuple, opts: OutOpts) -> Result<OutResult> {
-        self.inner()?.out(tuple, opts).await
+        self.inner().await?.out(tuple, opts).await
     }
     async fn rd(&self, template: &Template, timeout: Duration) -> Result<Option<Stored>> {
-        self.inner()?.rd(template, timeout).await
+        self.inner().await?.rd(template, timeout).await
     }
     async fn scan(&self, template: &Template, limit: usize) -> Result<Snapshot> {
-        self.inner()?.scan(template, limit).await
+        self.inner().await?.scan(template, limit).await
     }
     async fn events(
         &self,
@@ -350,7 +360,10 @@ impl Space for Faulty {
         max: usize,
         timeout: Duration,
     ) -> Result<EventBatch> {
-        self.inner()?.events(template, from_rev, max, timeout).await
+        self.inner()
+            .await?
+            .events(template, from_rev, max, timeout)
+            .await
     }
     async fn claim(
         &self,
@@ -358,7 +371,7 @@ impl Space for Faulty {
         ttl: Duration,
         timeout: Duration,
     ) -> Result<Option<Claimed>> {
-        let claimed = self.inner()?.claim(template, ttl, timeout).await?;
+        let claimed = self.inner().await?.claim(template, ttl, timeout).await?;
         if claimed.is_some() {
             self.claims.fetch_add(1, Ordering::SeqCst);
             if count_down(&self.lose_claims) {
@@ -371,7 +384,7 @@ impl Space for Faulty {
     }
     async fn renew(&self, id: u64, fence: u64, ttl: Duration) -> Result<Lease> {
         match self.renewals {
-            Renewals::Work => self.inner()?.renew(id, fence, ttl).await,
+            Renewals::Work => self.inner().await?.renew(id, fence, ttl).await,
             Renewals::Pretend => Ok(Lease {
                 holder: String::new(),
                 expires_at: Timestamp(i64::MAX),
@@ -381,13 +394,13 @@ impl Space for Faulty {
         }
     }
     async fn release(&self, id: u64, fence: u64, reason: &str) -> Result<()> {
-        self.inner()?.release(id, fence, reason).await
+        self.inner().await?.release(id, fence, reason).await
     }
     async fn fail(&self, id: u64, fence: u64, reason: &str) -> Result<()> {
-        self.inner()?.fail(id, fence, reason).await
+        self.inner().await?.fail(id, fence, reason).await
     }
     async fn step(&self, step: &Step, timeout: Duration) -> Result<Option<Commit>> {
-        let commit = self.inner()?.step(step, timeout).await?;
+        let commit = self.inner().await?.step(step, timeout).await?;
         if step.idem.is_some() {
             if count_down(&self.hang_steps) {
                 std::future::pending::<()>().await;

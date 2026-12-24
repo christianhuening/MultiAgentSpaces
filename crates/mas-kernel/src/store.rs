@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use mas_core::{LogRecord, Result, SpaceError, Stored, Timestamp};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, ErrorCode, OpenFlags, OptionalExtension};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 
@@ -30,7 +30,14 @@ pub(crate) struct Store {
 }
 
 fn storage(e: rusqlite::Error) -> SpaceError {
-    SpaceError::internal(format!("storage: {e}"))
+    let message = match e.sqlite_error_code() {
+        // Whoever has a space open keeps its database locked.
+        Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => {
+            "the database is in use by another process; perhaps a hub is running on it".into()
+        }
+        _ => format!("storage: {e}"),
+    };
+    SpaceError::internal(message)
 }
 
 fn encode<T: Serialize>(v: &T) -> Result<String> {
@@ -92,6 +99,29 @@ impl Store {
             }
         }
         Ok(store)
+    }
+
+    /// Opens the database of an existing space for reading and returns the space's
+    /// identifier.
+    pub fn open_existing(path: &Path) -> Result<(Store, String)> {
+        // Reading the write-ahead log of a kernel that was killed takes write access.
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let db = Connection::open_with_flags(path, flags).map_err(storage)?;
+        db.busy_timeout(Duration::from_secs(2)).map_err(storage)?;
+        db.execute_batch("PRAGMA query_only = ON; PRAGMA locking_mode = EXCLUSIVE;")
+            .map_err(storage)?;
+        let store = Store { db };
+        match store.meta("schema")? {
+            Some(schema) if schema == SCHEMA_VERSION => {}
+            other => {
+                return Err(SpaceError::invalid(format!(
+                    "the database has schema {other:?}, expected \"{SCHEMA_VERSION}\""
+                )))
+            }
+        }
+        let space_id = store.meta("space_id")?;
+        let space_id = space_id.ok_or_else(|| SpaceError::invalid("not a space's database"))?;
+        Ok((store, space_id))
     }
 
     fn meta(&self, key: &str) -> Result<Option<String>> {

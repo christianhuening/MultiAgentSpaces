@@ -53,6 +53,8 @@ mod brief;
 mod cli;
 mod error;
 mod event;
+#[cfg(unix)]
+mod guard;
 mod mock;
 mod process;
 mod redact;

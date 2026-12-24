@@ -1,7 +1,8 @@
 //! Claiming requests, keeping their leases and completing them.
 
 use std::collections::HashMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -46,7 +47,8 @@ pub struct RunnerConfig {
     pub retry_base: Duration,
     /// Upper bound of that time.
     pub retry_max: Duration,
-    /// Python interpreter. A bare name is looked up in the runner's own `PATH`.
+    /// Python interpreter; see [`interpreter`] for the difference between a bare name and a
+    /// path.
     pub python: PathBuf,
     /// `PATH` given to the tests.
     pub test_path: OsString,
@@ -129,9 +131,22 @@ pub enum Outcome {
     },
     /// The lease was lost, so the result was discarded. Nothing was published, unless the
     /// space stopped answering while the evidence was handed in: if it does not answer
-    /// again before the runner is cancelled or the lease has run out, the runner cannot
-    /// tell. The evidence is then in the space or the request is, never both.
+    /// again before the runner is cancelled, the runner cannot tell. The evidence is then
+    /// in the space or the request is, never both.
     LeaseLost,
+}
+
+/// One line for a log or a terminal.
+impl fmt::Display for Outcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Outcome::Evidence { result, statement } => {
+                write!(f, "tests {result}, signed evidence {statement}")
+            }
+            Outcome::Released { reason } => write!(f, "given back: {reason}"),
+            Outcome::LeaseLost => f.write_str("the lease was lost, the result is discarded"),
+        }
+    }
 }
 
 /// Failures of a request and when to try it again.
@@ -185,7 +200,7 @@ impl Runner {
                 why,
             });
         }
-        config.python = find_program(&config.python).ok_or(RunnerError::NoPython(config.python))?;
+        config.python = interpreter(&config.python).ok_or(RunnerError::NoPython(config.python))?;
         // Tests change their working directory; the paths they are given must not move.
         config.work_dir =
             std::fs::canonicalize(&config.work_dir).map_err(|source| RunnerError::WorkDir {
@@ -224,7 +239,7 @@ impl Runner {
         while !cancel.is_cancelled() {
             match self.run_once(cancel).await {
                 Ok(Some(done)) => {
-                    tracing::info!(request = done.request, outcome = ?done.outcome, "processed");
+                    tracing::info!("request #{}: {}", done.request, done.outcome);
                 }
                 Ok(None) => {}
                 Err(
@@ -347,6 +362,12 @@ impl Runner {
         let attempt = claimed.tuple.envelope.attempt.saturating_add(1);
         let work = async {
             let request = Typed::<VerifyRequest>::try_from(claimed.tuple.clone())?;
+            tracing::info!(
+                "request #{id}: {:?} run of realm {} at {}",
+                request.phase,
+                request.realm,
+                request.subject
+            );
             self.execute(&request, attempt).await
         };
         // Whichever branch wins, the others are dropped; that kills running tests.
@@ -360,14 +381,14 @@ impl Runner {
         };
         let outcome = match result {
             None => {
-                self.release(&claimed, "the runner is stopping".into())
-                    .await
+                let reason = "the runner is stopping".into();
+                self.release(&claimed, reason, cancel).await
             }
             Some(Ok(product)) => match self.complete(&claimed, &product, cancel).await {
                 Ok(outcome) => outcome,
-                Err(trouble) => self.put_off(&claimed, trouble).await,
+                Err(trouble) => self.put_off(&claimed, trouble, cancel).await,
             },
-            Some(Err(trouble)) => self.put_off(&claimed, trouble).await,
+            Some(Err(trouble)) => self.put_off(&claimed, trouble, cancel).await,
         };
         if !matches!(outcome, Outcome::Released { .. }) {
             self.lock_retries().remove(&id);
@@ -378,35 +399,31 @@ impl Runner {
         }
     }
 
-    /// Renews the lease; returns when it is lost.
+    /// Renews the lease; returns when the space says that it is lost. Silence does not mean
+    /// that: while the hub is down, leases stand still. If it is only out of reach and the
+    /// lease runs out meanwhile, the space will refuse the result.
     async fn keep_lease(&self, claimed: &Claimed) {
         let lease = self.config.lease;
-        let mut held_until = Instant::now() + lease;
         let mut pause = lease / 3;
         loop {
             tokio::time::sleep(pause).await;
-            let now = Instant::now();
             let renew = self.space.renew(claimed.id(), claimed.fence, lease);
-            match tokio::time::timeout_at(held_until, renew).await {
+            let error = match tokio::time::timeout(lease, renew).await {
                 Ok(Ok(_)) => {
-                    held_until = now + lease;
                     pause = lease / 3;
+                    continue;
                 }
-                Ok(Err(SpaceError::LeaseLost { .. })) | Err(_) => return,
-                // Perhaps it works again before the lease runs out.
-                Ok(Err(error)) => {
-                    tracing::warn!(request = claimed.id(), %error, "cannot renew the lease");
-                    if Instant::now() >= held_until {
-                        return;
-                    }
-                    pause = lease / 10;
-                }
-            }
+                Ok(Err(SpaceError::LeaseLost { .. })) => return,
+                Ok(Err(error)) => error,
+                Err(_) => SpaceError::unavailable("no answer"),
+            };
+            tracing::warn!(request = claimed.id(), %error, "cannot renew the lease");
+            pause = lease / 10;
         }
     }
 
     /// Consumes the request and publishes the evidence in one step. While the space does not
-    /// answer it tries again, until the lease must have run out or the runner is cancelled.
+    /// answer it tries again, until the runner is cancelled.
     async fn complete(
         &self,
         claimed: &Claimed,
@@ -423,7 +440,6 @@ impl Runner {
         if let Some(kit) = &product.kit {
             step = step.out_kind(space, kit)?;
         }
-        let deadline = Instant::now() + self.config.lease;
         loop {
             let commit = self.space.step(&step, Duration::ZERO);
             let error = match tokio::time::timeout(CALL_TIMEOUT, commit).await {
@@ -440,18 +456,19 @@ impl Runner {
                 Ok(Err(error)) => return Err(error.into()),
                 Err(_) => SpaceError::unavailable("no answer"),
             };
-            if cancel.is_cancelled() || Instant::now() >= deadline {
+            if !self.try_again(claimed, error.clone(), cancel).await {
                 return Err(error.into());
-            }
-            tokio::select! {
-                () = cancel.cancelled() => {}
-                () = tokio::time::sleep(self.config.lease / 10) => {}
             }
         }
     }
 
     /// Releases a request that could not be carried out and leaves it alone for a while.
-    async fn put_off(&self, claimed: &Claimed, trouble: Trouble) -> Outcome {
+    async fn put_off(
+        &self,
+        claimed: &Claimed,
+        trouble: Trouble,
+        cancel: &CancellationToken,
+    ) -> Outcome {
         {
             let mut retries = self.lock_retries();
             let retry = retries.entry(claimed.id()).or_insert(Retry {
@@ -463,18 +480,44 @@ impl Runner {
             retry.at = Instant::now() + pause.min(self.config.retry_max);
             retry.failures = retry.failures.saturating_add(1);
         }
-        self.release(claimed, trouble.to_string()).await
+        self.release(claimed, trouble.to_string(), cancel).await
     }
 
-    async fn release(&self, claimed: &Claimed, reason: String) -> Outcome {
+    /// Pauses before a call is repeated that the space did not answer. `false` if the
+    /// runner is cancelled.
+    async fn try_again(
+        &self,
+        claimed: &Claimed,
+        error: SpaceError,
+        cancel: &CancellationToken,
+    ) -> bool {
+        tracing::warn!(request = claimed.id(), %error, "waiting for the space");
+        let pause = tokio::time::sleep(self.config.lease / 10);
+        cancel.run_until_cancelled(pause).await.is_some()
+    }
+
+    /// Gives a request back. While the space does not answer it tries again, until the
+    /// runner is cancelled: a lease that runs out instead counts as an attempt.
+    async fn release(
+        &self,
+        claimed: &Claimed,
+        reason: String,
+        cancel: &CancellationToken,
+    ) -> Outcome {
         let reason: String = reason.chars().take(1000).collect();
-        let release = self.space.release(claimed.id(), claimed.fence, &reason);
-        match tokio::time::timeout(CALL_TIMEOUT, release).await {
-            Ok(Err(SpaceError::LeaseLost { .. })) => return Outcome::LeaseLost,
-            Ok(Err(error)) => {
+        loop {
+            let release = self.space.release(claimed.id(), claimed.fence, &reason);
+            let error = match tokio::time::timeout(CALL_TIMEOUT, release).await {
+                Ok(Ok(())) => break,
+                Ok(Err(SpaceError::LeaseLost { .. })) => return Outcome::LeaseLost,
+                Ok(Err(error)) => error,
+                Err(_) => SpaceError::unavailable("no answer"),
+            };
+            let unavailable = matches!(error, SpaceError::Unavailable { .. });
+            if !unavailable || !self.try_again(claimed, error.clone(), cancel).await {
                 tracing::warn!(request = claimed.id(), %error, "cannot release the request");
+                break;
             }
-            Ok(Ok(())) | Err(_) => {}
         }
         Outcome::Released { reason }
     }
@@ -512,12 +555,60 @@ fn key_trouble(
     revoked.map(|r| format!("it is revoked from revision {} on", r.distrust_from_rev))
 }
 
-/// The absolute path of a program given by path or by name.
-fn find_program(program: &Path) -> Option<PathBuf> {
-    if program.components().count() > 1 {
-        return std::path::absolute(program).ok().filter(|p| p.is_file());
+/// The absolute path of the Python that runs the tests. A name is looked up in `PATH`, and
+/// what a version manager may have put there leads to the interpreter itself: the tests get
+/// less of an environment than a launcher needs. A path is taken at its word, because it may
+/// lead to a wrapper that confines the tests.
+pub fn interpreter(python: &Path) -> Option<PathBuf> {
+    if python.components().count() > 1 {
+        return std::path::absolute(python).ok().filter(|p| p.is_file());
     }
-    std::env::split_paths(&std::env::var_os("PATH")?)
-        .map(|dir| dir.join(program))
-        .find(|p| p.is_absolute() && p.is_file())
+    found_in(&std::env::var_os("PATH")?, python)
+}
+
+fn found_in(path: &OsStr, name: &Path) -> Option<PathBuf> {
+    let found = std::env::split_paths(path)
+        .map(|dir| dir.join(name))
+        .find(|p| p.is_absolute() && p.is_file())?;
+    Some(started_by(&found).unwrap_or(found))
+}
+
+/// Where the interpreter is that a launcher starts, asked in the environment of this process.
+/// `None` if it does not say.
+fn started_by(launcher: &Path) -> Option<PathBuf> {
+    let asked = std::process::Command::new(launcher)
+        .args(["-I", "-c", "import sys; print(sys.executable)"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    let path = PathBuf::from(String::from_utf8(asked.stdout).ok()?.trim_end_matches('\n'));
+    (path.is_absolute() && path.is_file()).then_some(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    #[test]
+    fn an_interpreter_behind_a_launcher_is_found() {
+        let real = interpreter(Path::new("python3")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let launcher = dir.path().join("python3");
+        // Like that of a version manager, it needs something of the environment.
+        let script = format!(
+            "#!/bin/sh\n[ -n \"$CARGO_MANIFEST_DIR\" ] || exit 9\nexec '{}' \"$@\"\n",
+            real.display()
+        );
+        std::fs::write(&launcher, script).unwrap();
+        std::fs::set_permissions(&launcher, PermissionsExt::from_mode(0o755)).unwrap();
+        let found = found_in(dir.path().as_os_str(), Path::new("python3"));
+        assert_eq!(found.unwrap(), real);
+        // Given by its path, it is no launcher but what is wanted.
+        assert_eq!(interpreter(&launcher).unwrap(), launcher);
+        assert_eq!(interpreter(&dir.path().join("python4")), None);
+    }
 }

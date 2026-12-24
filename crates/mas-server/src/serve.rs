@@ -44,8 +44,12 @@ pub async fn serve(config: ServerConfig) -> Result<ServerHandle, ServerError> {
         "cannot use the blob directory {}",
         config.blobs.display()
     )))?;
-    let state = ServerState::new(blobs, &config.tokens, config.limits)?;
+    let state = ServerState::new(blobs.clone(), &config.tokens, config.limits)?;
     let kernel = Kernel::open(&config.database, config.kernel)?;
+    // Only now that the kernel has locked the database: no other server is using both.
+    if let Err(e) = blobs.remove_unfinished() {
+        tracing::warn!("cannot remove unfinished blobs: {e}");
+    }
     let listener = TcpListener::bind(config.listen)
         .await
         .map_err(ServerError::io(format!(

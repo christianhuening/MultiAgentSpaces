@@ -9,12 +9,13 @@
 //!   [`out_kind`], [`rd_kind`], [`scan_kind`], [`scan_pages`], [`transition`] and
 //!   [`StepExt`] move them through a [`mas_core::Space`].
 //! - [`standard_rules`] is the default permission table. It keeps order among roles;
-//!   [`check_change`], [`Merges`], [`written_by_owner`] and [`written_by_merge_actor`] say
-//!   which of the tuples it lets through count.
+//!   [`check_change`], [`Dependencies`], [`Merges`], [`in_charge`], [`written_by_owner`] and
+//!   [`written_by_merge_actor`] say which of the tuples it lets through count.
 //! - [`BlobStore`] holds what is too large for a tuple.
 //! - [`tree_digest`], [`pack_dir`] and [`unpack_archive`] turn test directories into
 //!   digests and archives and back.
 //! - [`Git`] wraps the system git binary.
+//! - [`one_line`] and [`block`] make text from the space safe to print.
 //!
 //! ```
 //! use mas_trust::TaskRole;
@@ -36,21 +37,24 @@ mod ident;
 mod kind;
 pub mod kinds;
 mod rules;
+mod text;
 mod tree;
 
 pub use authority::{
-    check_change, realm_by_owner, written_by_merge_actor, written_by_owner, Merges,
+    check_change, in_charge, realm_by_owner, written_by_merge_actor, written_by_owner,
+    Dependencies, Merges,
 };
 pub use blob::{BlobError, BlobStore, FsBlobStore, MemBlobStore};
 pub use field::{Field, FieldArg, FieldReader};
 pub use git::{Advance, Candidate, Git, GitError, WorkspaceDiff, CANDIDATE_REF_PREFIX};
 pub use ident::{
-    obligation_key, task_key, BranchName, CommitId, IdentError, KitSelector, RelPath, RepoUrl,
-    FIRST_ROUND, NONE, PRE_EXISTING,
+    check_name, obligation_key, task_key, BranchName, CommitId, IdentError, KitSelector, RelPath,
+    RepoUrl, FIRST_ROUND, NONE, PRE_EXISTING,
 };
 pub use kind::{
     out_kind, out_kind_with, rd_kind, scan_kind, scan_pages, transition, Kind, Malformed,
     SignedKind, StepExt, TemplateOf, Typed, TypedSnapshot, VocabError, DEFAULT_SPACE,
 };
 pub use rules::{roles, standard_rules};
+pub use text::{block, one_line};
 pub use tree::{pack_dir, tree_digest, unpack_archive, TreeError};

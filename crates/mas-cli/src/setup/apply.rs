@@ -1,0 +1,563 @@
+//! From the manifest into the space, each tuple by the principal who answers for it.
+
+use std::path::Path;
+use std::time::Duration;
+
+use mas_core::{Space, Step};
+use mas_trust::{DsseEnvelope, Verifier};
+use mas_vocab::kinds::{Dependency, Lineage, Policy, Realm, TrustPolicy};
+use mas_vocab::{
+    out_kind, rd_kind, realm_by_owner, roles, scan_kind, scan_pages, transition, written_by_owner,
+    Kind, RelPath, StepExt, Typed,
+};
+use serde::Serialize;
+
+use super::issue::read_envelope;
+use super::{Identity, Manifest, RealmEntry, TRUST_POLICY_FILE};
+use crate::checkout::Checkout;
+use crate::participant::Participant;
+use crate::{Error, Result};
+
+const NOW: Duration = Duration::ZERO;
+/// Tuples read in one go.
+const PAGE: usize = 1_000;
+/// Policy versions tried before giving up.
+const VERSIONS: u64 = 1_000;
+
+/// One thing the manifest asks for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Change {
+    /// The principal who answers for it.
+    pub who: String,
+    /// What it is, and what was done about it.
+    pub what: String,
+    /// Whether the space was changed.
+    pub changed: bool,
+}
+
+/// What [`apply`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Applied {
+    /// Everything that was looked at.
+    pub done: Vec<Change>,
+    /// What does not fit the manifest and was left alone.
+    pub warnings: Vec<String>,
+    /// What somebody else has to do, as whom the caller cannot act.
+    pub left: Vec<String>,
+}
+
+impl Applied {
+    fn note(&mut self, who: &str, what: String, changed: bool) {
+        self.done.push(Change {
+            who: who.into(),
+            what,
+            changed,
+        });
+    }
+}
+
+/// Puts into the space what the manifest says and is not there yet.
+///
+/// - With `dir`, a directory of [`super::init`]: everything, as admin and as every owner
+///   whose profile and key are there.
+/// - Otherwise as `caller` alone: the trust policy as admin, the own realms with their
+///   policies, dependencies and contracts as an owner. The trust policy is read from
+///   `trust_policy`.
+///
+/// What is in the space but not in the manifest is left alone, unless `withdraw` is set.
+/// Harmless to repeat.
+pub async fn apply(manifest: &Manifest, from: Source<'_>, withdraw: bool) -> Result<Applied> {
+    let mut applied = Applied::default();
+    match from {
+        Source::Caller {
+            caller,
+            trust_policy,
+        } => {
+            let info = caller.confirm().await?;
+            match info.principal.role.as_str() {
+                roles::ADMIN => {
+                    let envelope = read_envelope(trust_policy)?;
+                    publish_trust(caller, &envelope, &mut applied).await?;
+                }
+                roles::OWNER => {
+                    Owner::enter(caller, manifest)
+                        .await?
+                        .publish(withdraw, &mut applied)
+                        .await?;
+                }
+                role => {
+                    return Err(Error::new(format!(
+                        "{} has the role {role} and answers for nothing in the manifest. Use \
+                         the profile of the admin or of an owner",
+                        caller.profile.principal
+                    )))
+                }
+            }
+        }
+        Source::Dir(dir) => apply_all(manifest, dir, withdraw, &mut applied).await?,
+    }
+    Ok(applied)
+}
+
+async fn apply_all(
+    manifest: &Manifest,
+    dir: &Path,
+    withdraw: bool,
+    applied: &mut Applied,
+) -> Result<()> {
+    let admin = enter(dir, &Identity::Admin).await?;
+    let mut owners = Vec::new();
+    let mut people: Vec<String> = manifest.people.iter().map(|p| p.name.clone()).collect();
+    if withdraw {
+        people.extend(former_people(manifest, dir)?);
+    }
+    for person in people {
+        let realms = manifest.owned_by(&person);
+        let identity = Identity::Owner(person.clone());
+        match enter(dir, &identity).await? {
+            Ok(owner) => owners.push(owner),
+            // An agent only.
+            Err(_) if realms.is_empty() => {}
+            Err(missing) => applied.left.push(format!(
+                "{identity}: apply {}; {missing}. {} runs: mas --profile owner.toml apply \
+                 MANIFEST",
+                realms.join(", "),
+                person
+            )),
+        }
+    }
+    // Every token has been accepted by now, so this does not stop halfway for want of one.
+    match admin {
+        Ok(admin) => {
+            let file = dir.join(Identity::Admin.profile_file());
+            let envelope = read_envelope(&file.with_file_name(TRUST_POLICY_FILE))?;
+            publish_trust(&admin, &envelope, applied).await?;
+        }
+        Err(missing) => applied
+            .left
+            .push(format!("admin: publish the trust policy; {missing}")),
+    }
+    for owner in &owners {
+        let owner = Owner::enter(owner, manifest).await?;
+        owner.publish(withdraw, applied).await?;
+    }
+    Ok(())
+}
+
+/// People who are not in the manifest any more but whose files are still in the directory.
+fn former_people(manifest: &Manifest, dir: &Path) -> Result<Vec<String>> {
+    let people = dir.join("people");
+    if !people.exists() {
+        return Ok(Vec::new());
+    }
+    let entries = std::fs::read_dir(&people).map_err(Error::io(&people))?;
+    let names = entries
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok());
+    let mut names: Vec<String> = names.filter(|n| manifest.person(n).is_none()).collect();
+    names.sort();
+    Ok(names)
+}
+
+/// Somebody whose files are in the directory, once the hub has accepted the token.
+/// Otherwise says what is missing.
+async fn enter(dir: &Path, identity: &Identity) -> Result<Result<Participant, &'static str>> {
+    let path = dir.join(identity.profile_file());
+    if !path.exists() {
+        return Ok(Err("the profile is not here"));
+    }
+    let who = Participant::load(&path)?;
+    if who.profile.key.as_ref().is_some_and(|key| !key.exists()) {
+        return Ok(Err("the key is not here"));
+    }
+    who.confirm().await.map_err(|e| {
+        let hint = if e.is_refused() {
+            ". The hub has to be started again with the newest hub/server.toml, which has the \
+             hash of this token"
+        } else if e.is_unavailable() {
+            ". Is the hub running? mas serve --config hub/server.toml starts it"
+        } else {
+            ""
+        };
+        Error::new(format!("{identity}: {e}{hint}"))
+    })?;
+    Ok(Ok(who))
+}
+
+/// As whom to act.
+#[derive(Debug, Clone, Copy)]
+pub enum Source<'a> {
+    /// As everybody whose files are in this directory.
+    Dir(&'a Path),
+    /// As one principal.
+    Caller {
+        /// The admin or an owner.
+        caller: &'a Participant,
+        /// The file with the signed trust policy, for the admin.
+        trust_policy: &'a Path,
+    },
+}
+
+async fn publish_trust(
+    admin: &Participant,
+    envelope: &DsseEnvelope,
+    applied: &mut Applied,
+) -> Result<()> {
+    let who = &admin.profile.principal;
+    let offered = Verifier::new(admin.profile.root.clone(), envelope)?;
+    let version = offered.trust_policy().version;
+    if let Some(current) = admin.verifier().await? {
+        let current = current.trust_policy();
+        if current == offered.trust_policy() {
+            applied.note(who, format!("trust policy version {version}"), false);
+            return Ok(());
+        }
+        if current.version >= version {
+            return Err(Error::new(format!(
+                "the space has version {} of the trust policy, and the file is version {version} \
+                 with another content. Use the newest file",
+                current.version
+            )));
+        }
+    }
+    let policy = TrustPolicy {
+        version,
+        envelope: envelope.clone(),
+    };
+    let out = out_kind(admin.space(), &admin.profile.space, &policy).await?;
+    if !out.created {
+        return Err(Error::new(format!(
+            "tuple {} takes the place of version {version} of the trust policy, but the root key \
+             of the profile did not sign it. Issue a further version",
+            out.tuple.id()
+        )));
+    }
+    applied.note(
+        who,
+        format!("trust policy version {version} published"),
+        true,
+    );
+    Ok(())
+}
+
+/// An owner at work.
+struct Owner<'a> {
+    p: &'a Participant,
+    person: &'a str,
+    manifest: &'a Manifest,
+    verifier: Verifier,
+}
+
+impl<'a> Owner<'a> {
+    async fn enter(p: &'a Participant, manifest: &'a Manifest) -> Result<Owner<'a>> {
+        let person = p.person()?;
+        if p.profile.space_id != manifest.space_id {
+            return Err(Error::new(format!(
+                "the manifest is for space {:?}, but the profile of {} for {:?}",
+                manifest.space_id, p.profile.principal, p.profile.space_id
+            )));
+        }
+        let verifier = p.require_verifier().await?;
+        let this = Owner {
+            p,
+            person,
+            manifest,
+            verifier,
+        };
+        this.check_key()?;
+        Ok(this)
+    }
+
+    /// What an owner publishes counts only if the trust policy in the space says so.
+    fn check_key(&self) -> Result<()> {
+        let id = self.p.key()?.key_id();
+        let trust = self.verifier.trust_policy();
+        let who = &self.p.profile.principal;
+        let known = trust.keys.iter().find(|k| k.key_id == id);
+        let revoked = trust.revoked.iter().any(|r| r.key_id == id);
+        let version = trust.version;
+        let Some(key) = known.filter(|k| !revoked && k.subject == self.person) else {
+            return Err(Error::new(format!(
+                "trust policy version {version} in the space does not accept key {id} for {who}. \
+                 If there is a newer one, the admin has to publish it first",
+            )));
+        };
+        let realms = self.manifest.owned_by(self.person);
+        match realms.iter().find(|r| !key.realms.contains(r)) {
+            None => Ok(()),
+            Some(realm) => Err(Error::new(format!(
+                "by trust policy version {version} in the space, {who} does not speak for realm \
+                 {realm}. A new one is needed (mas reissue), which the admin has to publish first"
+            ))),
+        }
+    }
+
+    fn realms(&self) -> impl Iterator<Item = &'a RealmEntry> + '_ {
+        let mine = |r: &&RealmEntry| r.owner == self.person;
+        self.manifest.realms.iter().filter(mine)
+    }
+
+    async fn publish(&self, withdraw: bool, applied: &mut Applied) -> Result<()> {
+        // Before anything is written: a realm nobody can fetch stops all work on it.
+        for realm in self.realms() {
+            let head = Checkout::of(&realm.repo_url()?, &realm.branch).await;
+            head.map_err(|e| Error::new(format!("realm {}: {e}", realm.name)))?;
+        }
+        for realm in self.realms() {
+            self.realm(realm, applied).await?;
+            self.policy(realm, applied).await?;
+            self.dependencies(realm, withdraw, applied).await?;
+            for contract in &realm.provides {
+                self.lineage(realm, contract, applied).await?;
+            }
+        }
+        self.former_realms(withdraw, applied).await
+    }
+
+    fn note(&self, applied: &mut Applied, what: String, changed: bool) {
+        applied.note(&self.p.profile.principal, what, changed);
+    }
+
+    async fn realm(&self, entry: &RealmEntry, applied: &mut Applied) -> Result<()> {
+        let (space, name) = (self.p.space(), entry.name.as_str());
+        let wanted = Realm {
+            realm: name.into(),
+            owner: entry.owner.clone(),
+            repo_url: entry.repo_url()?,
+            branch: entry.branch.clone(),
+            test_dir: entry.test_dir.clone(),
+            framework: entry.framework.clone(),
+            provides: entry.provides.clone(),
+        };
+        let template = Realm::template_in(&self.p.profile.space).realm(name);
+        let found = scan_pages(space, &template, PAGE).await?.items;
+        if let Some(current) = realm_by_owner(&self.verifier, &found, name) {
+            if current.item == wanted {
+                self.note(applied, format!("realm {name}"), false);
+                return Ok(());
+            }
+        }
+        // One that somebody else wrote only has to go; the owner's own is what changes.
+        let current = realm_by_owner(&self.verifier, &found, name);
+        if let Some(old) = current.or(found.first()) {
+            if transition(space, old, &wanted, NOW).await?.is_none() {
+                return Err(meanwhile(&format!("realm {name}")));
+            }
+            let what = differences(&old.item, &wanted);
+            self.note(applied, format!("realm {name} replaced: {what}"), true);
+            return Ok(());
+        }
+        let out = out_kind(space, &self.p.profile.space, &wanted).await?;
+        if !out.created {
+            return Err(Error::new(format!(
+                "tuple {} takes the place of realm {name} but cannot be read",
+                out.tuple.id()
+            )));
+        }
+        self.note(applied, format!("realm {name} published"), true);
+        Ok(())
+    }
+
+    async fn policy(&self, entry: &RealmEntry, applied: &mut Applied) -> Result<()> {
+        let (space, name) = (self.p.space(), entry.name.as_str());
+        let template = Policy::template_in(&self.p.profile.space).realm(name);
+        let found = scan_pages(space, &template, PAGE).await?.items;
+        // As the merge actor does: the newest that an owner signed, whether it can be
+        // followed or not.
+        let signed = |t: &Typed<Policy>| {
+            self.verifier
+                .policy_version(&t.item.envelope, name, t.observed())
+        };
+        let newest = found
+            .iter()
+            .filter_map(|t| Some((signed(t)?, t)))
+            .max_by_key(|(version, _)| *version);
+        let mut version = 1;
+        if let Some((current, tuple)) = newest {
+            let verified = tuple.verify(&self.verifier).ok();
+            let policy = verified.as_ref().and_then(|v| v.get::<mas_trust::Policy>());
+            if policy == Some(&self.manifest.policy(entry, current)) {
+                let what = format!("policy of {name}, version {current}");
+                self.note(applied, what, false);
+                return Ok(());
+            }
+            version = current.saturating_add(1);
+        }
+        let key = self.p.key()?;
+        // Others can take up versions with policies that nobody follows.
+        for version in version..version.saturating_add(VERSIONS) {
+            let policy = Policy::sign(&self.manifest.policy(entry, version), &key)?;
+            if out_kind(space, &self.p.profile.space, &policy)
+                .await?
+                .created
+            {
+                let what = format!("policy of {name}, version {version}, signed and published");
+                self.note(applied, what, true);
+                return Ok(());
+            }
+        }
+        Err(Error::new(format!(
+            "no version from {version} on is free for the policy of {name}"
+        )))
+    }
+
+    async fn dependencies(
+        &self,
+        entry: &RealmEntry,
+        withdraw: bool,
+        applied: &mut Applied,
+    ) -> Result<()> {
+        let (space, name) = (self.p.space(), entry.name.as_str());
+        let template = Dependency::template_in(&self.p.profile.space).realm(name);
+        let found = scan_pages(space, &template, PAGE).await?.items;
+        for contract in &entry.consumes {
+            let what = format!("{name} depends on {contract}");
+            let same = || found.iter().filter(|d| d.contract == *contract);
+            // One that somebody else declared counts for nothing.
+            let known = same().any(|d| written_by_owner(&self.verifier, &d.envelope, name));
+            if !known {
+                let dependency = Dependency {
+                    realm: name.into(),
+                    contract: contract.clone(),
+                };
+                let foreign = same().fold(Step::new(), |step, d| step.take(d.this()));
+                let step = foreign.out_kind(&self.p.profile.space, &dependency)?;
+                if space.step(&step, NOW).await?.is_none() {
+                    return Err(meanwhile(&what));
+                }
+            }
+            self.note(applied, what, !known);
+        }
+        for old in found
+            .iter()
+            .filter(|d| !entry.consumes.contains(&d.contract))
+        {
+            let what = format!("{name} depends on {}", old.contract);
+            if withdraw {
+                self.take(old, &what).await?;
+                self.note(applied, format!("{what}: withdrawn"), true);
+            } else {
+                applied.warnings.push(format!(
+                    "the space says that {what}, the manifest does not. To take it back, add \
+                     --withdraw"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    async fn lineage(
+        &self,
+        entry: &RealmEntry,
+        contract: &str,
+        applied: &mut Applied,
+    ) -> Result<()> {
+        let (space, name) = (self.p.space(), &self.p.profile.space);
+        let template = Lineage::template_in(name).contract(contract);
+        if let Some(current) = rd_kind(space, &template, NOW).await? {
+            let what = format!("contract {contract} at version {}", current.head);
+            self.note(applied, what, false);
+            return Ok(());
+        }
+        let source = self.manifest.contracts.get(contract);
+        let head = match source.map(|s| (&s.file, &s.version)) {
+            Some((_, Some(version))) => version.clone(),
+            Some((Some(file), _)) => {
+                let bytes = file_at_head(entry, file).await?;
+                mas_trust::Digest::of_bytes(bytes).to_string()
+            }
+            _ => {
+                return Err(Error::new(format!(
+                    "contract {contract} has neither a file nor a version"
+                )))
+            }
+        };
+        let lineage = Lineage {
+            contract: contract.into(),
+            head,
+        };
+        out_kind(space, name, &lineage).await?;
+        let what = format!("contract {contract} begins at version {}", lineage.head);
+        self.note(applied, what, true);
+        Ok(())
+    }
+
+    async fn former_realms(&self, withdraw: bool, applied: &mut Applied) -> Result<()> {
+        let template = Realm::template_in(&self.p.profile.space).owner(self.person);
+        let found = scan_kind(self.p.space(), &template, PAGE).await?.items;
+        for old in found {
+            let genuine = written_by_owner(&self.verifier, &old.envelope, &old.realm);
+            if !genuine || self.manifest.realm(&old.realm).is_some() {
+                continue;
+            }
+            let what = format!("realm {}", old.realm);
+            if withdraw {
+                // What nobody can answer for would hold every removal up.
+                let template = Dependency::template_in(&self.p.profile.space).realm(&old.realm);
+                for dependency in scan_pages(self.p.space(), &template, PAGE).await?.items {
+                    let what = format!("{} depends on {}", old.realm, dependency.contract);
+                    self.take(&dependency, &what).await?;
+                    self.note(applied, format!("{what}: withdrawn"), true);
+                }
+                self.take(&old, &what).await?;
+                self.note(applied, format!("{what}: withdrawn"), true);
+            } else {
+                applied.warnings.push(format!(
+                    "{what} is in the space but not in the manifest. To take it back, add \
+                     --withdraw"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    async fn take<T: Kind>(&self, old: &Typed<T>, what: &str) -> Result<()> {
+        let step = Step::new().take(old.this());
+        match self.p.space().step(&step, NOW).await? {
+            Some(_) => Ok(()),
+            None => Err(meanwhile(what)),
+        }
+    }
+}
+
+fn meanwhile(what: &str) -> Error {
+    Error::new(format!(
+        "somebody else changed {what} at the same time; try again"
+    ))
+}
+
+/// A file at the head of a realm's branch.
+pub(crate) async fn file_at_head(realm: &RealmEntry, file: &RelPath) -> Result<Vec<u8>> {
+    let checkout = Checkout::of(&realm.repo_url()?, &realm.branch).await;
+    let checkout = checkout.map_err(|e| Error::new(format!("realm {}: {e}", realm.name)))?;
+    std::fs::read(checkout.root().join(file.as_str())).map_err(|e| {
+        Error::new(format!(
+            "realm {}: {file} at the head of {}: {e}",
+            realm.name, realm.branch
+        ))
+    })
+}
+
+fn differences(old: &Realm, new: &Realm) -> String {
+    let provides = |r: &Realm| r.provides.join(", ");
+    let fields = [
+        ("owner", old.owner.clone(), new.owner.clone()),
+        ("repo", old.repo_url.to_string(), new.repo_url.to_string()),
+        ("branch", old.branch.to_string(), new.branch.to_string()),
+        (
+            "test_dir",
+            old.test_dir.to_string(),
+            new.test_dir.to_string(),
+        ),
+        ("framework", old.framework.clone(), new.framework.clone()),
+        ("provides", provides(old), provides(new)),
+    ];
+    let changed = fields.iter().filter(|(_, a, b)| a != b);
+    let changed: Vec<String> = changed
+        .map(|(what, a, b)| format!("{what} {a:?} is now {b:?}"))
+        .collect();
+    if changed.is_empty() {
+        return "the owner had not written it".into();
+    }
+    changed.join("; ")
+}

@@ -11,12 +11,39 @@ use mas_vocab::kinds::{self, ContextDoc, IssueState, Obligation, ObligationState
 use mas_vocab::{BlobStore, CommitId, GitError, Kind, StepExt, Typed, VocabError};
 
 use crate::config::{reason, Checkpoint, Halt, Next, Outcome};
+use crate::evidence::TEST_OUTPUT;
 use crate::plan::{provable, Plan};
 use crate::rules::{newer_than, Rules};
 use crate::{MergeActor, MergeError};
 
 /// Longest explanation put into a rejection and into the next brief.
 const MAX_DETAIL: usize = 16 * 1024;
+
+/// How often a rejection that is not the patch's fault opens the same round again. Then it
+/// counts like any other, so that nothing goes on for ever.
+const UNCOUNTED: usize = 20;
+/// Most of a rejected diff passed on to the next round.
+const MAX_DIFF: usize = 16 * 1024;
+/// Name of the document with it.
+const REJECTED_PATCH: &str = "rejected patch";
+
+/// Why a patch is turned down.
+pub(crate) struct Refusal {
+    pub reason: &'static str,
+    pub detail: String,
+    /// What helps whoever tries again.
+    pub context: Vec<ContextDoc>,
+}
+
+impl Refusal {
+    pub fn new(reason: &'static str, detail: impl ToString) -> Self {
+        Refusal {
+            reason,
+            detail: detail.to_string(),
+            context: Vec::new(),
+        }
+    }
+}
 
 /// Attempts at a step that depends on tuples others may change meanwhile.
 const TRIES: u32 = 20;
@@ -69,6 +96,17 @@ fn records_intent(
         && record.verify(verifier).is_ok()
 }
 
+/// A task to put out again.
+struct Again<'a> {
+    task: &'a Task,
+    /// Whether the rejection uses up a round.
+    counts: bool,
+    reason: &'a str,
+    detail: &'a str,
+    context: &'a [ContextDoc],
+    head: &'a Option<CommitId>,
+}
+
 impl<S: Space, B: BlobStore> MergeActor<S, B> {
     /// First phase: verdict and intent, provided the lease is held, nothing blocks and the
     /// rules are still the same. `None` if they are not, so that all has to be looked at
@@ -109,6 +147,13 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
                 format!("candidate {candidate} is being merged for another patch"),
             ),
         ];
+        if let Some(last) = plan.last_dependency {
+            let dependencies = kinds::Dependency::template_in(space).contract(contract);
+            blocking.push((
+                newer_than(dependencies, last),
+                format!("another realm has declared that it depends on {contract}"),
+            ));
+        }
         if patch.role == TaskRole::Contract {
             // The flow rule checks these before it issues the task, but a patch can be
             // offered without one, and either can come up while the task is worked on.
@@ -241,13 +286,13 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         let plan = self.plan(rules, &patch, &intent.candidate, true).await?;
         let found = self.gather(&rules.verifier, &plan.requests).await?;
         if !found.unproven.is_empty() {
-            for request in &found.unproven {
+            for (request, _) in &found.unproven {
                 self.ask(request).await?;
             }
             return Err(Halt::Defer(found.missing()));
         }
-        let statements = &found.statements;
-        let evaluation = evaluate_with(&rules.policy, &plan.extra, &plan.context, statements);
+        let statements = found.statements();
+        let evaluation = evaluate_with(&rules.policy, &plan.extra, &plan.context, &statements);
         if !evaluation.satisfied {
             return Err(Halt::Defer(evaluation.explain()));
         }
@@ -283,8 +328,8 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             Some(c) => Some(c.tuple.clone()),
             None => self.former_patch(intent.patch).await?,
         };
-        let (patch, why) = (patch.as_ref(), reason::STALE_BASE);
-        self.reject(rules, held, Some(intent), patch, why, detail)
+        let why = Refusal::new(reason::STALE_BASE, detail);
+        self.reject(rules, held, Some(intent), patch.as_ref(), why)
             .await
     }
 
@@ -368,7 +413,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
                 // The branch has moved, so the record must be written whatever became of
                 // the obligation meanwhile. If another patch exhausted it, the realm has
                 // adapted all the same.
-                let obligation = self.obligation(&intent.contract).await?;
+                let obligation = self.obligation(&rules.verifier, &intent.contract).await?;
                 if let Some(o) = obligation.filter(|o| {
                     o.target == intent.target && ObligationState::BLOCKING.contains(&o.state)
                 }) {
@@ -437,11 +482,15 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         held: Option<&Claimed>,
         intent: Option<&Typed<kinds::MergeIntent>>,
         patch: Option<&Stored>,
-        reason: &str,
-        detail: String,
+        why: Refusal,
     ) -> Result<Outcome, MergeError> {
         let space = &self.config.space;
-        let detail = cut(detail, MAX_DETAIL);
+        let reason = why.reason;
+        let detail = cut(why.detail, MAX_DETAIL);
+        let mut context = why.context;
+        if let Some(diff) = patch {
+            context.extend(self.rejected_diff(diff).await);
+        }
         let task = match patch {
             Some(patch) => self.consumed_task(patch).await?,
             None => None,
@@ -465,6 +514,11 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             .branch_head(&rules.realm.repo_url, &rules.realm.branch);
         let head = self.bounded(head).await.ok().flatten();
 
+        let counts = match (&task, patch) {
+            (Some(task), Some(patch)) => self.counts(rules, task, patch, reason).await?,
+            _ => true,
+        };
+
         for _ in 0..TRIES {
             let mut step = Step::new();
             if let Some(claimed) = held {
@@ -479,7 +533,15 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             step = out_undeduped(step, space, &rejection)?;
             let mut next = Next::Nothing;
             if let Some(task) = &task {
-                (step, next) = self.follow_up(step, task, reason, &detail, &head).await?;
+                let again = Again {
+                    task,
+                    counts,
+                    reason,
+                    detail: &detail,
+                    context: &context,
+                    head: &head,
+                };
+                (step, next) = self.follow_up(rules, step, again).await?;
             }
             if self.space.step(&step, Duration::ZERO).await?.is_some() {
                 return Ok(Outcome::Rejected {
@@ -501,18 +563,70 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         by(&rules.identity, template)
     }
 
+    /// Whether a rejection uses up a round. It does not if the branch has moved on, if the
+    /// space gave the patch up, or if somebody who has no business in the realm offered it:
+    /// any agent may claim any task, and must not be able to use up the work of others.
+    async fn counts(
+        &self,
+        rules: &Rules,
+        task: &Task,
+        patch: &Stored,
+        why: &str,
+    ) -> Result<bool, MergeError> {
+        let free = match why {
+            reason::STALE_BASE | reason::GIVEN_UP | reason::BAD_SIGNATURE => true,
+            reason::AUTHOR_NOT_ADMITTED => {
+                let author = patch.tuple.get_str("author").unwrap_or_default();
+                author != rules.realm.owner && self.delegations(rules, author).await?.is_empty()
+            }
+            _ => false,
+        };
+        if !free {
+            return Ok(true);
+        }
+        let earlier = kinds::Rejection::template_in(&self.config.space)
+            .realm(&self.config.realm)
+            .task(task.key());
+        let mut earlier = self.all(&earlier).await?;
+        earlier.retain(|r| r.envelope.author == rules.identity);
+        Ok(earlier.len() >= UNCOUNTED)
+    }
+
+    /// The diff of a patch, for whoever tries again.
+    async fn rejected_diff(&self, patch: &Stored) -> Option<ContextDoc> {
+        let digest = patch.tuple.get_str("diff")?.parse().ok()?;
+        let diff = self.blobs().get(&digest).await.ok()?;
+        let diff = String::from_utf8(diff.to_vec()).ok()?;
+        let whole = diff.len() <= MAX_DIFF;
+        let shown = cut(diff, MAX_DIFF);
+        Some(ContextDoc {
+            name: REJECTED_PATCH.into(),
+            content: format!(
+                "What was offered last and turned down{}. The workspace does not contain it.\n\n\
+                 {shown}",
+                if whole { "" } else { " (only its beginning)" }
+            ),
+        })
+    }
+
     /// Adds to a rejection step what becomes of the task.
     async fn follow_up(
         &self,
+        rules: &Rules,
         mut step: Step,
-        task: &Task,
-        reason: &str,
-        detail: &str,
-        head: &Option<CommitId>,
+        again: Again<'_>,
     ) -> Result<(Step, Next), MergeError> {
+        let Again {
+            task,
+            counts,
+            reason,
+            detail,
+            context,
+            head,
+        } = again;
         let space = &self.config.space;
         let obligation = match task.role {
-            TaskRole::Adapt => self.obligation(&task.contract).await?,
+            TaskRole::Adapt => self.obligation(&rules.verifier, &task.contract).await?,
             _ => None,
         };
         if let Some(o) = &obligation {
@@ -522,7 +636,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
                 return Ok((step, Next::Nothing));
             }
         }
-        if task.round >= self.config.max_rounds {
+        if counts && task.round >= self.config.max_rounds {
             if let Some(o) = &obligation {
                 step = step.replace(o, &o.with_state(ObligationState::Exhausted))?;
             }
@@ -537,15 +651,27 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             };
             return Ok((step.out_kind(space, &problem)?, Next::Exhausted));
         }
-        let round = task.round.saturating_add(1);
+        let round = task.round.saturating_add(u32::from(counts));
         if let Some(o) = &obligation {
-            step = step.replace(o, &o.with_round(round))?;
+            step = if counts {
+                step.replace(o, &o.with_round(round))?
+            } else {
+                step.read(o.this())
+            };
         }
         let mut again = task.with_round(round);
-        again.brief.context.push(ContextDoc {
+        let rejection = ContextDoc {
             name: format!("rejection of round {}", task.round),
             content: format!("{reason}: {detail}"),
+        };
+        // Reasons add up, but of logs and diffs only the last are of use.
+        again.brief.context.retain(|doc| {
+            doc.name != rejection.name
+                && doc.name != REJECTED_PATCH
+                && !doc.name.starts_with(TEST_OUTPUT)
         });
+        again.brief.context.push(rejection);
+        again.brief.context.extend_from_slice(context);
         if head.is_some() {
             again.base_hint.clone_from(head);
         }

@@ -666,6 +666,22 @@ pub struct TestExecution {
     pub finished_at: DateTime<Utc>,
 }
 
+impl TestExecution {
+    /// The failed pseudo-test in [`Self::failed_tests`] that stands for a run killed at the
+    /// runner's time limit.
+    pub const TIMED_OUT: &'static str = "mas-runner:timeout";
+    /// The same for a run whose process ended before it had reported on its tests.
+    pub const EXITED: &'static str = "mas-runner:exited";
+
+    /// Whether a run ended before its tests did. That may be the fault of the code tested, or
+    /// of the machine; it shows neither that the tests fail nor that they pass.
+    pub fn was_cut_short(&self) -> bool {
+        self.failed_tests
+            .iter()
+            .any(|t| [Self::TIMED_OUT, Self::EXITED].contains(&t.as_str()))
+    }
+}
+
 /// Replay protection across spaces.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

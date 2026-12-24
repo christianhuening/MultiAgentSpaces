@@ -35,12 +35,13 @@ pub mod roles {
 ///   realm's genuine merge record with another `patch` or `task`.
 /// - `realm`, `change`, `obligation`, `task` and `dependency` are not signed, and yet
 ///   something is decided by them. Realms and changes count if [`crate::written_by_owner`]
-///   and [`crate::check_change`] say so. An obligation is no evidence: every state but
-///   `proven` holds back the removal of the old behaviour, and `proven` counts only together
-///   with a valid merge record of the realm. A task gives nobody any rights, and the flow
-///   rules do not take one that another realm's merge actor wrote for their removal task.
-///   A dependency that another realm's owner withdraws is gone, however: if that happens
-///   before the fan-out, nobody waits for that consumer.
+///   and [`crate::check_change`] say so, obligations and tasks if [`crate::in_charge`] does.
+///   An obligation is no evidence: every state but `proven` holds back the removal of the old
+///   behaviour, and `proven` counts only together with a valid merge record of the realm. A
+///   dependency goes by the space's history, see [`crate::Dependencies`]: that somebody else
+///   took it withdraws nothing.
+/// - A tuple that is taken by somebody whose business it is not is gone all the same. The
+///   flow rules put obligations and tasks back that disappeared like that.
 pub fn standard_rules(space: &str) -> Vec<Rule> {
     use roles::*;
     use Verb::{Claim, Out, Take};
@@ -59,6 +60,8 @@ pub fn standard_rules(space: &str) -> Vec<Rule> {
             &[Out, Take],
             &["realm", "delegation", "lineage", "dependency"],
         ),
+        // Another attempt at an adaptation whose rounds are used up.
+        (OWNER, &[Out, Take], &["obligation"]),
         // Proposing a change outs the provider's expand task in the same step (section 6).
         (OWNER, &[Out], &["task"]),
         // Answering and settling.
@@ -130,8 +133,8 @@ mod tests {
             ("dependency", &[OWNER], &[OWNER], &[]),
             (
                 "obligation",
-                &[MERGE_ACTOR, FLOW],
-                &[MERGE_ACTOR, FLOW],
+                &[OWNER, MERGE_ACTOR, FLOW],
+                &[OWNER, MERGE_ACTOR, FLOW],
                 &[],
             ),
             ("task", &[OWNER, MERGE_ACTOR, FLOW], &[FLOW], &[AGENT]),

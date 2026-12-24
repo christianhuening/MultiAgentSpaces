@@ -8,7 +8,7 @@ use mas_core::{Claimed, OutOpts, OutResult, Space, Step};
 use mas_demo::{names, repo_fixtures_dir, DemoOptions, DemoWorld, CONTRACT};
 use mas_flow::{FlowConfig, Rules, Tick};
 use mas_kernel::{Handle, Kernel, Location, ManualClock};
-use mas_trust::{sign_statement, KeyPair, Statement, TaskRole, TrustPolicy as Trusted};
+use mas_trust::{sign_statement, Digest, KeyPair, Statement, TaskRole, TrustPolicy as Trusted};
 use mas_vocab::kinds::*;
 use mas_vocab::{
     out_kind, scan_kind, task_key, transition, CommitId, Kind, StepExt, Typed, DEFAULT_SPACE,
@@ -235,11 +235,57 @@ impl Setup {
         let claimed = agent.claim(&template, ttl, NOW).await.unwrap().unwrap();
         (agent, claimed)
     }
-    /// Claims the task and consumes it, as if a patch had been offered.
-    pub async fn work_off(&self, person: &str, realm: &str, role: TaskRole) {
+    /// Claims the task and consumes it by offering a patch. Returns the patch's id.
+    pub async fn work_off(&self, person: &str, realm: &str, role: TaskRole) -> u64 {
+        let (agent, claimed) = self.claim(person, realm, role).await;
+        let task = Task::from_tuple(&claimed.tuple.tuple).unwrap();
+        let patch = self.patch(person, &task);
+        let step = Step::new().guard(claimed.consume());
+        let step = step.out_kind(DEFAULT_SPACE, &patch).unwrap();
+        let commit = agent.step(&step, NOW).await.unwrap().unwrap();
+        commit.outs[0].tuple.id()
+    }
+    /// Claims the task and consumes it without a result.
+    pub async fn waste(&self, person: &str, realm: &str, role: TaskRole) {
         let (agent, claimed) = self.claim(person, realm, role).await;
         let step = Step::new().guard(claimed.consume());
         agent.step(&step, NOW).await.unwrap().unwrap();
+    }
+    /// A signed patch for the task, with a diff nobody can read.
+    pub fn patch(&self, person: &str, task: &Task) -> Patch {
+        let diff = Digest::of_bytes(format!("{} by {person}", task.key()));
+        let base = self.world.realm(&task.realm).unwrap().head.clone();
+        let statement = Statement::new(mas_trust::Patch {
+            realm: task.realm.clone(),
+            base: base.to_string(),
+            diff: diff.clone(),
+            task: task.key(),
+            author: person.into(),
+        });
+        let key = self.world.key(&names::agent(person)).unwrap();
+        Patch {
+            realm: task.realm.clone(),
+            contract: task.contract.clone(),
+            target: task.target.clone(),
+            author: person.into(),
+            role: task.role,
+            round: task.round,
+            base,
+            diff,
+            task: task.key(),
+            envelope: sign_statement(&statement.unwrap(), key).unwrap(),
+            summary: String::new(),
+            touched: Vec::new(),
+        }
+    }
+    /// Consumes the only patch for the realm as its merge actor would, or as that of `by`.
+    pub async fn consume_patch(&self, by: &str, realm: &str) {
+        let actor = self.handle(&names::merge_actor(by));
+        let ttl = Duration::from_secs(60);
+        let patches = Patch::template().realm(realm);
+        let claimed = actor.claim(&patches, ttl, NOW).await.unwrap().unwrap();
+        let step = Step::new().guard(claimed.consume());
+        actor.step(&step, NOW).await.unwrap().unwrap();
     }
 
     /// Alice declares that her realm provides the contract too.

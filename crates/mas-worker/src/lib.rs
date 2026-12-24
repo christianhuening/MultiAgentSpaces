@@ -12,28 +12,37 @@
 //! Tasks of the owned realms first, oldest first, whoever they are open to; then tasks
 //! that are `open_to = delegates` in realms whose owner delegated the task's contract to
 //! this person. With a [`WorkerConfig::verifier`] the delegation's signature and expiry are
-//! checked before tokens are spent on it. That is a courtesy to the person, not a
+//! checked before tokens are spent on it, and only tasks count that the flow rules, the
+//! realm's owner or its merge actor wrote. That is a courtesy to the person, not a
 //! safeguard: the merge actor is where delegations are enforced, including their path
-//! allowlist, which the worker does not look at.
+//! allowlist, which the worker does not look at. The worker follows the trust policies in the
+//! space.
+//!
+//! While a patch that this worker offered is being judged, it starts nothing else in the same
+//! realm for [`WorkerConfig::patch_wait`]: once the patch is merged, whatever was begun before
+//! would have to be done again.
 //!
 //! # Layout of a run
 //!
 //! Each run gets a fresh directory below [`WorkerConfig::workspace_root`] with the checkout
 //! in `workspace` and, if the task names a fixture, that commit's files in `fixture` beside
-//! it. The agent's working directory is `workspace`, so [`FIXTURE_ENV`] is the same for
-//! every run and can be given to the harness once:
+//! it. The agent's working directory is `workspace`, so [`test_env`] is the same for every
+//! task of a role and can be given to the role's harness once:
 //!
 //! ```
-//! # use mas_harness::MockHarness;
+//! # use {mas_harness::MockHarness, mas_trust::TaskRole};
 //! let mut harness = MockHarness::command("agent.sh", [""; 0]);
-//! for (name, value) in mas_worker::FIXTURE_ENV {
+//! for (name, value) in mas_worker::test_env(TaskRole::Adapt) {
 //!     harness = harness.env(name, value);
 //! }
 //! ```
 //!
 //! (`CliHarness` strips `MAS_*` variables; it needs `env_keep` for the two as well.) The
-//! brief names the absolute path in any case. The run's directory holds nothing else: no
-//! keys, no credentials. It is removed when the run ends, however it ends, unless the
+//! brief names the fixture's absolute path in any case. If the realm's tests are of a kind
+//! the worker knows, `check.py` lies beside the workspace as well, and the brief tells the
+//! agent to run the tests with it: an agent that may only start certain programs can neither
+//! set variables for one nor be expected to guess how the tests will be run. The run's
+//! directory holds nothing else: no keys, no credentials. It is removed when the run ends, however it ends, unless the
 //! process is killed.
 //!
 //! # What becomes part of the patch
@@ -59,7 +68,7 @@
 //! | failure before the agent's model did anything: no repository, provider out of reach, login expired ([`HarnessEvent::Unavailable`](mas_harness::HarnessEvent::Unavailable)) | released with the reason | |
 //! | limit hit, refusal | released | `usage`, `capacity{state: limit}` |
 //! | lease lost | not touched | `usage` |
-//! | worker cancelled | **not** released: the lease runs out and counts as an attempt | `usage` |
+//! | worker cancelled | released: whoever stops a worker neither blocks the task nor uses up its attempts | `usage` |
 //!
 //! While the space is out of reach the agent works on, and what ends the run is repeated
 //! for [`WorkerConfig::finish_timeout`]. A `usage` tuple carries a dedup key per claim, so
@@ -72,17 +81,29 @@
 //! declined [`WorkerConfig::max_refusals`] times. This memory is lost with the process and
 //! not shared.
 
+use mas_trust::TaskRole;
+
 mod config;
 mod job;
 mod secrets;
 mod worker;
 mod workspace;
 
+/// How the reason starts for which a worker releases a task when its agent could not even
+/// begin: the program is missing or not logged in, the provider out of reach.
+pub const COULD_NOT_WORK: &str = "the agent could not work";
+
 pub use config::WorkerConfig;
 pub use worker::{Outcome, Worker, WorkerError};
 
-/// Environment for the harness's child that makes a fixture usable as section 11.5
-/// describes: where it is, relative to the workspace, and that it should show only its new
-/// behaviour. Harmless for tasks without a fixture.
-pub const FIXTURE_ENV: [(&str, &str); 2] =
-    [("MAS_FIXTURE_DIR", "../fixture"), ("MAS_OLD_PATH", "off")];
+/// Environment for the harness's child in tasks of a role, with which tests run as section
+/// 11.5 describes: where the provider is, relative to the workspace, and whether it shows its
+/// old behaviour. A consumer has to do without that; the provider is its own provider, and
+/// has it until it is removed.
+pub fn test_env(role: TaskRole) -> [(&'static str, &'static str); 2] {
+    let (provider, old_path) = match role {
+        TaskRole::Adapt => ("../fixture", "off"),
+        TaskRole::Expand | TaskRole::Contract => (".", "on"),
+    };
+    [("MAS_FIXTURE_DIR", provider), ("MAS_OLD_PATH", old_path)]
+}

@@ -7,6 +7,8 @@ use super::{describe_exit, EventMapper, ExitInfo, MAX_PROGRESS};
 use crate::error::clip;
 use crate::{BillingPath, HarnessEvent, LimitKind};
 
+/// Most shown of what a denied call was given.
+const MAX_DENIED: usize = 300;
 /// Providers in `modelUsage` that bill neither a subscription nor an Anthropic API key.
 const CLOUD_PROVIDERS: &[&str] = &["bedrock", "vertex", "foundry", "anthropicAws", "mantle"];
 
@@ -194,7 +196,8 @@ impl ClaudeMapper {
                 ))];
             }
         }
-        let events = self.result_usage(message).into_iter().collect();
+        let mut events: Vec<_> = self.result_usage(message).into_iter().collect();
+        events.extend(denials(message));
         let numbers = ["usage", "modelUsage", "total_cost_usd"];
         // Whoever reached a limit of the run has worked, and without numbers nobody knows.
         self.worked |= !self.reported.is_nothing()
@@ -393,6 +396,19 @@ impl EventMapper for ClaudeMapper {
     }
 }
 
+/// What the CLI would not let the agent do, for whoever has to change its arguments.
+fn denials(result: &Value) -> Option<HarnessEvent> {
+    let denied = result.get("permission_denials")?.as_array()?;
+    let first = denied.first()?;
+    let tool = str_at(first, "/tool_name").unwrap_or("a tool");
+    let input = first.get("tool_input").map(Value::to_string);
+    Some(HarnessEvent::progress(format!(
+        "warning: the CLI denied {} tool calls, first {tool} with {}",
+        denied.len(),
+        clip(&input.unwrap_or_default(), MAX_DENIED)
+    )))
+}
+
 fn str_at<'a>(value: &'a Value, pointer: &str) -> Option<&'a str> {
     value.pointer(pointer)?.as_str()
 }
@@ -467,6 +483,17 @@ mod tests {
     fn error_result(status: u64, text: &str) -> Value {
         json!({"type": "result", "subtype": "success", "is_error": true,
                "api_error_status": status, "result": text})
+    }
+
+    #[test]
+    fn denied_calls_are_reported() {
+        let denied = |tool: &str| json!({"tool_name": tool, "tool_input": {"command": "sh x.sh"}});
+        let result = json!({"type": "result", "subtype": "success", "result": "Not tested.",
+                            "permission_denials": [denied("Bash"), denied("Read")]});
+        let mut mapper = ClaudeMapper::new(BillingPath::Subscription);
+        let events = feed(&mut mapper, &[result]);
+        let want = r#"warning: the CLI denied 2 tool calls, first Bash with {"command":"sh x.sh"}"#;
+        assert!(events.contains(&HarnessEvent::progress(want)), "{events:?}");
     }
 
     #[test]

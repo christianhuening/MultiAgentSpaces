@@ -102,10 +102,14 @@ pub(crate) fn contract(
             "The new behaviour must stay exactly as it is: the listed consumers are tested \
              against the result."
                 .into(),
+            "If this repository describes the contract in a file, such as a schema, take the old \
+             behaviour out of that as well, including what is only marked as deprecated."
+                .into(),
         ],
         expected_output: format!(
             "Only the new version of {contract:?} is served, whatever MAS_OLD_PATH is set to, \
-             and no trace of the old one is left in the code. The repository's own tests, \
+             and no trace of the old one is left, neither in the code nor in the files that \
+             describe the contract. The repository's own tests, \
              unchanged, pass."
         ),
     }

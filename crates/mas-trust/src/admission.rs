@@ -137,6 +137,17 @@ pub fn is_patch_author_admitted<S: AsRef<str>>(
     Admission::Refused(refusals)
 }
 
+impl Delegation {
+    /// Which of these paths the holder may not touch.
+    pub fn not_covered<S: AsRef<str>>(&self, paths: &[S]) -> Vec<String> {
+        // Globs were validated on verification; if they did not compile, nothing is allowed.
+        let set = glob_set(&self.paths, false).unwrap_or_else(|_| GlobSet::empty());
+        let paths = paths.iter().map(AsRef::as_ref);
+        let outside = paths.filter(|p| !is_plain_path(p) || !set.is_match(p));
+        outside.map(str::to_owned).collect()
+    }
+}
+
 fn covers<S: AsRef<str>>(
     statement: &VerifiedStatement,
     policy: &Policy,
@@ -158,14 +169,7 @@ fn covers<S: AsRef<str>>(
     if now >= d.expires_at {
         return Err(DelegationRefusal::Expired(d.expires_at));
     }
-    // Globs were validated on verification; if they did not compile, nothing is allowed.
-    let set = glob_set(&d.paths, false).unwrap_or_else(|_| GlobSet::empty());
-    let outside: Vec<String> = touched
-        .iter()
-        .map(AsRef::as_ref)
-        .filter(|p| !is_plain_path(p) || !set.is_match(p))
-        .map(str::to_owned)
-        .collect();
+    let outside = d.not_covered(touched);
     if outside.is_empty() {
         Ok(())
     } else {

@@ -17,6 +17,10 @@ use crate::{Clock, Config, Engine, Location, SystemClock};
 
 /// How long the kernel's thread sleeps when nothing is waiting or timed.
 const IDLE: Duration = Duration::from_secs(60);
+/// Longest pause between two tries to expire what is due while the store fails.
+const MAX_RETRY: Duration = Duration::from_secs(1);
+/// How long the same failure is not logged again.
+const QUIET: Duration = Duration::from_secs(60);
 /// How often waiters whose caller has gone away are dropped.
 const PURGE_EVERY: Duration = Duration::from_secs(1);
 
@@ -218,6 +222,10 @@ struct Writer {
     woken: BTreeSet<u64>,
     next_seq: u64,
     last_purge: Instant,
+    /// Ticks in a row that have failed.
+    failed_ticks: u32,
+    /// What was logged last about them, and when.
+    said: Option<(String, Instant)>,
 }
 
 impl Writer {
@@ -231,6 +239,8 @@ impl Writer {
             woken: BTreeSet::new(),
             next_seq: 0,
             last_purge: Instant::now(),
+            failed_ticks: 0,
+            said: None,
         }
     }
 
@@ -286,16 +296,31 @@ impl Writer {
             let until = due
                 .since(self.clock.now())
                 .min(Duration::from_millis(config.heartbeat_ms));
-            // At least a millisecond, so that a failing store does not spin the thread.
-            pause = pause.min(until.max(Duration::from_millis(1)));
+            // What is due stays due while the store fails, on a full disk for example.
+            let least = Duration::from_millis(1 << self.failed_ticks.min(10)).min(MAX_RETRY);
+            pause = pause.min(until.max(least));
         }
         pause
     }
 
     fn tick(&mut self) {
-        if let Err(e) = self.engine.tick() {
-            // Retried on the next tick. Meanwhile expired leases count as lost.
-            tracing::error!("expiring tuples: {e}");
+        match self.engine.tick() {
+            Ok(()) => {
+                if self.said.take().is_some() {
+                    tracing::info!("expiring tuples works again");
+                }
+                self.failed_ticks = 0;
+            }
+            Err(e) => {
+                // Retried on the next tick. Meanwhile expired leases count as lost.
+                self.failed_ticks = self.failed_ticks.saturating_add(1);
+                let e = e.to_string();
+                let known = |(old, at): &(String, Instant)| *old == e && at.elapsed() < QUIET;
+                if !self.said.as_ref().is_some_and(known) {
+                    tracing::error!("expiring tuples: {e}");
+                    self.said = Some((e, Instant::now()));
+                }
+            }
         }
         self.pump();
     }
@@ -553,9 +578,46 @@ mod tests {
     use crate::ManualClock;
 
     fn writer() -> Writer {
-        let clock = Arc::new(ManualClock::new(0));
+        writer_at(Arc::new(ManualClock::new(0)))
+    }
+
+    fn writer_at(clock: Arc<ManualClock>) -> Writer {
         let engine = Engine::open(&Location::Memory, Config::open("t"), clock.clone());
         Writer::new(engine.unwrap(), clock)
+    }
+
+    /// Nothing can be expired while the disk is full. That must neither keep the processor
+    /// busy nor fill what is left of the disk with the same message.
+    #[test]
+    fn a_failing_store_is_tried_less_and_less_often() {
+        let clock = Arc::new(ManualClock::new(0));
+        let mut w = writer_at(clock.clone());
+        let bob = w.engine.principal("bob").unwrap();
+        let short = OutOpts::new().ttl(Duration::from_millis(5));
+        w.engine.out(&bob, Tuple::new("s", "a"), &short).unwrap();
+        clock.advance(Duration::from_secs(1));
+        w.engine.refuse_writes(true);
+        let mut before = w.pause();
+        assert!(before <= Duration::from_millis(1));
+        w.tick();
+        let first = w.said.clone().unwrap();
+        for _ in 0..20 {
+            w.tick();
+            let pause = w.pause();
+            assert!(pause >= before && pause <= MAX_RETRY, "{pause:?}");
+            before = pause;
+        }
+        assert!(before > Duration::from_millis(900), "{before:?}");
+        assert_eq!(w.said, Some(first), "said once");
+
+        w.engine.refuse_writes(false);
+        w.tick();
+        assert_eq!((w.failed_ticks, w.said.take()), (0, None));
+        assert!(w
+            .engine
+            .rd(&bob, &Template::new("s", "a"))
+            .unwrap()
+            .is_none());
     }
 
     impl Writer {

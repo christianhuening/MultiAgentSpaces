@@ -1,0 +1,141 @@
+//! Output for people. Text from the space goes through [`one_line`], or through [`block`] and
+//! an indentation, before it is shown.
+
+pub use mas_vocab::{block, one_line};
+
+/// How much of a digest or commit id is shown.
+const SHOWN: usize = 12;
+
+/// Shortens every run of 40 or more hexadecimal digits, that is commit ids, keys and
+/// digests, to the first twelve.
+pub fn abbreviate(text: &str) -> String {
+    let is_hex = |c: char| c.is_ascii_digit() || ('a'..='f').contains(&c);
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find(is_hex) {
+        let (before, tail) = rest.split_at(start);
+        let end = tail.find(|c| !is_hex(c)).unwrap_or(tail.len());
+        let (run, after) = tail.split_at(end);
+        out.push_str(before);
+        out.push_str(if run.len() >= 40 { &run[..SHOWN] } else { run });
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// A text of several lines that somebody else wrote, indented so that none of its lines looks
+/// like one of the program's own.
+pub fn indented(text: &str, indent: &str) -> String {
+    let lines: Vec<String> = block(text.trim_end())
+        .lines()
+        .map(|l| format!("{indent}{l}"))
+        .collect();
+    lines.join("\n")
+}
+
+/// Breaks a text into lines of at most `width` characters, where possible, each beginning
+/// with `indent`.
+pub fn wrap(text: &str, width: usize, indent: &str) -> String {
+    let mut out = String::new();
+    let mut length = 0;
+    for word in text.split_whitespace() {
+        let size = word.chars().count();
+        if length > 0 && length + 1 + size > width {
+            out.push('\n');
+            length = 0;
+        }
+        if length == 0 {
+            out.push_str(indent);
+            length = indent.len();
+        } else {
+            out.push(' ');
+            length += 1;
+        }
+        out.push_str(word);
+        length += size;
+    }
+    out
+}
+
+/// A table with left-aligned columns, two spaces apart. The first row is the heading. No
+/// cell leaves its line.
+pub fn table(rows: &[Vec<String>]) -> String {
+    let rows: Vec<Vec<String>> = rows
+        .iter()
+        .map(|row| row.iter().map(|cell| one_line(cell)).collect())
+        .collect();
+    let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
+    let widths: Vec<usize> = (0..columns)
+        .map(|i| {
+            let cells = rows.iter().filter_map(|r| r.get(i));
+            cells.map(|c| c.chars().count()).max().unwrap_or(0)
+        })
+        .collect();
+    let line = |row: &[String]| {
+        let cells = row.iter().zip(&widths);
+        let padded: Vec<String> = cells.map(|(c, w)| format!("{c:<w$}")).collect();
+        padded.join("  ").trim_end().to_owned() + "\n"
+    };
+    let mut out = String::new();
+    for (i, row) in rows.iter().enumerate() {
+        out.push_str(&line(row));
+        if i == 0 {
+            let rule: Vec<String> = widths.iter().map(|w| "-".repeat(*w)).collect();
+            out.push_str(&line(&rule));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_hex_is_cut() {
+        let commit = "2610365f6b0e9a25507c658ae42c2ebaa7d6e10e";
+        assert_eq!(
+            abbreviate(&format!(
+                "a at {commit}, sha256:{commit}{}/1",
+                "0".repeat(24)
+            )),
+            "a at 2610365f6b0e, sha256:2610365f6b0e/1"
+        );
+        for same in ["", "facade decade 1234567", "ünï"] {
+            assert_eq!(abbreviate(same), same);
+        }
+    }
+
+    #[test]
+    fn columns_line_up() {
+        let row = |a: &str, b: &str| vec![a.to_owned(), b.to_owned()];
+        assert_eq!(
+            table(&[row("a", "bcd"), row("long", "")]),
+            "a     bcd\n----  ---\nlong\n"
+        );
+    }
+
+    #[test]
+    fn lines_are_broken_between_words() {
+        let wrapped = wrap(&"word ".repeat(40), 72, "  ");
+        assert!(wrapped
+            .lines()
+            .all(|l| l.starts_with("  word") && l.len() <= 72));
+        assert_eq!(wrapped.split_whitespace().count(), 40);
+        assert_eq!(
+            wrap(&"x".repeat(200), 72, " "),
+            format!(" {}", "x".repeat(200))
+        );
+    }
+
+    #[test]
+    fn no_text_passes_for_a_line_of_the_program() {
+        let cell = |s: &str| vec![s.to_owned()];
+        let rows = [cell("problem"), cell("x\n#7  open\x1b[31m")];
+        let table = table(&rows);
+        assert_eq!(table.lines().count(), 3, "{table}");
+        assert!(table.ends_with("x\\n#7  open\\u{1b}[31m\n"), "{table}");
+        assert_eq!(indented("a\n#7: b\rc\n", "  "), "  a\n  #7: b\\rc");
+    }
+}

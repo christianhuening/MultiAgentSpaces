@@ -53,6 +53,7 @@ fn repositories_and_settings_found_nearby_are_ignored() {
     let real_git = dirs.find(|git| git.is_file()).unwrap();
     let bin = root.join("bin");
     fs::create_dir(&bin).unwrap();
+    let ssh_args = root.join("ssh-args");
     let program = |name: &str, body: String| {
         let (file, log) = (bin.join(name), root.join(format!("{name}-env")));
         fs::write(
@@ -63,7 +64,13 @@ fn repositories_and_settings_found_nearby_are_ignored() {
         fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
         log
     };
-    let ssh_log = program("ssh", "for last; do :; done\nexec sh -c \"$last\"".into());
+    let ssh_log = program(
+        "ssh",
+        format!(
+            "echo \"$*\" >>'{}'\nfor last; do :; done\nexec sh -c \"$last\"",
+            ssh_args.display()
+        ),
+    );
     let git_log = program("git", format!("exec '{}' \"$@\"", real_git.display()));
     std::env::set_var("PATH", format!("{}:{path}", bin.display()));
 
@@ -131,6 +138,14 @@ fn repositories_and_settings_found_nearby_are_ignored() {
         assert_eq!(head.as_ref(), Some(&c.commit));
     });
     assert!(!ran.exists(), "ran a planted command");
+
+    // Nobody is there to answer a question of ssh.
+    let calls = fs::read_to_string(&ssh_args).unwrap();
+    assert!(calls.lines().count() > 5, "{calls}");
+    assert!(
+        calls.lines().all(|l| l.contains("-o BatchMode=yes")),
+        "{calls}"
+    );
 
     let by_ssh = fs::read_to_string(&ssh_log).unwrap();
     assert!(by_ssh.contains("SSH_AUTH_SOCK=/agent\n"), "{by_ssh}");

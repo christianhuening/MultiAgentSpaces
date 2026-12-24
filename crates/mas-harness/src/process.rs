@@ -1,5 +1,5 @@
 //! Child processes: spawned in their own process group and marked, always killed with all
-//! their descendants.
+//! their descendants, even if this process is itself killed.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -12,6 +12,8 @@ use tokio::process::{Child, ChildStdout, Command};
 use tokio::time::Instant;
 
 use crate::cli::{EventMapper, ExitInfo};
+#[cfg(unix)]
+use crate::guard::Guard;
 use crate::redact::Secrets;
 use crate::run_mark::RunMark;
 use crate::stream::{Emitter, Stop};
@@ -31,24 +33,32 @@ const STDERR_TAIL: usize = 4 * 1024;
 pub(crate) struct ProcessGroup {
     #[cfg(unix)]
     pgid: Option<nix::unistd::Pid>,
+    /// Leads the group.
+    #[cfg(unix)]
+    guard: Option<Guard>,
     /// `None` once everything is known to be dead.
     mark: Option<RunMark>,
 }
 
 impl ProcessGroup {
-    /// Spawns `command` as the leader of a new group.
+    /// Spawns `command` in a new group.
     pub(crate) fn spawn(command: &mut Command, mark: &RunMark) -> io::Result<(Child, Self)> {
         command.kill_on_drop(true);
         mark.apply(command);
         #[cfg(unix)]
-        command.process_group(0);
+        let (guard, pgid) = {
+            let guard = Guard::spawn(mark.name())?;
+            let gone = || io::Error::other("the guard of the process group has ended");
+            let pgid = guard.group().ok_or_else(gone)?;
+            command.process_group(pgid.as_raw());
+            (guard, pgid)
+        };
         let child = command.spawn()?;
         let group = Self {
             #[cfg(unix)]
-            pgid: child
-                .id()
-                .and_then(|id| i32::try_from(id).ok())
-                .map(nix::unistd::Pid::from_raw),
+            pgid: Some(pgid),
+            #[cfg(unix)]
+            guard: Some(guard),
             mark: Some(mark.clone()),
         };
         Ok((child, group))
@@ -84,6 +94,10 @@ impl ProcessGroup {
             mark.kill_all().await;
         }
         self.mark = None;
+        #[cfg(unix)]
+        if let Some(mut guard) = self.guard.take() {
+            guard.reap().await;
+        }
     }
 
     /// Asks the group to stop, then kills what is left, and reaps the leader.
@@ -91,7 +105,7 @@ impl ProcessGroup {
         self.terminate();
         let _ = tokio::time::timeout(TERM_GRACE, child.wait()).await;
         self.kill_group();
-        // Covers a leader outside the group (non-Unix); harmless if it is gone.
+        // Covers a child outside the group; harmless if it is gone.
         let _ = child.start_kill();
         let _ = child.wait().await;
         self.finish().await;

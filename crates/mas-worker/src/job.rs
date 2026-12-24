@@ -3,30 +3,41 @@
 use std::future::Future;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use futures_util::StreamExt;
 use mas_core::{OutOpts, SpaceError, Step};
 use mas_harness::{Brief, ContextDoc, HarnessEvent, Limits};
-use mas_trust::{sign_statement, FixtureRef, Statement};
+use mas_trust::{sign_statement, FixtureRef, Statement, TaskRole};
 use mas_vocab::kinds::{Patch, Realm, Usage};
-use mas_vocab::{rd_kind, CommitId, Git, Kind, StepExt, VocabError};
+use mas_vocab::{realm_by_owner, scan_pages, CommitId, Git, Kind, RelPath, StepExt, VocabError};
 use tokio::sync::Notify;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::secrets::{clip, Secrets};
 use crate::worker::{mode, Claim, Outcome};
-use crate::{workspace, Worker};
+use crate::{workspace, Worker, COULD_NOT_WORK};
 
 /// How long a harness may take to end after it was cancelled. The ones in `mas-harness`
 /// give their child two seconds.
 const HARNESS_GRACE: Duration = Duration::from_secs(10);
+/// Begin of the progress messages of a harness that a person should see.
+const WARNING: &str = "warning: ";
+/// Tuples read by one scan. All are looked at.
+const PAGE: usize = 1_000;
 /// Pause after an operation that failed for a passing reason.
 const RETRY: Duration = Duration::from_millis(500);
+/// How long the writes that end a run may take together once the worker is cancelled. A
+/// space that hangs would otherwise keep it from stopping.
+const LAST_WRITES: Duration = Duration::from_secs(5);
 /// Longest agent's summary put into a tuple.
 const MAX_SUMMARY: usize = 16 * 1024;
+/// Longest one written to the log.
+const MAX_SAID: usize = 1024;
+/// The test framework the worker can tell an agent how to use.
+const PYTHON_UNITTEST: &str = "python-unittest";
 
 /// Why there is no patch.
 enum End {
@@ -68,6 +79,8 @@ pub(crate) struct Job<'a> {
     /// The worker's token.
     cancel: CancellationToken,
     lost: AtomicBool,
+    /// When to give up the writes that end the run, once the worker is cancelled.
+    last_writes: OnceLock<Instant>,
     progress: Notify,
     secrets: Arc<Secrets>,
 }
@@ -82,6 +95,7 @@ impl<'a> Job<'a> {
             worker,
             claim,
             lost: AtomicBool::new(false),
+            last_writes: OnceLock::new(),
             progress: Notify::new(),
         }
     }
@@ -89,7 +103,10 @@ impl<'a> Job<'a> {
     /// Works on the task to the end. Also tells whether the agent ran, as far as the
     /// harness could tell.
     pub(crate) async fn run(self) -> (Outcome, bool) {
-        tracing::debug!(task = %self.key, "claimed");
+        // The space counts the attempts that have ended.
+        let attempt = self.claim.task.envelope.attempt + 1;
+        let principal = &self.worker.config.principal;
+        tracing::info!(%principal, "claimed {}, attempt {attempt}", self.key);
         let mut usage = None;
         let result = {
             let mut attempt = std::pin::pin!(self.attempt(&mut usage));
@@ -131,7 +148,10 @@ impl<'a> Job<'a> {
         let until = until.unwrap_or_else(chrono::Utc::now);
         let outcome = match end {
             End::Stopped if self.lost.load(Ordering::SeqCst) => Outcome::LeaseLost { task },
-            End::Stopped => Outcome::Cancelled { task: Some(task) },
+            End::Stopped => {
+                self.release("the worker is stopping").await;
+                Outcome::Cancelled { task: Some(task) }
+            }
             End::Failed(reason) => {
                 let reason = self.secrets.reason(&reason);
                 if usage.is_some() {
@@ -173,7 +193,9 @@ impl<'a> Job<'a> {
         let (id, fence) = (self.claim.task.id(), self.claim.fence);
         // Harmless to repeat: the fence is good for one failure.
         let fail = || self.worker.space.fail(id, fence, reason);
-        self.insist("report the failure", fail).await;
+        if self.insist("report the failure", fail).await {
+            tracing::info!("gave back {} as a failed attempt", self.key);
+        }
     }
 
     /// Gives the task back as if it had not been claimed.
@@ -181,7 +203,9 @@ impl<'a> Job<'a> {
         let (id, fence) = (self.claim.task.id(), self.claim.fence);
         // Harmless to repeat: the fence is good for one release.
         let release = || self.worker.space.release(id, fence, reason);
-        self.insist("release the task", release).await;
+        if self.insist("release the task", release).await {
+            tracing::info!("gave back {}", self.key);
+        }
     }
 
     /// Outs the usage of a run without a patch, or of one whose patch was not confirmed.
@@ -210,8 +234,9 @@ impl<'a> Job<'a> {
     }
 
     /// Does one of the writes that end a run. While the space is out of reach, it is
-    /// repeated until `finish_timeout` has passed or the worker is cancelled.
-    async fn insist<T, F>(&self, what: &str, write: impl Fn() -> F)
+    /// repeated until `finish_timeout` has passed or the worker is cancelled. Returns whether
+    /// the space confirmed it.
+    async fn insist<T, F>(&self, what: &str, write: impl Fn() -> F) -> bool
     where
         F: Future<Output = Result<T, SpaceError>>,
     {
@@ -227,18 +252,31 @@ impl<'a> Job<'a> {
                 }
             }
         };
-        if let Some(Err(error)) = self.bounded(tries).await {
-            tracing::warn!(task = %self.key, %error, "cannot {what}");
+        match self.bounded(tries).await {
+            Some(Ok(())) => true,
+            Some(Err(error)) => {
+                tracing::warn!(task = %self.key, %error, "cannot {what}");
+                false
+            }
+            None => false,
         }
     }
 
     /// For the writes that end a run and must not hold it up for ever.
     async fn bounded<T>(&self, f: impl Future<Output = T>) -> Option<T> {
-        let result = tokio::time::timeout(self.worker.config.finish_timeout, f).await;
-        if result.is_err() {
-            tracing::warn!(task = %self.key, "the space does not answer");
+        let too_late = async {
+            self.cancel.cancelled().await;
+            let until = || Instant::now() + LAST_WRITES;
+            tokio::time::sleep_until(*self.last_writes.get_or_init(until)).await;
+        };
+        tokio::select! {
+            biased;
+            result = f => return Some(result),
+            () = tokio::time::sleep(self.worker.config.finish_timeout) => {}
+            () = too_late => {}
         }
-        result.ok()
+        tracing::warn!(task = %self.key, "the space does not answer");
+        None
     }
 
     /// Renews the lease until the space says that it is lost, which stops the work.
@@ -353,6 +391,14 @@ impl<'a> Job<'a> {
             self.export_fixture(fixture, &dest, deadline).await?;
             brief.context.push(fixture_doc(fixture, &dest));
         }
+        if realm.framework == PYTHON_UNITTEST {
+            std::fs::write(
+                dir.join("check.py"),
+                check_script(&realm.test_dir, task.role),
+            )
+            .map_err(|e| End::failed("creating a workspace", e))?;
+            brief.constraints.push(how_to_test(task.role).into());
+        }
 
         let summary = self.drive(brief, &checkout, deadline, usage).await?;
 
@@ -365,6 +411,12 @@ impl<'a> Job<'a> {
         let diff = git.diff_workspace(&checkout, &base);
         let diff = self.step("computing the diff", until, diff).await?;
         if diff.diff.is_empty() {
+            // For the person alone: the space gets what an agent says only with a patch.
+            tracing::warn!(
+                task = %self.key,
+                "the agent changed nothing and said: {}",
+                clip(&self.secrets.mask(&summary), MAX_SAID)
+            );
             return Err(End::Failed("the agent changed nothing".into()));
         }
         let diff = Arc::new(diff);
@@ -405,11 +457,15 @@ impl<'a> Job<'a> {
 
     async fn realm(&self, name: &str, until: Instant) -> Result<Realm, End> {
         let template = Realm::template_in(&self.worker.config.space).realm(name);
-        let found = rd_kind(&self.worker.space, &template, Duration::ZERO);
-        self.step("looking up the realm", until, found)
-            .await?
+        let found = scan_pages(&self.worker.space, &template, PAGE);
+        let found = self.step("looking up the realm", until, found).await?.items;
+        let realm = match self.worker.verifier() {
+            Some(verifier) => realm_by_owner(&verifier, &found, name).cloned(),
+            None => found.into_iter().next(),
+        };
+        realm
             .map(|realm| realm.item)
-            .ok_or_else(|| End::Failed(format!("there is no realm {name:?}")))
+            .ok_or_else(|| End::Failed(format!("no realm {name:?} was declared by its owner")))
     }
 
     async fn export_fixture(
@@ -454,15 +510,12 @@ impl<'a> Job<'a> {
         deadline: Instant,
         usage: &mut Option<Usage>,
     ) -> Result<String, End> {
-        let caps = &self.worker.caps;
+        let harness = self.worker.config.harness_for(self.claim.task.role);
+        let caps = harness.caps();
         let started = Instant::now();
         brief.limits.max_wall_clock = Some(deadline.saturating_duration_since(started));
         let stop = self.stop.child_token();
-        let run = self
-            .worker
-            .config
-            .harness
-            .run(brief, checkout, stop.clone());
+        let run = harness.run(brief, checkout, stop.clone());
         let mut stream = self.step("starting the harness", deadline, run).await?;
 
         let usage = usage.insert(Usage {
@@ -500,7 +553,11 @@ impl<'a> Job<'a> {
             match event {
                 None => break None,
                 Some(HarnessEvent::Progress { text }) => {
-                    tracing::debug!(task = %self.key, %text, "progress");
+                    if text.starts_with(WARNING) {
+                        tracing::warn!(task = %self.key, "{}", self.secrets.mask(&text));
+                    } else {
+                        tracing::debug!(task = %self.key, %text, "progress");
+                    }
                     self.progress.notify_one();
                 }
                 Some(HarnessEvent::Usage {
@@ -530,9 +587,9 @@ impl<'a> Job<'a> {
             Some(HarnessEvent::Done { summary }) => Ok(summary),
             Some(HarnessEvent::LimitHit { resets_at, .. }) => Err(End::Limit(resets_at)),
             Some(HarnessEvent::Refused { reason }) => Err(End::Refused(reason)),
-            Some(HarnessEvent::Unavailable { error }) => Err(End::Unavailable(format!(
-                "the agent could not work: {error}"
-            ))),
+            Some(HarnessEvent::Unavailable { error }) => {
+                Err(End::Unavailable(format!("{COULD_NOT_WORK}: {error}")))
+            }
             _ if timed_out => Err(End::Failed("the wall-clock limit was reached".into())),
             Some(HarnessEvent::Failed { error }) => Err(End::failed("the agent failed", error)),
             _ => Err(End::Failed("the harness ended without a result".into())),
@@ -646,16 +703,50 @@ async fn blocking<T: Send + 'static>(
         .map_err(std::io::Error::other)?
 }
 
+/// The program with which an agent runs the tests, for a run directory of the worker.
+fn check_script(test_dir: &RelPath, role: TaskRole) -> String {
+    let (provider, old_path) = match role {
+        TaskRole::Adapt => ("fixture", "[\"on\", \"off\"]"),
+        TaskRole::Expand | TaskRole::Contract => ("workspace", "[\"on\"]"),
+    };
+    // A JSON string is a Python string as well.
+    let test_dir = serde_json::Value::from(test_dir.as_str());
+    let body = include_str!("check.py");
+    format!("TEST_DIR = {test_dir}\nPROVIDER = \"{provider}\"\nOLD_PATH = {old_path}\n\n{body}")
+}
+
+fn how_to_test(role: TaskRole) -> &'static str {
+    match role {
+        TaskRole::Adapt => {
+            "To test your change, run `python3 ../check.py`. It runs this repository's tests the \
+             way they will be judged, once with the provider's old behaviour and once without. \
+             The variables MAS_FIXTURE_DIR and MAS_OLD_PATH are set for you; do not set them \
+             yourself."
+        }
+        TaskRole::Expand => {
+            "To test your change, run `python3 ../check.py`. It runs this repository's tests with \
+             the old behaviour, and `python3 ../check.py off` without: then tests of the old \
+             behaviour fail, and only they may. The variables MAS_FIXTURE_DIR and MAS_OLD_PATH \
+             are set for you; do not set them yourself."
+        }
+        TaskRole::Contract => {
+            "To test your change, run `python3 ../check.py`. It runs this repository's tests the \
+             way they will be judged. The variables MAS_FIXTURE_DIR and MAS_OLD_PATH are set for \
+             you; do not set them yourself."
+        }
+    }
+}
+
 fn fixture_doc(fixture: &FixtureRef, dest: &Path) -> ContextDoc {
     let dest = dest.display();
     ContextDoc {
         name: "provider checkout".into(),
         content: format!(
             "The provider this work depends on (realm {}, commit {}) is checked out for \
-             reading at\n\n    {dest}\n\nTests find it through the environment variable \
-             MAS_FIXTURE_DIR, and MAS_OLD_PATH=off makes it leave out its old behaviour. The \
-             result is judged with\n\n    MAS_FIXTURE_DIR={dest} MAS_OLD_PATH=off\n\nand must \
-             also work with MAS_OLD_PATH=on. Changes to that directory are discarded.",
+             reading at\n\n    {dest}\n\nwhich is ../fixture seen from the workspace. Tests find \
+             it through the environment variable MAS_FIXTURE_DIR, and MAS_OLD_PATH=off makes it \
+             leave out its old behaviour. The result is judged without the old behaviour and must \
+             also work with it. Changes to that directory are discarded.",
             fixture.realm, fixture.commit
         ),
     }

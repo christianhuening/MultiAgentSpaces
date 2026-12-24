@@ -7,8 +7,10 @@ use mas_core::{Claimed, Space, Step, Template};
 use mas_vocab::{kinds, BlobStore, Kind, Typed};
 use tokio_util::sync::CancellationToken;
 
+use crate::actor::hurry;
 use crate::config::{reason, Halt, Outcome};
 use crate::rules::Rules;
+use crate::settle::Refusal;
 use crate::{MergeActor, MergeError, Report};
 
 /// Most given-up patches looked at in one pass.
@@ -24,6 +26,11 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
     /// lease has yet to run out, and is left alone. Trouble with one intent or patch is
     /// reported as [`Outcome::Deferred`] and does not keep the pass from the others.
     pub async fn reconcile(&self, cancel: &CancellationToken) -> Result<Vec<Report>, MergeError> {
+        let pass = hurry(cancel, self.pass(cancel)).await;
+        pass.unwrap_or(Ok(Vec::new()))
+    }
+
+    async fn pass(&self, cancel: &CancellationToken) -> Result<Vec<Report>, MergeError> {
         let rules = self.rules().await?;
         let mut reports = Vec::new();
         let intents = self.intents(&rules).await?;
@@ -77,11 +84,14 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             if self.space.rd(&rejected, Duration::ZERO).await?.is_some() {
                 continue;
             }
-            let detail = format!(
-                "{} leases on the patch ran out without a decision",
-                patch.envelope.attempt
+            let why = Refusal::new(
+                reason::GIVEN_UP,
+                format!(
+                    "{} leases on the patch ran out without a decision",
+                    patch.envelope.attempt
+                ),
             );
-            let work = self.reject(&rules, None, None, Some(&patch), reason::GIVEN_UP, detail);
+            let work = self.reject(&rules, None, None, Some(&patch), why);
             reports.push(Report {
                 patch: id,
                 outcome: without_lease(cancel, work).await?,

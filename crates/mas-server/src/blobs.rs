@@ -16,6 +16,9 @@ fn file_name(digest: &str) -> Option<&str> {
     ok.then_some(hex)
 }
 
+/// Begins the name of a file whose content is still being written.
+const UNFINISHED: &str = ".incoming-";
+
 fn error(kind: ErrorKind, text: String) -> std::io::Error {
     std::io::Error::new(kind, text)
 }
@@ -50,6 +53,30 @@ impl BlobDir {
         Ok(BlobDir(dir))
     }
 
+    /// Removes the files that a server left behind when it was killed while it stored them.
+    /// For the start of a server: should another process be storing a blob in the directory
+    /// at this moment, that would fail, though never leave a damaged blob.
+    pub fn remove_unfinished(&self) -> std::io::Result<()> {
+        let shards = match std::fs::read_dir(self.0.join("sha256")) {
+            Ok(shards) => shards,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        for shard in shards {
+            let shard = shard?;
+            if !shard.file_type()?.is_dir() {
+                continue;
+            }
+            for file in std::fs::read_dir(shard.path())? {
+                let file = file?;
+                if file.file_name().to_string_lossy().starts_with(UNFINISHED) {
+                    std::fs::remove_file(file.path())?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Where the blobs are.
     pub fn path(&self) -> &Path {
         &self.0
@@ -73,7 +100,7 @@ impl BlobDir {
         let dir = self.shard(&hex);
         std::fs::create_dir_all(&dir)?;
         let mut file = tempfile::Builder::new()
-            .prefix(".incoming-")
+            .prefix(UNFINISHED)
             .tempfile_in(&dir)?;
         file.write_all(data)?;
         file.as_file().sync_all()?;

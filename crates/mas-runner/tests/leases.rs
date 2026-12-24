@@ -2,7 +2,7 @@
 
 mod common;
 
-use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,8 +16,8 @@ use mas_trust::{
     Digest, KitManifest, OracleClass, Revocation, Role, TestResult, TrustPolicy, TrustedKey,
     Verifier,
 };
-use mas_vocab::kinds::{self, Evidence, TestKit, VerifyRequest};
-use mas_vocab::{out_kind, BlobStore, DEFAULT_SPACE};
+use mas_vocab::kinds::{self, Evidence, Realm, TestKit, VerifyRequest};
+use mas_vocab::{out_kind, BlobStore, Kind, DEFAULT_SPACE};
 use tokio_util::sync::CancellationToken;
 
 async fn once(runner: &Runner) -> Option<Processed> {
@@ -152,6 +152,107 @@ async fn unacceptable_kits_are_refused_without_blocking_others() {
     assert_eq!(once(&fresh).await.unwrap().request, one);
 }
 
+/// Every owner can write tuples about every realm and every kit. Those that are wrong neither
+/// decide what is run nor keep the right ones from being used.
+#[tokio::test]
+async fn tuples_of_others_change_nothing() {
+    let s = Setup::new().await;
+    let bob = s.handle(&names::owner("bob"));
+    let own = s.world.realm(PROVIDER).unwrap().tuple.clone();
+    let moved = Realm {
+        owner: "bob".into(),
+        test_dir: "inventory_api".parse().unwrap(),
+        ..own.clone()
+    };
+    // Beside the owner's, which has the key that `out_kind` would use.
+    let moved = moved.to_tuple(DEFAULT_SPACE).unwrap();
+    bob.out(moved, OutOpts::new()).await.unwrap();
+    let nonsense = |kind: &str| Tuple::new(DEFAULT_SPACE, kind);
+    let broken = nonsense(Realm::KIND).field("realm", PROVIDER);
+    bob.out(broken, OutOpts::new()).await.unwrap();
+
+    // One about a kit before its author's, and one after.
+    let kits = s.all::<TestKit>().await;
+    let good = kits
+        .iter()
+        .find(|k| k.digest == s.world.kits().v2.digest)
+        .unwrap();
+    let manifest = KitManifest {
+        name: "again".into(),
+        ..good
+            .verify(s.world.verifier())
+            .unwrap()
+            .get::<KitManifest>()
+            .unwrap()
+            .clone()
+    };
+    let alice = names::owner("alice");
+    let key = s.world.key(&alice).unwrap();
+    let kit = TestKit::sign(&manifest, PROVIDER, "alice", good.archive.clone(), key).unwrap();
+    let elsewhere = |what: &str| {
+        let kit = TestKit {
+            archive: Digest::of_bytes(what),
+            ..kit.clone()
+        };
+        kit.to_tuple(DEFAULT_SPACE).unwrap()
+    };
+    bob.out(elsewhere("1"), OutOpts::new()).await.unwrap();
+    let broken = nonsense(TestKit::KIND).field("digest", kit.digest.as_str());
+    bob.out(broken, OutOpts::new()).await.unwrap();
+    out_kind(&s.handle(&alice), DEFAULT_SPACE, &kit)
+        .await
+        .unwrap();
+    bob.out(elsewhere("2"), OutOpts::new()).await.unwrap();
+
+    let expanded = s.expanded().await;
+    let regression = s.request(
+        PROVIDER,
+        &s.head(PROVIDER),
+        mas_trust::Phase::Regression,
+        None,
+    );
+    for request in [
+        regression,
+        s.kit_request(&kit.digest, &expanded, Some(mas_trust::OnOff::On)),
+    ] {
+        s.ask(&request).await;
+        let done = once(&s.runner()).await.unwrap();
+        let Outcome::Evidence { result, .. } = done.outcome else {
+            panic!("{done:?}");
+        };
+        assert_eq!(result, TestResult::Passed);
+    }
+}
+
+/// The `python3` of version managers finds the interpreter by the user's environment, which
+/// tests do not get.
+#[tokio::test]
+async fn a_wrapper_around_python_is_not_passed_by() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = Setup::new().await;
+    let real = mas_runner::interpreter(std::path::Path::new("python3")).unwrap();
+    let wrapper = s.dir.path().join("confined-python");
+    let started = s.dir.path().join("started");
+    let script = format!(
+        "#!/bin/sh\necho \"$*\" >> '{}'\nexec '{}' \"$@\"\n",
+        started.display(),
+        real.display()
+    );
+    std::fs::write(&wrapper, script).unwrap();
+    std::fs::set_permissions(&wrapper, PermissionsExt::from_mode(0o755)).unwrap();
+    let mut config = s.config();
+    config.python = wrapper;
+    let runner = s.runner_with(Arc::new(s.handle(names::RUNNER)), config);
+    let head = s.head(PROVIDER);
+    let request = s.request(PROVIDER, &head, mas_trust::Phase::Regression, None);
+    assert_eq!(
+        s.verify_with(&runner, &request).await.result(),
+        TestResult::Passed
+    );
+    let started = std::fs::read_to_string(started).unwrap();
+    assert!(started.contains("python_unittest.py run"), "{started}");
+}
+
 #[tokio::test]
 async fn infrastructure_errors_release_and_are_retried() {
     let s = Setup::new().await;
@@ -241,6 +342,10 @@ struct Faulty {
     deaf: bool,
     /// Steps still to be carried out without an answer.
     swallow: AtomicUsize,
+    /// Nothing gets through.
+    cut: AtomicBool,
+    /// Whether to cut the connection after the next claim.
+    cut_after_claim: AtomicBool,
 }
 
 impl Faulty {
@@ -249,28 +354,47 @@ impl Faulty {
             inner,
             deaf,
             swallow: swallow.into(),
+            cut: false.into(),
+            cut_after_claim: false.into(),
         })
+    }
+
+    fn check(&self) -> Result<()> {
+        match self.cut.load(SeqCst) {
+            true => Err(SpaceError::unavailable("nobody answers")),
+            false => Ok(()),
+        }
     }
 }
 
 #[async_trait]
 impl Space for Faulty {
     async fn out(&self, tuple: Tuple, opts: OutOpts) -> Result<OutResult> {
+        self.check()?;
         self.inner.out(tuple, opts).await
     }
     async fn rd(&self, t: &Template, timeout: Duration) -> Result<Option<Stored>> {
+        self.check()?;
         self.inner.rd(t, timeout).await
     }
     async fn scan(&self, t: &Template, limit: usize) -> Result<Snapshot> {
+        self.check()?;
         self.inner.scan(t, limit).await
     }
     async fn events(&self, t: &Template, from: u64, n: usize, d: Duration) -> Result<EventBatch> {
+        self.check()?;
         self.inner.events(t, from, n, d).await
     }
     async fn claim(&self, t: &Template, ttl: Duration, d: Duration) -> Result<Option<Claimed>> {
-        self.inner.claim(t, ttl, d).await
+        self.check()?;
+        let claimed = self.inner.claim(t, ttl, d).await?;
+        if claimed.is_some() && self.cut_after_claim.swap(false, SeqCst) {
+            self.cut.store(true, SeqCst);
+        }
+        Ok(claimed)
     }
     async fn renew(&self, id: u64, fence: u64, ttl: Duration) -> Result<Lease> {
+        self.check()?;
         if !self.deaf {
             return self.inner.renew(id, fence, ttl).await;
         }
@@ -281,12 +405,15 @@ impl Space for Faulty {
         })
     }
     async fn release(&self, id: u64, fence: u64, reason: &str) -> Result<()> {
+        self.check()?;
         self.inner.release(id, fence, reason).await
     }
     async fn fail(&self, id: u64, fence: u64, reason: &str) -> Result<()> {
+        self.check()?;
         self.inner.fail(id, fence, reason).await
     }
     async fn step(&self, step: &Step, timeout: Duration) -> Result<Option<Commit>> {
+        self.check()?;
         let answer = self.inner.step(step, timeout).await;
         let less = |n: usize| n.checked_sub(1);
         match self.swallow.fetch_update(SeqCst, SeqCst, less) {
@@ -343,6 +470,55 @@ async fn losing_the_lease_stops_the_tests() {
     s.assert_nothing_signed().await;
     let left = std::fs::read_dir(s.dir.path().join("work")).unwrap();
     assert_eq!(left.count(), 0);
+}
+
+/// Leases stand still while the hub is down, as they do here with a clock that is moved by
+/// hand. So the runner still holds the request afterwards, and the outage must not cost an
+/// attempt: after a few of them the space would give the request up.
+#[tokio::test]
+async fn an_outage_longer_than_the_lease_costs_no_attempt() {
+    let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+    let s = Setup::with_clock(clock).await;
+    let (request, marker) = slow(&s).await;
+    let mut config = s.config();
+    config.lease = Duration::from_millis(300);
+    // The tests take two seconds per run. The first outage is over before that, the second
+    // is not.
+    for (runs, seconds) in [(1, 1), (2, 5)] {
+        let _ = std::fs::remove_file(&marker);
+        let request = VerifyRequest {
+            runs,
+            ..request.clone()
+        };
+        s.ask(&request).await;
+        let space = Faulty::new(s.handle(names::RUNNER), false, 0);
+        let runner = s.runner_with(space.clone(), config.clone());
+        let cut = async {
+            appears(&marker).await;
+            space.cut.store(true, SeqCst);
+            tokio::time::sleep(Duration::from_secs(seconds)).await;
+            space.cut.store(false, SeqCst);
+        };
+        let (done, ()) = tokio::join!(once(&runner), cut);
+        let done = done.unwrap();
+        assert!(matches!(done.outcome, Outcome::Evidence { .. }), "{done:?}");
+    }
+
+    // Before they begin, so that the request is given back.
+    s.ask(&VerifyRequest { runs: 3, ..request }).await;
+    let space = Faulty::new(s.handle(names::RUNNER), false, 0);
+    space.cut_after_claim.store(true, SeqCst);
+    let runner = s.runner_with(space.clone(), config);
+    let repair = async {
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        space.cut.store(false, SeqCst);
+    };
+    let (done, ()) = tokio::join!(once(&runner), repair);
+    let done = done.unwrap();
+    assert!(matches!(done.outcome, Outcome::Released { .. }), "{done:?}");
+    let request = &s.requests().await[0];
+    assert!(request.envelope.lease.is_none());
+    assert_eq!(request.envelope.attempt, 0);
 }
 
 #[tokio::test]

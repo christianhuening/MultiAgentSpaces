@@ -1,0 +1,37 @@
+#!/bin/sh
+# Stands in for the Claude CLI: takes the same arguments, writes the same kind of stream and
+# makes the same edits as the scripted agents. There is no model behind it.
+set -eu
+if [ "${1-}" = --version ]; then
+    echo "0.0.0 (fake)"
+    exit 0
+fi
+
+# Fails unless called the way the harness is meant to call the real one.
+[ "${1-}" = -p ] && [ -n "${2-}" ] || { echo "fake-claude: no prompt" >&2; exit 2; }
+shift 2
+case " $* " in
+*" --output-format stream-json "*) ;;
+*) echo "fake-claude: expected --output-format stream-json" >&2; exit 2 ;;
+esac
+case " $* " in
+*" --permission-mode acceptEdits "*) ;;
+*) echo "fake-claude: nobody is there to accept edits" >&2; exit 2 ;;
+esac
+case " $* " in
+*" --add-dir .. "*) ;;
+*) echo "fake-claude: may not read the provider's code beside the workspace" >&2; exit 2 ;;
+esac
+
+agents=$(cd "$(dirname "$0")/../../../../demo/fixtures/agents" && pwd)
+echo '{"type":"system","subtype":"init","session_id":"fake","apiKeySource":"none","model":"fake"}'
+if [ ! -f inventory_api/__init__.py ]; then
+    agent=adapt
+elif grep -q '"quantity"' inventory_api/__init__.py; then
+    agent=a-contract
+else
+    agent=a-expand
+fi
+"$agents/$agent.sh" >&2
+echo '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Done."}],"usage":{"input_tokens":1000,"output_tokens":200}},"session_id":"fake"}'
+echo '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"Changed the field.","session_id":"fake","total_cost_usd":0.25,"usage":{"input_tokens":1000,"output_tokens":200}}'
