@@ -6,12 +6,14 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use mas_core::{Constraint, MetaKey, OutOpts, Space, SpaceError, Step, Template, Value};
 use mas_harness::{Caps, Mode};
-use mas_trust::{Digest, Verifier};
+use mas_trust::{Digest, Role, Verifier};
 use mas_vocab::kinds::{
-    Capacity, CapacityState, Delegation, IssueState, OpenTo, Patch, Problem, Task, TrustPolicy,
+    Capacity, CapacityState, Delegation, IssueState, OpenTo, Patch, Policy, Problem, Task,
+    TrustPolicy,
 };
 use mas_vocab::{
-    in_charge, scan_kind, written_by_owner, BlobStore, Kind, TemplateOf, Typed, VocabError,
+    adopt, in_charge, scan_kind, scan_pages, written_by_owner, BlobStore, Kind, TemplateOf, Typed,
+    VocabError,
 };
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -173,6 +175,8 @@ struct State {
     limited: Option<(Instant, DateTime<Utc>)>,
     /// When the capacity was last published.
     published: Option<Instant>,
+    /// Why some work or all was left alone at the last look, so that it is said once.
+    complaints: BTreeSet<String>,
 }
 
 /// How often this worker released a task. The space neither counts that nor makes anybody
@@ -416,12 +420,24 @@ impl Worker {
         let rev = held.rev;
         let held = held.items.into_iter().filter(|task| self.is_mine(task));
         busy.extend(held.map(|task| task.item.realm));
+        // A patch that cannot be admitted costs as much as any other.
+        let mut complaints = BTreeSet::new();
+        let mut realms = self.config.realms.clone();
+        if let Some(verifier) = &verifier {
+            if let Err(why) = self.check_key(verifier) {
+                self.complain([why].into());
+                let tasks = Vec::new();
+                return Ok(Look::Open { tasks, rev });
+            }
+            complaints = self.retain_admitted(verifier, &mut realms).await?;
+        }
+        self.complain(complaints);
         let mut templates = Vec::new();
-        if !self.config.realms.is_empty() {
-            let realms = self.config.realms.iter().map(Value::from).collect();
+        if !realms.is_empty() {
+            let realms = realms.iter().map(Value::from).collect();
             templates.push(any().realm(Constraint::In(realms)));
         }
-        for d in self.delegations().await? {
+        for d in self.delegations(&realms).await? {
             templates.push(
                 any()
                     .realm(d.realm.as_str())
@@ -462,14 +478,84 @@ impl Worker {
         Ok(Look::Open { tasks, rev })
     }
 
-    /// Delegations to this person that hold, as far as the worker can tell.
-    async fn delegations(&self) -> Result<Vec<Typed<Delegation>>, WorkerError> {
+    /// Whether anything the worker signs counts.
+    fn check_key(&self, verifier: &Verifier) -> Result<(), String> {
+        let trust = verifier.trust_policy();
+        let (id, person) = (self.config.key.key_id(), &self.config.person);
+        let mut keys = trust.keys.iter();
+        let listed = keys.find(|k| {
+            (&k.key_id, k.role, k.subject.as_str()) == (&id, Role::Agent, person.as_str())
+        });
+        let why = match listed {
+            None => "is not listed for",
+            Some(_) if trust.revoked.iter().any(|r| r.key_id == id) => "is revoked for",
+            Some(k) if k.not_after.is_some_and(|t| t < Utc::now()) => "has expired for",
+            Some(_) => return Ok(()),
+        };
+        Err(format!(
+            "claiming nothing: by version {} of the trust policy, key {id} {why} the agent of \
+             {person}, so no patch it signs is accepted",
+            trust.version
+        ))
+    }
+
+    /// Drops the realms whose merge actor would turn every patch of this person down, because
+    /// the policy in force does not name him, and says why. Where nobody has published any
+    /// policy yet, nobody has said no.
+    async fn retain_admitted(
+        &self,
+        verifier: &Verifier,
+        realms: &mut Vec<String>,
+    ) -> Result<BTreeSet<String>, WorkerError> {
+        let mut complaints = BTreeSet::new();
+        if realms.is_empty() {
+            return Ok(complaints);
+        }
+        let which = realms.iter().map(Value::from).collect();
+        let policies = Policy::template_in(&self.config.space).realm(Constraint::In(which));
+        let policies = scan_pages(&self.space, &policies, SCAN).await?.items;
+        let person = &self.config.person;
+        realms.retain(|realm| {
+            let mut of_it = policies.iter().filter(|p| p.realm == *realm).peekable();
+            if of_it.peek().is_none() {
+                return true;
+            }
+            let signed = of_it.filter_map(|p| p.verify(verifier).ok());
+            let signed = signed.filter_map(|v| v.get::<mas_trust::Policy>().cloned());
+            let why = match signed.max_by_key(|p| p.version) {
+                Some(policy) if policy.patch_from.contains(person) => return true,
+                Some(policy) => format!(
+                    "version {} of its policy does not name {person} in patch_from",
+                    policy.version
+                ),
+                None => "no owner of it has signed any of its policies".into(),
+            };
+            complaints.insert(format!(
+                "claiming nothing in realm {realm:?}, except by delegation: {why}"
+            ));
+            false
+        });
+        Ok(complaints)
+    }
+
+    /// Tells the log what was not told at the last look.
+    fn complain(&self, complaints: BTreeSet<String>) {
+        let mut state = self.state();
+        for why in complaints.difference(&state.complaints) {
+            tracing::warn!(principal = %self.config.principal, "{why}");
+        }
+        state.complaints = complaints;
+    }
+
+    /// Delegations to this person that hold, as far as the worker can tell, for other realms
+    /// than these.
+    async fn delegations(&self, realms: &[String]) -> Result<Vec<Typed<Delegation>>, WorkerError> {
         let mine = Delegation::template_in(&self.config.space).grantee(self.config.person.as_str());
         let verifier = self.verifier();
         let found = scan_kind(&self.space, &mine, SCAN).await?.items;
         Ok(found
             .into_iter()
-            .filter(|d| !self.config.realms.contains(&d.realm))
+            .filter(|d| !realms.contains(&d.realm))
             .filter(|d| match check_delegation(verifier.as_ref(), d) {
                 Ok(()) => true,
                 Err(why) => {
@@ -514,15 +600,12 @@ impl Worker {
             return Ok(());
         }
         let policies = TrustPolicy::template_in(&self.config.space);
-        let mut found = scan_kind(&self.space, &policies, SCAN).await?.items;
-        found.sort_by_key(|t| t.version);
+        let found = scan_kind(&self.space, &policies, SCAN).await?.items;
         // An update takes effect completely or not at all.
         let mut verifier = self.verifier.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(verifier) = verifier.as_mut() {
-            for policy in &found {
-                if let Err(error) = verifier.update(&policy.item.envelope) {
-                    tracing::debug!(id = policy.id(), %error, "ignoring a trust policy");
-                }
+            for (id, error) in adopt(verifier, &found) {
+                tracing::debug!(id, %error, "ignoring a trust policy");
             }
         }
         Ok(())

@@ -12,8 +12,8 @@ use mas_vocab::kinds::{
     Problem, Question, Realm, Rejection, Task, TrustPolicy,
 };
 use mas_vocab::{
-    check_change, in_charge, roles, scan_kind, written_by_merge_actor, written_by_owner, CommitId,
-    Dependencies, Kind, Merges, TemplateOf, Typed, VocabError,
+    adopt, check_change, in_charge, roles, scan_kind, written_by_merge_actor, written_by_owner,
+    Announced, CommitId, Dependencies, Kind, Merges, TemplateOf, Typed, VocabError,
 };
 use serde::Serialize;
 use tracing::debug;
@@ -122,7 +122,8 @@ pub enum Blocker {
     MergeNotRecorded(Vec<String>),
     /// `absent(question{contract, open})`: the loci of the open questions.
     OpenQuestions(Vec<String>),
-    /// `absent(problem{open})`: the keys of the open problems, about any contract.
+    /// `absent(problem{open})`: the keys of the open problems, about any contract. That another
+    /// one has no consumer is not among them.
     OpenProblems(Vec<String>),
 }
 
@@ -216,6 +217,7 @@ pub(crate) struct World {
     pub questions: Vec<Typed<Question>>,
     /// Open ones, about any contract.
     pub problems: Vec<Typed<Problem>>,
+    last_problem: u64,
     pub unreadable: Vec<Unreadable>,
     /// The same tuples in full.
     malformed: Vec<Stored>,
@@ -264,6 +266,19 @@ fn is_for(obligation: &Obligation, change: &Change) -> bool {
     (&obligation.contract, &obligation.target) == (&change.contract, &change.to)
 }
 
+/// Slug of the problem that nobody uses a contract, up to the version.
+pub const NO_CONSUMER: &str = "no-consumer/";
+
+/// Whether the removal for a change has to wait for an open problem. That the rules found no
+/// consumer of another contract says nothing about this one.
+fn concerns(problem: &Typed<Problem>, change: &Change) -> bool {
+    let elsewhere = problem.envelope.role == roles::FLOW
+        && problem.key.split_once('/').is_some_and(|(contract, slug)| {
+            contract != change.contract && slug.starts_with(NO_CONSUMER)
+        });
+    !elsewhere
+}
+
 /// Matches tuples created after the one with this id.
 fn after(id: u64) -> Constraint {
     Constraint::Range(Range {
@@ -289,15 +304,12 @@ impl World {
             malformed: Vec::new(),
         };
         // First, so that a policy published later is an event after `rev`.
-        let mut policies = scan.all(TrustPolicy::template_in(name)).await?;
-        policies.sort_by_key(|p| p.version);
+        let policies = scan.all(TrustPolicy::template_in(name)).await?;
         let verifier = {
             // An update takes effect completely or not at all.
             let mut verifier = verifier.lock().unwrap_or_else(PoisonError::into_inner);
-            for p in &policies {
-                if let Err(error) = verifier.update(&p.item.envelope) {
-                    debug!(id = p.id(), %error, "ignored a trust policy");
-                }
+            for (id, error) in adopt(&mut verifier, &policies) {
+                debug!(id, %error, "ignored a trust policy");
             }
             verifier.clone()
         };
@@ -340,10 +352,8 @@ impl World {
         );
         let mut intents = Vec::new();
         if !merges.rejected.is_empty() {
-            let before = verifier.without_revocations();
-            intents = scan.all(MergeIntent::template_in(name)).await?;
-            intents.retain(|i| written_by_merge_actor(&before, &i.envelope, &i.realm));
-            scan.forget::<MergeIntent>(|_| false);
+            let announced = Announced::read(space, name, &verifier, None).await?;
+            intents = announced.into_iter().map(|a| a.intent).collect();
         }
         // Unreadable ones can only be found among those that are there.
         scan.all(Dependency::template_in(name).contract(which()))
@@ -429,6 +439,7 @@ impl World {
         let problems = scan
             .all(Problem::template_in(name).state(IssueState::Open))
             .await?;
+        let last_problem = scan.last(&problems);
         Ok(World {
             space: name.to_owned(),
             rev: scan.rev.unwrap_or(0),
@@ -449,6 +460,7 @@ impl World {
             last_patch,
             questions,
             problems,
+            last_problem,
             unreadable: scan.unreadable,
             malformed: scan.malformed,
         })
@@ -652,9 +664,12 @@ impl World {
                     .iter()
                     .any(|g| matches!(g, Guard::Absent(t) if t.matches(m)))
         };
-        let unknown = |m: &&Stored| {
-            [Dependency::KIND, Obligation::KIND].contains(&m.tuple.kind.as_str())
-                && m.tuple.get_str("contract") == Some(&change.contract)
+        let unknown = |m: &&Stored| match m.tuple.kind.as_str() {
+            Problem::KIND => true,
+            Dependency::KIND | Obligation::KIND => {
+                m.tuple.get_str("contract") == Some(&change.contract)
+            }
+            _ => false,
         };
         let mut unreadable = BTreeMap::<_, Vec<_>>::new();
         for m in self.malformed.iter().filter(|m| shuts(m) || unknown(m)) {
@@ -702,9 +717,10 @@ impl World {
         if !questions.is_empty() {
             found.push(Blocker::OpenQuestions(questions));
         }
-        if !self.problems.is_empty() {
-            let keys = self.problems.iter().map(|p| p.key.clone()).collect();
-            found.push(Blocker::OpenProblems(keys));
+        let problems = self.problems.iter().filter(|p| concerns(p, change));
+        let problems: Vec<_> = problems.map(|p| p.key.clone()).collect();
+        if !problems.is_empty() {
+            found.push(Blocker::OpenProblems(problems));
         }
         found
     }
@@ -721,7 +737,8 @@ impl World {
     /// Nobody can withdraw a merge record, and guards cannot check signatures. So a record
     /// of the removal shuts the gate only if it is newer than those seen: the next pass will
     /// have found out whether it is valid. The same goes for tasks to remove something,
-    /// which the merge actor of any realm can write: see [`Self::removal_issued`].
+    /// which the merge actor of any realm can write: see [`Self::removal_issued`]. And for
+    /// problems, as one with another contract may have nothing to do with this.
     fn nothing_open(&self, change: &Change) -> Step {
         let (contract, to) = (&change.contract, &change.to);
         let space = self.space.as_str();
@@ -740,7 +757,12 @@ impl World {
                     .state(IssueState::Open)
                     .into(),
             )
-            .absent(Problem::template_in(space).state(IssueState::Open).into())
+            .absent(
+                Problem::template_in(space)
+                    .state(IssueState::Open)
+                    .meta(MetaKey::Id, after(self.last_problem))
+                    .into(),
+            )
             .absent(
                 Dependency::template_in(space)
                     .contract(contract)
@@ -881,16 +903,18 @@ impl World {
         merged.next().is_some()
     }
 
-    /// Whether this work was recorded with a key that was revoked since, and the merge actor
+    /// Whether this work is on record only by a key that was revoked since, and the merge actor
     /// has yet to see what is in the branch. If the merge is, it records it again under its
     /// new key. If not, it withdraws the merge intent, and the work is to be done again. A
     /// record without an intent was not written by the merge actor but with its stolen key.
-    fn is_in_doubt(&self, realm: &str, role: TaskRole, change: &Change) -> bool {
+    pub fn is_in_doubt(&self, realm: &str, role: TaskRole, change: &Change) -> bool {
+        let recorded = self.merged(realm, role, &change.contract, &change.to);
         let mut merged = self.merged_before(realm, role, change);
-        merged.any(|commit| {
-            let mut intents = self.intents.iter();
-            intents.any(|i| i.realm == realm && i.candidate == *commit)
-        })
+        recorded.is_none()
+            && merged.any(|commit| {
+                let mut intents = self.intents.iter();
+                intents.any(|i| i.realm == realm && i.candidate == *commit)
+            })
     }
 
     /// The last task for this work, if it was consumed and nothing came of it: there is no

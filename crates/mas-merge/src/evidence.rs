@@ -9,7 +9,7 @@ use mas_trust::{
     Digest, FixtureRun, OnOff, Phase, Policy, TaskRole, TestExecution, TestResult,
     VerifiedStatement,
 };
-use mas_vocab::kinds::{ContextDoc, IssueState, Patch, Problem, VerifyRequest};
+use mas_vocab::kinds::{ContextDoc, IssueState, MergeIntent, Patch, Problem, VerifyRequest};
 use mas_vocab::{
     out_kind, written_by_merge_actor, written_by_owner, BlobStore, Kind, KitSelector, Typed,
 };
@@ -105,11 +105,15 @@ fn wanted(request: &VerifyRequest) -> TestResult {
     }
 }
 
-/// Key of the problem that a realm's tests fail without the patch as well, up to the id of the
-/// evidence. Once it is closed, everything the runner said about the realm until then is asked
-/// again.
-fn problem_prefix(contract: &str, realm: &str) -> String {
-    Problem::key_for(contract, &format!("tests-fail-without-patch:{realm}#"))
+/// The realm's tests fail without the patch as well.
+const UNUSABLE: &str = "tests-fail-without-patch";
+/// What the realm's tests show speaks against a merge that is in the branch already.
+const NOT_VOUCHED: &str = "merge-not-vouched-for";
+
+/// Key of a problem with what the tests of a realm show, up to the id of the evidence. Once it
+/// is closed, everything the runner said about the realm until then is asked again.
+fn problem_prefix(contract: &str, what: &str, realm: &str) -> String {
+    Problem::key_for(contract, &format!("{what}:{realm}#"))
 }
 
 /// The run that tells whether the patch is to blame for a run of a realm's own tests that did
@@ -228,23 +232,25 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         rules: &Rules,
         request: &VerifyRequest,
     ) -> Result<Option<(u64, String)>, MergeError> {
-        let prefix = problem_prefix(&request.contract, &request.realm);
-        let closed = Problem::template_in(&self.config.space)
-            .key(Constraint::Prefix(prefix.clone()))
-            .state(IssueState::Closed);
         let mut last: Option<(u64, String)> = None;
-        for problem in self.all(&closed).await? {
-            let id = problem.key.strip_prefix(&prefix);
-            let Some(id) = id.and_then(|id| id.parse().ok()) else {
-                continue;
-            };
-            if last.as_ref().is_some_and(|(known, _)| *known >= id) {
-                continue;
-            }
-            if self.dismisses(rules, request, &problem).await? {
-                last = Some((id, problem.item.key));
-            } else {
-                tracing::warn!(id = problem.id(), "ignoring a closed problem");
+        for what in [UNUSABLE, NOT_VOUCHED] {
+            let prefix = problem_prefix(&request.contract, what, &request.realm);
+            let closed = Problem::template_in(&self.config.space)
+                .key(Constraint::Prefix(prefix.clone()))
+                .state(IssueState::Closed);
+            for problem in self.all(&closed).await? {
+                let id = problem.key.strip_prefix(&prefix);
+                let Some(id) = id.and_then(|id| id.parse().ok()) else {
+                    continue;
+                };
+                if last.as_ref().is_some_and(|(known, _)| *known >= id) {
+                    continue;
+                }
+                if self.dismisses(rules, request, &problem).await? {
+                    last = Some((id, problem.item.key));
+                } else {
+                    tracing::warn!(id = problem.id(), "ignoring a closed problem");
+                }
             }
         }
         Ok(last)
@@ -438,7 +444,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             format!(" Failed: {tests}.")
         };
         let problem = Problem {
-            key: format!("{}{}", problem_prefix(contract, realm), answer.id),
+            key: format!("{}{}", problem_prefix(contract, UNUSABLE, realm), answer.id),
             state: IssueState::Open,
             text: cut(
                 format!(
@@ -450,18 +456,68 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
                 LOG_TAIL,
             ),
         };
+        self.raise(rules, &problem).await?;
+        Ok(Halt::Defer(format!(
+            "the tests of realm {realm} {result} without the patch too, see problem {}",
+            problem.key
+        )))
+    }
+
+    /// Raises the problem that the evidence there is now does not vouch for a merge that is in
+    /// the branch already.
+    pub(crate) async fn not_vouched(
+        &self,
+        rules: &Rules,
+        intent: &MergeIntent,
+        plan: &Plan,
+        found: &Gathered<'_>,
+        why: String,
+    ) -> Result<Halt, MergeError> {
+        let off = self.off(rules, plan, found).into_iter().next();
+        let any = || found.answered.first().map(|(request, a)| (*request, a));
+        let Some((request, answer)) = off.or_else(any) else {
+            return Ok(Halt::Defer(why));
+        };
+        let (own, contract) = (&self.config.realm, &intent.contract);
+        let prefix = problem_prefix(contract, NOT_VOUCHED, &request.realm);
+        let problem = Problem {
+            key: format!("{prefix}{}", answer.id),
+            state: IssueState::Open,
+            text: cut(
+                format!(
+                    "Commit {} is in the branch of realm {own:?}, but the key that vouched for \
+                     its merge has been revoked, and what the tests show does not satisfy the \
+                     policy, {:?} work on {contract}. Until it does, the merge is not on record, \
+                     and no later change of the contract goes on. Look first at the {:?} run of \
+                     realm {:?} at {}, log: blob {}. If the reason is gone, close this problem: \
+                     the tests are then run again. Otherwise the owner of realm {own:?} can \
+                     publish a policy that the merge satisfies, or take the commit out of the \
+                     branch; then the work is put out again.\n\n{why}",
+                    intent.candidate,
+                    intent.role,
+                    request.phase,
+                    request.realm,
+                    request.subject,
+                    answer.log
+                ),
+                LOG_TAIL,
+            ),
+        };
+        self.raise(rules, &problem).await?;
+        Ok(Halt::Defer(format!("see problem {}: {why}", problem.key)))
+    }
+
+    /// Raises a problem unless this actor has and it is still open.
+    async fn raise(&self, rules: &Rules, problem: &Problem) -> Result<(), MergeError> {
         // Without a dedup key, under which somebody else may have put up a closed one.
         let space = &self.config.space;
         let known = Problem::template_in(space)
             .key(problem.key.as_str())
             .state(IssueState::Open);
         let step = Step::new().absent(by(&rules.identity, known));
-        let step = out_undeduped(step, space, &problem)?;
+        let step = out_undeduped(step, space, problem)?;
         self.space.step(&step, Duration::ZERO).await?;
-        Ok(Halt::Defer(format!(
-            "the tests of realm {realm} {result} without the patch too, see problem {}",
-            problem.key
-        )))
+        Ok(())
     }
 }
 

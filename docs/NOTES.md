@@ -105,12 +105,17 @@ Honest limits recorded by the red team:
 | D33 | Audience | Everything signed that decides something names its space; `Verifier` is bound to one space and is the only place that checks it | Statements and trust policies could be replayed between spaces with the same root key; found by review | Keep |
 | D34 | Decision not carried out | Judged again; the merge intent alone is no licence to push | Keys, consumers and questions may have changed since; found by review | Keep |
 | D35 | Repeated answers | The first complete one stands; only an owner concerned can dismiss it | Otherwise a flaky test passes in the end, and anybody could dismiss a failure | Keep |
-| D36 | Revoked owner key | Dependencies outlive it if made before the revocation was published; nothing done later counts | A consumer does not vanish with a key. Going by `distrust_from_rev = 0` would drop genuine consumers, and a removal would not wait for them | Keep |
+| D36 | Revoked owner key | A dependency outlives it if declared before the revocation was published; a withdrawal counts only if made before `distrust_from_rev` | A consumer does not vanish with a key, and a thief must not free a removal. In doubt the removal waits; found by review | Keep |
 | D37 | Work recorded with a revoked merge key | Done again unless a merge intent is left to be decided | A record without an intent may be forged; waiting for ever told nobody | Keep |
 | D38 | Who can silence a problem | Only the role that raises it | Any participant could take a key beforehand | Keep |
 | D39 | Several contracts of one provider | One at a time per consumer | A correct adaptation to one was turned down because another was not adapted yet | Keep |
 | D40 | Consumer with nothing to adapt | One agent run, then a problem | Control and green cannot prove it, and it cost ten runs | Until question 7 is decided |
-| D41 | Breaking change without consumers | Problem instead of a removal | The removal could never be proven | Until question 8 is decided |
+| D41 | Breaking change without consumers | Problem instead of a removal; it holds up its own contract only | The removal could never be proven | Until question 8 is decided |
+| D42 | Unsigned tuples after a key was replaced | A key vouches only from the revision its trust policy was published | The next key has the same name and brought a thief's tuples back into force; found by review | Keep |
+| D43 | Merge recorded again | Judged by consumers and commits of the time it was decided; otherwise a problem | Consumers move on, and a finished removal could never be recorded again; found by review | Keep |
+| D44 | Stolen merge intent | History decides; only the realm's merge actor calls a merge off | Any merge actor may take any intent; found by review | Until permissions are per realm |
+| D45 | Worker that is not admitted | Claims nothing and says why | It paid for 63 runs whose patches were all turned down; found by review | Keep |
+| D46 | Revoking by key id | Acts on that key only and can lower its revision | It revoked the current key instead; found by review | Keep |
 
 ## How the code was built, and what that says about it
 

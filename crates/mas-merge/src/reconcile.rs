@@ -4,13 +4,13 @@ use std::future::Future;
 use std::time::Duration;
 
 use mas_core::{Claimed, Space, Step, Stored, Template};
-use mas_vocab::{kinds, BlobStore, Kind, Typed};
+use mas_vocab::{kinds, Announced, BlobStore, Kind, Typed};
 use tokio_util::sync::CancellationToken;
 
 use crate::actor::hurry;
 use crate::config::{reason, Halt, Outcome};
 use crate::rules::Rules;
-use crate::settle::Refusal;
+use crate::settle::{by, out_undeduped, stored, Refusal};
 use crate::{MergeActor, MergeError, Report};
 
 /// Most given-up patches looked at in one pass.
@@ -83,8 +83,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             if intents.iter().any(|i| i.patch == id) {
                 continue;
             }
-            let rejected = self.own_rejection(&rules, id);
-            if self.space.rd(&rejected, Duration::ZERO).await?.is_some() {
+            if self.is_rejected(&rules, id).await?.0 {
                 continue;
             }
             let why = Refusal::new(
@@ -103,15 +102,38 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         Ok(reports)
     }
 
-    /// The realm's intents, as far as this principal made them.
+    /// The realm's intents, as far as this principal made them. Puts those back that somebody
+    /// else took: without its intent, a merge that has landed would look like a commit of
+    /// somebody else's.
     pub(crate) async fn intents(
         &self,
         rules: &Rules,
     ) -> Result<Vec<Typed<kinds::MergeIntent>>, MergeError> {
-        let template =
-            kinds::MergeIntent::template_in(&self.config.space).realm(&self.config.realm);
-        let mut intents = self.all(&template).await?;
-        intents.retain(|i| i.envelope.author == rules.identity);
+        let (space, realm) = (&self.config.space, &self.config.realm);
+        let announced = Announced::read(&self.space, space, &rules.verifier, Some(realm)).await?;
+        let mut intents = Vec::new();
+        for Announced {
+            intent, is_there, ..
+        } in announced
+        {
+            if intent.envelope.author != rules.identity {
+                continue;
+            }
+            if is_there {
+                intents.push(intent);
+                continue;
+            }
+            tracing::warn!(id = intent.id(), "somebody else took a merge intent");
+            let same = kinds::MergeIntent::template_in(space)
+                .realm(realm)
+                .candidate(&intent.candidate);
+            let step = Step::new().absent(by(&rules.identity, same));
+            let step = out_undeduped(step, space, &intent.item)?;
+            // Otherwise another instance has done it just now.
+            if let Some(commit) = self.space.step(&step, Duration::ZERO).await? {
+                intents.extend(stored(&commit));
+            }
+        }
         Ok(intents)
     }
 

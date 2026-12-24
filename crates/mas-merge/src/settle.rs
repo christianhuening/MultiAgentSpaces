@@ -10,7 +10,10 @@ use mas_trust::{
     TaskRole, Verifier,
 };
 use mas_vocab::kinds::{self, ContextDoc, IssueState, Obligation, ObligationState, Task};
-use mas_vocab::{in_charge, BlobStore, CommitId, GitError, Kind, StepExt, Typed, VocabError};
+use mas_vocab::{
+    in_charge, written_by_merge_actor, BlobStore, CommitId, GitError, Kind, StepExt, TemplateOf,
+    Typed, VocabError,
+};
 
 use crate::config::{reason, Checkpoint, Halt, Next, Outcome};
 use crate::evidence::TEST_OUTPUT;
@@ -88,7 +91,7 @@ fn unchanged(step: Step, rules: &Rules) -> Step {
 }
 
 /// The tuple of a kind that a commit created, as the space stamped it.
-fn stored<T: Kind>(commit: &Commit) -> Option<Typed<T>> {
+pub(crate) fn stored<T: Kind>(commit: &Commit) -> Option<Typed<T>> {
     let outs = commit.outs.iter().filter(|o| o.created);
     let mut outs = outs.filter(|o| o.tuple.tuple.kind == T::KIND);
     outs.find_map(|o| Typed::try_from(o.tuple.clone()).ok())
@@ -362,7 +365,8 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         let statements = found.statements();
         let evaluation = evaluate_with(&rules.policy, &plan.extra, &plan.context, &statements);
         if !evaluation.satisfied {
-            return Err(Halt::Defer(evaluation.explain()));
+            let why = evaluation.explain();
+            return Err(self.not_vouched(rules, intent, &plan, &found, why).await?);
         }
         let mut step = Step::new().read(intent.this());
         if let Some(claimed) = held {
@@ -597,7 +601,12 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
                 step = step.take(intent.this());
             }
             if held.is_none() {
-                step = step.absent(self.own_rejection(rules, id));
+                let (done, last) = self.is_rejected(rules, id).await?;
+                if done {
+                    break;
+                }
+                let another = self.rejections().patch(id);
+                step = step.absent(by(&rules.identity, newer_than(another, last)));
             }
             step = out_undeduped(step, space, &rejection)?;
             let mut next = Next::Nothing;
@@ -624,12 +633,23 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         Err(MergeError::Contended("reject the patch"))
     }
 
-    /// Matches the rejection of a patch by this actor.
-    pub(crate) fn own_rejection(&self, rules: &Rules, patch: u64) -> Template {
-        let template = kinds::Rejection::template_in(&self.config.space)
-            .realm(&self.config.realm)
-            .patch(patch);
-        by(&rules.identity, template)
+    /// Matches the rejections of patches for the realm.
+    fn rejections(&self) -> TemplateOf<kinds::Rejection> {
+        kinds::Rejection::template_in(&self.config.space).realm(&self.config.realm)
+    }
+
+    /// Whether this actor has turned the patch down, and the id of the last tuple that says
+    /// so, whether it counts or not.
+    pub(crate) async fn is_rejected(
+        &self,
+        rules: &Rules,
+        patch: u64,
+    ) -> Result<(bool, u64), MergeError> {
+        let (found, last) = self.all_seen(&self.rejections().patch(patch)).await?;
+        let own = |r: &Typed<kinds::Rejection>| {
+            written_by_merge_actor(&rules.verifier, &r.envelope, &r.realm)
+        };
+        Ok((found.iter().any(own), last))
     }
 
     /// Whether a rejection uses up a round. It does not if the branch has moved on, if the
@@ -653,11 +673,8 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         if !free {
             return Ok(true);
         }
-        let earlier = kinds::Rejection::template_in(&self.config.space)
-            .realm(&self.config.realm)
-            .task(task.key());
-        let mut earlier = self.all(&earlier).await?;
-        earlier.retain(|r| r.envelope.author == rules.identity);
+        let mut earlier = self.all(&self.rejections().task(task.key())).await?;
+        earlier.retain(|r| written_by_merge_actor(&rules.verifier, &r.envelope, &r.realm));
         Ok(earlier.len() >= UNCOUNTED)
     }
 

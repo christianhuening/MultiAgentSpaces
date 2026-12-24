@@ -8,6 +8,7 @@ use crate::statement::{
     TrustPolicy, TrustedKey,
 };
 use chrono::{DateTime, Utc};
+use std::collections::BTreeMap;
 
 /// When a statement was seen by the hub: the revision and creation time stamped on the
 /// tuple that carried it.
@@ -85,6 +86,10 @@ pub struct Verifier {
     space_id: String,
     trust: TrustPolicy,
     trust_digest: Digest,
+    /// By key, the first revision at which a trust policy with it was published.
+    listed: BTreeMap<KeyId, u64>,
+    /// By key, the first revision at which its revocation was published.
+    revoked: BTreeMap<KeyId, u64>,
 }
 
 impl Verifier {
@@ -101,14 +106,30 @@ impl Verifier {
             space_id: space_id.into(),
             trust,
             trust_digest,
+            listed: BTreeMap::new(),
+            revoked: BTreeMap::new(),
         })
     }
 
-    /// Replaces the trust policy by a newer one for the same space. The version in force is accepted again
-    /// unchanged; an older version, or a different document under the same version, is
-    /// refused, so the hub cannot undo a revocation.
-    pub fn update(&mut self, trust_policy: &DsseEnvelope) -> Result<(), TrustError> {
+    /// Replaces the trust policy by a newer one for the same space. The version in force is
+    /// accepted again unchanged; an older version, or a different document under the same
+    /// version, is refused, so the hub cannot undo a revocation.
+    ///
+    /// Whether it is refused for that or not, the verifier learns from `observed` when the
+    /// keys and revocations in it became known: see [`Verifier::known_since`] and
+    /// [`Verifier::revoked_since`].
+    pub fn update(
+        &mut self,
+        trust_policy: &DsseEnvelope,
+        observed: Observed,
+    ) -> Result<(), TrustError> {
         let (trust, digest) = open_trust_policy(&self.root, &self.space_id, trust_policy)?;
+        if let Some(rev) = observed.rev {
+            let listed = trust.keys.iter().map(|k| &k.key_id);
+            let revoked = trust.revoked.iter().map(|r| &r.key_id);
+            note(&mut self.listed, listed, rev);
+            note(&mut self.revoked, revoked, rev);
+        }
         if trust.version < self.trust.version
             || (trust.version == self.trust.version && digest != self.trust_digest)
         {
@@ -127,10 +148,20 @@ impl Verifier {
         &self.trust
     }
 
-    /// What a trust policy says that the root signed for this space, whether it is in force,
-    /// was replaced or is yet to be adopted.
-    pub fn read_trust_policy(&self, envelope: &DsseEnvelope) -> Result<TrustPolicy, TrustError> {
-        open_trust_policy(&self.root, &self.space_id, envelope).map(|(policy, _)| policy)
+    /// The first revision at which a trust policy with this key was published, as far as
+    /// [`Self::update`] was told; else 0.
+    ///
+    /// Before that, nobody can have acted by it. A signature shows by itself which key made
+    /// it, but of what is not signed only the name of its author is known, and that passes to
+    /// the next key.
+    pub fn known_since(&self, key: &KeyId) -> u64 {
+        self.listed.get(key).copied().unwrap_or(0)
+    }
+
+    /// The first revision at which a revocation of this key was published, as far as
+    /// [`Self::update`] was told. It may have to be distrusted from an earlier one on.
+    pub fn revoked_since(&self, key: &KeyId) -> Option<u64> {
+        self.revoked.get(key).copied()
     }
 
     /// The same verifier as if no key had ever been revoked. Nothing it accepts may be
@@ -289,6 +320,14 @@ impl Verifier {
             }
         }
         Ok(key)
+    }
+}
+
+/// Lowers the revision noted for each of the keys to `rev`.
+fn note<'a>(known: &mut BTreeMap<KeyId, u64>, keys: impl Iterator<Item = &'a KeyId>, rev: u64) {
+    for key in keys {
+        let first = known.entry(key.clone()).or_insert(rev);
+        *first = rev.min(*first);
     }
 }
 

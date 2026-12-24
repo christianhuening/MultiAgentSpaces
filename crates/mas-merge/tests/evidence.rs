@@ -19,7 +19,7 @@ use mas_vocab::kinds::{
     Problem, Rejection, Verdict, VerifyRequest,
 };
 use mas_vocab::{
-    out_kind, transition, BlobStore, CommitId, Git, Kind, KitSelector, StepExt, Typed,
+    out_kind, transition, BlobStore, CommitId, Git, Kind, KitSelector, StepExt,
     DEFAULT_SPACE as DEV,
 };
 use tokio_util::sync::CancellationToken;
@@ -600,28 +600,6 @@ fn old_path(r: &VerifyRequest) -> OnOff {
     r.fixture.as_ref().unwrap().old_path
 }
 
-/// Moves a realm's branch by a commit on top of its head.
-async fn move_on(b: &Bench, realm: &str) -> CommitId {
-    let tuple = &b.world.realm(realm).unwrap().tuple;
-    let base = b.head(realm).await;
-    let dir = tempfile::tempdir().unwrap();
-    let ws = dir.path().join("ws");
-    let git = Git::new();
-    git.clone_at(&tuple.repo_url, &base, &ws).await.unwrap();
-    std::fs::write(ws.join("later.txt"), base.as_str()).unwrap();
-    let diff = git.diff_workspace(&ws, &base).await.unwrap();
-    let at = mas_core::Timestamp(1_800_000_000_000);
-    let candidate = git
-        .build_candidate(&tuple.repo_url, realm, &base, &diff.diff, at)
-        .await
-        .unwrap();
-    git.publish(&candidate).await.unwrap();
-    git.advance_branch(&tuple.repo_url, &tuple.branch, &base, &candidate.commit)
-        .await
-        .unwrap();
-    candidate.commit
-}
-
 /// What a consumer merged when it adapted may be long gone by the time of the removal.
 #[tokio::test]
 async fn a_removal_is_tried_with_the_consumers_as_they_are_now() {
@@ -660,19 +638,6 @@ async fn a_removal_is_tried_with_the_consumers_as_they_are_now() {
     assert!(tried
         .iter()
         .any(|r| r.subject == mended && r.tests_from == mended));
-}
-
-/// An owner closes a problem.
-async fn close(b: &Bench, problem: &Typed<Problem>) {
-    let closed = Problem {
-        state: IssueState::Closed,
-        ..problem.item.clone()
-    };
-    let alice = b.handle(&names::owner("alice"));
-    transition(&alice, problem, &closed, NOW)
-        .await
-        .unwrap()
-        .unwrap();
 }
 
 /// Nobody but its own merge actor says that a consumer has adapted, and nobody but its owner

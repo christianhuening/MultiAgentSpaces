@@ -16,22 +16,15 @@ use mas_demo::{names, CONTRACT};
 use mas_kernel::Handle;
 use mas_merge::{reason, Checkpoint, MergeActor, MergeConfig, MergeError, Outcome};
 use mas_trust::{
-    sign_statement, Audience, DsseEnvelope, KeyPair, Lineage, Role, Statement, TaskRole, TrustedKey,
+    sign_statement, Audience, DsseEnvelope, KeyPair, Lineage, Phase, Role, Statement, TaskRole,
+    TestResult, TrustedKey,
 };
 use mas_vocab::kinds::{
-    MergeIntent, MergeRecord, ObligationState, Patch, Realm, Rejection, Verdict, VerifyRequest,
+    Dependency, MergeIntent, MergeRecord, Obligation, ObligationState, Patch, Problem, Realm,
+    Rejection, Verdict, VerifyRequest,
 };
 use mas_vocab::{out_kind, Kind, RepoUrl, StepExt, Typed, DEFAULT_SPACE as DEV};
 use tokio_util::sync::CancellationToken;
-
-/// Gives realm b's merge actor a new key and distrusts the old one from `rev` on.
-async fn rotate(b: &Bench, rev: u64) -> KeyPair {
-    let new = KeyPair::from_seed([7; 32]);
-    let entry = TrustedKey::new(new.public(), Role::MergeActor, "merge-b", &["b"]);
-    b.trust(|t| t.keys.push(entry)).await;
-    b.revoke("merge-b", rev).await;
-    new
-}
 
 /// Verdicts on realm b that count.
 async fn verdicts(b: &Bench) -> Vec<Typed<Verdict>> {
@@ -91,7 +84,7 @@ async fn a_merge_survives_the_rotation_of_the_actors_key() {
             let doomed = crash_at(b.actor("b"), at);
             let result = doomed.process_one(NOW, &CancellationToken::new()).await;
             assert!(matches!(result, Err(MergeError::Stopped(_))));
-            let key = rotate(&b, before).await;
+            let key = rotate(&b, "b", before).await;
             if patch_gone && at == Checkpoint::Pushed {
                 let space = b.handle("merge-b");
                 let any = Template::new(DEV, Patch::KIND);
@@ -119,17 +112,146 @@ async fn a_merge_survives_the_rotation_of_the_actors_key() {
 /// that this consumer has adapted.
 #[tokio::test]
 async fn a_finished_merge_is_put_on_record_again_after_a_rotation() {
-    let b = Bench::expanded().await;
+    for intent_gone in [false, true] {
+        let b = Bench::expanded().await;
+        let before = b.rev().await;
+        let runner = b.runner(truth);
+        b.offer("bob", "b", "stock_report/x.py").await;
+        b.expect_merge("b").await;
+        drop(runner);
+        if intent_gone {
+            // Nobody needs it any more, it seems, and any merge actor may take it.
+            let gone = Step::new().take(MergeIntent::template().realm("b").into());
+            let stranger = b.handle("merge-c");
+            stranger.step(&gone, NOW).await.unwrap().unwrap();
+        }
+        let key = rotate(&b, "b", before).await;
+        assert!(records(&b).await.is_empty());
+        let actor = b.actor_with_key(b.config("b"), key);
+        finish(&actor).await;
+        all_in_order(&b, &actor).await;
+    }
+}
+
+/// The removal of old behaviour is merged. Since then, consumer c has gone on, and realm d has
+/// begun to use the contract. Returns a revision from before the merge.
+async fn removed(b: &Bench) -> u64 {
+    let d = Step::new().take(Dependency::template().realm("d").into());
+    b.handle("owner-dave").step(&d, NOW).await.unwrap().unwrap();
+    let d = Step::new().take(Obligation::template().realm("d").into());
+    b.handle(names::FLOW).step(&d, NOW).await.unwrap().unwrap();
+    let _runner = b.runner(truth);
+    for (person, realm) in [("bob", "b"), ("carol", "c")] {
+        b.offer(person, realm, "stock_report/x.py").await;
+        b.expect_merge(realm).await;
+    }
+    b.task("a", TaskRole::Contract, None).await;
     let before = b.rev().await;
-    let runner = b.runner(truth);
-    b.offer("bob", "b", "stock_report/x.py").await;
-    b.expect_merge("b").await;
-    drop(runner);
-    let key = rotate(&b, before).await;
-    assert!(records(&b).await.is_empty());
-    let actor = b.actor_with_key(b.config("b"), key);
+    b.offer("alice", "a", "inventory_api/x.py").await;
+    b.expect_merge("a").await;
+    move_on(b, "c").await;
+    let dependency = Dependency {
+        realm: "d".into(),
+        contract: CONTRACT.into(),
+    };
+    let dave = b.handle("owner-dave");
+    out_kind(&dave, DEV, &dependency).await.unwrap();
+    before
+}
+
+/// Whether the removal is on record.
+async fn removal_counts(b: &Bench) -> bool {
+    let verifier = b.verifier().await;
+    let records = b.records("a").await;
+    let mut removals = records.iter().filter(|r| r.role == TaskRole::Contract);
+    removals.any(|r| r.verify(&verifier).is_ok())
+}
+
+/// The commits it was tried with then count, not what consumers have come to since.
+#[tokio::test]
+async fn a_removal_is_vouched_for_again_after_the_consumers_have_moved_on() {
+    let b = Bench::expanded().await;
+    let before = removed(&b).await;
+    let key = rotate(&b, "a", before).await;
+    assert!(!removal_counts(&b).await);
+    let actor = b.actor_with_key(b.config("a"), key);
+    // There is no runner: all it takes has been shown.
     finish(&actor).await;
-    all_in_order(&b, &actor).await;
+    assert!(removal_counts(&b).await);
+    assert!(b.all::<VerifyRequest>().await.is_empty());
+    assert!(b.all::<Problem>().await.is_empty());
+}
+
+/// What the evidence speaks against by now is in the branch all the same. That has to be said,
+/// and there has to be a way out.
+#[tokio::test]
+async fn a_merge_that_cannot_be_vouched_for_again_is_a_problem() {
+    let b = Bench::expanded().await;
+    let before = removed(&b).await;
+    let key = rotate(&b, "a", before).await;
+    // Everything has to be shown once more.
+    b.repolicy("a", |p| p.require.iter_mut().for_each(|l| l.min_runs = 3))
+        .await;
+    let runner = b.runner(|r| match (r.phase, r.realm.as_str()) {
+        (Phase::ProviderVerify, "c") => Answer::Signed(TestResult::Failed),
+        _ => truth(r),
+    });
+    let actor = b.actor_with_key(b.config("a"), key);
+    let cancel = CancellationToken::new();
+    let mut problems = Vec::new();
+    for _ in 0..200 {
+        let reports = actor.reconcile(&cancel).await.unwrap();
+        assert!(matches!(&reports[0].outcome, Outcome::Deferred { .. }));
+        problems = b.all::<Problem>().await;
+        if !problems.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    drop(runner);
+    assert_eq!(problems.len(), 1);
+    let text = &problems[0].text;
+    assert!(text.contains("in the branch"), "{text}");
+    assert!(text.contains("realm \"c\""), "{text}");
+    actor.reconcile(&cancel).await.unwrap();
+    assert_eq!(b.all::<Problem>().await.len(), 1, "said once");
+    assert!(!removal_counts(&b).await);
+
+    // Seen to.
+    let _runner = b.runner(truth);
+    close(&b, &problems[0]).await;
+    finish(&actor).await;
+    assert!(removal_counts(&b).await);
+}
+
+/// Somebody with the stolen token has turned a patch down in the actor's name, and nothing
+/// followed. Under the next key the actor does not take that for its own word.
+#[tokio::test]
+async fn a_rejection_by_a_thief_does_not_end_the_work() {
+    let (b, clock) = Bench::manual().await;
+    let patch = b.offer("bob", "b", "stock_report/x.py").await;
+    wear_out(&b, &clock).await;
+    let from = b.rev().await + 1;
+    let rejection = Rejection {
+        realm: "b".into(),
+        reason: reason::GIVEN_UP.into(),
+        patch,
+        task: mas_vocab::NONE.into(),
+        detail: String::new(),
+    };
+    let thief = b.handle("merge-b");
+    out_kind(&thief, DEV, &rejection).await.unwrap();
+    let cancel = CancellationToken::new();
+    let before = b.actor("b").reconcile(&cancel).await.unwrap();
+    assert_eq!(before, [], "nobody has noticed");
+
+    let key = rotate(&b, "b", from).await;
+    let actor = b.actor_with_key(b.config("b"), key);
+    let mut reports = actor.reconcile(&cancel).await.unwrap();
+    assert_eq!(reports.len(), 1);
+    rejected(reports.remove(0).outcome, reason::GIVEN_UP);
+    assert_eq!(b.tasks("b").await.len(), 1);
+    assert_eq!(actor.reconcile(&cancel).await.unwrap(), []);
 }
 
 /// The hub lets any merge actor write verdicts, intents and records about any realm, under

@@ -9,16 +9,16 @@ use mas_trust::{
     VerifiedStatement, Verifier,
 };
 use mas_vocab::kinds::{
-    self, Change, Delegation, Dependency, Evidence, MergeRecord, Obligation, Patch, Policy, Realm,
-    TestKit, TrustPolicy,
+    self, Change, Delegation, Dependency, Evidence, MergeIntent, MergeRecord, Obligation, Patch,
+    Policy, Realm, TestKit, TrustPolicy,
 };
 use mas_vocab::{
-    check_change, in_charge, obligation_key, one_line, written_by_owner, Kind, SignedKind, Typed,
+    check_change, decided_at, in_charge, obligation_key, one_line, verifier_from,
+    written_by_merge_actor, written_by_owner, Kind, SignedKind, Typed,
 };
 use serde::{Deserialize, Serialize};
 
 use super::Bundle;
-use crate::participant::newest_verifier;
 use crate::text::abbreviate;
 use crate::{Error, Result};
 
@@ -149,6 +149,7 @@ struct Contents {
     changes: Vec<Typed<Change>>,
     dependencies: Vec<Typed<Dependency>>,
     obligations: Vec<Typed<Obligation>>,
+    intents: Vec<Typed<MergeIntent>>,
     policies: Signed<Policy>,
     delegations: Signed<Delegation>,
     kits: Signed<TestKit>,
@@ -183,6 +184,7 @@ impl Contents {
             Change::KIND => plain(stored, &mut self.changes),
             Dependency::KIND => plain(stored, &mut self.dependencies),
             Obligation::KIND => plain(stored, &mut self.obligations),
+            MergeIntent::KIND => plain(stored, &mut self.intents),
             Policy::KIND => signed(stored, v, &mut self.policies),
             Delegation::KIND => signed(stored, v, &mut self.delegations),
             TestKit::KIND => signed(stored, v, &mut self.kits),
@@ -204,13 +206,26 @@ impl Contents {
             + self.records.len()
     }
 
-    /// Valid merges for the same change before revision `rev`, newest first.
+    /// The revision at which a merge was decided on. It is announced then, and may be put on
+    /// record again long after, because a key was revoked.
+    fn decided(&self, verifier: &Verifier, record: &Typed<MergeRecord>) -> u64 {
+        // Whatever became of the key of the actor that announced it.
+        let ever = verifier.without_revocations();
+        let own = |i: &&Typed<_>| written_by_merge_actor(&ever, &i.envelope, &record.realm);
+        let own = self.intents.iter().filter(own);
+        let announced = decided_at(own, &record.realm, &record.candidate);
+        announced.map_or(record.envelope.rev, |rev| rev.min(record.envelope.rev))
+    }
+
+    /// Valid merges for the same change that were decided on before, newest first.
     fn earlier(
         &self,
+        verifier: &Verifier,
         record: &Typed<MergeRecord>,
         realm: &str,
         role: TaskRole,
     ) -> Vec<&Typed<MergeRecord>> {
+        let decided = self.decided(verifier, record);
         let mut found: Vec<_> = self
             .records
             .iter()
@@ -220,7 +235,7 @@ impl Contents {
                     && r.role == role
                     && r.contract == record.contract
                     && r.target == record.target
-                    && r.envelope.rev < record.envelope.rev
+                    && self.decided(verifier, r) < decided
             })
             .collect();
         found.reverse();
@@ -276,9 +291,7 @@ pub fn verify(bundle: &Bundle, root: &PublicKey) -> Report {
                 .push(format!("trust-policy tuple {}: {e}", stored.id())),
         }
     }
-    trust.sort_by_key(|t| t.version);
-    let envelopes = trust.iter().map(|t| &t.item.envelope);
-    let Some(verifier) = newest_verifier(root, space_id, envelopes) else {
+    let Some(verifier) = verifier_from(root, space_id, &trust) else {
         report.failures.push(format!(
             "the bundle has no trust policy signed by the root key {}",
             root.key_id()
@@ -428,14 +441,20 @@ fn check_merge(
     }
 
     let consumers = match record.role {
-        TaskRole::Contract => consumers(verifier, contents, record, verdict.envelope.rev, &runs)?,
+        TaskRole::Contract => {
+            let decided = contents.decided(verifier, record);
+            let decided = decided.min(verdict.envelope.rev);
+            consumers(verifier, contents, record, decided, &runs)?
+        }
         _ => Vec::new(),
     };
 
     // The policy, once more.
     let extra = change.require.lines(record.role);
     let mut last = None;
-    for context in contexts(bundle, contents, record, patch, change, &consumers)? {
+    for context in contexts(
+        bundle, verifier, contents, record, patch, change, &consumers,
+    )? {
         let evaluation = evaluate_with(policy, extra, &context, &statements);
         if evaluation.extra_lines_digest != verdict_says.extra_lines_digest {
             return Err(
@@ -541,10 +560,13 @@ fn consumers(
     let obligations = contents.obligations.iter().filter(|o| {
         o.contract == *contract && o.target == *target && in_charge(verifier, &o.envelope, &o.realm)
     });
-    let adapted =
-        contents.records.iter().map(|(r, _)| r).filter(|r| {
-            r.role == TaskRole::Adapt && r.contract == *contract && r.target == *target
-        });
+    let adapted = contents.records.iter().map(|(r, _)| r).filter(|r| {
+        r.role == TaskRole::Adapt
+                && r.contract == *contract
+                && r.target == *target
+                // Whoever came later had nothing to adapt to before the removal.
+                && contents.decided(verifier, r) < decided
+    });
     let realms: BTreeSet<&str> = dependencies
         .map(|d| d.realm.as_str())
         .chain(obligations.map(|o| o.realm.as_str()))
@@ -553,7 +575,7 @@ fn consumers(
     let (mut consumers, mut missing) = (Vec::new(), Vec::new());
     for realm in realms {
         let Some(merge) = contents
-            .earlier(record, realm, TaskRole::Adapt)
+            .earlier(verifier, record, realm, TaskRole::Adapt)
             .into_iter()
             .next()
         else {
@@ -585,6 +607,7 @@ fn consumers(
 /// provider may have merged more than once before; every such merge is a genuine one.
 fn contexts(
     bundle: &Bundle,
+    verifier: &Verifier,
     contents: &Contents,
     record: &Typed<MergeRecord>,
     patch: &Typed<Patch>,
@@ -597,7 +620,7 @@ fn contexts(
         commit: record.candidate.to_string(),
     };
     let (fixtures, obligation) = if record.role == TaskRole::Adapt {
-        let provider = contents.earlier(record, &change.realm, TaskRole::Expand);
+        let provider = contents.earlier(verifier, record, &change.realm, TaskRole::Expand);
         if provider.is_empty() {
             return Err(format!(
                 "the bundle has no earlier merge of the provider {}",

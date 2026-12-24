@@ -10,7 +10,7 @@ use std::time::Duration;
 use mas_core::{Claimed, Constraint, MetaKey, Range, Space, SpaceError, Step, Template};
 use mas_trust::{Digest, KeyPair, Role, TestResult, TrustPolicy, Verifier};
 use mas_vocab::kinds::{self, VerifyRequest};
-use mas_vocab::{scan_kind, BlobStore, Kind, StepExt, Typed, VocabError, DEFAULT_SPACE};
+use mas_vocab::{adopt, scan_kind, BlobStore, Kind, StepExt, Typed, VocabError, DEFAULT_SPACE};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -286,16 +286,13 @@ impl Runner {
     pub(crate) async fn refresh_trust(&self) -> Result<u64, SpaceError> {
         let template = kinds::TrustPolicy::template_in(&self.config.space);
         let found = scan_kind(&*self.space, &template, SCAN_LIMIT).await;
-        let mut found = found.map_err(|e| match e {
+        let found = found.map_err(|e| match e {
             VocabError::Space(e) => e,
             e => SpaceError::internal(e.to_string()),
         })?;
-        found.items.sort_by_key(|t| t.version);
         let mut verifier = self.lock_verifier();
-        for policy in &found.items {
-            if let Err(error) = verifier.update(&policy.item.envelope) {
-                tracing::debug!(id = policy.id(), %error, "ignoring a trust policy");
-            }
+        for (id, error) in adopt(&mut verifier, &found.items) {
+            tracing::debug!(id, %error, "ignoring a trust policy");
         }
         Ok(found.rev)
     }

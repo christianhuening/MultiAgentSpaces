@@ -7,18 +7,18 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use mas_core::{Claimed, Space, Step};
+use mas_core::{Claimed, Space, Step, Template};
 use mas_demo::{names, repo_fixtures_dir, DemoOptions, DemoWorld, CONSUMERS, CONTRACT};
 use mas_kernel::{Clock, Handle, Kernel, Location, ManualClock, SystemClock};
 use mas_merge::{Checkpoint, MergeActor, MergeConfig, Outcome};
 use mas_trust::*;
 use mas_vocab::kinds::{
-    Evidence, MergeRecord, Obligation, ObligationState, OpenTo, Patch, Task, TaskBrief,
-    VerifyRequest,
+    Evidence, IssueState, MergeRecord, Obligation, ObligationState, OpenTo, Patch, Problem, Task,
+    TaskBrief, VerifyRequest,
 };
 use mas_vocab::{
-    out_kind, scan_kind, BlobStore, CommitId, FsBlobStore, Git, Kind, KitSelector, StepExt, Typed,
-    DEFAULT_SPACE as DEV,
+    out_kind, scan_kind, transition, BlobStore, CommitId, FsBlobStore, Git, Kind, KitSelector,
+    StepExt, Typed, DEFAULT_SPACE as DEV,
 };
 use tempfile::TempDir;
 use tokio::task::JoinHandle;
@@ -251,11 +251,8 @@ impl Bench {
     /// A verifier with the newest trust policy.
     pub async fn verifier(&self) -> Verifier {
         let mut verifier = self.world.verifier().clone();
-        let mut all = self.all::<mas_vocab::kinds::TrustPolicy>().await;
-        all.sort_by_key(|t| t.version);
-        for t in all {
-            verifier.update(&t.item.envelope).unwrap();
-        }
+        let all = self.all::<mas_vocab::kinds::TrustPolicy>().await;
+        assert_eq!(mas_vocab::adopt(&mut verifier, &all).len(), 0);
         verifier
     }
 
@@ -601,4 +598,68 @@ pub fn evidence(world: &DemoWorld, r: &VerifyRequest, answer: &Answer) -> Eviden
         envelope,
         log: Digest::of_bytes("log"),
     }
+}
+
+/// Gives a realm's merge actor a new key and distrusts the old one from `rev` on.
+pub async fn rotate(b: &Bench, realm: &str, rev: u64) -> KeyPair {
+    let new = KeyPair::from_seed([7; 32]);
+    let name = names::merge_actor(realm);
+    let entry = TrustedKey::new(new.public(), Role::MergeActor, &name, &[realm]);
+    b.trust(|t| t.keys.push(entry)).await;
+    b.revoke(&name, rev).await;
+    new
+}
+
+/// Lets the space give up the only patch there is.
+pub async fn wear_out(b: &Bench, clock: &ManualClock) {
+    let space = b.handle(&names::merge_actor("b"));
+    let any = Template::new("dev", "patch");
+    for _ in 0..b.kernel.config().default_max_attempts {
+        clock.advance(Duration::from_secs(3600));
+        b.kernel.tick().await.unwrap();
+        // Past the backoff.
+        clock.advance(Duration::from_secs(1));
+        space
+            .claim(&any, Duration::from_secs(1), NOW)
+            .await
+            .unwrap();
+    }
+    clock.advance(Duration::from_secs(3600));
+    b.kernel.tick().await.unwrap();
+    assert!(b.all::<Patch>().await.is_empty());
+}
+
+/// Moves a realm's branch by a commit on top of its head.
+pub async fn move_on(b: &Bench, realm: &str) -> CommitId {
+    let tuple = &b.world.realm(realm).unwrap().tuple;
+    let base = b.head(realm).await;
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    let git = Git::new();
+    git.clone_at(&tuple.repo_url, &base, &ws).await.unwrap();
+    std::fs::write(ws.join("later.txt"), base.as_str()).unwrap();
+    let diff = git.diff_workspace(&ws, &base).await.unwrap();
+    let at = mas_core::Timestamp(1_800_000_000_000);
+    let candidate = git
+        .build_candidate(&tuple.repo_url, realm, &base, &diff.diff, at)
+        .await
+        .unwrap();
+    git.publish(&candidate).await.unwrap();
+    git.advance_branch(&tuple.repo_url, &tuple.branch, &base, &candidate.commit)
+        .await
+        .unwrap();
+    candidate.commit
+}
+
+/// An owner closes a problem.
+pub async fn close(b: &Bench, problem: &Typed<Problem>) {
+    let closed = Problem {
+        state: IssueState::Closed,
+        ..problem.item.clone()
+    };
+    let alice = b.handle(&names::owner("alice"));
+    transition(&alice, problem, &closed, NOW)
+        .await
+        .unwrap()
+        .unwrap();
 }

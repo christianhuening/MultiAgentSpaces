@@ -14,9 +14,10 @@ use mas_harness::{
     ApiConfig, ApiHarness, CliBilling, CliHarness, CommandTemplate, Harness, HarnessEvent,
     LimitKind, MockHarness, PlainTextMapper,
 };
-use mas_trust::{sign_statement, Revocation, Role, Statement, TaskRole, Verifier};
+use mas_trust::{sign_statement, Revocation, Role, Statement, TaskRole, TrustedKey, Verifier};
 use mas_vocab::kinds::{
-    CapacityState, Delegation, IssueState, OpenTo, Patch, Problem, Realm, Task, TrustPolicy, Usage,
+    CapacityState, Delegation, IssueState, OpenTo, Patch, Policy, Problem, Realm, Task,
+    TrustPolicy, Usage,
 };
 use mas_vocab::{out_kind, Git, Kind, DEFAULT_SPACE};
 use mas_worker::{test_env, Outcome, Worker, WorkerConfig, WorkerError};
@@ -592,6 +593,103 @@ async fn a_newer_trust_policy_is_followed() {
         .unwrap();
     s.out_task("d", OpenTo::Delegates).await;
     assert_eq!(alice.work_one(NOW, &token()).await.unwrap(), Outcome::Idle);
+}
+
+/// Bob's profile names a realm whose owner does not take his patches, or not any more. Every
+/// one would be turned down and the task put out again, until his money is gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_realm_that_turns_the_person_away_gets_no_work_from_him() {
+    let s = Setup::new().await;
+    let task = s.out_task("b", OpenTo::Owner).await;
+    let mut config = s.config("bob", command(&s.world.agents().adapt));
+    config.verifier = Some(s.world.verifier().clone());
+    // Does not wait for a verdict on the last patch.
+    config.patch_wait = Duration::from_millis(1);
+    let bob = s.worker_with("bob", config);
+    let owner = s.handle(&names::owner("bob"));
+    let policy = |version, patch_from: &str| {
+        let own = &s.world.realm("b").unwrap().policy;
+        let policy = mas_trust::Policy {
+            version,
+            patch_from: vec![patch_from.into()],
+            ..own.clone()
+        };
+        let key = s.world.key(&names::owner("bob")).unwrap();
+        Policy::sign(&policy, key).unwrap()
+    };
+    out_kind(&owner, DEFAULT_SPACE, &policy(7, "carol"))
+        .await
+        .unwrap();
+    assert_eq!(bob.work_one(NOW, &token()).await.unwrap(), Outcome::Idle);
+
+    // Unless he is asked to help out.
+    s.world.delegate(&owner, "b", "bob").await.unwrap();
+    assert_eq!(bob.work_one(NOW, &token()).await.unwrap(), Outcome::Idle);
+    let old = &s.all::<Task>().await[0];
+    let flow = s.handle(names::FLOW);
+    mas_vocab::transition(&flow, old, &task.opened_to_delegates(), NOW)
+        .await
+        .unwrap()
+        .unwrap();
+    let patched = |outcome: &Outcome| matches!(outcome, Outcome::Patched { .. });
+    let outcome = bob.work_one(NOW, &token()).await.unwrap();
+    assert!(patched(&outcome), "{outcome:?}");
+
+    let gone = Step::new()
+        .take(Delegation::template().into())
+        .out(policy(8, "bob").to_tuple(DEFAULT_SPACE).unwrap());
+    owner.step(&gone, NOW).await.unwrap().unwrap();
+    s.out(&task.with_round(2)).await;
+    // The same patch, so it is not offered twice. But he is at work again.
+    let outcome = bob.work_one(NOW, &token()).await.unwrap();
+    assert_ne!(outcome, Outcome::Idle);
+}
+
+/// What a worker signs with a key that does not count is not worth anything either.
+#[tokio::test(flavor = "multi_thread")]
+async fn without_a_valid_key_no_work_is_begun() {
+    let s = Setup::new().await;
+    s.out_task("b", OpenTo::Owner).await;
+    let world = &s.world;
+    let trust = world.verifier().trust_policy();
+    let own = world.key(&names::agent("bob")).unwrap();
+    let ran = |change: &dyn Fn(&mut mas_trust::TrustPolicy)| {
+        let mut trust = trust.clone();
+        change(&mut trust);
+        let root = world.key(names::ROOT).unwrap();
+        let envelope = sign_statement(&Statement::new(trust).unwrap(), root).unwrap();
+        let verifier = Verifier::new(world.root_public(), world.space_id(), &envelope).unwrap();
+        let mut config = s.config("bob", command(&world.agents().adapt));
+        config.verifier = Some(verifier);
+        let bob = s.worker_with("bob", config);
+        async move { bob.work_one(NOW, &token()).await.unwrap() != Outcome::Idle }
+    };
+    let id = own.key_id();
+    let of_bob = |trust: &mut mas_trust::TrustPolicy, change: &dyn Fn(&mut TrustedKey)| {
+        // Newer than the one in the space.
+        trust.version += 1;
+        let mut keys = trust.keys.iter_mut();
+        change(keys.find(|k| k.key_id == id).unwrap());
+    };
+    let gone = |trust: &mut mas_trust::TrustPolicy| {
+        trust.version += 1;
+        trust.keys.retain(|k| k.key_id != id);
+    };
+    assert!(!ran(&gone).await, "missing");
+    let past = chrono::DateTime::from_timestamp(1, 0);
+    let expired = |t: &mut _| of_bob(t, &|k| k.not_after = past);
+    assert!(!ran(&expired).await, "expired");
+    let others = |t: &mut _| of_bob(t, &|k| k.subject = "carol".into());
+    assert!(!ran(&others).await, "of somebody else");
+    let revoked = |trust: &mut mas_trust::TrustPolicy| {
+        trust.version += 1;
+        trust.revoked.push(Revocation {
+            key_id: id.clone(),
+            distrust_from_rev: 1_000_000,
+        });
+    };
+    assert!(!ran(&revoked).await, "revoked");
+    assert!(ran(&|_| {}).await);
 }
 
 /// Two changes at once: the second patch would be made for a commit that the first is about

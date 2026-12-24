@@ -1,6 +1,6 @@
 //! Which evidence a patch needs (section 11.4).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use mas_core::Space;
 use mas_trust::{
@@ -8,7 +8,10 @@ use mas_trust::{
     RequireLine, Role, SubjectSelector, TaskRole, TestResult, Verifier,
 };
 use mas_vocab::kinds::{self, Obligation, ObligationState, VerifyRequest};
-use mas_vocab::{in_charge, BlobStore, CommitId, Dependencies, Kind, KitSelector, Typed};
+use mas_vocab::{
+    decided_at, in_charge, Announced, BlobStore, CommitId, Dependencies, Kind, KitSelector, Merges,
+    Typed,
+};
 
 use crate::config::{reason, Halt};
 use crate::rules::Rules;
@@ -76,6 +79,20 @@ fn old_path(line: &RequireLine, role: TaskRole) -> Option<OnOff> {
 /// down every patch, whatever its author does.
 fn unanswerable(name: &str, why: impl std::fmt::Display) -> Halt {
     Halt::Defer(format!("{name} cannot be answered: {why}"))
+}
+
+fn not_adapted(realm: &str) -> Halt {
+    Halt::Defer(format!("no valid merge record for realm {realm}"))
+}
+
+fn no_realm(name: &str) -> Halt {
+    Halt::Defer(format!("no realm {name:?} written by its owner"))
+}
+
+fn unreadable(realm: &str, why: impl std::fmt::Display) -> Halt {
+    Halt::Defer(format!(
+        "cannot read the repository of realm {realm}: {why}"
+    ))
 }
 
 /// Every `control` line needs a `green` line (section 4.4): one whose run differs from its
@@ -229,7 +246,8 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         };
         let (consumers, last_dependency) = match patch.role {
             TaskRole::Contract => {
-                let (consumers, last) = self.consumers(rules, patch).await?;
+                let landed = landed.then_some(candidate);
+                let (consumers, last) = self.consumers(rules, patch, landed).await?;
                 (consumers, Some(last))
             }
             _ => (Vec::new(), None),
@@ -433,24 +451,44 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
     ///
     /// What they merged may be old by now, and later work may use the old behaviour again. So
     /// it is the heads of their branches that must work without it.
+    ///
+    /// If the removal has `landed`, as the given commit, it is judged by what was so when that
+    /// was decided. The consumers are the realms that depended on the contract already, and
+    /// those that had adapted. Whoever came later never had the old behaviour, and those that
+    /// were there may need a newer version of the provider by now: see [`Self::tried`].
     async fn consumers(
         &self,
         rules: &Rules,
         patch: &kinds::Patch,
+        landed: Option<&CommitId>,
     ) -> Result<(Vec<Consumer>, u64), Halt> {
         let (space, contract) = (&self.config.space, &patch.contract);
         let verifier = &rules.verifier;
         // Before the obligations: whatever is declared later is caught by a guard.
         let dependencies = Dependencies::read(&self.space, space, verifier, Some(contract)).await?;
-        let mut realms: BTreeSet<String> = dependencies
-            .in_force
-            .iter()
-            .map(|d| d.realm.clone())
-            .collect();
-        let template = Obligation::template_in(space)
+        let last = dependencies.last;
+        let consumers = match landed {
+            Some(removal) => self.former(rules, patch, removal, dependencies).await?,
+            None => self.present(rules, patch, dependencies).await?,
+        };
+        Ok((consumers, last))
+    }
+
+    /// The consumers of a removal that is still to come.
+    async fn present(
+        &self,
+        rules: &Rules,
+        patch: &kinds::Patch,
+        dependencies: Dependencies,
+    ) -> Result<Vec<Consumer>, Halt> {
+        let (contract, target) = (&patch.contract, &patch.target);
+        let verifier = &rules.verifier;
+        let depend = dependencies.in_force.iter().map(|d| d.realm.clone());
+        let mut realms: BTreeSet<String> = depend.collect();
+        let obligations = Obligation::template_in(&self.config.space)
             .contract(contract)
-            .target(&patch.target);
-        for obligation in self.all(&template).await? {
+            .target(target);
+        for obligation in self.all(&obligations).await? {
             if !in_charge(verifier, &obligation.envelope, &obligation.realm) {
                 continue;
             }
@@ -464,19 +502,97 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         }
         let mut consumers = Vec::new();
         for realm in realms {
-            let (role, target) = (TaskRole::Adapt, &patch.target);
+            let role = TaskRole::Adapt;
             let merged = self
                 .merged(verifier, &realm, role, contract, target)
                 .await?;
-            let Some(record) = merged else {
-                return Err(Halt::Defer(format!(
-                    "no valid merge record for realm {realm}"
-                )));
-            };
+            let record = merged.ok_or_else(|| not_adapted(&realm))?;
             let head = self.head_of(rules, &realm, &record.candidate).await?;
             consumers.push(Consumer { realm, head });
         }
-        Ok((consumers, dependencies.last))
+        Ok(consumers)
+    }
+
+    /// The consumers of a removal that is in the branch already.
+    async fn former(
+        &self,
+        rules: &Rules,
+        patch: &kinds::Patch,
+        removal: &CommitId,
+        dependencies: Dependencies,
+    ) -> Result<Vec<Consumer>, Halt> {
+        let (space, verifier) = (&self.config.space, &rules.verifier);
+        let announced = Announced::read(&self.space, space, verifier, None).await?;
+        let first = || announced.iter().map(|a| &a.first);
+        let removed = decided_at(first(), &self.config.realm, removal).unwrap_or(u64::MAX);
+        let adapted = kinds::MergeRecord::template_in(space)
+            .role(TaskRole::Adapt)
+            .contract(&patch.contract)
+            .target(&patch.target);
+        // By realm, what it has adapted with, the oldest first.
+        let mut realms = BTreeMap::<String, Vec<CommitId>>::new();
+        for record in Merges::sift(verifier, self.all(&adapted).await?).valid {
+            let merged = decided_at(first(), &record.realm, &record.candidate);
+            if merged.unwrap_or(record.envelope.rev) < removed {
+                let of_it = realms.entry(record.item.realm).or_default();
+                of_it.push(record.item.candidate);
+            }
+        }
+        for dependency in dependencies.in_force {
+            let since = dependencies.since.get(&dependency.id());
+            if since.is_some_and(|since| *since < removed) {
+                realms.entry(dependency.item.realm).or_default();
+            }
+        }
+        let mut consumers = Vec::new();
+        for (realm, adapted) in realms {
+            let head = self.tried(rules, patch, removal, &realm, &adapted).await?;
+            consumers.push(Consumer { realm, head });
+        }
+        Ok(consumers)
+    }
+
+    /// The commit of a consumer that a removal has been found to work with, of those that are
+    /// in its branch and have its adaptation in them; the head if there is none. If the
+    /// evidence for it does not count any more, the runner is asked for that commit again.
+    async fn tried(
+        &self,
+        rules: &Rules,
+        patch: &kinds::Patch,
+        removal: &CommitId,
+        name: &str,
+        adapted: &[CommitId],
+    ) -> Result<CommitId, Halt> {
+        let newest = adapted.last().ok_or_else(|| not_adapted(name))?;
+        let template = kinds::Evidence::template_in(&self.config.space)
+            .realm(name)
+            .phase(Phase::ProviderVerify)
+            .result(TestResult::Passed)
+            .contract(&patch.contract)
+            .target(&patch.target)
+            .fixture_realm(self.config.realm.as_str())
+            .fixture_commit(Some(removal.clone()));
+        let ever = rules.verifier.without_revocations();
+        let mut tried = self.all(&template).await?;
+        tried.retain(|e| e.verify(&ever).is_ok());
+        tried.sort_by_key(|e| (e.verify(&rules.verifier).is_ok(), e.id()));
+        let mut tried = tried.into_iter().rev().map(|e| e.item.request.subject);
+        let Some(realm) = self.realm(&rules.verifier, name).await? else {
+            // Dissolved since. There is nothing left to compare the commits with.
+            return tried.next().ok_or_else(|| no_realm(name));
+        };
+        let head = self.head_of(rules, name, newest).await?;
+        for commit in tried {
+            if !self.has(&realm, &head, &commit).await? {
+                continue;
+            }
+            for merged in adapted {
+                if self.has(&realm, &commit, merged).await? {
+                    return Ok(commit);
+                }
+            }
+        }
+        Ok(head)
     }
 
     /// Head of another realm's branch, provided it has a commit in its history.
@@ -487,31 +603,42 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         merged: &CommitId,
     ) -> Result<CommitId, Halt> {
         let Some(realm) = self.realm(&rules.verifier, name).await? else {
-            return Err(Halt::Defer(format!(
-                "no realm {name:?} written by its owner"
-            )));
+            return Err(no_realm(name));
         };
-        let unreadable =
-            |e| Halt::Defer(format!("cannot read the repository of realm {name}: {e}"));
         let head = self.git.branch_head(&realm.repo_url, &realm.branch);
-        let Some(head) = self.bounded(head).await.map_err(unreadable)? else {
+        let head = self.bounded(head).await;
+        let Some(head) = head.map_err(|e| unreadable(name, e))? else {
             return Err(Halt::Defer(format!(
                 "the repository of realm {name} has no branch {}",
                 realm.branch
             )));
         };
-        let known = (realm.repo_url.clone(), head.clone(), merged.clone());
-        let contained = || self.contained.lock().unwrap_or_else(|e| e.into_inner());
-        if head == *merged || contained().contains(&known) {
-            return Ok(head);
-        }
-        let has = self.git.contains(&realm.repo_url, &head, merged);
-        if !self.bounded(has).await.map_err(unreadable)? {
+        if !self.has(&realm, &head, merged).await? {
             return Err(Halt::Defer(format!(
                 "the adaptation of realm {name}, {merged}, is no longer in its branch"
             )));
         }
-        contained().insert(known);
         Ok(head)
+    }
+
+    /// Whether a commit in a realm's repository has another one in its history.
+    async fn has(
+        &self,
+        realm: &kinds::Realm,
+        commit: &CommitId,
+        earlier: &CommitId,
+    ) -> Result<bool, Halt> {
+        let known = (realm.repo_url.clone(), commit.clone(), earlier.clone());
+        let contained = || self.contained.lock().unwrap_or_else(|e| e.into_inner());
+        if commit == earlier || contained().contains(&known) {
+            return Ok(true);
+        }
+        let has = self.git.contains(&realm.repo_url, commit, earlier);
+        let has = self.bounded(has).await;
+        let has = has.map_err(|e| unreadable(&realm.realm, e))?;
+        if has {
+            contained().insert(known);
+        }
+        Ok(has)
     }
 }

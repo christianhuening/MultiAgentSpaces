@@ -219,9 +219,14 @@ Revocation and expiry are judged by the hub-observed revision and time of the tu
 that carried the envelope (`Observed`); a statement's own values can only count
 against it. A revoked key stays listed in `keys`.
 
-Two things outlive a revocation: a dependency declared before it, because the consumer
-still exists, and the fact that work was merged, so that it is not done twice. Neither
-replaces evidence.
+What is not signed counts by the name of its author, and that name passes to the next key.
+A key therefore vouches for unsigned tuples only from the revision at which the first trust
+policy that lists it was published. What was written under a key distrusted since is not
+restored by its successor: the owner writes it again.
+
+Two things outlive a revocation: a dependency declared before the revocation was
+published, because the consumer still exists, and the fact that work was merged, so that
+it is not done twice. Neither replaces evidence.
 
 The prototype uses key files. The envelope and statement formats are DSSE and in-toto
 Statement v1, so Sigstore/SPIFFE identities can replace key files later without
@@ -396,10 +401,15 @@ Unsigned tuples count by who wrote them:
   tasks out again.
 - A `dependency` counts if the owner of the realm declared it. By the space's history it
   stays in force until that owner withdraws it; if somebody else takes the tuple, nothing
-  changes. One declared by a stranger makes nobody wait. What an owner declared or withdrew
-  before the revocation of the owner's key was published still counts; later acts under
-  that key do not. A present owner of the realm can declare it anew and so take it over;
-  `mas apply --withdraw` does both.
+  changes. One declared by a stranger makes nobody wait. If the owner's key is revoked, a
+  declaration still counts if it was made before the revocation was published. A
+  withdrawal counts only if the key was still trusted at that revision (before
+  `distrust_from_rev`): a thief's withdrawal would free the removal of what the realm
+  still uses. In doubt, the dependency is in force. A present owner of the realm can
+  declare it anew and so take it over; `mas apply --withdraw` does both.
+- A `merge-intent` stands until a merge actor of its realm withdraws it. If somebody else
+  takes the tuple, the space's history still shows it, and the realm's merge actor puts it
+  back.
 - A `problem` that the rules raise counts as raised only if the flow wrote it, and an
   `exhausted:` one only if the realm's merge actor did. The same key used by somebody else
   silences nothing.
@@ -460,7 +470,8 @@ Service A changes an API contract in a breaking way; B, C and D consume it.
    The gate additionally requires that fan-out covers the dependency set as it is now
    and that every proven consumer's merge is on record. The removal counts as issued
    only if the flow rules wrote the task; one written by another realm's merge actor
-   neither replaces it nor blocks it.
+   neither replaces it nor blocks it. An open problem about any contract holds the removal
+   back, with one exception: that the flow found no consumer for another contract.
    A's contract patch is admitted only with `provider-verify` evidence (each consumer's
    main branch as it is now, with its own tests, passing against A's candidate) **and** a pinned
    removal kit that positively asserts the old behaviour is gone. Consumer runs alone
@@ -476,11 +487,14 @@ Complications:
   `<contract>/nothing-to-adapt:<task key>` and leaves the task alone while that is open.
 - **No consumer is left.** A removal is proven by the consumers' tests, so without any the
   flow issues none but raises the problem `<contract>/no-consumer/<target>`. The change
-  stays unfinished and holds up later ones until a realm declares the dependency.
+  stays unfinished and holds up later ones of the same contract until a realm declares the
+  dependency; if none does, the problem has to be closed as well. Removals for other
+  contracts do not wait for it.
 - **A merge actor's key is revoked.** Its records stop counting. While the merge intent is
   there, the flow waits: the merge actor either records the merge again under its new key,
   or withdraws the intent if the candidate is not in the branch. Without an intent the
-  obligation is opened again and the work is done anew.
+  obligation is opened again and the work is done anew. While a removal is in doubt in this
+  way, nobody is given adapt work for that change.
 - **An owner is absent or out of capacity.** The task stays unclaimed; the flow rule
   marks the obligation `stalled` after a deadline. With a signed `delegation`, another
   person's agent claims the task and offers the patch under its own subscription. The
@@ -720,6 +734,15 @@ cannot hide or block the genuine ones.
   such runs; then it counts. Otherwise the first complete answer to a request stands, and
   later ones change nothing.
 - An expand patch for a change whose removal has merged is rejected (`already-removed`).
+- A merge that is in the branch and is recorded again under a new key is judged by what was
+  so when it was decided, which is when its first `merge-intent` was written. For a removal
+  these are the consumers that had adapted or depended on the contract by then, and the
+  commits of theirs that it was tried with, as long as those are in their branches. If the
+  evidence for such a commit no longer counts, the tests are run for that commit again. If
+  the result does not satisfy the policy, the merge actor raises
+  `<contract>/merge-not-vouched-for:<realm>#<evidence id>`. Closing it (owner of the realm or
+  of the provider) has the tests run again; otherwise the owner publishes a policy that the
+  merge satisfies, or takes the commit out of the branch.
 - If tests fail with a patch, the same tests are run without it. If they fail there too, or do
   not count because more tests are skipped than the policy allows, no round is used and the
   problem `<contract>/tests-fail-without-patch:<realm>#<id>` is raised. The tests run again
@@ -735,7 +758,10 @@ cannot hide or block the genuine ones.
 
 Configuration: person, agent key, owned realms, harness. Claims `task` tuples for
 owned realms, and for realms where a signed `delegation` names the person and the task
-is `open_to = delegates`. For a claimed task: fetch the realm at its branch head into a
+is `open_to = delegates`. It claims nothing while its key is not listed, revoked or expired,
+and nothing in an owned realm whose newest policy does not name the person in `patch_from`,
+unless a delegation covers the task: the merge actor would turn the patch down. It logs the
+reason once. For a claimed task: fetch the realm at its branch head into a
 fresh workspace, materialise the fixture if the brief names one, run the harness with
 the task's brief, renew the lease on progress, and on `Done` compute the diff, store
 it as a blob, sign a Patch statement and out the `patch`, then consume the task in the
@@ -781,13 +807,15 @@ purpose has a file `keep` in it.
 
 `mas evidence export` writes the trust policies, realms (with the addresses of their
 repositories), realm policies, kits, changes, dependencies, obligations, patches,
-delegations, evidence, verdicts and merge records of one contract to one file. `mas
-evidence verify` needs that file and the root public key, no hub and no profile. It
-verifies every signature and that each statement was made for the space the bundle names,
-evaluates the policies again and compares the verdicts. `export` leaves statements of
-other spaces out and says so. A removal needs an earlier merge of every declared consumer,
-and the report lists the consumers covered, including those whose owner's key was revoked
-since.
+delegations, evidence, verdicts, merge records and the merge intents that announced them,
+of one contract, to one file. `mas evidence verify` needs that file and the root public
+key, no hub and no profile. It verifies every signature and that each statement was made
+for the space the bundle names, evaluates the policies again and compares the verdicts.
+`export` leaves statements of other spaces out and says so. A removal needs an earlier
+merge of every declared consumer, and the report lists the consumers covered, including
+those whose owner's key was revoked since.
+
+A merge recorded again under a new key is judged by the time of its first intent.
 
 It does not prove: revisions and times (they are the hub's word), that the tests really
 ran (the runner's word), that a commit is what its patch makes of its base, that all
@@ -807,6 +835,20 @@ versions) and can be repeated without effect. The hub has to be started again to
 tokens and forget withdrawn ones. The id of a space cannot change, as everything signed
 names it. A space made before 2026-12-24, whose trust policy names no space, cannot be
 continued.
+
+`mas reissue --revoke` takes a principal or the id of a key. The id of a key that is revoked
+already, with an earlier `--from-rev`, distrusts it from that revision on and leaves the
+current key alone. After an owner's key is revoked, `mas apply` publishes the realms,
+policies and dependencies again that no longer count. Changes, test kits and delegations
+from that revision on have to be made again: kits under another name, a change with another
+name for the new version (`mas propose --to`).
+
+When an owner leaves, the realms that nobody takes over are withdrawn first, with the
+leaver's own profile: `mas --profile people/NAME/owner.toml apply MANIFEST --withdraw`. If
+that was forgotten and the key is revoked, `mas apply` warns that the realm is still in the
+space and what waits for it. The way out: enter it in the manifest under a present owner,
+without `consumes`; `mas reissue`; start the hub again; `mas apply --withdraw`; then take it
+out of the manifest.
 
 What a repository must do to take part:
 

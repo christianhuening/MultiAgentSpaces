@@ -280,11 +280,13 @@ impl Desk<'_> {
             .collect()
     }
 
-    /// Adds the revocations to the trust policy in memory.
+    /// Adds the revocations to the trust policy in memory. Whoever is named by the id of a key
+    /// that is not in use any more keeps the one that is.
     fn revoke(&mut self, revoke: &Revoke) -> Result<()> {
         for who in &revoke.who {
             let by_id = self.trust.keys.iter().find(|k| k.key_id.as_str() == who);
-            let identity = match by_id {
+            let by_id = by_id.cloned();
+            let identity = match &by_id {
                 Some(key) => Identity::of_key(key.role, &key.subject),
                 None => {
                     let keys = self.trust.keys.iter();
@@ -299,14 +301,20 @@ impl Desk<'_> {
                      owner-NAME, merge-REALM or runner, or the id of a key"
                 )));
             };
-            let keys: Vec<KeyId> = self
-                .active(&identity)
-                .into_iter()
-                .map(|k| k.key_id.clone())
-                .collect();
+            let keys: Vec<KeyId> = match by_id {
+                Some(key) => vec![key.key_id],
+                None => {
+                    let active = self.active(&identity).into_iter();
+                    active.map(|k| k.key_id.clone()).collect()
+                }
+            };
             if keys.is_empty() && identity.signs_as().is_some() {
-                return Err(Error::new(format!("{who} is revoked already")));
+                return Err(Error::new(format!(
+                    "{who} is revoked already. If a key of theirs was in other hands before \
+                     that, give its id with an earlier --from-rev"
+                )));
             }
+            let mut in_use = identity.signs_as().is_none();
             for key_id in keys {
                 let distrust_from_rev = revoke.from_rev.ok_or_else(|| {
                     Error::new(
@@ -315,19 +323,37 @@ impl Desk<'_> {
                          it ever signed",
                     )
                 })?;
-                self.issued.changes.push(format!(
+                let what = format!(
                     "{identity}: key {key_id} is not trusted from revision {distrust_from_rev} on"
-                ));
-                self.trust.revoked.push(Revocation {
-                    key_id,
-                    distrust_from_rev,
-                });
+                );
+                let mut revoked = self.trust.revoked.iter_mut();
+                let Some(before) = revoked.find(|r| r.key_id == key_id) else {
+                    self.issued.changes.push(what);
+                    self.trust.revoked.push(Revocation {
+                        key_id,
+                        distrust_from_rev,
+                    });
+                    in_use = true;
+                    continue;
+                };
+                let was = before.distrust_from_rev;
+                if was <= distrust_from_rev {
+                    return Err(Error::new(format!(
+                        "{who} is revoked already, from revision {was} on"
+                    )));
+                }
+                before.distrust_from_rev = distrust_from_rev;
+                self.issued
+                    .changes
+                    .push(format!("{what}, instead of {was}"));
             }
             if let (Identity::Owner(_), Some(rev)) = (&identity, revoke.from_rev) {
                 self.issued.to_do.push(format!(
-                    "{identity}: mas apply signs the policies again that no longer count. Test \
-                     kits and delegations from revision {rev} on do not count either; a change \
-                     under way that pins such a kit cannot be finished"
+                    "{identity}: mas apply publishes the realms and signs the policies again \
+                     that no longer count. Changes, test kits and delegations from revision {rev} \
+                     on do not count either; a change under way that is one of them or pins such \
+                     a kit cannot be finished. Propose it again, with another name for the new \
+                     version (--to)"
                 ));
                 self.issued.to_do.push(format!(
                     "whoever owns the realms of {identity} from now on: apply them before old \
@@ -335,6 +361,9 @@ impl Desk<'_> {
                      apply --withdraw for what they consume no longer). Until then the \
                      dependencies stay in force as they were declared, and the removal waits"
                 ));
+            }
+            if !in_use {
+                continue;
             }
             if self.replaced.insert(identity.clone()) && identity.signs_as().is_none() {
                 self.issued
@@ -362,11 +391,13 @@ impl Desk<'_> {
             };
             if !parts.iter().any(|p| p.identity == identity) {
                 let first = match identity {
-                    Identity::Owner(_) => {
-                        ", but have its realms taken out of the space first, which takes its \
-                         profile: mas apply with --withdraw"
-                    }
-                    _ => "",
+                    Identity::Owner(_) => format!(
+                        ", but have its realms that nobody takes over taken out of the space \
+                         first, which takes its profile: mas apply with --withdraw, as in mas \
+                         --profile {} apply MANIFEST --withdraw",
+                        self.dir.join(identity.profile_file()).display()
+                    ),
+                    _ => String::new(),
                 };
                 problems.push(format!(
                     "{identity} has no place in the manifest any more, but its key is trusted. \

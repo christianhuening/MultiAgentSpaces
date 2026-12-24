@@ -4,7 +4,8 @@
 use mas_core::{Constraint, Guard, MetaKey, Range, Space, Template};
 use mas_trust::{Digest, Role, TaskRole, Verifier};
 use mas_vocab::{
-    check_change, kinds, realm_by_owner, scan_pages, BlobStore, Kind, Merges, TemplateOf, Typed,
+    adopt, check_change, kinds, realm_by_owner, scan_pages, verifier_from, BlobStore, Kind, Merges,
+    TemplateOf, Typed,
 };
 
 use crate::{MergeActor, MergeError};
@@ -75,21 +76,15 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
     /// policy seen, whether it counts or not.
     async fn verifier(&self) -> Result<(Verifier, u64), MergeError> {
         let template = kinds::TrustPolicy::template_in(&self.config.space);
-        let (mut offered, last) = self.all_seen(&template).await?;
-        offered.sort_by_key(|t| t.version);
+        let (offered, last) = self.all_seen(&template).await?;
         let mut current = self.verifier.lock().unwrap_or_else(|e| e.into_inner());
-        for t in offered {
-            let result = match current.as_mut() {
-                Some(v) => v.update(&t.item.envelope),
-                None => {
-                    let space_id = &self.config.space_id;
-                    Verifier::new(self.root.clone(), space_id, &t.item.envelope)
-                        .map(|v| *current = Some(v))
+        match current.as_mut() {
+            Some(verifier) => {
+                for (id, e) in adopt(verifier, &offered) {
+                    tracing::debug!(id, "ignoring a trust policy: {e}");
                 }
-            };
-            if let Err(e) = result {
-                tracing::debug!(id = t.id(), "ignoring a trust policy: {e}");
             }
+            None => *current = verifier_from(&self.root, &self.config.space_id, &offered),
         }
         current
             .clone()

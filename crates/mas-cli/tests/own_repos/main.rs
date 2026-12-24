@@ -13,7 +13,7 @@ use std::path::Path;
 
 use group::{code, own_files, said, Group, A_MINUTE};
 use mas_cli::setup::Manifest;
-use mas_cli::{Participant, Profile};
+use mas_cli::{evidence, Participant, Profile};
 use mas_core::{OutOpts, Step, Template, Tuple};
 use mas_trust::{sign_statement, Audience, DsseEnvelope, KeyPair, Statement, TaskRole, Verifier};
 use mas_vocab::kinds::{IssueState, OpenTo, Problem, Task, TaskBrief, TrustPolicy};
@@ -33,6 +33,11 @@ const PROPOSE: [&str; 9] = [
 
 impl Group {
     fn publish_kits(&self) {
+        self.publish_kits_as("");
+    }
+
+    /// The same with something after their names.
+    fn publish_kits_as(&self, version: &str) {
         for (name, role) in [
             ("price-old", "old-shape"),
             ("price-new", "new-shape"),
@@ -46,7 +51,7 @@ impl Group {
                 "--realm",
                 "catalog",
                 "--name",
-                name,
+                &format!("{name}{version}"),
                 "--role",
                 role,
             ];
@@ -345,7 +350,7 @@ fn people_join_and_keys_are_revoked() {
         "{}",
         said(&output)
     );
-    // Her policies are signed again, the realms were hers all along.
+    // Nothing that anybody can have done with the old key counts, so all of it is made again.
     let applied = g.ok_json(&["apply", "space.toml", "--dir", "setup"]);
     let changed: Vec<&str> = applied["done"]
         .as_array()
@@ -358,11 +363,27 @@ fn people_join_and_keys_are_revoked() {
         changed,
         [
             "trust policy version 4 published",
+            "realm catalog replaced: no key that counts stood for it",
             "policy of catalog, version 2, signed and published",
+            "realm invoice replaced: no key that counts stood for it",
             "policy of invoice, version 2, signed and published",
+            "invoice depends on price",
         ]
     );
     assert_eq!(code(&g.run("owner-ann", &doctor)), 0);
+
+    // Her agent would be paid for patches that ben's merge actor turns down.
+    assert_eq!(code(&g.run("agent-ann", &doctor)), 0);
+    let mine = g.path("setup/people/ann/agent.toml");
+    let profile = std::fs::read_to_string(&mine).unwrap();
+    let more = profile.replace("\"invoice\"]", "\"invoice\", \"shop\"]");
+    assert_ne!(more, profile);
+    std::fs::write(&mine, more).unwrap();
+    let ill = g.run("agent-ann", &doctor);
+    assert_eq!(code(&ill), 1, "{}", said(&ill));
+    let says = "FAILED   policy of shop: it does not name ann in patch_from";
+    assert!(said(&ill).contains(says), "{}", said(&ill));
+    std::fs::write(&mine, profile).unwrap();
 
     // ben has to change what is in his hands: he gets another realm, and has to make a new key.
     let manifest = std::fs::read_to_string(g.path("space.toml")).unwrap();
@@ -394,6 +415,63 @@ fn people_join_and_keys_are_revoked() {
         said(&output)
     );
     g.nothing_has_leaked();
+}
+
+/// The key was taken earlier than it seemed at first. By then its holder has a new one.
+#[test]
+fn a_revoked_key_can_be_distrusted_from_an_earlier_revision_on() {
+    let g = Group::new();
+    let ben = g.own_keys("ben");
+    g.write_manifest(&ben);
+    g.ok(&["init", "space.toml", "--out", "setup"]);
+    let reissue = ["reissue", "space.toml", "--dir", "setup"];
+    let revoke = |who: &str, rev: &str| {
+        let revoke = ["--revoke", who, "--from-rev", rev];
+        g.mas(&[&["--json"], &reissue[..], &revoke[..]].concat())
+    };
+    let issued = |output: std::process::Output| -> serde_json::Value {
+        assert_eq!(code(&output), 0, "{}", said(&output));
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let trust = || {
+        let file = std::fs::read(g.path("setup/operator/trust-policy.json")).unwrap();
+        let envelope: DsseEnvelope = serde_json::from_slice(&file).unwrap();
+        let root = evidence::read_root_key(&g.path("setup/root.pub.json")).unwrap();
+        let trust = Verifier::new(root, "acme-dev", &envelope).unwrap();
+        trust.trust_policy().clone()
+    };
+    for who in ["owner-ann", "merge-shop"] {
+        issued(revoke(who, "40"));
+        let before = trust();
+        let old = before.revoked.last().unwrap().key_id.clone();
+        let files = |g: &Group| std::fs::read(g.path(&g.profile(who))).unwrap();
+        let profile = files(&g);
+
+        let did = issued(revoke(old.as_str(), "30"));
+        let says = format!("{who}: key {old} is not trusted from revision 30 on, instead of 40");
+        assert_eq!(did["changes"][0], says.as_str());
+        let now = trust();
+        assert_eq!(now.keys, before.keys, "{did}");
+        assert_eq!(now.revoked.len(), before.revoked.len());
+        assert_eq!(now.revoked.last().unwrap().distrust_from_rev, 30);
+        assert_eq!(files(&g), profile, "the key in use has not changed");
+
+        for later in ["30", "35"] {
+            let output = revoke(old.as_str(), later);
+            assert_eq!(code(&output), 1);
+            let says = "is revoked already, from revision 30 on";
+            assert!(said(&output).contains(says), "{}", said(&output));
+        }
+        assert_eq!(trust(), now);
+        // The one in use can be named in the same way.
+        let new = now.keys.iter().find(|k| {
+            let same = now.keys.iter().find(|k| k.key_id == old).unwrap();
+            (k.role, &k.subject) == (same.role, &same.subject) && k.key_id != old
+        });
+        issued(revoke(new.unwrap().key_id.as_str(), "50"));
+        assert_eq!(trust().keys.len(), now.keys.len() + 1);
+        assert_ne!(files(&g), profile);
+    }
 }
 
 #[test]
@@ -740,6 +818,59 @@ fn work_merged_with_a_stolen_key_is_done_again() {
     g.nothing_has_leaked();
 }
 
+/// The change under way was proposed with a key that is distrusted from the beginning. Nobody
+/// can tell whether its owner wrote it, so it is proposed again.
+#[test]
+fn a_change_whose_key_is_revoked_is_proposed_again() {
+    let mut g = Group::new();
+    let ben = g.own_keys("ben");
+    g.write_manifest(&ben);
+    g.ok(&["init", "space.toml", "--out", "setup"]);
+    g.serve();
+    g.ok(&["apply", "space.toml", "--dir", "setup"]);
+    g.publish_kits();
+    let removal = ["--removal-kit", "price-cents-gone"];
+    let done = g.propose(&removal);
+    assert_eq!(code(&done), 0, "{}", said(&done));
+    let changes = |g: &Group| {
+        let status = g.json("admin", &["status", "price"]);
+        status["changes"].as_array().unwrap().len()
+    };
+    assert_eq!(changes(&g), 1);
+
+    let reissue = ["reissue", "space.toml", "--dir", "setup"];
+    let revoke = ["--revoke", "owner-ann", "--from-rev", "0"];
+    let issued = g.ok_json(&[&reissue[..], &revoke[..]].concat());
+    let says = "another name for the new version (--to)";
+    assert!(issued.to_string().contains(says), "{issued}");
+    g.serve();
+    g.ok(&["apply", "space.toml", "--dir", "setup"]);
+    assert_eq!(changes(&g), 0);
+    g.publish_kits_as("-2");
+    let new = own_files().join("price-new.json");
+    let mut again: Vec<String> = PROPOSE.map(String::from).to_vec();
+    again.extend(removal.map(String::from));
+    for kit in again.iter_mut().filter(|a| a.starts_with("price-")) {
+        kit.push_str("-2");
+    }
+    again.extend(["--new", new.to_str().unwrap(), "--to", "again"].map(String::from));
+    let again: Vec<&str> = again.iter().map(String::as_str).collect();
+    let done = g.run("owner-ann", &again);
+    assert_eq!(code(&done), 0, "{}", said(&done));
+    assert_eq!(changes(&g), 1);
+    g.start(&[
+        "flow",
+        "runner",
+        "merge-catalog",
+        "merge-invoice",
+        "merge-shop",
+    ]);
+    g.worker("ann", &["expand", "adapt", "contract"]);
+    g.worker("ben", &["adapt"]);
+    g.until("the removal is merged", A_MINUTE, Group::is_finished);
+    g.stop_actors();
+}
+
 /// Which realms depend on `price` by the space's history.
 fn consumers(g: &Group) -> Vec<String> {
     let admin = Participant::load(&g.path(&g.profile("admin"))).unwrap();
@@ -1067,4 +1198,122 @@ fn a_setup_is_private_and_mistakes_change_nothing() {
     let after = std::fs::read(g.path("setup/operator/trust-policy.json")).unwrap();
     assert_eq!(before, after);
     g.nothing_has_leaked();
+}
+
+/// ben had two realms. ann takes one over, and the other is of no interest any more.
+struct Leaver {
+    g: Group,
+    /// The manifest without ben and his second realm, up to the table of the contract.
+    after: String,
+}
+
+impl Leaver {
+    fn new() -> Self {
+        let mut g = Group::new();
+        let ben = g.own_keys("ben");
+        g.write_manifest(&ben);
+        g.repository("shop", "kiosk");
+        let manifest = std::fs::read_to_string(g.path("space.toml")).unwrap();
+        let kiosk = Self::kiosk(&g, "ben", "consumes = [\"price\"]\n");
+        let before = manifest.replace("[contracts.price]", &format!("{kiosk}[contracts.price]"));
+        std::fs::write(g.path("space.toml"), before).unwrap();
+        g.ok(&["init", "space.toml", "--out", "setup"]);
+        g.serve();
+        g.ok(&["apply", "space.toml", "--dir", "setup"]);
+        assert_eq!(consumers(&g), ["invoice", "kiosk", "shop"]);
+
+        let shop = "name = \"shop\"\nowner = \"ben\"";
+        let mut after = manifest.replace(shop, "name = \"shop\"\nowner = \"ann\"");
+        let ben = after.find("[[people]]\nname = \"ben\"").unwrap();
+        let realms = after.find("[[realms]]").unwrap();
+        after.replace_range(ben..realms, "");
+        std::fs::write(g.path("space.toml"), &after).unwrap();
+        Leaver { g, after }
+    }
+
+    fn kiosk(g: &Group, owner: &str, consumes: &str) -> String {
+        let repo = g.path("git/kiosk.git");
+        format!("[[realms]]\nname = \"kiosk\"\nowner = \"{owner}\"\nrepo = {repo:?}\n{consumes}")
+    }
+
+    /// Takes trust from ben and has the hub know it.
+    fn revoke(&mut self) {
+        let now = self.g.json("admin", &["info"])["rev"].as_u64().unwrap();
+        let from = (now + 1).to_string();
+        let mut leave = vec!["reissue", "space.toml", "--dir", "setup"];
+        for who in ["owner-ben", "agent-ben", "merge-kiosk"] {
+            leave.extend(["--revoke", who]);
+        }
+        leave.extend(["--from-rev", &from]);
+        self.g.ok(&leave);
+        self.g.serve();
+    }
+}
+
+#[test]
+fn what_a_leaver_drops_is_withdrawn_before_the_rest_changes_hands() {
+    let mut l = Leaver::new();
+    let output = l.g.mas(&["reissue", "space.toml", "--dir", "setup"]);
+    assert_eq!(code(&output), 1);
+    let command = "people/ben/owner.toml apply MANIFEST --withdraw";
+    assert!(said(&output).contains(command), "{}", said(&output));
+    // Everybody's part at once stops at what the trust policy does not allow yet, but not
+    // before the one that ben alone can do.
+    let output =
+        l.g.mas(&["apply", "space.toml", "--dir", "setup", "--withdraw"]);
+    assert_eq!(code(&output), 1);
+    for says in [
+        "owner-ann does not speak for realm shop",
+        "kiosk depends on price: withdrawn",
+    ] {
+        assert!(said(&output).contains(says), "{}", said(&output));
+    }
+    assert_eq!(consumers(&l.g), ["invoice", "shop"]);
+    l.revoke();
+    let applied =
+        l.g.ok_json(&["apply", "space.toml", "--dir", "setup", "--withdraw"]);
+    assert_eq!(applied["warnings"], serde_json::json!([]), "{applied}");
+    assert_eq!(consumers(&l.g), ["invoice", "shop"]);
+}
+
+#[test]
+fn what_a_leaver_has_left_behind_is_reported() {
+    let mut l = Leaver::new();
+    l.revoke();
+    let apply = ["apply", "space.toml", "--dir", "setup"];
+    let withdraw = [&apply[..], &["--withdraw"]].concat();
+    l.g.ok(&apply);
+    for apply in [&apply[..], &withdraw[..]] {
+        let applied = l.g.ok_json(apply);
+        let warnings = applied["warnings"].as_array().unwrap();
+        assert_eq!(warnings.len(), 1, "{applied}");
+        let warning = warnings[0].as_str().unwrap();
+        for says in ["realm kiosk", "depends on price", "without consumes"] {
+            assert!(warning.contains(says), "{warning}");
+        }
+        assert!(!l.g.ok(apply).contains("all of the manifest"));
+    }
+    assert_eq!(consumers(&l.g), ["invoice", "kiosk", "shop"]);
+
+    // The way out that it names.
+    let kiosk = Leaver::kiosk(&l.g, "ann", "");
+    let contract = "[contracts.price]";
+    let with = l.after.replace(contract, &format!("{kiosk}{contract}"));
+    std::fs::write(l.g.path("space.toml"), with).unwrap();
+    l.g.ok(&["reissue", "space.toml", "--dir", "setup"]);
+    l.g.serve();
+    l.g.ok(&withdraw);
+    assert_eq!(consumers(&l.g), ["invoice", "shop"]);
+    std::fs::write(l.g.path("space.toml"), &l.after).unwrap();
+    let from = l.g.json("admin", &["info"])["rev"].to_string();
+    let reissue = ["reissue", "space.toml", "--dir", "setup"];
+    let revoke = ["--revoke", "merge-kiosk", "--from-rev", &from];
+    l.g.ok(&[&reissue[..], &revoke[..]].concat());
+    l.g.serve();
+    let gone = l.g.ok_json(&withdraw);
+    assert!(
+        gone.to_string().contains("realm kiosk: withdrawn"),
+        "{gone}"
+    );
+    assert_eq!(gone["warnings"], serde_json::json!([]), "{gone}");
 }

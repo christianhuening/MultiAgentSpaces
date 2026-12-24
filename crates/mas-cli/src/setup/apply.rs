@@ -5,7 +5,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use mas_core::{Space, Step, Template};
-use mas_trust::{DsseEnvelope, Verifier};
+use mas_trust::{DsseEnvelope, Role, Verifier};
 use mas_vocab::kinds::{Dependency, Lineage, Policy, Realm, TrustPolicy};
 use mas_vocab::{
     out_kind, rd_kind, realm_by_owner, roles, scan_kind, scan_pages, transition, written_by_owner,
@@ -69,6 +69,27 @@ impl Applied {
 /// Harmless to repeat.
 pub async fn apply(manifest: &Manifest, from: Source<'_>, withdraw: bool) -> Result<Applied> {
     let mut applied = Applied::default();
+    let result = apply_from(manifest, from, withdraw, &mut applied).await;
+    let changed = applied.done.iter().filter(|c| c.changed);
+    let changed: Vec<_> = changed
+        .map(|c| format!("\n  {}: {}", c.who, c.what))
+        .collect();
+    match result {
+        Ok(()) => Ok(applied),
+        Err(e) if changed.is_empty() => Err(e),
+        Err(e) => Err(Error::new(format!(
+            "{e}\nBefore that, this was done:{}",
+            changed.concat()
+        ))),
+    }
+}
+
+async fn apply_from(
+    manifest: &Manifest,
+    from: Source<'_>,
+    withdraw: bool,
+    applied: &mut Applied,
+) -> Result<()> {
     match from {
         Source::Caller {
             caller,
@@ -78,12 +99,13 @@ pub async fn apply(manifest: &Manifest, from: Source<'_>, withdraw: bool) -> Res
             match info.principal.role.as_str() {
                 roles::ADMIN => {
                     let envelope = read_envelope(trust_policy)?;
-                    publish_trust(caller, &envelope, &mut applied).await?;
+                    publish_trust(caller, &envelope, applied).await?;
+                    left_behind(caller, manifest, &[], applied).await?;
                 }
                 roles::OWNER => {
                     Owner::enter(caller, manifest)
                         .await?
-                        .publish(withdraw, &mut applied)
+                        .publish(withdraw, applied)
                         .await?;
                 }
                 role => {
@@ -95,9 +117,9 @@ pub async fn apply(manifest: &Manifest, from: Source<'_>, withdraw: bool) -> Res
                 }
             }
         }
-        Source::Dir(dir) => apply_all(manifest, dir, withdraw, &mut applied).await?,
+        Source::Dir(dir) => apply_all(manifest, dir, withdraw, applied).await?,
     }
-    Ok(applied)
+    Ok(())
 }
 
 async fn apply_all(
@@ -107,7 +129,7 @@ async fn apply_all(
     applied: &mut Applied,
 ) -> Result<()> {
     let admin = enter(dir, &Identity::Admin).await?;
-    let mut owners = Vec::new();
+    let (mut former, mut owners) = (Vec::new(), Vec::new());
     let mut people: Vec<String> = manifest.people.iter().map(|p| p.name.clone()).collect();
     if withdraw {
         people.extend(former_people(manifest, dir)?);
@@ -116,6 +138,7 @@ async fn apply_all(
         let realms = manifest.owned_by(&person);
         let identity = Identity::Owner(person.clone());
         match enter(dir, &identity).await? {
+            Ok(owner) if manifest.person(&person).is_none() => former.push(owner),
             Ok(owner) => owners.push(owner),
             // An agent only.
             Err(_) if realms.is_empty() => {}
@@ -128,19 +151,104 @@ async fn apply_all(
         }
     }
     // Every token has been accepted by now, so this does not stop halfway for want of one.
-    match admin {
+    //
+    // Those who leave come first. The others may have to wait for a trust policy, and for that
+    // the leavers' keys may have to be revoked.
+    for owner in &former {
+        let owner = Owner::enter(owner, manifest).await?;
+        owner.publish(withdraw, applied).await?;
+    }
+    let observer = match &admin {
+        Ok(admin) => Some(admin),
+        Err(_) => owners.first(),
+    };
+    match &admin {
         Ok(admin) => {
             let file = dir.join(Identity::Admin.profile_file());
             let envelope = read_envelope(&file.with_file_name(TRUST_POLICY_FILE))?;
-            publish_trust(&admin, &envelope, applied).await?;
+            publish_trust(admin, &envelope, applied).await?;
         }
         Err(missing) => applied
             .left
             .push(format!("admin: publish the trust policy; {missing}")),
     }
+    let mut present = Vec::new();
     for owner in &owners {
         let owner = Owner::enter(owner, manifest).await?;
         owner.publish(withdraw, applied).await?;
+        present.push(owner.person);
+    }
+    match observer {
+        Some(observer) => left_behind(observer, manifest, &present, applied).await,
+        None => Ok(()),
+    }
+}
+
+/// Warns of realms that the space still has, although the manifest does not and nobody who is
+/// left can take them back. What they depend on holds removals up.
+async fn left_behind(
+    p: &Participant,
+    manifest: &Manifest,
+    present: &[&str],
+    applied: &mut Applied,
+) -> Result<()> {
+    let Some(verifier) = p.verifier().await? else {
+        return Ok(());
+    };
+    let (space, name) = (p.space(), &p.profile.space);
+    let mut realms = BTreeMap::<String, Vec<String>>::new();
+    for d in Dependencies::read(space, name, &verifier, None)
+        .await?
+        .in_force
+    {
+        realms
+            .entry(d.item.realm)
+            .or_default()
+            .push(d.item.contract);
+    }
+    let mut there = scan_pages(space, &Realm::template_in(name), PAGE)
+        .await?
+        .items;
+    there.retain(|r| written_by_owner(&verifier, &r.envelope, &r.realm));
+    for realm in &there {
+        realms.entry(realm.realm.clone()).or_default();
+    }
+    let trust = verifier.trust_policy();
+    for (realm, contracts) in realms {
+        if manifest.realm(&realm).is_some() {
+            continue;
+        }
+        // Who can take it back as it is.
+        let tuple = there.iter().find(|r| r.realm == realm);
+        let owner = tuple.map(|r| r.owner.as_str()).filter(|owner| {
+            trust.keys.iter().any(|k| {
+                let revoked = trust.revoked.iter().any(|r| r.key_id == k.key_id);
+                let speaks = k.role == Role::Owner && k.realms.contains(&realm);
+                speaks && k.subject == *owner && !revoked
+            })
+        });
+        if owner.is_some_and(|o| present.contains(&o)) {
+            // Has been told how.
+            continue;
+        }
+        let mut what = format!("realm {realm} is in the space but not in the manifest");
+        if !contracts.is_empty() {
+            what.push_str(&format!(
+                ", and depends on {}: every removal of old behaviour there waits for it",
+                contracts.join(", ")
+            ));
+        }
+        let way_out = match owner {
+            Some(owner) => format!(
+                "{} can take it back: mas --profile owner.toml apply MANIFEST --withdraw",
+                Identity::Owner(owner.into())
+            ),
+            None => "To take it back, enter it in the manifest under an owner who is there, \
+                     without consumes; then mas reissue and mas apply --withdraw. After that it \
+                     can leave the manifest for good"
+                .into(),
+        };
+        applied.warnings.push(format!("{what}. {way_out}"));
     }
     Ok(())
 }
@@ -616,7 +724,7 @@ fn differences(old: &Realm, new: &Realm) -> String {
         .map(|(what, a, b)| format!("{what} {a:?} is now {b:?}"))
         .collect();
     if changed.is_empty() {
-        return "the owner had not written it".into();
+        return "no key that counts stood for it".into();
     }
     changed.join("; ")
 }

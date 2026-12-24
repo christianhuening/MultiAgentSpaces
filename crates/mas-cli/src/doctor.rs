@@ -379,6 +379,7 @@ async fn repositories(
         _ => return Ok(()),
     };
     if let (roles::AGENT, Some(person)) = (role, &p.profile.person) {
+        let own = wanted.len();
         let delegated = Delegation::template_in(name).grantee(person);
         let delegated = scan_pages(p.space(), &delegated, PAGE).await?.items;
         // Those of strangers are nothing to look into.
@@ -390,6 +391,28 @@ async fn repositories(
                     &format!("delegation from realm {}", d.realm),
                     format!("tuple {} does not count: {e}", d.id()),
                 ),
+            }
+        }
+        // With a delegation, there are tasks to do nevertheless.
+        let own = p
+            .profile
+            .realms
+            .iter()
+            .filter(|r| !wanted[own..].contains(r));
+        let policies = policies(p, verifier).await?;
+        for realm in own {
+            if let Some(policy) = policies.get(realm) {
+                if !policy.patch_from.contains(person) {
+                    report.fail(
+                        &format!("policy of {realm}"),
+                        format!(
+                            "it does not name {person} in patch_from, so its merge actor accepts \
+                             no patch of yours, and your worker claims nothing there. If that is \
+                             a mistake, the owner of {realm} puts it right in the manifest with \
+                             mas apply. Otherwise take {realm} out of realms in your profile"
+                        ),
+                    );
+                }
             }
         }
         // Its tests run against the providers' checkouts, too.
@@ -473,7 +496,9 @@ async fn tests(
     let python = python.unwrap_or(Path::new("python3"));
     let name = &p.profile.space;
     let dependencies = Dependencies::read(p.space(), name, verifier, None).await?;
-    let skips = allowed_skips(p, verifier).await?;
+    // That of a provider also judges the tests of its consumers, when the old behaviour is
+    // removed.
+    let policies = policies(p, verifier).await?;
     for (provider, (tuple, provided)) in checkouts {
         for contract in &tuple.provides {
             let consumers = dependencies.in_force.iter();
@@ -492,7 +517,7 @@ async fn tests(
                         let (skipped, run) = (done.skipped.len(), done.tests.len());
                         let strict = [realm, provider.as_str()]
                             .into_iter()
-                            .filter_map(|r| Some((*skips.get(r)?, r)))
+                            .filter_map(|r| Some((policies.get(r)?.non_vacuity.max_skipped, r)))
                             .filter(|(most, _)| skipped > *most as usize)
                             .min();
                         match strict {
@@ -531,20 +556,22 @@ async fn tests(
     Ok(())
 }
 
-/// How many tests may be skipped, by the newest policy of each realm. That of a provider also
-/// judges the tests of its consumers, when the old behaviour is removed.
-async fn allowed_skips(p: &Participant, verifier: &Verifier) -> Result<BTreeMap<String, u32>> {
+/// The newest policy of each realm that has one.
+async fn policies(
+    p: &Participant,
+    verifier: &Verifier,
+) -> Result<BTreeMap<String, mas_trust::Policy>> {
     let template = Policy::template_in(&p.profile.space);
     let mut found = scan_pages(p.space(), &template, PAGE).await?.items;
     found.sort_by_key(|t| verifier.policy_version(&t.item.envelope, &t.realm, t.observed()));
-    let mut allowed = BTreeMap::new();
+    let mut newest = BTreeMap::new();
     for tuple in &found {
         let verified = tuple.verify(verifier).ok();
         if let Some(policy) = verified.as_ref().and_then(|v| v.get::<mas_trust::Policy>()) {
-            allowed.insert(tuple.realm.clone(), policy.non_vacuity.max_skipped);
+            newest.insert(tuple.realm.clone(), policy.clone());
         }
     }
-    Ok(allowed)
+    Ok(newest)
 }
 
 /// The first line of a message and the last, which with a Python traceback has the cause.

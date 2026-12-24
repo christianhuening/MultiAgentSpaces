@@ -240,6 +240,9 @@ fn describe_applied(applied: &Applied, whole: bool) -> String {
         n => format!("{n} changes; "),
     });
     text.push_str(match (whole, applied.left.is_empty()) {
+        (true, true) if !applied.warnings.is_empty() => {
+            "the space has what the manifest says, and more: see the warnings"
+        }
         (true, true) => "the space has all of the manifest",
         (true, false) => "others have to apply the rest",
         (false, _) => "the space has your part of the manifest",

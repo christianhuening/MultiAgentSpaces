@@ -481,7 +481,8 @@ pub struct Reissue {
     pub root_key: Option<PathBuf>,
     /// Trust this key no longer and withdraw the token: agent-NAME, owner-NAME, merge-REALM,
     /// runner or the id of a key. If it still has a place in the manifest, it gets new ones.
-    /// May be repeated.
+    /// The id of a key that is revoked already distrusts it from an earlier revision on, and
+    /// changes nothing else. May be repeated.
     #[arg(long, value_name = "WHO", requires = "from_rev")]
     pub revoke: Vec<String>,
     /// The first revision at which nothing the revoked keys signed counts. "mas info" shows

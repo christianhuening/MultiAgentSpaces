@@ -389,6 +389,90 @@ fn a_consumer_does_not_disappear_with_the_key_of_its_owner() {
     );
 }
 
+/// The keys of two merge actors were stolen, all they have signed is signed again, in the
+/// opposite order, and another realm has begun to use the contract in between. What was so when
+/// a merge was decided on is what counts.
+#[test]
+fn merges_put_on_record_again_are_judged_by_when_they_were_decided() {
+    let (bundle, root, keys) = finished();
+    let mut bundle = serde_json::to_value(bundle).unwrap();
+    let root_key = keys.iter().find(|k| k.public() == *root).unwrap();
+    let mut newer = pick(&mut bundle, "trust-policy", |_| true)
+        .remove(0)
+        .clone();
+    let envelope = newer["tuple"]["payload"]["envelope"].clone();
+    let envelope: DsseEnvelope = serde_json::from_value(envelope).unwrap();
+    let mut trust = Verifier::new(root.clone(), "mas-demo", &envelope)
+        .unwrap()
+        .trust_policy()
+        .clone();
+    let mut successors = Vec::new();
+    for realm in ["a", "b"] {
+        let name = names::merge_actor(realm);
+        let old = |k: &&TrustedKey| k.role == Role::MergeActor && k.subject == name;
+        let key_id = trust.keys.iter().find(old).unwrap().key_id.clone();
+        trust.revoked.push(Revocation {
+            key_id,
+            distrust_from_rev: 0,
+        });
+        let new = KeyPair::generate();
+        let listed = TrustedKey::new(new.public(), Role::MergeActor, &name, &[realm]);
+        trust.keys.push(listed);
+        successors.push((realm, new));
+    }
+    let dave = |k: &&mut TrustedKey| k.role == Role::Owner && k.subject == "dave";
+    let dave = trust.keys.iter_mut().find(dave).unwrap();
+    dave.realms.push("e".into());
+    trust.version += 1;
+
+    let mut last = 1_000_000;
+    let mut stamp = |tuple: &mut Value| {
+        last += 1;
+        tuple["envelope"]["id"] = json!(last);
+        tuple["envelope"]["rev"] = json!(last);
+    };
+    let signed = sign_statement(&Statement::new(trust.clone()).unwrap(), root_key).unwrap();
+    newer["tuple"]["payload"]["envelope"] = serde_json::to_value(signed).unwrap();
+    newer["tuple"]["fields"]["version"] = json!(trust.version);
+    stamp(&mut newer);
+    let mut late = pick(&mut bundle, "dependency", |t| t["fields"]["realm"] == "d")
+        .remove(0)
+        .clone();
+    late["tuple"]["fields"]["realm"] = json!("e");
+    stamp(&mut late);
+    let tuples = bundle["tuples"].as_array_mut().unwrap();
+    for kind in ["verdict", "merge-record"] {
+        for tuple in tuples.iter_mut().rev() {
+            let realm = tuple["tuple"]["fields"]["realm"].clone();
+            let new = successors.iter().find(|(r, _)| realm == *r);
+            if let Some((_, key)) = new.filter(|_| tuple["tuple"]["kind"] == kind) {
+                let envelope = &mut tuple["tuple"]["payload"]["envelope"];
+                let old: DsseEnvelope = serde_json::from_value(envelope.clone()).unwrap();
+                let payload = old.payload_bytes().unwrap();
+                let mut signed = DsseEnvelope::unsigned(old.payload_type.clone(), &payload);
+                signed.add_signature(key).unwrap();
+                *envelope = serde_json::to_value(signed).unwrap();
+                stamp(tuple);
+            }
+        }
+    }
+    tuples.extend([newer, late]);
+    tuples.sort_by_key(|t| t["envelope"]["id"].as_u64());
+    let report = check(&bundle);
+    assert!(report.verified, "{report}");
+    let covered = |m: &evidence::Merge| m.consumers.iter().map(|c| c.realm.clone()).collect();
+    let covered: Vec<Vec<String>> = report.merges.iter().map(covered).collect();
+    assert!(
+        covered.contains(&vec!["b".into(), "c".into(), "d".into()]),
+        "{report}"
+    );
+
+    // Unless it is known when that was, the newcomer would have had to adapt.
+    drop_tuples(&mut bundle, "merge-intent", |_| true);
+    let failures = check(&bundle).failures.join("\n");
+    assert!(failures.contains("no earlier merge"), "{failures}");
+}
+
 #[test]
 fn a_bundle_counts_for_nothing_under_another_root_key() {
     let bundle = &finished().0;

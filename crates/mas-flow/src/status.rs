@@ -46,7 +46,8 @@ pub struct Status {
     pub evidence: Vec<EvidenceStatus>,
     /// Loci of open questions on the contract.
     pub questions: Vec<String>,
-    /// Keys of all open problems: the removal waits for every one, about any contract.
+    /// Keys of all open problems, about any contract: the removal waits for every one, except
+    /// that another contract has no consumer.
     pub problems: Vec<String>,
     /// Tuples left out because they do not follow the vocabulary.
     pub unreadable: Vec<Unreadable>,

@@ -84,7 +84,8 @@ mas init --help        # shows an example of space.toml
    The hub and the actors of step 4 run until you stop them; give each a terminal or a
    service.
 4. Start the actors, each where it belongs. `doctor` checks a worker's setup before any
-   tokens are spent.
+   tokens are spent. It also says if a realm in your profile does not accept your patches;
+   the worker claims nothing there.
 
    ```sh
    mas --profile setup/operator/flow.toml run flow

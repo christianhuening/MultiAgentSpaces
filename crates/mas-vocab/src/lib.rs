@@ -8,9 +8,11 @@
 //!   builds templates over their fields, [`Typed`] is one read back from the space, and
 //!   [`out_kind`], [`rd_kind`], [`scan_kind`], [`scan_pages`], [`transition`] and
 //!   [`StepExt`] move them through a [`mas_core::Space`].
+//! - [`verifier_from`] and [`adopt`] take the trust policies from the space.
 //! - [`standard_rules`] is the default permission table. It keeps order among roles;
-//!   [`check_change`], [`Dependencies`], [`Merges`], [`in_charge`], [`written_by_owner`] and
-//!   [`written_by_merge_actor`] say which of the tuples it lets through count.
+//!   [`check_change`], [`Dependencies`], [`Announced`], [`Merges`], [`in_charge`],
+//!   [`written_by_owner`] and [`written_by_merge_actor`] say which of the tuples it lets
+//!   through count.
 //! - [`BlobStore`] holds what is too large for a tuple.
 //! - [`tree_digest`], [`pack_dir`] and [`unpack_archive`] turn test directories into
 //!   digests and archives and back.
@@ -41,8 +43,8 @@ mod text;
 mod tree;
 
 pub use authority::{
-    check_change, in_charge, realm_by_owner, written_by_merge_actor, written_by_owner,
-    Dependencies, Merges,
+    adopt, check_change, decided_at, in_charge, realm_by_owner, verifier_from,
+    written_by_merge_actor, written_by_owner, Announced, Dependencies, Merges,
 };
 pub use blob::{BlobError, BlobStore, FsBlobStore, MemBlobStore};
 pub use field::{Field, FieldArg, FieldReader};

@@ -9,7 +9,8 @@ use mas_vocab::kinds::{
     TrustPolicy, Verdict,
 };
 use mas_vocab::{
-    check_name, scan_pages, written_by_owner, Dependencies, Kind, SignedKind, TemplateOf, Typed,
+    check_name, scan_pages, written_by_owner, Announced, Dependencies, Kind, SignedKind,
+    TemplateOf, Typed,
 };
 use serde::{Deserialize, Serialize};
 
@@ -223,6 +224,14 @@ pub async fn export(p: &Participant, contract: &str) -> Result<(Bundle, Vec<Stri
     let records = c
         .signed(MergeRecord::template_in(name).contract(contract))
         .await?;
+    // They tell when a merge was decided on, however often it was put on record since.
+    for merge in Announced::read(p.space(), name, &verifier, None).await? {
+        let first = merge.first;
+        let mut merged = records.iter();
+        if merged.any(|r| (&r.realm, &r.candidate) == (&first.realm, &first.candidate)) {
+            c.keep(&[first])?;
+        }
+    }
 
     // A merged patch has been consumed, so only the log still has it.
     let patches: BTreeSet<u64> = records.iter().map(|r| r.patch).collect();

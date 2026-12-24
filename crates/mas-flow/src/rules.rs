@@ -18,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::briefs;
-use crate::world::{Blocker, Duty, Unreadable, Unverified, World};
+use crate::world::{Blocker, Duty, Unreadable, Unverified, World, NO_CONSUMER};
 
 /// A step that cannot commit now is tried again in the next pass.
 const NOW: Duration = Duration::ZERO;
@@ -271,6 +271,11 @@ impl<S: Space> Rules<S> {
             };
             // Merge records are never withdrawn, so this need not be a guard of the steps.
             if world.unfinished_before(change).is_some() {
+                continue;
+            }
+            // Perhaps the old behaviour is gone. Then nobody can adapt to that any more, and
+            // the merge actor would have to show that the removal works for the newcomers.
+            if world.is_in_doubt(&change.realm, TaskRole::Contract, change) {
                 continue;
             }
             for dependency in world.consumers(&change.contract) {
@@ -560,15 +565,17 @@ impl<S: Space> Rules<S> {
         let (contract, target) = (&change.contract, &change.to);
         if nobody_left {
             let problem = Problem {
-                key: Problem::key_for(contract, &format!("no-consumer/{target}")),
+                key: Problem::key_for(contract, &format!("{NO_CONSUMER}{target}")),
                 state: IssueState::Open,
                 text: format!(
                     "The new behaviour of {contract:?}, version {target}, is there, but no realm \
                      depends on the contract. A removal of the old behaviour is proven by the \
                      consumers' tests, so without any it cannot be done here, and later \
                      changes of the contract wait for it. If a realm uses the contract, its owner \
-                     has to declare that: with consumes in space.toml and mas apply. It then \
-                     adapts, and the change goes on. Close this problem once that is settled."
+                     has to declare that: with consumes in space.toml and mas apply. Close this \
+                     problem then, for nothing is merged for the contract while it is open; the \
+                     realm adapts, and the change goes on. If none does, close this problem as \
+                     well. Other contracts do not wait for it."
                 ),
             };
             let guards = Step::new().absent(world.newer_dependency(contract, None));

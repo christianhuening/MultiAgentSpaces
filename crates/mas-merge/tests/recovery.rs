@@ -15,7 +15,7 @@ use mas_core::{
     Stored, Template, Tuple,
 };
 use mas_demo::names;
-use mas_kernel::{Handle, ManualClock};
+use mas_kernel::Handle;
 use mas_merge::{reason, Checkpoint, MergeActor, MergeConfig, MergeError, Outcome, Report};
 use mas_trust::TestResult;
 use mas_vocab::kinds::{
@@ -174,23 +174,6 @@ async fn a_merge_that_was_built_upon_is_still_a_merge() {
     assert_eq!(b.head("b").await, head);
     assert_eq!(b.records("b").await[0].candidate, candidate);
     assert_eq!(b.obligation("b").await.0, ObligationState::Proven);
-}
-
-/// Lets the space give up the only patch there is.
-async fn wear_out(b: &Bench, clock: &ManualClock) {
-    let space = b.handle(&names::merge_actor("b"));
-    let any = Template::new("dev", "patch");
-    for _ in 0..b.kernel.config().default_max_attempts {
-        clock.advance(Duration::from_secs(3600));
-        b.kernel.tick().await.unwrap();
-        // Past the backoff.
-        clock.advance(Duration::from_secs(1));
-        space
-            .claim(&any, Duration::from_secs(1), NOW)
-            .await
-            .unwrap();
-    }
-    assert!(b.all::<Patch>().await.is_empty());
 }
 
 /// The patch itself is dead-lettered after too many crashes; the merge is still finished.
@@ -362,6 +345,45 @@ async fn a_push_that_lands_while_the_patch_is_judged_again_counts() {
     };
     assert_eq!(landed, candidate);
     merged_once(&b, &candidate).await;
+}
+
+/// Any merge actor may take any intent. Only the one that made it can withdraw it.
+async fn take_intents(b: &Bench) {
+    let stranger = b.handle(&names::merge_actor("c"));
+    let intents = b.all::<MergeIntent>().await;
+    let theirs = intents.iter().filter(|i| i.realm != "c");
+    let step = theirs.fold(Step::new(), |step, i| step.take(i.this()));
+    stranger.step(&step, NOW).await.unwrap().unwrap();
+}
+
+/// The branch has moved, but whoever looks for the intent does not find it.
+#[tokio::test]
+async fn an_intent_somebody_else_took_is_still_carried_out() {
+    for claimed_again in [true, false] {
+        let (b, clock) = Bench::manual().await;
+        let _runner = b.runner(truth);
+        let patch = crash(&b, Checkpoint::Pushed).await;
+        let candidate = b.head("b").await;
+        take_intents(&b).await;
+        let report = if claimed_again {
+            clock.advance(Duration::from_secs(61));
+            b.kernel.tick().await.unwrap();
+            clock.advance(Duration::from_secs(1));
+            let cancel = CancellationToken::new();
+            let report = b.actor("b").process_one(NOW, &cancel).await;
+            report.unwrap().expect("the patch")
+        } else {
+            wear_out(&b, &clock).await;
+            reconcile(&b).await
+        };
+        assert_eq!(report.patch, patch);
+        let merged = Outcome::Merged {
+            candidate: candidate.clone(),
+        };
+        assert_eq!(report.outcome, merged);
+        merged_once(&b, &candidate).await;
+        announced(&b).await;
+    }
 }
 
 /// However often the repository refuses, the decision is one.

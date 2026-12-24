@@ -5,7 +5,7 @@ use mas_client::{Client, Info};
 use mas_core::{Space, SpaceError};
 use mas_trust::{KeyPair, Verifier};
 use mas_vocab::kinds::TrustPolicy;
-use mas_vocab::{scan_kind, Kind};
+use mas_vocab::{scan_kind, verifier_from, Kind};
 use tokio_util::sync::CancellationToken;
 
 use crate::blobs::HttpBlobStore;
@@ -113,12 +113,10 @@ impl Participant {
     /// The verifier, or what to say if there is none, and the revision of the look.
     async fn look_for_verifier(&self) -> Result<(std::result::Result<Verifier, String>, u64)> {
         let template = TrustPolicy::template_in(&self.profile.space);
-        let mut found = scan_kind(&self.client, &template, POLICIES).await?;
-        found.items.sort_by_key(|p| p.version);
-        let envelopes = found.items.iter().map(|p| &p.item.envelope);
+        let found = scan_kind(&self.client, &template, POLICIES).await?;
         let Profile { root, space_id, .. } = &self.profile;
-        let verifier = newest_verifier(root, space_id, envelopes).ok_or_else(|| {
-            let last = found.items.last();
+        let verifier = verifier_from(root, space_id, &found.items).ok_or_else(|| {
+            let last = found.items.iter().max_by_key(|p| p.version);
             let why = last.and_then(|p| {
                 let why = Verifier::new(root.clone(), space_id, &p.item.envelope).err()?;
                 Some(format!(". That of tuple {} does not count: {why}", p.id()))
@@ -169,22 +167,4 @@ impl Participant {
         };
         cancel.run_until_cancelled(look).await.transpose()
     }
-}
-
-/// A verifier for the space `space_id` with the newest of the trust policies that `root`
-/// signed for it. Give them in the order of their versions.
-pub(crate) fn newest_verifier<'a>(
-    root: &mas_trust::PublicKey,
-    space_id: &str,
-    envelopes: impl IntoIterator<Item = &'a mas_trust::DsseEnvelope>,
-) -> Option<Verifier> {
-    let mut current: Option<Verifier> = None;
-    for envelope in envelopes {
-        match current.as_mut() {
-            // Fails for what the root did not sign and for older versions.
-            Some(verifier) => drop(verifier.update(envelope)),
-            None => current = Verifier::new(root.clone(), space_id, envelope).ok(),
-        }
-    }
-    current
 }

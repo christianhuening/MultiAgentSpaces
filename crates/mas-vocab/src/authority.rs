@@ -7,19 +7,55 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use mas_core::{Constraint, Envelope, EventKind, Space};
-use mas_trust::{Digest, KeyId, Role, TaskRole, TrustedKey, Verifier};
+use mas_trust::{Digest, PublicKey, Role, TaskRole, TrustError, TrustedKey, Verifier};
 
-use crate::kinds::{Change, Dependency, MergeRecord, Realm, TrustPolicy};
-use crate::{roles, scan_kind, Kind, Typed, VocabError};
+use crate::kinds::{Change, Dependency, MergeIntent, MergeRecord, Realm, TrustPolicy};
+use crate::{roles, CommitId, Kind, Typed, VocabError};
 
 /// Events read at a time.
 const EVENTS: usize = 1_000;
+
+/// Teaches a verifier the trust policies found in the space, in whichever order they are
+/// given: the newest that the root signed for the space comes into force, unless the verifier
+/// knows a newer one. Give all there are, as the older ones tell since when a key counts.
+///
+/// Returns those that count for nothing, by their ids. Versions that are out of date are not
+/// among them.
+pub fn adopt(verifier: &mut Verifier, found: &[Typed<TrustPolicy>]) -> Vec<(u64, TrustError)> {
+    let mut found: Vec<_> = found.iter().collect();
+    found.sort_by_key(|p| p.version);
+    let mut refused = Vec::new();
+    for policy in found {
+        match verifier.update(&policy.item.envelope, policy.observed()) {
+            Err(TrustError::TrustPolicyRollback { current, offered }) if offered < current => {}
+            Err(error) => refused.push((policy.id(), error)),
+            Ok(()) => {}
+        }
+    }
+    refused
+}
+
+/// A verifier for the space `space_id` that knows the trust policies found there, as by
+/// [`adopt`]; `None` if `root` signed none of them for this space.
+pub fn verifier_from(
+    root: &PublicKey,
+    space_id: &str,
+    found: &[Typed<TrustPolicy>],
+) -> Option<Verifier> {
+    let signed =
+        |p: &Typed<TrustPolicy>| Verifier::new(root.clone(), space_id, &p.item.envelope).ok();
+    let mut verifier = found.iter().find_map(signed)?;
+    adopt(&mut verifier, found);
+    Some(verifier)
+}
 
 /// Whether the hub saw the tuple come from an owner who, by the trust policy, answered for
 /// `realm` at the time.
 ///
 /// For tuples that are not signed. There the owner's key stands for the owner: what is
 /// written once it has expired or been revoked counts for nothing, just like a signature.
+/// Nor does what was written before the key was published. The next key bears the same name
+/// as the one it replaces, and must not vouch for what was done with that.
 pub fn written_by_owner(verifier: &Verifier, envelope: &Envelope, realm: &str) -> bool {
     owners_keys(verifier, envelope, realm).any(|k| !is_revoked(verifier, envelope, k))
 }
@@ -36,7 +72,7 @@ fn owners_keys<'a>(
         k.role == Role::Owner
             && envelope.role == roles::OWNER
             && envelope.owner.as_ref() == Some(&k.subject)
-            && covers(k, envelope, realm)
+            && covers(verifier, k, envelope, realm)
     })
 }
 
@@ -48,14 +84,16 @@ pub fn written_by_merge_actor(verifier: &Verifier, envelope: &Envelope, realm: &
         && verifier.trust_policy().keys.iter().any(|k| {
             k.role == Role::MergeActor
                 && envelope.author == k.subject
-                && covers(k, envelope, realm)
+                && covers(verifier, k, envelope, realm)
                 && !is_revoked(verifier, envelope, k)
         })
 }
 
-/// Whether the key speaks for the realm and had not expired when the tuple was written.
-fn covers(key: &TrustedKey, envelope: &Envelope, realm: &str) -> bool {
+/// Whether the key speaks for the realm, and was known already and had not expired when the
+/// tuple was written.
+fn covers(verifier: &Verifier, key: &TrustedKey, envelope: &Envelope, realm: &str) -> bool {
     key.realms.iter().any(|r| r == realm)
+        && envelope.rev >= verifier.known_since(&key.key_id)
         && key
             .not_after
             .map_or(true, |t| envelope.created_at.0 <= t.timestamp_millis())
@@ -119,13 +157,19 @@ pub fn check_change(
 ///
 /// That holds also if the owner's key is revoked later, whatever for. The realm has not
 /// stopped using the contract by that, and to act as if it had could break it. A present owner
-/// who declares the dependency takes it over, and can then withdraw it. Once the revocation is
-/// published, the former owner can neither declare nor withdraw anything.
+/// who declares the dependency takes it over, and can then withdraw it.
+///
+/// So a declaration counts if it was made before the revocation was published. A withdrawal
+/// does not, if it was made when the key was not to be trusted any more: it would free the
+/// removal of what the realm still uses. In doubt, the dependency is in force.
 #[derive(Debug, Default)]
 pub struct Dependencies {
     /// Those in force, whether or not the tuple is still there, in the order they were
     /// declared.
     pub in_force: Vec<Typed<Dependency>>,
+    /// By the id of a dependency in force: the revision since which the realm has depended on
+    /// the contract without a break, whoever has declared it again in between.
+    pub since: BTreeMap<u64, u64>,
     /// By the id of a dependency in force whose tuple is gone: the principal that took it.
     pub taken: BTreeMap<u64, String>,
     /// Ids of those in force that were declared with a key that is revoked by now.
@@ -150,14 +194,11 @@ impl Dependencies {
         let mut found = Dependencies::default();
         let mut live = BTreeMap::<u64, Typed<Dependency>>::new();
         let mut declared = BTreeMap::<(String, String), Typed<Dependency>>::new();
-        let revoked = revocations(space, space_name, verifier).await?;
-        // Whether the author was known as an owner when the envelope was stamped.
+        // Whether the author passed for an owner when the envelope was stamped.
         let was_owner = |envelope: &Envelope, realm: &str| {
             owners_keys(verifier, envelope, realm).any(|key| {
-                !is_revoked(verifier, envelope, key)
-                    || revoked
-                        .get(&key.key_id)
-                        .map_or(true, |published| envelope.rev < *published)
+                let revoked = verifier.revoked_since(&key.key_id);
+                !is_revoked(verifier, envelope, key) || revoked.map_or(true, |r| envelope.rev < r)
             })
         };
         let mut since = 0;
@@ -183,7 +224,10 @@ impl Dependencies {
                         };
                         let did = was_owner(&d.envelope, &d.realm);
                         if counts(&d) || (did && !declared.get(&key).is_some_and(counts)) {
-                            declared.insert(key, d.clone());
+                            let before = declared.insert(key, d.clone());
+                            let before = before.and_then(|b| found.since.remove(&b.id()));
+                            let since = before.unwrap_or(d.envelope.rev);
+                            found.since.insert(id, since);
                         }
                         live.insert(id, d);
                     }
@@ -199,7 +243,8 @@ impl Dependencies {
                             created_at: event.at,
                             ..d.envelope.clone()
                         };
-                        let own = taker == d.envelope.author && was_owner(&then, &d.realm);
+                        let own = taker == d.envelope.author
+                            && written_by_owner(verifier, &then, &d.realm);
                         if expired || own {
                             declared.remove(&key);
                         } else {
@@ -213,6 +258,7 @@ impl Dependencies {
         found.in_force = declared.into_values().collect();
         found.in_force.sort_by_key(Typed::id);
         let kept: BTreeSet<u64> = found.in_force.iter().map(Typed::id).collect();
+        found.since.retain(|id, _| kept.contains(id));
         found.taken.retain(|id, _| kept.contains(id));
         let foreign = |d: &&Typed<Dependency>| !written_by_owner(verifier, &d.envelope, &d.realm);
         let orphaned = found.in_force.iter().filter(foreign);
@@ -223,24 +269,95 @@ impl Dependencies {
     }
 }
 
-/// By key, the revision at which its revocation was published first.
-async fn revocations(
-    space: &(impl Space + ?Sized),
-    space_name: &str,
-    verifier: &Verifier,
-) -> Result<BTreeMap<KeyId, u64>, VocabError> {
-    let mut found = BTreeMap::new();
-    let template = TrustPolicy::template_in(space_name);
-    for tuple in scan_kind(space, &template, usize::MAX).await?.items {
-        let Ok(policy) = verifier.read_trust_policy(&tuple.item.envelope) else {
-            continue;
-        };
-        for revocation in policy.revoked {
-            let first = found.entry(revocation.key_id).or_insert(tuple.envelope.rev);
-            *first = tuple.envelope.rev.min(*first);
+/// A merge that a realm's merge actor has announced and not called off.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Announced {
+    /// The tuple by which it did so.
+    pub first: Typed<MergeIntent>,
+    /// The latest one that says the same, if the first was put back since. It need not be
+    /// there either.
+    pub intent: Typed<MergeIntent>,
+    /// Whether that one is there.
+    pub is_there: bool,
+}
+
+/// Since when the merge of a candidate into a realm has been decided on, by the first tuples
+/// of what was [`Announced`]. The merge record can be much later than that: it is made again
+/// if the key that signed it is revoked.
+pub fn decided_at<'a>(
+    first: impl IntoIterator<Item = &'a Typed<MergeIntent>>,
+    realm: &str,
+    candidate: &CommitId,
+) -> Option<u64> {
+    let of_it = first.into_iter();
+    let of_it = of_it.filter(|i| i.realm == realm && i.candidate == *candidate);
+    of_it.map(|i| i.envelope.rev).min()
+}
+
+impl Announced {
+    /// Reads the history of the merge intents for one realm, or for all.
+    ///
+    /// The hub lets every merge actor take every intent, so that one is gone does not say
+    /// that the merge was called off: only a merge actor of the realm can do that. An intent
+    /// made with a key that is revoked by now counts, as somebody has to look whether the
+    /// merge is in the branch.
+    pub async fn read(
+        space: &(impl Space + ?Sized),
+        space_name: &str,
+        verifier: &Verifier,
+        realm: Option<&str>,
+    ) -> Result<Vec<Self>, VocabError> {
+        let which = realm.map_or(Constraint::Exists, Constraint::from);
+        let template = MergeIntent::template_in(space_name).realm(which);
+        let ever = verifier.without_revocations();
+        let mut found = Vec::<Announced>::new();
+        let mut since = 0;
+        loop {
+            let batch = space
+                .events(&template, since, EVENTS, Duration::ZERO)
+                .await?;
+            if batch.events.is_empty() {
+                return Ok(found);
+            }
+            since = batch.next_rev;
+            for event in batch.events {
+                let Ok(intent) = Typed::<MergeIntent>::try_from(event.tuple) else {
+                    continue;
+                };
+                match event.kind {
+                    EventKind::Out
+                        if written_by_merge_actor(&ever, &intent.envelope, &intent.realm) =>
+                    {
+                        // It may have been put back.
+                        let same = |a: &Announced| !a.is_there && a.intent.item == intent.item;
+                        let first = found.iter().find(|a| same(a)).map(|a| a.first.clone());
+                        found.retain(|a| !same(a));
+                        found.push(Announced {
+                            first: first.unwrap_or_else(|| intent.clone()),
+                            intent,
+                            is_there: true,
+                        });
+                    }
+                    EventKind::Taken => {
+                        let then = Envelope {
+                            rev: event.rev,
+                            created_at: event.at,
+                            ..intent.envelope.clone()
+                        };
+                        let own = event.principal.as_ref() == Some(&intent.envelope.author)
+                            && written_by_merge_actor(verifier, &then, &intent.realm);
+                        let known = |a: &Announced| a.intent.id() == intent.id();
+                        if own {
+                            found.retain(|a| !known(a));
+                        } else if let Some(a) = found.iter_mut().find(|a| known(a)) {
+                            a.is_there = false;
+                        }
+                    }
+                    _ => {}
+                }
+            }
         }
     }
-    Ok(found)
 }
 
 /// Merge records, sorted into those that count and those that do not.

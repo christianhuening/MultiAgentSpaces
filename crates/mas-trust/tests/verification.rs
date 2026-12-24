@@ -422,7 +422,9 @@ fn a_statement_holds_only_in_the_space_it_was_made_for() {
             );
         }
         // Another trust policy does not make another space.
-        there.update(&sign(newer.clone(), &root())).unwrap();
+        there
+            .update(&sign(newer.clone(), &root()), Observed::default())
+            .unwrap();
     }
     // What nobody has signed is refused for that, whatever space it names.
     let mut forged = bound[1].clone();
@@ -609,21 +611,68 @@ fn trust_policy_updates_only_go_forward() {
         tp.trust_domain = domain.into();
         sign(tp, &root())
     };
-    v.update(&version(2, "dev.example")).unwrap();
-    v.update(&version(2, "dev.example")).unwrap();
+    let seen = Observed::default();
+    v.update(&version(2, "dev.example"), seen).unwrap();
+    v.update(&version(2, "dev.example"), seen).unwrap();
     for stale in [version(1, "dev.example"), version(2, "other")] {
         assert!(matches!(
-            v.update(&stale),
+            v.update(&stale, seen),
             Err(TrustError::TrustPolicyRollback { current: 2, .. })
         ));
     }
     let mut tp = trust_policy();
     tp.version = 3;
     assert!(matches!(
-        v.update(&sign(tp, &key(99))),
+        v.update(&sign(tp, &key(99)), seen),
         Err(TrustError::NotSignedByRoot)
     ));
     assert_eq!(v.trust_policy().version, 2);
+}
+
+/// In whichever order the versions are read, and whichever of them are out of date by then.
+#[test]
+fn it_is_known_since_when_a_key_counts_and_since_when_it_does_not() {
+    let next = key(9);
+    let mut second = trust_policy();
+    second.version = 2;
+    let of_merge_b = second.keys.iter().find(|k| k.subject == "merge-b");
+    let successor = TrustedKey {
+        key_id: next.key_id(),
+        public: next.public(),
+        ..of_merge_b.unwrap().clone()
+    };
+    second.keys.push(successor);
+    second.revoked.push(Revocation {
+        key_id: merge_b().key_id(),
+        distrust_from_rev: 20,
+    });
+    let mut third = second.clone();
+    third.version = 3;
+    let versions = [(trust_policy(), 3), (second, 30), (third, 40)];
+    let versions = versions.map(|(policy, rev)| (sign(policy, &root()), rev));
+    for order in [[0, 1, 2], [2, 1, 0], [1, 2, 0]] {
+        let mut v = Verifier::new(root().public(), SPACE, &versions[order[0]].0).unwrap();
+        // Nobody has said yet.
+        assert_eq!(v.known_since(&next.key_id()), 0);
+        assert_eq!(v.revoked_since(&merge_b().key_id()), None);
+        for i in order {
+            let (envelope, rev) = &versions[i];
+            // Refused if there was a newer one, but heard.
+            let _ = v.update(envelope, Observed::at(*rev, t(1)));
+        }
+        assert_eq!(v.trust_policy().version, 3);
+        let known = [merge_b(), next.clone()].map(|k| v.known_since(&k.key_id()));
+        assert_eq!(known, [3, 30]);
+        let revoked = [merge_b(), next.clone()].map(|k| v.revoked_since(&k.key_id()));
+        assert_eq!(revoked, [Some(30), None]);
+    }
+
+    // What the root did not sign teaches nothing.
+    let mut v = verifier();
+    let forged = sign(trust_policy(), &key(99));
+    v.update(&forged, Observed::at(1, t(1))).unwrap_err();
+    v.update(&versions[0].0, Observed::at(5, t(1))).unwrap();
+    assert_eq!(v.known_since(&merge_b().key_id()), 5);
 }
 
 /// Whoever may put up trust policies in one space cannot bring those of another into force
@@ -638,8 +687,7 @@ fn a_trust_policy_holds_only_in_the_space_it_was_made_for() {
     let mut v = verifier();
     for refused in [
         Verifier::new(root().public(), SPACE, &other).map(drop),
-        v.update(&other),
-        v.read_trust_policy(&other).map(drop),
+        v.update(&other, Observed::default()),
     ] {
         let why = refused.unwrap_err().to_string();
         let expected = "statement was made for space \"space-2\", this is space \"space-1\"";
@@ -657,7 +705,8 @@ fn a_trust_policy_holds_only_in_the_space_it_was_made_for() {
     let payload = canonical_json(&statement).unwrap();
     let mut nowhere = DsseEnvelope::unsigned(IN_TOTO_PAYLOAD_TYPE, &payload);
     nowhere.add_signature(&root()).unwrap();
-    let why = v.update(&nowhere).unwrap_err().to_string();
+    let why = v.update(&nowhere, Observed::default()).unwrap_err();
+    let why = why.to_string();
     assert!(why.contains("missing field `audience`"), "{why}");
 }
 
