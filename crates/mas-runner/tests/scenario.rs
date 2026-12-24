@@ -312,7 +312,9 @@ class T(unittest.TestCase):
         let cut_off = s.verify_with(&runner, &request).await;
         std::fs::remove_file(file).unwrap();
         assert_eq!(cut_off.result(), Failed);
-        assert_eq!(cut_off.run().failed_tests, [problem, "test_x.T.test_a"]);
+        let mut failed = [problem, "mas-runner:interrupted:test_x.T.test_a"];
+        failed.sort();
+        assert_eq!(cut_off.run().failed_tests, failed);
         let mut seen = vec![cut_off];
         seen.append(&mut rest);
         assert!(!satisfied_from(&s, &base, &expanded, &noop, &seen));
@@ -463,6 +465,13 @@ for i, v in enumerate(prov.CASES):
     s.merge_expand(&second).await;
     let again = s.expand_record(&a, &first).to_tuple(DEFAULT_SPACE).unwrap();
     s.handle(&b).out(again, Default::default()).await.unwrap();
+    // Nor does a newer one from another space of the same people.
+    let elsewhere = s.expand_record_for("elsewhere", &a, &first);
+    let elsewhere = elsewhere.to_tuple(DEFAULT_SPACE).unwrap();
+    s.handle(&a)
+        .out(elsewhere, Default::default())
+        .await
+        .unwrap();
     assert_eq!(declared(second, "two").await, 2);
 }
 

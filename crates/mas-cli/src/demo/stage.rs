@@ -167,7 +167,7 @@ impl Stage {
     /// Stops everything that still runs, the hub last. Returns what went wrong.
     pub(super) async fn stop_all(&mut self) -> Vec<Error> {
         let hub = self.running.remove(HUB);
-        for running in self.running.values() {
+        for running in self.running.values_mut() {
             running.process.terminate();
         }
         let mut names: Vec<_> = self.running.keys().cloned().collect();

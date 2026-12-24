@@ -36,16 +36,25 @@ const SETTLE: Duration = Duration::from_secs(30);
 type ToolResult = Result<String, String>;
 
 /// The tool list of a request; `run_command` is offered only if it can be used.
-pub(super) fn definitions(commands: &CommandAccess) -> Value {
-    let mut tools = all_definitions();
-    if let (CommandAccess::Disabled, Some(tools)) = (commands, tools.as_array_mut()) {
+pub(super) fn definitions(config: &ApiConfig) -> Value {
+    let mut tools = all_definitions(&config.readable);
+    if let (CommandAccess::Disabled, Some(tools)) = (&config.commands, tools.as_array_mut()) {
         tools.retain(|tool| tool["name"] != RUN_COMMAND);
     }
     tools
 }
 
-fn all_definitions() -> Value {
-    let path = json!({"type": "string", "description": "Path relative to the workspace root"});
+fn all_definitions(readable: &[String]) -> Value {
+    let root = "Path relative to the workspace root";
+    let path = json!({"type": "string", "description": root});
+    let to_read = match readable {
+        [] => path.clone(),
+        dirs => {
+            let dirs = dirs.join(", ");
+            let more = format!("{root}. Can also lie in {dirs}, if that is there");
+            json!({"type": "string", "description": more})
+        }
+    };
     json!([
         {
             "name": "read_file",
@@ -53,7 +62,7 @@ fn all_definitions() -> Value {
                             run_command tool, use it (for example sed -n) to read a part.",
             "input_schema": {
                 "type": "object",
-                "properties": {"path": path},
+                "properties": {"path": to_read},
                 "required": ["path"]
             }
         },
@@ -76,7 +85,7 @@ fn all_definitions() -> Value {
                             slash. Use \".\" for the workspace root.",
             "input_schema": {
                 "type": "object",
-                "properties": {"path": path},
+                "properties": {"path": to_read},
                 "required": ["path"]
             }
         },
@@ -150,6 +159,8 @@ pub(super) struct Toolbox {
     /// Handle through which all file access goes; it cannot be left, not even through
     /// symlinks that are changed while a call is running.
     root: Arc<Dir>,
+    /// The same for what may be read outside, by the path that leads there.
+    readable: Vec<(String, Arc<Dir>)>,
     workspace: PathBuf,
     hidden_env: Vec<OsString>,
     command_timeout: Duration,
@@ -196,8 +207,18 @@ impl Toolbox {
                     source,
                 }
             })?;
+        let mut readable = Vec::new();
+        for path in &config.readable {
+            let dir = workspace.join(path);
+            match Dir::open_ambient_dir(&dir, cap_std::ambient_authority()) {
+                Ok(dir) => readable.push((path.clone(), Arc::new(dir))),
+                Err(source) if source.kind() == std::io::ErrorKind::NotFound => {}
+                Err(source) => return Err(HarnessError::Workspace { path: dir, source }),
+            }
+        }
         Ok(Self {
             root: Arc::new(root),
+            readable,
             workspace: workspace.to_owned(),
             hidden_env: std::env::vars_os()
                 .map(|(name, _)| name)
@@ -259,7 +280,7 @@ impl Toolbox {
         let max = self.max_output;
         match name {
             "read_file" => {
-                let path = confined(&parse::<PathInput>(input)?.path)?;
+                let (root, path) = self.to_read(&parse::<PathInput>(input)?.path)?;
                 let secrets = self.secrets.clone();
                 self.blocking(move || read_file(&root, &path, max, &secrets))
                     .await
@@ -271,7 +292,7 @@ impl Toolbox {
                     .await
             }
             "list_dir" => {
-                let path = confined(&parse::<PathInput>(input)?.path)?;
+                let (root, path) = self.to_read(&parse::<PathInput>(input)?.path)?;
                 let secrets = self.secrets.clone();
                 self.blocking(move || list_dir(&root, &path, max, &secrets))
                     .await
@@ -288,6 +309,21 @@ impl Toolbox {
             }
             _ => Err(format!("there is no tool named {name:?}")),
         }
+    }
+
+    /// The directory that a path to be read lies in, and the rest of the path.
+    fn to_read(&self, path: &str) -> Result<(Arc<Dir>, PathBuf), String> {
+        for (prefix, dir) in &self.readable {
+            if let Ok(rest) = Path::new(path).strip_prefix(prefix) {
+                let rest = rest.to_str().filter(|rest| !rest.is_empty()).unwrap_or(".");
+                return Ok((Arc::clone(dir), confined(rest)?));
+            }
+        }
+        let path = confined(path).map_err(|refused| match self.readable.as_slice() {
+            [] => refused,
+            [(dir, _), ..] => format!("{refused}, or one that begins with {dir}"),
+        })?;
+        Ok((Arc::clone(&self.root), path))
     }
 
     async fn run_command(&self, line: &str, timeout: Duration) -> ToolResult {
@@ -577,6 +613,58 @@ mod tests {
         );
     }
 
+    /// The provider's code beside a consumer's checkout, for one.
+    #[tokio::test]
+    async fn what_is_readable_outside_can_be_read_but_not_changed() {
+        let temp = tempfile::tempdir().unwrap();
+        let (workspace, beside) = (temp.path().join("workspace"), temp.path().join("fixture"));
+        for dir in [&workspace, &beside.join("prices")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(beside.join("prices/api.py"), format!("cents # {SECRET}")).unwrap();
+        std::fs::write(temp.path().join("other"), "other").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("../other", beside.join("link")).unwrap();
+        let mut config = ApiConfig::new("m", "http://127.0.0.1:1", 1, "KEY");
+        config.readable = vec!["../fixture".into(), "../not-there".into()];
+        let tools = Toolbox::open(&workspace, &config, Secrets::new(SECRET)).unwrap();
+
+        let read = |path: &str| json!({ "path": path });
+        let listed = tools.call("list_dir", &read("../fixture")).await;
+        assert!(listed.unwrap().contains("prices/"));
+        let file = read("../fixture/prices/api.py");
+        let text = tools.call("read_file", &file).await.unwrap();
+        assert!(
+            text.starts_with("cents # ") && !text.contains(SECRET),
+            "{text}"
+        );
+
+        for path in [
+            "../fixture/../other",
+            "../fixture/link",
+            "../fixture2",
+            "../other",
+            "..",
+        ] {
+            for tool in ["read_file", "list_dir"] {
+                let result = tools.call(tool, &read(path)).await;
+                assert!(result.is_err(), "{tool} {path}: {result:?}");
+            }
+        }
+        let refused = tools.call("read_file", &read("../other")).await;
+        assert!(refused.unwrap_err().contains("../fixture"));
+        for path in ["../fixture/prices/api.py", "../fixture/new"] {
+            let write = json!({"path": path, "content": "x"});
+            assert!(tools.call("write_file", &write).await.is_err(), "{path}");
+        }
+        assert!(!beside.join("new").exists());
+
+        let shown = definitions(&config).to_string();
+        assert!(shown.contains("../fixture"), "{shown}");
+        config.readable.clear();
+        assert!(!definitions(&config).to_string().contains("fixture"));
+    }
+
     #[tokio::test]
     async fn commands_report_status_and_clip_output() {
         let dir = tempfile::tempdir().unwrap();
@@ -665,7 +753,9 @@ mod tests {
     #[tokio::test]
     async fn commands_need_permission_and_can_be_wrapped() {
         let names = |access: &CommandAccess| {
-            let tools = definitions(access);
+            let mut config = ApiConfig::new("m", "http://127.0.0.1:1", 1, "KEY");
+            config.commands = access.clone();
+            let tools = definitions(&config);
             let names = tools.as_array().unwrap().iter();
             names
                 .map(|tool| tool["name"].as_str().unwrap().to_owned())

@@ -1119,7 +1119,7 @@ kind! {
     fields {
         /// Id of the patch tuple.
         patch: u64,
-        /// Key of the task it answered.
+        /// Key of the task that its step consumed, or [`NONE`](crate::NONE).
         task: String,
     }
     payload {

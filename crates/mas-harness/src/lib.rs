@@ -76,6 +76,7 @@ pub use cli::{
 pub use error::HarnessError;
 pub use event::{BillingPath, Caps, HarnessEvent, LimitKind, Mode};
 pub use mock::MockHarness;
+pub use process::exit_status;
 
 /// Something that can work on a [`Brief`] inside a workspace directory.
 #[async_trait]

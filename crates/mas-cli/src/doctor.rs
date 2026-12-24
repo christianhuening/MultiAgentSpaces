@@ -5,12 +5,13 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use mas_trust::{Digest, KeyId, Role, Verifier};
-use mas_vocab::kinds::{Delegation, Realm};
+use mas_vocab::kinds::{Delegation, Policy, Realm};
 use mas_vocab::{
     realm_by_owner, roles, scan_pages, written_by_owner, BlobStore, Dependencies, Kind, Typed,
 };
 use serde::Serialize;
 
+use crate::actors::API_BUDGET;
 use crate::checkout::Checkout;
 use crate::participant::Participant;
 use crate::process::{command, run};
@@ -123,9 +124,17 @@ pub async fn examine(p: &Participant, agent: &Agent) -> Report {
     }
     programs(p, &role, &mut report).await;
     if role == roles::AGENT {
-        look_for_agent(agent, &mut report).await;
+        look_for_agent(p, agent, &mut report).await;
     }
     if let Some(verifier) = verifier {
+        match p.check_policies(&verifier).await {
+            Ok(warnings) => {
+                for warning in warnings {
+                    report.warn("signatures", warning);
+                }
+            }
+            Err(e) => report.fail("signatures", e.to_string()),
+        }
         if let Err(e) = repositories(p, &role, &verifier, &mut report).await {
             report.fail("repositories", e.to_string());
         }
@@ -344,7 +353,10 @@ async fn programs(p: &Participant, role: &str, report: &mut Report) {
     }
 }
 
-async fn look_for_agent(agent: &Agent, report: &mut Report) {
+async fn look_for_agent(p: &Participant, agent: &Agent, report: &mut Report) {
+    if matches!(agent, Agent::Api(_)) && p.profile.worker.max_budget_usd.is_some() {
+        report.fail("limits", API_BUDGET);
+    }
     match agent {
         Agent::Claude(program) => match version(program).await {
             Ok(v) => report.ok(
@@ -385,10 +397,17 @@ async fn repositories(
     if let (roles::AGENT, Some(person)) = (role, &p.profile.person) {
         let delegated = Delegation::template_in(name).grantee(person);
         let delegated = scan_pages(p.space(), &delegated, PAGE).await?.items;
-        let genuine = delegated.iter().filter(|d| {
-            d.verify(verifier).is_ok() && written_by_owner(verifier, &d.envelope, &d.realm)
-        });
-        wanted.extend(genuine.map(|d| d.realm.clone()));
+        // Those of strangers are nothing to look into.
+        let by_owner = |d: &&Typed<Delegation>| written_by_owner(verifier, &d.envelope, &d.realm);
+        for d in delegated.iter().filter(by_owner) {
+            match d.verify(verifier) {
+                Ok(_) => wanted.push(d.realm.clone()),
+                Err(e) => report.warn(
+                    &format!("delegation from realm {}", d.realm),
+                    format!("tuple {} does not count: {e}", d.id()),
+                ),
+            }
+        }
         // Its tests run against the providers' checkouts, too.
         let provides = |r: &&Typed<Realm>| !r.provides.is_empty();
         wanted.extend(all.iter().filter(provides).map(|r| r.realm.clone()));
@@ -470,6 +489,7 @@ async fn tests(
     let python = python.unwrap_or(Path::new("python3"));
     let name = &p.profile.space;
     let dependencies = Dependencies::read(p.space(), name, verifier, None).await?;
+    let skips = allowed_skips(p, verifier).await?;
     for (provider, (tuple, provided)) in checkouts {
         for contract in &tuple.provides {
             let consumers = dependencies.in_force.iter();
@@ -485,7 +505,30 @@ async fn tests(
                 let (root, dir) = (checkout.root(), &tuple.test_dir);
                 match own_tests(python, root, dir, provided.root()).await {
                     Ok(done) if done.failed.is_empty() => {
-                        report.ok(&what, format!("{} run, none fails", done.tests.len()));
+                        let (skipped, run) = (done.skipped.len(), done.tests.len());
+                        let strict = [realm, provider.as_str()]
+                            .into_iter()
+                            .filter_map(|r| Some((*skips.get(r)?, r)))
+                            .filter(|(most, _)| skipped > *most as usize)
+                            .min();
+                        match strict {
+                            Some((most, whose)) => report.fail(
+                                &what,
+                                format!(
+                                    "none fails, but {skipped} of {run} are skipped: {}. The \
+                                     policy of {whose} allows {most}, so no run of them counts. \
+                                     Either see that they run here, or let the owner of {whose} \
+                                     set max_skipped under [realms.policy] in the manifest and \
+                                     apply it",
+                                    done.skipped.join(", ")
+                                ),
+                            ),
+                            None if skipped > 0 => report.ok(
+                                &what,
+                                format!("{} run, none fails, {skipped} are skipped", run - skipped),
+                            ),
+                            None => report.ok(&what, format!("{run} run, none fails")),
+                        }
                     }
                     Ok(done) => report.fail(
                         &what,
@@ -502,6 +545,22 @@ async fn tests(
         }
     }
     Ok(())
+}
+
+/// How many tests may be skipped, by the newest policy of each realm. That of a provider also
+/// judges the tests of its consumers, when the old behaviour is removed.
+async fn allowed_skips(p: &Participant, verifier: &Verifier) -> Result<BTreeMap<String, u32>> {
+    let template = Policy::template_in(&p.profile.space);
+    let mut found = scan_pages(p.space(), &template, PAGE).await?.items;
+    found.sort_by_key(|t| verifier.policy_version(&t.item.envelope, &t.realm, t.observed()));
+    let mut allowed = BTreeMap::new();
+    for tuple in &found {
+        let verified = tuple.verify(verifier).ok();
+        if let Some(policy) = verified.as_ref().and_then(|v| v.get::<mas_trust::Policy>()) {
+            allowed.insert(tuple.realm.clone(), policy.non_vacuity.max_skipped);
+        }
+    }
+    Ok(allowed)
 }
 
 /// The first line of a message and the last, which with a Python traceback has the cause.

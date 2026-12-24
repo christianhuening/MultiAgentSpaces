@@ -17,7 +17,9 @@ use serde::Serialize;
 use super::manifest::Part;
 use super::{Identity, Manifest};
 use crate::evidence::read_root_key;
-use crate::files::{check_private, create_private, create_private_dir, random_token};
+use crate::files::{
+    check_private, create_private, create_private_dir, private_temp_dir, random_token,
+};
 use crate::profile::{
     without_values, FlowTuning, MergeTuning, Profile, RunnerTuning, Token, WorkerTuning,
 };
@@ -74,14 +76,8 @@ pub fn init(manifest: &Manifest, dir: &Path, root_key: Option<&Path>) -> Result<
         _ => Path::new("."),
     };
     std::fs::create_dir_all(parent).map_err(Error::io(parent))?;
-    let draft = tempfile::Builder::new()
-        .prefix(".mas-init-")
-        .tempdir_in(parent)
-        .map_err(Error::io(parent))?;
+    let draft = private_temp_dir(Some(parent), ".mas-init-")?;
     let place = draft.path();
-    #[cfg(unix)]
-    std::fs::set_permissions(place, std::os::unix::fs::PermissionsExt::from_mode(0o700))
-        .map_err(Error::io(place))?;
 
     let root = match root_key {
         Some(path) => {
@@ -165,7 +161,7 @@ pub fn reissue(
     }
 
     let policy_file = dir.join("operator").join(TRUST_POLICY_FILE);
-    let trust = Verifier::new(public, &read_envelope(&policy_file)?)
+    let trust = Verifier::new(public, &manifest.space_id, &read_envelope(&policy_file)?)
         .map_err(|e| Error::new(format!("{}: {e}", policy_file.display())))?
         .trust_policy()
         .clone();
@@ -330,6 +326,12 @@ impl Desk<'_> {
                     "{identity}: mas apply signs the policies again that no longer count. Test \
                      kits and delegations from revision {rev} on do not count either; a change \
                      under way that pins such a kit cannot be finished"
+                ));
+                self.issued.to_do.push(format!(
+                    "whoever owns the realms of {identity} from now on: apply them before old \
+                     behaviour of a contract that they consume is removed (mas apply, or mas \
+                     apply --withdraw for what they consume no longer). Until then the \
+                     dependencies stay in force as they were declared, and the removal waits"
                 ));
             }
             if self.replaced.insert(identity.clone()) && identity.signs_as().is_none() {
@@ -687,9 +689,8 @@ impl Desk<'_> {
         if trust_changed {
             first.push(
                 "publish the trust policy and what else has changed: mas apply. The flow rules, \
-                 the runner and the merge actors follow a new trust policy by themselves. A \
-                 worker checks delegations by the one it started with: start workers again that \
-                 are to work under a delegation signed with a new key"
+                 the runner, the merge actors and the workers follow a new trust policy by \
+                 themselves"
                     .into(),
             );
         }
@@ -701,10 +702,11 @@ impl Desk<'_> {
         let manifest = self.manifest;
         let mut text = format!(
             "Who gets what for space {} (trust policy version {})\n\n\
-             Every .toml file holds a token and every .json file but root.pub.json and\n\
-             trust-policy.json a private key: hand each directory to its receiver over a\n\
-             channel you trust, with mode 0600 for the files, and to nobody else. Paths in the\n\
-             files are relative to them, so keep the files of a directory together.\n\n",
+             Every profile (.toml except hub/server.toml) holds a token, and every .json file\n\
+             but root.pub.json and trust-policy.json a private key: hand each directory to its\n\
+             receiver over a channel you trust, with mode 0600 for the files, and to nobody\n\
+             else. Paths in the files are relative to them, so keep the files of a directory\n\
+             together.\n\n",
             manifest.space_id, self.trust.version
         );
         let mut say = |what: &str, lines: &[String]| {
@@ -775,7 +777,7 @@ impl Desk<'_> {
             if !owned.is_empty() {
                 lines.push(format!(
                     "owner.toml: {} as the owner of {}, for mas apply, kit publish, propose, \
-                     delegate and close.",
+                     delegate, close and problem.",
                     person.name,
                     owned.join(", ")
                 ));
@@ -829,7 +831,8 @@ fn set_aside(path: &Path, version: u64) -> Result<()> {
 /// What an agent's profile says about its limits as long as it sets none.
 const LIMITS: &str = "
 # Limits for each task that the agent works on. Without this table a task may take an hour,
-# and nothing limits its turns or its cost.
+# and nothing limits its turns or its cost; with --harness api it may take 100 turns.
+# max_budget_usd is for --harness claude: with --harness api a worker that has it does not start.
 # [worker]
 # max_wall_clock = \"60m\"
 # max_turns = 100

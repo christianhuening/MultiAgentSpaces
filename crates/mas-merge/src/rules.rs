@@ -82,7 +82,9 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             let result = match current.as_mut() {
                 Some(v) => v.update(&t.item.envelope),
                 None => {
-                    Verifier::new(self.root.clone(), &t.item.envelope).map(|v| *current = Some(v))
+                    let space_id = &self.config.space_id;
+                    Verifier::new(self.root.clone(), space_id, &t.item.envelope)
+                        .map(|v| *current = Some(v))
                 }
             };
             if let Err(e) = result {

@@ -1,8 +1,10 @@
-//! Files that hold secrets.
+//! Files that hold secrets, and directories that nobody else may look into.
 
 use std::fs;
 use std::io::Write;
 use std::path::Path;
+
+use tempfile::TempDir;
 
 use crate::{Error, Result};
 
@@ -31,6 +33,20 @@ pub fn create_private_dir(path: &Path) -> Result<()> {
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
     builder.create(path).map_err(Error::io(path))
+}
+
+/// Creates a temporary directory that only its owner may enter, in `parent` or the usual
+/// place. It is removed when this is dropped. The name begins with `prefix`.
+///
+/// Checkouts of private repositories go there, and the usual place is open to everybody.
+pub fn private_temp_dir(parent: Option<&Path>, prefix: &str) -> Result<TempDir> {
+    let usual = tempfile::env::temp_dir();
+    let parent = parent.unwrap_or(&usual);
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(prefix);
+    #[cfg(unix)]
+    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+    builder.tempdir_in(parent).map_err(Error::io(parent))
 }
 
 /// Refuses a file that others than its owner may read or write.

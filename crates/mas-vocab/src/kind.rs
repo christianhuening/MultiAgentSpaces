@@ -121,7 +121,7 @@ pub trait Kind: Sized + Send + Sync {
 }
 
 /// A kind whose payload carries a signed statement a [`Verifier`] can judge. (The
-/// trust policy is not one: only [`Verifier::new`] and [`Verifier::update`] take it.)
+/// trust policy is not one: only the root signs it, and [`Verifier::verify`] refuses it.)
 pub trait SignedKind: Kind {
     /// The predicate type of the statement.
     type Statement: Predicate;

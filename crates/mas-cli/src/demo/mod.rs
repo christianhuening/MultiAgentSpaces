@@ -8,12 +8,13 @@ mod tell;
 
 use std::io::IsTerminal;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 use mas_demo::{names, CONTRACT};
-use tempfile::TempDir;
+use tokio_util::sync::CancellationToken;
 
+use crate::actors::WorkDir;
 use crate::cli::args::{Demo, DemoHarness};
 use crate::cli::End;
 use crate::profile::WorkerTuning;
@@ -27,27 +28,16 @@ use tell::Teller;
 /// Time to think again before a subscription is used.
 const SECOND_THOUGHTS: Duration = Duration::from_secs(5);
 
-/// Where the world is.
-enum Place {
-    Given(PathBuf),
-    Temporary(TempDir),
+/// Why there is no happy end.
+struct Failure {
+    why: Error,
+    /// Whether the world may help to find out more.
+    look: bool,
 }
 
-impl Place {
-    fn choose(dir: Option<PathBuf>) -> Result<Self> {
-        if let Some(dir) = dir {
-            return Ok(Place::Given(dir));
-        }
-        let made = tempfile::Builder::new().prefix("mas-demo-").tempdir();
-        let made = made.map_err(Error::io(&std::env::temp_dir()))?;
-        Ok(Place::Temporary(made))
-    }
-
-    fn world(&self) -> PathBuf {
-        match self {
-            Place::Given(dir) => dir.clone(),
-            Place::Temporary(dir) => dir.path().join("world"),
-        }
+impl From<Error> for Failure {
+    fn from(why: Error) -> Self {
+        Failure { why, look: false }
     }
 }
 
@@ -88,6 +78,40 @@ async fn check_programs() -> Result<()> {
 pub async fn run(args: Demo, verbose: bool) -> Result<End> {
     let cancel = crate::stop_token(false)?;
     check_programs().await?;
+    // For everything temporary, so that it is found after a crash. The world is in there as
+    // well unless it was given a place.
+    let scratch = WorkDir::open(None, "demo")?;
+    let _ = tempfile::env::override_temp_dir(scratch.path());
+    let (given, keep) = (args.dir.clone(), args.keep);
+    let world = given.clone().unwrap_or(scratch.path().join("world"));
+
+    // When this returns, every process has ended or was killed.
+    let ended = play(args, &world, verbose, &cancel).await;
+    let keep = given.is_none()
+        && match &ended {
+            Ok(_) => keep,
+            Err(failure) => failure.look,
+        };
+    let left = if keep {
+        if ended.is_err() {
+            eprintln!("Everything is still in {}.", world.display());
+        }
+        scratch.keep()
+    } else {
+        scratch.remove().await
+    };
+    if let Err(e) = left {
+        tracing::warn!("{e}");
+    }
+    ended.map_err(|failure| failure.why)
+}
+
+async fn play(
+    args: Demo,
+    world: &Path,
+    verbose: bool,
+    cancel: &CancellationToken,
+) -> std::result::Result<End, Failure> {
     let seconds = |n| Span(Duration::from_secs(n));
     let mut worker = WorkerTuning::default();
     let (agents, patience, pace) = match args.harness {
@@ -119,7 +143,6 @@ pub async fn run(args: Demo, verbose: bool) -> Result<End> {
     };
 
     let mut tell = Teller::new(verbose);
-    let place = Place::choose(args.dir)?;
     let port = args.port.map_or_else(free_port, Ok)?;
     let options = WorldOptions {
         fixtures: args.fixtures.unwrap_or_else(mas_demo::repo_fixtures_dir),
@@ -127,22 +150,20 @@ pub async fn run(args: Demo, verbose: bool) -> Result<End> {
         pace: Some(pace),
         worker,
     };
-    let told = introduce(&tell, &agents, &cancel).await;
-    if let Err(stop) = told {
-        return report(&tell, None, stop).await;
+    if let Err(stop) = introduce(&tell, &agents, cancel).await {
+        return Err(report(&tell, None, stop).await.into());
     }
 
     let made = async {
-        let world = WorldDir::create(&place.world(), &options).await?;
+        let world = WorldDir::create(world, &options).await?;
         Stage::open(world, patience, verbose, cancel.clone()).await
     };
     // Dropping what is half done stops the processes.
     let Some(made) = cancel.run_until_cancelled(made).await else {
-        return report(&tell, None, Stop::Interrupted).await;
+        return Err(report(&tell, None, Stop::Interrupted).await.into());
     };
     let mut stage = made?;
 
-    let world = place.world();
     tell.paragraph(&format!(
         "Repositories, keys, the hub's database and all logs are in {}.",
         world.display()
@@ -159,15 +180,7 @@ pub async fn run(args: Demo, verbose: bool) -> Result<End> {
     match told {
         Ok(()) => {
             let end = format!("\nThe demo took {:.0} s.", tell.seconds());
-            let keep = match place {
-                Place::Temporary(dir) if args.keep => {
-                    let _ = dir.keep();
-                    true
-                }
-                Place::Temporary(_) => false,
-                Place::Given(_) => true,
-            };
-            let more = if keep {
+            let more = if args.keep || args.dir.is_some() {
                 // Perhaps it was started by cargo and is not in PATH.
                 let mas = std::env::current_exe();
                 let mas = mas.map_or_else(|_| "mas".into(), |p| p.display().to_string());
@@ -182,20 +195,19 @@ pub async fn run(args: Demo, verbose: bool) -> Result<End> {
             } else {
                 " The directory is removed; keep it with --keep or --dir DIR.".into()
             };
-            tell.title(&(end + &more)).map_err(into_error)?;
-            Ok(End::Done)
+            let told = tell.title(&(end + &more));
+            told.map(|()| End::Done).map_err(|stop| Failure {
+                why: into_error(stop),
+                look: args.keep,
+            })
         }
         Err(stop) => {
-            let failed = !matches!(stop, Stop::Interrupted);
-            let end = report(&tell, Some(&mut stage), stop).await;
+            let look = !matches!(stop, Stop::Interrupted);
+            let why = report(&tell, Some(&mut stage), stop).await;
             for error in stage.stop_all().await {
                 tracing::warn!("{error}");
             }
-            if let (true, Place::Temporary(dir)) = (failed, place) {
-                let _ = dir.keep();
-                eprintln!("Everything is still in {}.", world.display());
-            }
-            end
+            Err(Failure { why, look })
         }
     }
 }
@@ -209,11 +221,7 @@ fn into_error(stop: Stop) -> Error {
     }
 }
 
-async fn introduce(
-    tell: &Teller,
-    agents: &Agents,
-    cancel: &tokio_util::sync::CancellationToken,
-) -> Told {
+async fn introduce(tell: &Teller, agents: &Agents, cancel: &CancellationToken) -> Told {
     tell.title("A breaking change travels through four services of four people\n")?;
     tell.paragraph(
         "Service a belongs to alice and provides the contract \"inventory\". Services b (bob), c \
@@ -234,10 +242,10 @@ async fn introduce(
     Ok(())
 }
 
-/// Says why the story ended early.
-async fn report(tell: &Teller, stage: Option<&mut Stage>, stop: Stop) -> Result<End> {
+/// Says how things stand, and returns why the story ended early.
+async fn report(tell: &Teller, stage: Option<&mut Stage>, stop: Stop) -> Error {
     let (what, on) = match stop {
-        Stop::Interrupted => return Err(Error::new("interrupted; all processes are stopped")),
+        Stop::Interrupted => return Error::new("interrupted; all processes are stopped"),
         Stop::Waited { what, on } => (format!("waited in vain for {what}"), on),
         Stop::Ended { name, how } => (format!("{name} ended with {how}"), vec![name]),
         Stop::Failed(error) => (error.to_string(), Vec::new()),
@@ -251,8 +259,8 @@ async fn report(tell: &Teller, stage: Option<&mut Stage>, stop: Stop) -> Result<
         eprintln!("\nWhere things stand:\n{}", crate::text::block(&status));
         eprintln!("{}", stage.tails(&on));
     }
-    Err(Error::new(format!(
+    Error::new(format!(
         "the demo failed after {:.0} s: {what}",
         tell.seconds()
-    )))
+    ))
 }

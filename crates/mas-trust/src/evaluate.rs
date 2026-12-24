@@ -2,7 +2,7 @@ use crate::digest::Digest;
 use crate::error::TrustError;
 use crate::policy::{Policy, RequireLine, SubjectSelector};
 use crate::statement::{
-    FixtureRef, Lineage, MergeRecord, OnOff, OracleClass, Phase, Statement, TaskRole,
+    Audience, FixtureRef, Lineage, MergeRecord, OnOff, OracleClass, Phase, Statement, TaskRole,
     TestExecution, TestResult, Verdict,
 };
 use crate::verifier::VerifiedStatement;
@@ -138,8 +138,8 @@ pub enum Reason {
     #[error("no signer has a role the policy accepts")]
     SignerRole,
     /// Made for another space.
-    #[error("evidence is for space {actual:?}")]
-    Audience { actual: String },
+    #[error("evidence was made for space {actual:?}, this is space {expected:?}")]
+    Audience { expected: String, actual: String },
     /// Made for another contract or target version.
     #[error("evidence is for contract {contract:?} target {target:?}")]
     LineageTarget { contract: String, target: String },
@@ -314,7 +314,7 @@ impl std::fmt::Display for LineFailure {
 /// Decides whether the evidence satisfies the policy for this context.
 ///
 /// Pure and independent of the order of `evidence`. Fails closed: a policy that is
-/// invalid, for another realm, or without any applicable line is not satisfied.
+/// invalid, for another space or realm, or without any applicable line is not satisfied.
 ///
 /// A line is satisfied by statements that each fit it on their own and that together
 /// carry signatures by `signers.threshold` distinct identities (trust-policy subjects) in
@@ -370,6 +370,12 @@ pub fn evaluate_with(
     }
     if let Err(e) = policy.validate() {
         return blocked(e.to_string());
+    }
+    if policy.audience.space_id != context.space_id {
+        return blocked(format!(
+            "policy is for space {:?}, this is space {:?}",
+            policy.audience.space_id, context.space_id
+        ));
     }
     if policy.realm != context.realm {
         return blocked(format!(
@@ -763,6 +769,7 @@ fn mismatches(
     }
     if run.audience.space_id != context.space_id {
         why.push(Reason::Audience {
+            expected: context.space_id.clone(),
             actual: run.audience.space_id.clone(),
         });
     }
@@ -981,6 +988,7 @@ pub fn verdict_statement(
     evaluation: &Evaluation,
 ) -> Result<Statement<Verdict>, TrustError> {
     Statement::new(Verdict {
+        audience: Audience::new(&context.space_id),
         realm: context.realm.clone(),
         obligation: context.obligation.clone(),
         candidate: context.candidate.clone(),
@@ -998,6 +1006,7 @@ pub fn merge_record_statement(
     observed_ref: &str,
 ) -> Result<Statement<MergeRecord>, TrustError> {
     Statement::new(MergeRecord {
+        audience: Audience::new(&context.space_id),
         realm: context.realm.clone(),
         base: context.base.clone(),
         candidate: context.candidate.clone(),

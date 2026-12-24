@@ -60,8 +60,8 @@ pub struct Profile {
     /// The person behind the principal, as in the trust policy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub person: Option<String>,
-    /// Identifier of the hub's space, which evidence names as its audience. Checked against
-    /// what the hub says.
+    /// Identifier of the hub's space. What is signed for another one does not count, and
+    /// what is signed with this profile names this one. Checked against what the hub says.
     pub space_id: String,
     /// Name of the tuple space.
     #[serde(default = "default_space")]

@@ -2,13 +2,15 @@
 
 use std::time::Duration;
 
-use mas_core::{Claimed, Commit, EventKind, MetaKey, OutOpts, Space, Step, Stored, Template};
+use mas_core::{
+    Claimed, Commit, Constraint, EventKind, MetaKey, OutOpts, Space, Step, Stored, Template,
+};
 use mas_trust::{
-    evaluate_with, sign_statement, verdict_statement, Evaluation, Lineage, Statement, TaskRole,
-    Verifier,
+    evaluate_with, sign_statement, verdict_statement, Audience, Evaluation, Lineage, Statement,
+    TaskRole, Verifier,
 };
 use mas_vocab::kinds::{self, ContextDoc, IssueState, Obligation, ObligationState, Task};
-use mas_vocab::{BlobStore, CommitId, GitError, Kind, StepExt, Typed, VocabError};
+use mas_vocab::{in_charge, BlobStore, CommitId, GitError, Kind, StepExt, Typed, VocabError};
 
 use crate::config::{reason, Checkpoint, Halt, Next, Outcome};
 use crate::evidence::TEST_OUTPUT;
@@ -67,12 +69,22 @@ pub(crate) fn cut(mut text: String, max: usize) -> String {
 /// under a key it keeps. So another realm's actor could occupy ours, and a verdict or record
 /// of our own that lost its standing would shut out its replacement. Instead, steps
 /// make sure by guards that there is nothing by *this* principal yet that counts.
-fn out_undeduped<T: Kind>(step: Step, space: &str, item: &T) -> Result<Step, VocabError> {
+pub(crate) fn out_undeduped<T: Kind>(
+    step: Step,
+    space: &str,
+    item: &T,
+) -> Result<Step, VocabError> {
     Ok(step.out_with(item.to_tuple(space)?, OutOpts::new()))
 }
 
-fn by(author: &str, template: impl Into<Template>) -> Template {
+pub(crate) fn by(author: &str, template: impl Into<Template>) -> Template {
     template.into().meta(MetaKey::Author, author)
+}
+
+/// Makes a step depend on the rules being still in force.
+fn unchanged(step: Step, rules: &Rules) -> Step {
+    let guards = rules.unchanged.iter().cloned();
+    guards.fold(step, Step::guard)
 }
 
 /// The tuple of a kind that a commit created, as the space stamped it.
@@ -110,12 +122,13 @@ struct Again<'a> {
 impl<S: Space, B: BlobStore> MergeActor<S, B> {
     /// First phase: verdict and intent, provided the lease is held, nothing blocks and the
     /// rules are still the same. `None` if they are not, so that all has to be looked at
-    /// again.
+    /// again. Replaces the intent of a former decision, unless that was the very same one:
+    /// then it stays, with its verdict, however often it is made again.
     pub(crate) async fn decide(
         &self,
         rules: &Rules,
-        claimed: &Claimed,
-        patch: &kinds::Patch,
+        (held, former): (Option<&Claimed>, Option<&Typed<kinds::MergeIntent>>),
+        patch: &Typed<kinds::Patch>,
         plan: &Plan,
         evaluation: &Evaluation,
         candidate: &CommitId,
@@ -128,22 +141,27 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             base: patch.base.clone(),
             candidate: candidate.clone(),
             role: patch.role,
-            patch: claimed.id(),
+            patch: patch.id(),
             task: patch.task.clone(),
         };
         let contract = &patch.contract;
+        let mut same = by(
+            &rules.identity,
+            kinds::MergeIntent::template_in(space)
+                .realm(&patch.realm)
+                .candidate(candidate),
+        );
+        if let Some(former) = former {
+            let id = i64::try_from(former.id()).unwrap_or(i64::MAX);
+            same = same.meta(MetaKey::Id, Constraint::Ne(id.into()));
+        }
         let mut blocking: Vec<(Template, String)> = vec![
             (
                 kinds::Problem::about(space, contract).into(),
                 format!("a problem is open for {contract}"),
             ),
             (
-                by(
-                    &rules.identity,
-                    kinds::MergeIntent::template_in(space)
-                        .realm(&patch.realm)
-                        .candidate(candidate),
-                ),
+                same,
                 format!("candidate {candidate} is being merged for another patch"),
             ),
         ];
@@ -173,14 +191,31 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
                 format!("a question is open for {contract}"),
             ));
         }
-        let mut step = Step::new().guard(claimed.holds());
+        let mut step = Step::new();
+        if let Some(claimed) = held {
+            step = step.guard(claimed.holds());
+        }
         for (template, _) in &blocking {
             step = step.absent(template.clone());
         }
-        let step = self
-            .out_verdict(step, rules, plan, evaluation, candidate)
-            .await?;
-        let step = out_undeduped(step, space, &intent)?;
+        let verdict = self.verdict(rules, plan, evaluation, candidate)?;
+        let stands = match former {
+            Some(former) if former.item == intent => self.is_given(rules, &verdict).await?,
+            _ => false,
+        };
+        if let Some(former) = former {
+            step = if stands {
+                step.read(former.this())
+            } else {
+                step.take(former.this())
+            };
+        }
+        step = if stands {
+            unchanged(step, rules)
+        } else {
+            let step = self.out_verdict(step, rules, &verdict).await?;
+            out_undeduped(step, space, &intent)?
+        };
         let Some(commit) = self.space.step(&step, Duration::ZERO).await? else {
             for (template, why) in blocking {
                 if self.space.rd(&template, Duration::ZERO).await?.is_some() {
@@ -189,6 +224,9 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             }
             return Ok(None);
         };
+        if stands {
+            return Ok(former.cloned());
+        }
         self.check_verdict(rules, &commit)?;
         let intent = stored::<kinds::MergeIntent>(&commit);
         // The reconciler only believes intents of this principal, so without this a crash
@@ -202,20 +240,17 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         }
     }
 
-    /// Adds the verdict to a step, on condition that the rules it goes by are still in force
-    /// and that no other instance of this actor was faster.
-    async fn out_verdict(
+    /// What an evaluation comes to, signed.
+    fn verdict(
         &self,
-        mut step: Step,
         rules: &Rules,
         plan: &Plan,
         evaluation: &Evaluation,
         candidate: &CommitId,
-    ) -> Result<Step, Halt> {
-        let space = &self.config.space;
+    ) -> Result<kinds::Verdict, Halt> {
         let (context, lineage) = (&plan.context, &plan.context.lineage);
         let statement = verdict_statement(&rules.policy, context, evaluation)?;
-        let verdict = kinds::Verdict {
+        Ok(kinds::Verdict {
             realm: context.realm.clone(),
             contract: lineage.contract.clone(),
             target: lineage.target.clone(),
@@ -223,18 +258,40 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             satisfied: evaluation.satisfied,
             envelope: sign_statement(&statement, &self.key)?,
             evaluation: serde_json::to_value(evaluation).unwrap_or_default(),
-        };
+        })
+    }
+
+    /// Whether this actor has given exactly this verdict before and it still counts. The
+    /// same statement signed with the same key is the same envelope.
+    async fn is_given(&self, rules: &Rules, verdict: &kinds::Verdict) -> Result<bool, MergeError> {
+        let given = kinds::Verdict::template_in(&self.config.space)
+            .realm(&verdict.realm)
+            .subject(&verdict.subject);
+        let given = self.all(&given).await?;
+        Ok(given.iter().any(|g| {
+            g.envelope.author == rules.identity
+                && g.item.envelope == verdict.envelope
+                && g.verify(&rules.verifier).is_ok()
+        }))
+    }
+
+    /// Adds the verdict to a step, on condition that the rules it goes by are still in force
+    /// and that no other instance of this actor was faster.
+    async fn out_verdict(
+        &self,
+        mut step: Step,
+        rules: &Rules,
+        verdict: &kinds::Verdict,
+    ) -> Result<Step, MergeError> {
+        let space = &self.config.space;
         // There may be one from an attempt whose intent was withdrawn, or by a key that has
         // been revoked. It stays, as history, and the new one stands beside it.
         let earlier = kinds::Verdict::template_in(space)
             .realm(&verdict.realm)
-            .subject(candidate);
+            .subject(&verdict.subject);
         let (_, last) = self.all_seen(&earlier).await?;
         step = step.absent(by(&rules.identity, newer_than(earlier, last)));
-        for guard in &rules.unchanged {
-            step = step.guard(guard.clone());
-        }
-        Ok(out_undeduped(step, space, &verdict)?)
+        Ok(out_undeduped(unchanged(step, rules), space, verdict)?)
     }
 
     /// Nothing may be pushed on a verdict that others will not accept.
@@ -247,12 +304,13 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         }
     }
 
-    /// Whether there is a valid verdict for what an intent announces.
-    pub(crate) async fn vouched(
+    /// `None` if there is a valid verdict for what an intent announces, or else what is wrong
+    /// with those of this actor.
+    pub(crate) async fn unvouched(
         &self,
         rules: &Rules,
         intent: &kinds::MergeIntent,
-    ) -> Result<bool, MergeError> {
+    ) -> Result<Option<String>, MergeError> {
         let verdicts = kinds::Verdict::template_in(&self.config.space)
             .realm(&intent.realm)
             .subject(&intent.candidate)
@@ -260,7 +318,17 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             .target(&intent.target)
             .satisfied(true);
         let verdicts = self.all(&verdicts).await?;
-        Ok(verdicts.iter().any(|v| v.verify(&rules.verifier).is_ok()))
+        let mut why = format!("no valid verdict on candidate {}", intent.candidate);
+        for verdict in &verdicts {
+            match verdict.verify(&rules.verifier) {
+                Ok(_) => return Ok(None),
+                Err(e) if verdict.envelope.author == rules.identity => {
+                    why.push_str(&format!("; verdict tuple {}: {e}", verdict.id()));
+                }
+                Err(_) => {}
+            }
+        }
+        Ok(Some(why))
     }
 
     /// Judges a candidate anew that is in the branch already, on an intent of this actor
@@ -284,7 +352,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         };
         let patch = Typed::<kinds::Patch>::try_from(patch)?;
         let plan = self.plan(rules, &patch, &intent.candidate, true).await?;
-        let found = self.gather(&rules.verifier, &plan.requests).await?;
+        let found = self.gather(rules, plan.questions()).await?;
         if !found.unproven.is_empty() {
             for (request, _) in &found.unproven {
                 self.ask(request).await?;
@@ -300,9 +368,8 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         if let Some(claimed) = held {
             step = step.guard(claimed.holds());
         }
-        let step = self
-            .out_verdict(step, rules, &plan, &evaluation, &intent.candidate)
-            .await?;
+        let verdict = self.verdict(rules, &plan, &evaluation, &intent.candidate)?;
+        let step = self.out_verdict(step, rules, &verdict).await?;
         match self.space.step(&step, Duration::ZERO).await? {
             Some(commit) => Ok(self.check_verdict(rules, &commit)?),
             None => Err(Halt::Defer(
@@ -373,6 +440,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         held: Option<&Claimed>,
     ) -> Result<Outcome, MergeError> {
         let statement = Statement::new(mas_trust::MergeRecord {
+            audience: Audience::new(&self.config.space_id),
             realm: intent.realm.clone(),
             base: intent.base.to_string(),
             candidate: intent.candidate.to_string(),
@@ -492,7 +560,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             context.extend(self.rejected_diff(diff).await);
         }
         let task = match patch {
-            Some(patch) => self.consumed_task(patch).await?,
+            Some(patch) => self.consumed_task(rules, patch).await?,
             None => None,
         };
         let id = patch
@@ -503,10 +571,11 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             realm: self.config.realm.clone(),
             reason: reason.into(),
             patch: id,
-            task: patch
-                .and_then(|p| p.tuple.get_str("task"))
-                .unwrap_or(mas_vocab::NONE)
-                .into(),
+            // Not the one the patch names: that is up to whoever offers it, and rejections are
+            // counted by this.
+            task: task
+                .as_ref()
+                .map_or(mas_vocab::NONE.into(), kinds::Task::key),
             detail: detail.clone(),
         };
         let head = self
@@ -577,7 +646,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             reason::STALE_BASE | reason::GIVEN_UP | reason::BAD_SIGNATURE => true,
             reason::AUTHOR_NOT_ADMITTED => {
                 let author = patch.tuple.get_str("author").unwrap_or_default();
-                author != rules.realm.owner && self.delegations(rules, author).await?.is_empty()
+                author != rules.realm.owner && self.delegations(rules, author).await?.0.is_empty()
             }
             _ => false,
         };
@@ -625,6 +694,9 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             head,
         } = again;
         let space = &self.config.space;
+        if reason == reason::ALREADY_REMOVED {
+            return Ok((step, Next::Nothing));
+        }
         let obligation = match task.role {
             TaskRole::Adapt => self.obligation(&rules.verifier, &task.contract).await?,
             _ => None,
@@ -649,7 +721,9 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
                     task.key()
                 ),
             };
-            return Ok((step.out_kind(space, &problem)?, Next::Exhausted));
+            // Without a dedup key, under which somebody else may have put up a closed one.
+            let step = out_undeduped(step, space, &problem)?;
+            return Ok((step, Next::Exhausted));
         }
         let round = task.round.saturating_add(u32::from(counts));
         if let Some(o) = &obligation {
@@ -684,15 +758,24 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
     ///
     /// Nor must several patches offered by one step. One answers for the task: the first
     /// that names it, or the first of all if none does.
-    async fn consumed_task(&self, patch: &Stored) -> Result<Option<Task>, MergeError> {
+    ///
+    /// Nor does a task count that somebody wrote whose business it is not: its brief would go
+    /// out again under this actor's name.
+    async fn consumed_task(
+        &self,
+        rules: &Rules,
+        patch: &Stored,
+    ) -> Result<Option<Task>, MergeError> {
         let rev = patch.envelope.rev;
-        let tasks = Task::template_in(&self.config.space).realm(&self.config.realm);
-        let tasks = self.happened(&tasks, rev, EventKind::Taken).await?;
+        let realm = &self.config.realm;
+        let tasks = Task::template_in(&self.config.space).realm(realm);
+        let mut tasks = self.happened(&tasks, rev, EventKind::Taken).await?;
+        tasks.retain(|t| in_charge(&rules.verifier, &t.envelope, realm));
         if tasks.is_empty() {
             return Ok(None);
         }
-        let patches = Template::new(&self.config.space, kinds::Patch::KIND)
-            .eq("realm", self.config.realm.as_str());
+        let patches =
+            Template::new(&self.config.space, kinds::Patch::KIND).eq("realm", realm.as_str());
         let mut patches = self.happened(&patches, rev, EventKind::Out).await?;
         patches.sort_by_key(Stored::id);
         let answers = |task: &Task| {
@@ -709,7 +792,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
     }
 
     /// What happened to matching tuples in one revision.
-    async fn happened(
+    pub(crate) async fn happened(
         &self,
         template: &Template,
         rev: u64,

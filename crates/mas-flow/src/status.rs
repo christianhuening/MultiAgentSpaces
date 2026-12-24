@@ -7,8 +7,10 @@ use std::time::Duration;
 
 use mas_core::{EventKind, Lease, Space, Template, Timestamp};
 use mas_trust::{Phase, TaskRole, TestExecution, TestResult, Verifier};
-use mas_vocab::kinds::{Evidence, Lineage, ObligationState, OpenTo, Patch, Task, VerifyRequest};
-use mas_vocab::{one_line, CommitId, Field, Kind, VocabError, DEFAULT_SPACE};
+use mas_vocab::kinds::{
+    Evidence, Lineage, Obligation, ObligationState, OpenTo, Patch, Task, VerifyRequest,
+};
+use mas_vocab::{in_charge, one_line, scan_kind, CommitId, Field, Kind, VocabError, DEFAULT_SPACE};
 use serde::Serialize;
 
 use crate::world::{Blocker, Scanner, Unreadable, Unverified, World};
@@ -94,6 +96,9 @@ pub struct RealmStatus {
     pub depends: bool,
     /// Its obligation, if it has one yet.
     pub obligation: Option<ObligationStatus>,
+    /// Other contracts of the same provider that it has yet to adapt to. As long as it has no
+    /// obligation, those come first.
+    pub others: Vec<String>,
 }
 
 /// A consumer's obligation.
@@ -340,6 +345,21 @@ pub async fn status_in(
     let depending: BTreeSet<_> = world.consumers(contract).map(|d| &d.realm).collect();
     let obliged = world.obligations.iter().map(|o| &o.realm);
     let realms: BTreeSet<_> = depending.iter().copied().chain(obliged).collect();
+    // The world has those towards this contract only.
+    let unproven = Obligation::template_in(space_name).state(ObligationState::BLOCKING);
+    let mut others = scan_kind(space, &unproven, usize::MAX).await?.items;
+    others.retain(|o| {
+        let provides = |r: &str, c: &str| {
+            let r = world.realm(r);
+            r.is_some_and(|r| r.provides.iter().any(|p| p == c))
+        };
+        o.contract != contract
+            && in_charge(&verifier, &o.envelope, &o.realm)
+            && world
+                .changes
+                .iter()
+                .any(|c| provides(&c.realm, &o.contract))
+    });
     let consumers = realms.iter().map(|realm| RealmStatus {
         realm: realm.to_string(),
         depends: depending.contains(*realm),
@@ -351,6 +371,10 @@ pub async fn status_in(
                 .merged(realm, TaskRole::Adapt, contract, &o.target)
                 .map(|m| m.candidate.clone()),
         }),
+        others: {
+            let others = others.iter().filter(|o| o.realm == **realm);
+            others.map(|o| o.contract.clone()).collect()
+        },
     });
 
     let ids = world.tasks.iter().map(|t| (t.id(), t.envelope.rev));
@@ -402,10 +426,14 @@ pub async fn status_in(
     // In order of creation, so the newest stays.
     let mut newest = BTreeMap::new();
     for e in evidence {
+        let expected = match e.request.phase {
+            Phase::Control => TestResult::Failed,
+            _ => TestResult::Passed,
+        };
         let cut_short = match e.verify(&verifier) {
             Ok(statement) => statement
                 .get::<TestExecution>()
-                .is_some_and(TestExecution::was_cut_short),
+                .is_some_and(|run| run.leaves_open(expected)),
             Err(error) => {
                 let r = &e.request;
                 unverified.push(Unverified::new(&e, &r.realm, &r.contract, &error));
@@ -514,7 +542,11 @@ impl Status {
                 line.push_str(" (dependency withdrawn)");
             }
             match &r.obligation {
-                None => line.push_str(": no obligation"),
+                None if r.others.is_empty() => line.push_str(": no obligation"),
+                None => line.push_str(&format!(
+                    ": no obligation yet, adapts to {} first",
+                    r.others.join(", ")
+                )),
                 Some(o) => {
                     let target = short(&o.target);
                     line.push_str(&format!(": {target}, round {}, {}", o.round, o.state));

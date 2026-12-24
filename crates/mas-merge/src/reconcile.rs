@@ -3,7 +3,7 @@
 use std::future::Future;
 use std::time::Duration;
 
-use mas_core::{Claimed, Space, Step, Template};
+use mas_core::{Claimed, Space, Step, Stored, Template};
 use mas_vocab::{kinds, BlobStore, Kind, Typed};
 use tokio_util::sync::CancellationToken;
 
@@ -18,9 +18,12 @@ const DEAD: usize = 10_000;
 
 impl<S: Space, B: BlobStore> MergeActor<S, B> {
     /// One pass over the realm's merge intents without a valid merge record. Finishes each
-    /// merge whose branch has moved, retries the advance where it has not, and rejects the
-    /// patch where the branch went elsewhere. Then turns down the patches that the space has
+    /// merge whose branch has moved, decides anew where it has not, and rejects the patch
+    /// where the branch went elsewhere. Then turns down the patches that the space has
     /// given up after too many lost leases, so that their tasks are not lost with them.
+    ///
+    /// Does not wait for evidence, or one patch would hold up all others of the realm. What
+    /// is missing is asked for and used later.
     ///
     /// An intent whose patch is leased belongs to a merge in progress, or to one whose
     /// lease has yet to run out, and is left alone. Trouble with one intent or patch is
@@ -48,7 +51,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
                     let claimed = self.space.claim(&patch, lease, Duration::ZERO).await?;
                     // Leased by a merge in progress, or still backing off.
                     let Some(claimed) = claimed else { continue };
-                    let work = self.resolve(&rules, intent, Some(&claimed));
+                    let work = self.resolve(&rules, intent, Some(&claimed), Duration::ZERO);
                     self.under_lease(&claimed, cancel, work).await?
                 }
                 None => {
@@ -57,7 +60,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
                     if gone.is_none() || self.is_recorded(&rules, intent).await? {
                         continue;
                     }
-                    let work = self.resolve(&rules, intent, None);
+                    let work = self.resolve(&rules, intent, None, Duration::ZERO);
                     without_lease(cancel, work).await?
                 }
             };
@@ -112,30 +115,42 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         Ok(intents)
     }
 
-    /// Finishes the merge an intent announced.
+    /// Finishes the merge an intent announced, or decides on the patch anew if nothing has
+    /// come of the intent yet. Then it waits for evidence as long as `patience` says.
     pub(crate) async fn resolve(
         &self,
         rules: &Rules,
         intent: &Typed<kinds::MergeIntent>,
         held: Option<&Claimed>,
+        patience: Duration,
     ) -> Result<Outcome, MergeError> {
-        if self.vouched(rules, intent).await? {
-            return self.land(rules, intent, held).await;
-        }
-        // The key that signed the verdict has lost its standing since. If the branch has not
-        // moved, the patch is judged from the start; if it has, only the paperwork is missing.
         let realm = &rules.realm;
         let head = self.git.branch_head(&realm.repo_url, &realm.branch);
         let Some(head) = self.bounded(head).await? else {
             let why = format!("the repository has no branch {}", realm.branch);
             return Err(MergeError::NotReady(why));
         };
-        let mut why = format!("no valid verdict on candidate {}", intent.candidate);
         if head == intent.base {
-            let mut step = Step::new().take(intent.this());
-            if let Some(claimed) = held {
-                step = step.guard(claimed.holds());
+            // It may be long since the decision, and what it rests on may be different now:
+            // keys, consumers' branches, questions.
+            let given_up;
+            let patch = match held {
+                Some(claimed) => Some(&claimed.tuple),
+                None => {
+                    given_up = self.given_up(intent.patch).await?;
+                    given_up.as_ref()
+                }
+            };
+            if let Some(patch) = patch {
+                return self
+                    .settle(rules, patch, held, Some(intent), patience)
+                    .await;
             }
+            let mut why = format!(
+                "patch {} is gone, and the branch is where it was",
+                intent.patch
+            );
+            let step = Step::new().take(intent.this());
             if self.space.step(&step, Duration::ZERO).await?.is_some() {
                 why.push_str("; the merge intent was withdrawn");
             }
@@ -145,14 +160,54 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         if !self.bounded(landed).await? {
             return self.overtaken(rules, intent, held, &head).await;
         }
-        match self.vouch_again(rules, intent, held).await {
-            Ok(()) => self.land(rules, intent, held).await,
-            Err(Halt::Fail(e)) => Err(e),
-            Err(Halt::Defer(more) | Halt::Reject { detail: more, .. }) => {
-                why.push_str(&format!(", which is in the branch already: {more}"));
-                Ok(Outcome::Deferred { why })
+        self.complete(rules, intent, held).await
+    }
+
+    /// Whether the branch contains by now what an intent announced.
+    pub(crate) async fn has_landed(
+        &self,
+        rules: &Rules,
+        intent: &kinds::MergeIntent,
+    ) -> Result<bool, MergeError> {
+        let realm = &rules.realm;
+        let head = self.git.branch_head(&realm.repo_url, &realm.branch);
+        match self.bounded(head).await? {
+            Some(head) if head != intent.base => {
+                let landed = self.git.contains(&realm.repo_url, &head, &intent.candidate);
+                Ok(self.bounded(landed).await?)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Finishes a merge that is in the branch already.
+    pub(crate) async fn complete(
+        &self,
+        rules: &Rules,
+        intent: &Typed<kinds::MergeIntent>,
+        held: Option<&Claimed>,
+    ) -> Result<Outcome, MergeError> {
+        // Only the paperwork is missing. If the key that signed the verdict has lost its
+        // standing since, so is the verdict.
+        if let Some(mut why) = self.unvouched(rules, intent).await? {
+            match self.vouch_again(rules, intent, held).await {
+                Ok(()) => {}
+                Err(Halt::Fail(e)) => return Err(e),
+                Err(Halt::Defer(more) | Halt::Reject { detail: more, .. }) => {
+                    why.push_str(&format!(", which is in the branch already: {more}"));
+                    return Ok(Outcome::Deferred { why });
+                }
             }
         }
+        self.land(rules, intent, held).await
+    }
+
+    /// A patch that the space has given up.
+    async fn given_up(&self, id: u64) -> Result<Option<Stored>, MergeError> {
+        let dead = Template::new(&self.config.space, kinds::Patch::KIND)
+            .id(id)
+            .dead(true);
+        Ok(self.space.scan(&dead, 1).await?.tuples.pop())
     }
 }
 

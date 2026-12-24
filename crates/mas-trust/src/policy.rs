@@ -1,17 +1,19 @@
 use crate::admission::glob_set;
 use crate::digest::Digest;
 use crate::error::TrustError;
-use crate::statement::{OnOff, OracleClass, Phase, Role, TaskRole, TestResult};
+use crate::statement::{Audience, OnOff, OracleClass, Phase, Role, TaskRole, TestResult};
 use serde::{Deserialize, Serialize};
 
 /// A realm owner's rules for admitting patches (section 4.4).
 ///
-/// Everything but `realm`, `version` and `require` may be omitted from JSON; the
+/// Everything but `audience`, `realm`, `version` and `require` may be omitted from JSON; the
 /// defaults are the strict ones. Unknown fields are refused, so that a misspelt rule is
 /// an error rather than a rule that silently does nothing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Policy {
+    /// The space the rules are for. In another one, the same owner may ask for more.
+    pub audience: Audience,
     /// The realm.
     pub realm: String,
     /// Increases with every change.

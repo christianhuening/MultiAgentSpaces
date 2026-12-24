@@ -409,7 +409,11 @@ impl Git {
     }
 
     async fn scratch(&self) -> Result<Scratch, GitError> {
-        let dir = tempfile::Builder::new()
+        let mut place = tempfile::Builder::new();
+        // It gets the contents of private repositories.
+        #[cfg(unix)]
+        place.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+        let dir = place
             .prefix("mas-git-")
             .tempdir()
             .map_err(io_error("creating a temporary directory"))?;

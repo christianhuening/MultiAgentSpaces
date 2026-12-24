@@ -254,6 +254,7 @@ impl Harness for CliHarness {
             provider: self.provider.clone(),
             model: self.model.clone(),
             billing_path: self.billing.path(),
+            runs_programs: true,
         }
     }
 

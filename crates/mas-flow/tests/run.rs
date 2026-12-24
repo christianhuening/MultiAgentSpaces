@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::{commit, Setup};
-use mas_core::{MetaKey, Space, SpaceError};
+use mas_core::{EventKind, MetaKey, Space, SpaceError};
 use mas_demo::names;
 use mas_flow::FlowConfig;
 use mas_kernel::Kernel;
@@ -70,7 +70,12 @@ async fn events_drive_two_copies_from_the_proposal_to_the_removal() {
     }
     assert!(asked.elapsed() < Duration::from_secs(1));
     assert_eq!(s.tasks(TaskRole::Contract).await.len(), 1);
-    assert_eq!(s.tasks(TaskRole::Adapt).await.len(), 3);
+    // Each was put out once.
+    let adapt = Task::template().role(TaskRole::Adapt).into();
+    let events = s.flow().events(&adapt, 0, 1_000, Duration::ZERO).await;
+    let mut events = events.unwrap().events;
+    events.retain(|e| e.kind == EventKind::Out);
+    assert_eq!(events.len(), 3);
 }
 
 /// Everything works except that waiting for events never tells anything.

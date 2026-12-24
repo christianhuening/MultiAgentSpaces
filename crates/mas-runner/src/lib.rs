@@ -83,4 +83,5 @@ mod guard;
 mod process;
 mod runner;
 
+pub use adapter::python_unittest;
 pub use runner::{interpreter, Outcome, Processed, Runner, RunnerConfig, RunnerError};

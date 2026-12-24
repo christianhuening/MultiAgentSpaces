@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use chrono::Utc;
 use mas_core::{OutResult, Space, Step};
-use mas_trust::{sign_statement, Role, Statement, TrustedKey};
+use mas_trust::{sign_statement, Audience, Role, Statement, TrustedKey};
 use mas_vocab::kinds::{Delegation, IssueState, Question, Realm};
 use mas_vocab::{
     out_kind, rd_kind, scan_pages, transition, written_by_owner, Kind, StepExt, Typed,
@@ -71,6 +71,7 @@ pub async fn delegate(
         .and_then(|lifetime| Utc::now().checked_add_signed(lifetime))
         .ok_or_else(|| Error::new("the delegation would last too long"))?;
     let permission = mas_trust::Delegation {
+        audience: Audience::new(&p.profile.space_id),
         realm: realm.into(),
         grantee: grantee.into(),
         contract: contract.into(),

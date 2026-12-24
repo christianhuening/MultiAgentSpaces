@@ -50,6 +50,8 @@ pub struct Process {
     log: PathBuf,
     child: Child,
     leader: Option<u32>,
+    /// Whether it was sent SIGTERM.
+    asked: bool,
     /// Never written to. Its end tells the child that the supervisor is gone, however that
     /// came about.
     _stdin: Option<ChildStdin>,
@@ -110,6 +112,7 @@ impl Process {
             name: name.into(),
             log: log.into(),
             leader: child.id(),
+            asked: false,
             _stdin: child.stdin.take(),
             child,
         })
@@ -155,9 +158,10 @@ impl Process {
         Ok(())
     }
 
-    /// Sends SIGTERM.
-    pub fn terminate(&self) {
-        if let Some(leader) = self.leader {
+    /// Sends SIGTERM, once: the actors take a second one as an order to drop everything.
+    pub fn terminate(&mut self) {
+        let asked = std::mem::replace(&mut self.asked, true);
+        if let Some(leader) = self.leader.filter(|_| !asked) {
             signal_group(leader, Signal::SIGTERM);
         }
     }

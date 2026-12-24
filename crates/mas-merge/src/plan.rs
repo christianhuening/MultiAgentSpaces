@@ -27,6 +27,12 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
+    /// The requests, each with the result it must have.
+    pub fn questions(&self) -> Vec<(&VerifyRequest, TestResult)> {
+        let expected = self.expects.iter().copied();
+        self.requests.iter().zip(expected).collect()
+    }
+
     /// The result a request must have.
     pub fn expected(&self, request: &VerifyRequest) -> TestResult {
         let at = self.requests.iter().position(|r| r == request);
@@ -165,6 +171,19 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
                 reason::NOT_PROVIDER,
                 format!("{contract} is provided by realm {}", change.realm),
             ));
+        }
+        if patch.role == TaskRole::Expand && !landed {
+            let (verifier, role) = (&rules.verifier, TaskRole::Contract);
+            let removed = self.merged(verifier, own, role, contract, target).await?;
+            if let Some(removed) = removed {
+                return Err(Halt::reject(
+                    reason::ALREADY_REMOVED,
+                    format!(
+                        "the old behaviour of {contract} has been removed already, by {}",
+                        removed.candidate
+                    ),
+                ));
+            }
         }
         let signers = &rules.policy.signers;
         if signers.threshold > 1 {

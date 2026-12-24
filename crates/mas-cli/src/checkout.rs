@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use mas_vocab::{BranchName, CommitId, Git, RepoUrl};
 use tempfile::TempDir;
 
+use crate::files::private_temp_dir;
 use crate::{Error, Result};
 
 /// The files at the head of a branch, written out like for the runner, and refused where it
@@ -20,7 +21,7 @@ impl Checkout {
         let git = Git::new();
         let head = git.branch_head(url, branch).await?;
         let head = head.ok_or_else(|| Error::new(format!("{url} has no branch {branch}")))?;
-        let scratch = tempfile::tempdir().map_err(Error::io(&std::env::temp_dir()))?;
+        let scratch = private_temp_dir(None, "mas-checkout-")?;
         let root = scratch.path().join("checkout");
         git.export_commit(url, &head, &root).await?;
         Ok(Checkout {

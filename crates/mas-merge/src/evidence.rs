@@ -2,19 +2,22 @@
 //! speak against.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
-use mas_core::{Constraint, Space};
+use mas_core::{Constraint, EventKind, Space, Step};
 use mas_trust::{
     Digest, FixtureRun, OnOff, Phase, Policy, TaskRole, TestExecution, TestResult,
-    VerifiedStatement, Verifier,
+    VerifiedStatement,
 };
 use mas_vocab::kinds::{ContextDoc, IssueState, Patch, Problem, VerifyRequest};
-use mas_vocab::{out_kind, BlobStore, Kind, KitSelector};
+use mas_vocab::{
+    out_kind, written_by_merge_actor, written_by_owner, BlobStore, Kind, KitSelector, Typed,
+};
 
 use crate::config::{reason, Halt};
 use crate::plan::Plan;
 use crate::rules::Rules;
-use crate::settle::cut;
+use crate::settle::{by, cut, out_undeduped};
 use crate::{MergeActor, MergeError};
 
 /// How often a request is asked whose runs are cut short, by the time limit or by whatever
@@ -39,8 +42,8 @@ impl Answer {
         self.statement.get::<TestExecution>()
     }
 
-    fn is_cut_short(&self) -> bool {
-        self.run().is_some_and(TestExecution::was_cut_short)
+    fn leaves_open(&self, expected: TestResult) -> bool {
+        self.run().is_some_and(|run| run.leaves_open(expected))
     }
 
     /// Whether it shows what a line expects, as far as the run alone can tell.
@@ -61,9 +64,14 @@ pub(crate) struct Gathered<'a> {
     /// Those with an answer that verifies. An answer that does not, because it is forged,
     /// about something else, or by a key distrusted since, is none: it can neither forestall a
     /// genuine one nor count against the patch.
-    pub answered: Vec<(&'a VerifyRequest, Vec<Answer>)>,
+    ///
+    /// The first answer stands. Any merge actor can put the same request out again, and tests
+    /// that fail now and then would pass at last if a later answer could outvote it.
+    pub answered: Vec<(&'a VerifyRequest, Answer)>,
     /// The others, with the number of useless answers there are.
     pub unproven: Vec<(&'a VerifyRequest, usize)>,
+    /// Problems whose closing has taken answers back.
+    dismissals: Vec<String>,
 }
 
 impl Gathered<'_> {
@@ -73,12 +81,27 @@ impl Gathered<'_> {
             .iter()
             .map(|(r, _)| format!("{:?} of {} at {}", r.phase, r.realm, r.subject))
             .collect();
-        format!("no valid evidence yet: {}", missing.join(", "))
+        let mut why = format!("no valid evidence yet: {}", missing.join(", "));
+        if !self.dismissals.is_empty() {
+            why.push_str(&format!(
+                ". What there was does not count since {} was closed",
+                self.dismissals.join(" and ")
+            ));
+        }
+        why
     }
 
     pub fn statements(&self) -> Vec<VerifiedStatement> {
-        let answers = self.answered.iter().flat_map(|(_, answers)| answers);
-        answers.map(|a| a.statement.clone()).collect()
+        let answers = self.answered.iter();
+        answers.map(|(_, a)| a.statement.clone()).collect()
+    }
+}
+
+/// What a request's tests have to do if the patch, or what is run without it, is all right.
+fn wanted(request: &VerifyRequest) -> TestResult {
+    match request.phase {
+        Phase::Control => TestResult::Failed,
+        _ => TestResult::Passed,
     }
 }
 
@@ -138,25 +161,30 @@ fn without_patch(request: &VerifyRequest, role: TaskRole, base: &str) -> Option<
 }
 
 impl<S: Space, B: BlobStore> MergeActor<S, B> {
-    /// Reads the evidence there is at the moment.
+    /// Reads the evidence there is at the moment, given what each request is to show.
     pub(crate) async fn gather<'a>(
         &self,
-        verifier: &Verifier,
-        requests: &'a [VerifyRequest],
+        rules: &Rules,
+        requests: Vec<(&'a VerifyRequest, TestResult)>,
     ) -> Result<Gathered<'a>, MergeError> {
         let mut found = Gathered {
             answered: Vec::new(),
             unproven: Vec::new(),
+            dismissals: Vec::new(),
         };
         let mut dismissed = BTreeMap::new();
-        for request in requests {
+        for (request, expected) in requests {
             let about = (request.contract.as_str(), request.realm.as_str());
             let until = match dismissed.get(&about) {
-                Some(id) => *id,
+                Some(until) => *until,
                 None => {
-                    let id = self.dismissed(about.0, about.1).await?;
-                    dismissed.insert(about, id);
-                    id
+                    let mut until = 0;
+                    if let Some((id, problem)) = self.dismissed(rules, request).await? {
+                        found.dismissals.push(format!("problem {problem}"));
+                        until = id;
+                    }
+                    dismissed.insert(about, until);
+                    until
                 }
             };
             let mut answers = Vec::new();
@@ -164,7 +192,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
                 if answer.id() <= until {
                     continue;
                 }
-                match answer.verify(verifier) {
+                match answer.verify(&rules.verifier) {
                     Ok(statement) => answers.push(Answer {
                         id: answer.id(),
                         statement,
@@ -173,14 +201,15 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
                     Err(e) => tracing::warn!(id = answer.id(), "ignoring evidence: {e}"),
                 }
             }
-            let (cut_short, complete): (Vec<_>, Vec<_>) =
-                answers.into_iter().partition(Answer::is_cut_short);
-            if !complete.is_empty() {
-                found.answered.push((request, complete));
-            } else if cut_short.len() >= CUT_SHORT {
-                found.answered.push((request, cut_short));
-            } else {
-                found.unproven.push((request, cut_short.len()));
+            let useless = answers.iter().filter(|a| a.leaves_open(expected)).count();
+            let first = answers.iter().position(|a| !a.leaves_open(expected));
+            let stands = match first {
+                None if useless >= CUT_SHORT => answers.pop(),
+                first => first.map(|i| answers.swap_remove(i)),
+            };
+            match stands {
+                Some(answer) => found.answered.push((request, answer)),
+                None => found.unproven.push((request, useless)),
             }
         }
         Ok(found)
@@ -192,18 +221,60 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         Ok(())
     }
 
-    /// Up to which id the evidence about a realm has been dismissed, by somebody who saw to
-    /// what had made its tests fail and closed the problem.
-    async fn dismissed(&self, contract: &str, realm: &str) -> Result<u64, MergeError> {
-        let prefix = problem_prefix(contract, realm);
+    /// Up to which id the evidence about a request's realm has been dismissed, and by closing
+    /// which problem. `None` if none has.
+    async fn dismissed(
+        &self,
+        rules: &Rules,
+        request: &VerifyRequest,
+    ) -> Result<Option<(u64, String)>, MergeError> {
+        let prefix = problem_prefix(&request.contract, &request.realm);
         let closed = Problem::template_in(&self.config.space)
             .key(Constraint::Prefix(prefix.clone()))
             .state(IssueState::Closed);
-        let closed = self.all(&closed).await?;
-        let ids = closed
-            .iter()
-            .filter_map(|p| p.key.strip_prefix(&prefix)?.parse().ok());
-        Ok(ids.max().unwrap_or(0))
+        let mut last: Option<(u64, String)> = None;
+        for problem in self.all(&closed).await? {
+            let id = problem.key.strip_prefix(&prefix);
+            let Some(id) = id.and_then(|id| id.parse().ok()) else {
+                continue;
+            };
+            if last.as_ref().is_some_and(|(known, _)| *known >= id) {
+                continue;
+            }
+            if self.dismisses(rules, request, &problem).await? {
+                last = Some((id, problem.item.key));
+            } else {
+                tracing::warn!(id = problem.id(), "ignoring a closed problem");
+            }
+        }
+        Ok(last)
+    }
+
+    /// Whether a closed problem takes back what the runner has signed: everybody may write
+    /// one. It has to be the end of one that a merge actor raised about these tests, and an
+    /// owner of the realm or of the provider has to have closed it, who saw to what had made
+    /// them fail.
+    async fn dismisses(
+        &self,
+        rules: &Rules,
+        request: &VerifyRequest,
+        closed: &Typed<Problem>,
+    ) -> Result<bool, MergeError> {
+        let (verifier, envelope) = (&rules.verifier, &closed.envelope);
+        let concerned = [&self.config.realm, &request.realm];
+        let provider = request.fixture.as_ref().map(|f| &f.realm);
+        let mut owners = concerned.into_iter().chain(provider);
+        if !owners.any(|realm| written_by_owner(verifier, envelope, realm)) {
+            return Ok(false);
+        }
+        let open = Problem::template_in(&self.config.space)
+            .key(closed.key.as_str())
+            .state(IssueState::Open);
+        let open = self.happened(&open, envelope.rev, EventKind::Taken).await?;
+        Ok(open.iter().any(|open| {
+            let raised = |realm: &String| written_by_merge_actor(verifier, &open.envelope, realm);
+            concerned.into_iter().any(raised)
+        }))
     }
 
     /// The runs without the patch that are needed to tell whether evidence that does not
@@ -226,21 +297,17 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         controls
     }
 
-    /// Requests whose answers do not show what the plan expects, with the last answer.
+    /// Requests whose answers do not show what the plan expects.
     fn off<'a, 'b>(
         &self,
         rules: &Rules,
         plan: &Plan,
         found: &'b Gathered<'a>,
     ) -> Vec<(&'a VerifyRequest, &'b Answer)> {
-        let mut off = Vec::new();
-        for (request, answers) in &found.answered {
-            let expected = plan.expected(request);
-            if !answers.iter().any(|a| a.shows(expected, &rules.policy)) {
-                off.extend(answers.last().map(|a| (*request, a)));
-            }
-        }
-        off
+        let answered = found.answered.iter().map(|(request, a)| (*request, a));
+        answered
+            .filter(|(request, a)| !a.shows(plan.expected(request), &rules.policy))
+            .collect()
     }
 
     /// What to do about evidence that does not satisfy the policy. If a realm's own tests
@@ -262,15 +329,10 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
                 && r.subject == r.base
                 && r.phase != Phase::ProviderVerify
         });
-        let failed = controls.answered.iter().filter_map(|(request, answers)| {
-            let passed = answers
-                .iter()
-                .any(|a| a.shows(TestResult::Passed, &rules.policy));
-            let last = answers.last().filter(|_| !passed)?;
-            Some((*request, last))
-        });
+        let controls = controls.answered.iter().map(|(request, a)| (*request, a));
+        let failed = controls.filter(|(_, a)| !a.shows(TestResult::Passed, &rules.policy));
         if let Some((request, answer)) = own.copied().chain(failed).next() {
-            return self.unusable_tests(request, answer).await;
+            return self.unusable_tests(rules, request, answer).await;
         }
         let mut detail = why;
         let mut context = Vec::new();
@@ -311,6 +373,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
     /// Raises the problem that a realm's tests are no use as they are.
     async fn unusable_tests(
         &self,
+        rules: &Rules,
         request: &VerifyRequest,
         answer: &Answer,
     ) -> Result<Halt, MergeError> {
@@ -336,7 +399,17 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
                 f.realm, f.commit
             )
         });
-        let what = if request.phase == Phase::Control {
+        let skipped = run.map_or(0, |r| r.non_vacuity.skipped);
+        let passed = run.is_some_and(|r| r.result == TestResult::Passed);
+        let what = if passed && request.phase != Phase::Control {
+            // Nothing else can be wrong with a run that passed.
+            &format!(
+                "Skipped: {skipped}. The policy of realm {:?}, which judges this run, allows {} \
+                 (max_skipped). Its owner can allow more, in space.toml and with mas apply, or \
+                 the skipped tests have to be taken out of realm {realm:?}.",
+                self.config.realm, rules.policy.non_vacuity.max_skipped
+            )
+        } else if request.phase == Phase::Control {
             "They must fail there, or nothing shows that the realm has anything to adapt; and a \
              run that was cut short shows nothing. A test that uses the changed part of the \
              contract may be missing."
@@ -352,8 +425,11 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
              need."
         };
         let result = run.map_or("unknown", |r| match r.result {
+            TestResult::Passed if skipped > 0 && request.phase != Phase::Control => {
+                "passed with too many skipped"
+            }
             TestResult::Passed => "passed",
-            TestResult::Failed if r.was_cut_short() => "were cut short",
+            TestResult::Failed if r.leaves_open(wanted(request)) => "were cut short",
             TestResult::Failed => "failed",
         });
         let tests = if tests.is_empty() {
@@ -374,7 +450,14 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
                 LOG_TAIL,
             ),
         };
-        out_kind(&self.space, &self.config.space, &problem).await?;
+        // Without a dedup key, under which somebody else may have put up a closed one.
+        let space = &self.config.space;
+        let known = Problem::template_in(space)
+            .key(problem.key.as_str())
+            .state(IssueState::Open);
+        let step = Step::new().absent(by(&rules.identity, known));
+        let step = out_undeduped(step, space, &problem)?;
+        self.space.step(&step, Duration::ZERO).await?;
         Ok(Halt::Defer(format!(
             "the tests of realm {realm} {result} without the patch too, see problem {}",
             problem.key

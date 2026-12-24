@@ -2,7 +2,7 @@
 //!
 //! All of them wait for a hub that is not there yet or goes away, and for a trust policy
 //! signed by the pinned root key. They end when the token is cancelled, or if the hub refuses
-//! them.
+//! them; with [`Extent::Once`] also when its time is up, unless they have claimed something.
 
 mod flow;
 mod harness;
@@ -13,10 +13,12 @@ mod worker;
 
 use std::time::Duration;
 
+use mas_trust::Verifier;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 pub use flow::flow;
+pub(crate) use harness::API_BUDGET;
 pub use harness::{AgentCommand, HarnessSpec, DEFAULT_API_URL, DEFAULT_CLAUDE_ARGS};
 pub use merge::merge;
 pub use runner::runner;
@@ -37,9 +39,20 @@ pub enum Extent {
     Forever,
     /// Until it has done one piece of work.
     Once {
-        /// Longest wait for that work to turn up. `None` means as long as it takes.
+        /// Longest wait for that work to turn up, and for the hub before that. `None` means
+        /// as long as it takes.
         wait: Option<Duration>,
     },
+}
+
+impl Extent {
+    /// Counted from now.
+    fn deadline(self) -> Deadline {
+        Deadline(match self {
+            Extent::Forever => None,
+            Extent::Once { wait } => wait.map(|wait| Instant::now() + wait),
+        })
+    }
 }
 
 /// Why an actor ended, apart from errors.
@@ -59,10 +72,6 @@ pub enum Ended {
 struct Deadline(Option<Instant>);
 
 impl Deadline {
-    fn after(wait: Option<Duration>) -> Self {
-        Deadline(wait.map(|wait| Instant::now() + wait))
-    }
-
     /// What is left, at most `most`.
     fn left(self, most: Duration) -> Duration {
         self.0.map_or(most, |at| {
@@ -73,6 +82,14 @@ impl Deadline {
     fn is_over(self) -> bool {
         self.0.is_some_and(|at| Instant::now() >= at)
     }
+
+    /// Returns once it is over.
+    async fn over(self) {
+        match self.0 {
+            Some(at) => tokio::time::sleep_until(at).await,
+            None => std::future::pending().await,
+        }
+    }
 }
 
 /// Puts a setting from the profile in place of the default.
@@ -82,23 +99,36 @@ fn set<T>(target: &mut T, setting: Option<impl Into<T>>) {
     }
 }
 
-/// Waits for the hub and says who joined.
+/// Waits for the hub, says who joined, and waits for a trust policy. `Err` says why that came
+/// to nothing.
 async fn join(
     participant: &Participant,
     what: &str,
+    deadline: Deadline,
     cancel: &CancellationToken,
-) -> Result<Option<()>> {
-    let Some(info) = participant.wait_for_hub(cancel).await? else {
-        return Ok(None);
+) -> Result<std::result::Result<Verifier, Ended>> {
+    // Nothing is claimed yet, so this can be dropped anywhere.
+    let joined = async {
+        let Some(info) = participant.wait_for_hub(cancel).await? else {
+            return Ok(None);
+        };
+        tracing::info!(
+            "{what} running as {} in space {} at {}, revision {}",
+            info.principal.name,
+            info.space_id,
+            participant.profile.url,
+            info.rev
+        );
+        participant.wait_for_verifier(cancel).await
     };
-    tracing::info!(
-        "{what} running as {} in space {} at {}, revision {}",
-        info.principal.name,
-        info.space_id,
-        participant.profile.url,
-        info.rev
-    );
-    Ok(Some(()))
+    tokio::select! {
+        biased;
+        joined = joined => Ok(joined?.ok_or(Ended::Stopped)),
+        () = deadline.over() => {
+            tracing::warn!("not waiting for the hub at {} any longer", participant.profile.url);
+            Ok(Err(Ended::Idle))
+        }
+    }
 }
 
 async fn pause(cancel: &CancellationToken) {

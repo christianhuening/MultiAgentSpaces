@@ -78,7 +78,12 @@ async fn seeding_writes_the_starting_state_as_the_right_principals() {
     let trust = s.all::<TrustPolicy>().await;
     assert_eq!(trust.len(), 1);
     assert_eq!(trust[0].envelope.author, names::ADMIN);
-    let verifier = Verifier::new(s.world.root_public(), &trust[0].item.envelope).unwrap();
+    let verifier = Verifier::new(
+        s.world.root_public(),
+        s.world.space_id(),
+        &trust[0].item.envelope,
+    )
+    .unwrap();
     assert_eq!(verifier.trust_policy(), s.world.verifier().trust_policy());
     s.verify_all::<Policy>(4).await;
     s.verify_all::<TestKit>(3).await;

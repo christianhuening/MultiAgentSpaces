@@ -29,6 +29,11 @@ pub const DEFAULT_CLAUDE_ARGS: [&str; 6] = [
     "Bash(python3:*)",
 ];
 
+/// Every task would fail that sets a budget for the API harness.
+pub(crate) const API_BUDGET: &str =
+    "max_budget_usd works with --harness claude only, as mas does not know the prices of the API. \
+     Take it out of the table [worker] of the profile and set max_turns instead";
+
 /// A program with its arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentCommand {
@@ -100,6 +105,14 @@ impl HarnessSpec {
         }
     }
 
+    /// Fails if a budget cannot be kept to, `max_budget_usd` of the profile.
+    pub(super) fn check_budget(&self, budget: Option<f64>) -> Result<()> {
+        match (self, budget) {
+            (HarnessSpec::Api { .. }, Some(_)) => Err(Error::new(API_BUDGET)),
+            _ => Ok(()),
+        }
+    }
+
     pub(super) fn build(&self) -> Result<Built> {
         let mut by_role = BTreeMap::new();
         let (default, name): (Arc<dyn Harness>, _) = match self {
@@ -156,6 +169,8 @@ impl HarnessSpec {
                     )));
                 }
                 let mut config = ApiConfig::new(model, base_url, *max_tokens, key_env);
+                // What the brief of a consumer's task points to.
+                config.readable = vec![test_env(TaskRole::Adapt)[0].1.to_owned()];
                 if *allow_commands {
                     config.commands = CommandAccess::Unconfined;
                 }

@@ -4,10 +4,10 @@ use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use mas_core::{Claimed, Constraint, MetaKey, Range, Space, SpaceError, Template, Value};
+use mas_core::{Claimed, Constraint, MetaKey, Range, Space, SpaceError, Stored, Template, Value};
 use mas_trust::{
     evaluate_with, forbidden_paths, is_patch_author_admitted, Admission, Digest, KeyPair,
-    PublicKey, VerifiedStatement, Verifier,
+    PublicKey, TestResult, VerifiedStatement, Verifier,
 };
 use mas_vocab::kinds::{self, VerifyRequest};
 use mas_vocab::{
@@ -147,8 +147,11 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         let mut trouble: Option<(String, Instant)> = None;
         while !cancel.is_cancelled() {
             let result = if Instant::now() >= reconcile_at {
+                let reports = self.reconcile(cancel).await;
+                // Counted from the end of the pass: however long one takes, patches get
+                // their turn between two of them.
                 reconcile_at = Instant::now() + self.config.reconcile_every;
-                self.reconcile(cancel).await
+                reports
             } else {
                 let wait = reconcile_at.saturating_duration_since(Instant::now());
                 let one = self.process_one(wait, cancel).await;
@@ -255,7 +258,8 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
                 // Leases stand still while the hub is down, so this one may still be held
                 // when it is back. If it ran out then, that would count as an attempt.
                 Err(e @ SpaceError::Unavailable { .. }) if !cancel.is_cancelled() => {
-                    tracing::warn!(patch = claimed.id(), "giving the patch back: {e}");
+                    let patch = claimed.id();
+                    tracing::warn!(patch, "waiting for the space, to release the patch: {e}");
                     let pause = tokio::time::sleep(self.config.poll);
                     let _ = cancel.run_until_cancelled(pause).await;
                 }
@@ -361,23 +365,45 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         // An earlier attempt may have got further. This comes before everything else: if
         // it moved the branch, the patch would now look stale.
         let mut intents = self.intents(&rules).await?.into_iter();
+        let patience = self.config.evidence_timeout;
         if let Some(intent) = intents.find(|i| i.patch == claimed.id()) {
-            return self.resolve(&rules, &intent, Some(claimed)).await;
+            return self.resolve(&rules, &intent, Some(claimed), patience).await;
         }
-        match self.judge(&rules, claimed).await {
-            Ok((rules, intent)) => self.land(&rules, &intent, Some(claimed)).await,
+        self.settle(&rules, &claimed.tuple, Some(claimed), None, patience)
+            .await
+    }
+
+    /// Judges a patch and carries the decision out. A patch that is not held is one the space
+    /// has given up; then there is a `former` intent, from a decision that has not taken
+    /// effect. The new decision replaces it. Waits for evidence as long as `patience` says.
+    pub(crate) async fn settle(
+        &self,
+        rules: &Rules,
+        patch: &Stored,
+        held: Option<&Claimed>,
+        former: Option<&Typed<kinds::MergeIntent>>,
+        patience: Duration,
+    ) -> Result<Outcome, MergeError> {
+        match self.judge(rules, patch, held, former, patience).await {
+            Ok((rules, intent)) => self.land(&rules, &intent, held).await,
             Err(Halt::Reject {
                 reason,
                 detail,
                 context,
             }) => {
-                let patch = Some(&claimed.tuple);
+                // The push of the former decision may have taken effect only now. What is in
+                // the branch cannot be turned down any more.
+                if let Some(intent) = former {
+                    if self.has_landed(rules, intent).await? {
+                        return self.complete(rules, intent, held).await;
+                    }
+                }
                 let why = Refusal {
                     reason,
                     detail,
                     context,
                 };
-                self.reject(&rules, Some(claimed), None, patch, why).await
+                self.reject(rules, held, former, Some(patch), why).await
             }
             Err(Halt::Defer(why)) => Ok(Outcome::Deferred { why }),
             Err(Halt::Fail(e)) => Err(e),
@@ -389,9 +415,12 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
     async fn judge(
         &self,
         first: &Rules,
-        claimed: &Claimed,
+        offered: &Stored,
+        held: Option<&Claimed>,
+        former: Option<&Typed<kinds::MergeIntent>>,
+        patience: Duration,
     ) -> Result<(Rules, Typed<kinds::MergeIntent>), Halt> {
-        let patch = Typed::<kinds::Patch>::try_from(claimed.tuple.clone())
+        let patch = Typed::<kinds::Patch>::try_from(offered.clone())
             .map_err(|e| Halt::reject(reason::BAD_SIGNATURE, e))?;
         // Again below; here it keeps unsigned diffs away from git.
         patch
@@ -399,7 +428,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             .map_err(|e| Halt::reject(reason::BAD_SIGNATURE, e))?;
         let candidate = self.candidate(first, &patch).await?;
 
-        let deadline = Instant::now() + self.config.evidence_timeout;
+        let deadline = Instant::now() + patience;
         let any = kinds::Evidence::template_in(&self.config.space)
             .contract(&patch.contract)
             .target(&patch.target);
@@ -429,7 +458,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
 
             // Whatever comes after this revision wakes the wait below.
             let seen = self.space.scan(&any, 0).await?.rev;
-            let found = self.gather(&rules.verifier, &plan.requests).await?;
+            let found = self.gather(&rules, plan.questions()).await?;
             let evaluation = found.unproven.is_empty().then(|| {
                 let (policy, extra) = (&rules.policy, &plan.extra);
                 evaluate_with(policy, extra, &plan.context, &found.statements())
@@ -442,7 +471,8 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
                 }
                 _ => Vec::new(),
             };
-            let controls = self.gather(&rules.verifier, &controls).await?;
+            let controls = controls.iter().map(|request| (request, TestResult::Passed));
+            let controls = self.gather(&rules, controls.collect()).await?;
             for (request, useless) in found.unproven.iter().chain(&controls.unproven) {
                 let question = ((*request).clone(), *useless);
                 if !asked.contains(&question) {
@@ -467,7 +497,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
                 let intent = self
                     .decide(
                         &rules,
-                        claimed,
+                        (held, former),
                         &patch,
                         &plan,
                         &evaluation,
@@ -539,27 +569,33 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         })
     }
 
-    /// The delegations of the realm to a person that are in force.
+    /// The delegations of the realm to a person that are in force, and why others that an
+    /// owner of the realm has put up are not.
     pub(crate) async fn delegations(
         &self,
         rules: &Rules,
         grantee: &str,
-    ) -> Result<Vec<VerifiedStatement>, MergeError> {
+    ) -> Result<(Vec<VerifiedStatement>, Vec<String>), MergeError> {
         let template = kinds::Delegation::template_in(&self.config.space)
             .realm(&self.config.realm)
             .grantee(grantee);
         let found = self.all(&template).await?;
-        let found = found
-            .iter()
-            // The signature cannot be taken back, but the tuple can. Whoever puts a withdrawn
-            // delegation up again does not renew it.
-            .filter(|d| written_by_owner(&rules.verifier, &d.envelope, &d.realm))
-            .filter_map(|d| {
-                d.verify(&rules.verifier)
-                    .map_err(|e| tracing::warn!(id = d.id(), "ignoring a delegation: {e}"))
-                    .ok()
-            });
-        Ok(found.collect())
+        // The signature cannot be taken back, but the tuple can. Whoever puts a withdrawn
+        // delegation up again does not renew it.
+        let by_owner = |d: &&Typed<kinds::Delegation>| {
+            written_by_owner(&rules.verifier, &d.envelope, &d.realm)
+        };
+        let (mut in_force, mut ignored) = (Vec::new(), Vec::new());
+        for d in found.iter().filter(by_owner) {
+            match d.verify(&rules.verifier) {
+                Ok(verified) => in_force.push(verified),
+                Err(e) => {
+                    tracing::warn!(id = d.id(), "ignoring a delegation: {e}");
+                    ignored.push(format!("delegation tuple {} does not count: {e}", d.id()));
+                }
+            }
+        }
+        Ok((in_force, ignored))
     }
 
     /// Holds the author and the paths the diff really touches against policy and
@@ -575,7 +611,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             let detail = format!("the policy forbids touching {}", forbidden.join(", "));
             return Err(Halt::reject(reason::FORBIDDEN_PATH, detail));
         }
-        let delegations = self.delegations(rules, &patch.author).await?;
+        let (delegations, ignored) = self.delegations(rules, &patch.author).await?;
         // The hub's time of the offer, not this machine's.
         let Some(offered) = patch.observed().time else {
             let why = "the patch has no usable time";
@@ -596,6 +632,9 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
                 }
                 for (digest, refusal) in why {
                     detail.push_str(&format!("; {digest}: {refusal}"));
+                }
+                for why in ignored {
+                    detail.push_str(&format!("; {why}"));
                 }
                 Err(Halt::reject(reason::AUTHOR_NOT_ADMITTED, detail))
             }

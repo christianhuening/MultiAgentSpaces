@@ -6,12 +6,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::*;
-use mas_core::{Space, Step, Template};
+use mas_core::{OutOpts, Space, Step, Template};
 use mas_demo::{names, CONSUMERS, CONTRACT};
 use mas_kernel::SystemClock;
 use mas_merge::{reason, MergeConfig, MergeError, Outcome};
 use mas_trust::{
-    sign_statement, Lineage, OnOff, OracleClass, Phase, Policy, RequireLine, Statement,
+    sign_statement, Audience, Lineage, OnOff, OracleClass, Phase, Policy, RequireLine, Statement,
     SubjectSelector, TaskRole, TestResult,
 };
 use mas_vocab::kinds::{
@@ -538,21 +538,9 @@ async fn expand_is_held_to_the_pinned_kits() {
     }
 }
 
-/// Every consumer has adapted and the provider's contract task is out.
-async fn all_adapted() -> Bench {
-    let b = Bench::expanded().await;
-    let _runner = b.runner(truth);
-    for (person, realm) in [("bob", "b"), ("carol", "c"), ("dave", "d")] {
-        b.offer(person, realm, "stock_report/x.py").await;
-        b.expect_merge(realm).await;
-    }
-    b.task("a", TaskRole::Contract, None).await;
-    b
-}
-
 #[tokio::test]
 async fn contract_needs_the_removal_kit_and_every_consumer() {
-    let b = all_adapted().await;
+    let b = Bench::all_adapted().await;
     let runner = b.runner(|r| match (r.phase, r.realm.as_str()) {
         // Not without the patch: that is asked for before the patch is blamed.
         (Phase::ProviderVerify, "c") if old_path(r) == OnOff::On => {
@@ -637,7 +625,7 @@ async fn move_on(b: &Bench, realm: &str) -> CommitId {
 /// What a consumer merged when it adapted may be long gone by the time of the removal.
 #[tokio::test]
 async fn a_removal_is_tried_with_the_consumers_as_they_are_now() {
-    let b = all_adapted().await;
+    let b = Bench::all_adapted().await;
     let merged = b.records("c").await.remove(0).candidate.clone();
     let broken = move_on(&b, "c").await;
     let commit = broken.clone();
@@ -737,7 +725,7 @@ async fn hiding_a_consumer_does_not_let_a_removal_through() {
 /// Between the look at the consumers and the verdict, another one may turn up.
 #[tokio::test]
 async fn a_consumer_declared_at_the_last_moment_is_waited_for() {
-    let b = all_adapted().await;
+    let b = Bench::all_adapted().await;
     let dave = b.handle(&names::owner("dave"));
     let gone = Step::new().take(Dependency::template().realm("d").into());
     dave.step(&gone, NOW).await.unwrap().unwrap();
@@ -819,6 +807,197 @@ async fn a_run_cut_short_is_asked_for_again() {
     b.expect_merge("c").await;
 }
 
+/// A test that has failed is no less broken for the run having been killed afterwards.
+#[tokio::test]
+async fn a_failure_in_a_run_cut_short_counts() {
+    let b = Bench::expanded().await;
+    let left = std::sync::atomic::AtomicUsize::new(2);
+    let _runner = b.runner(move |r| {
+        use std::sync::atomic::Ordering::SeqCst;
+        let bad = || left.fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1));
+        if r.phase == Phase::Green && bad().is_ok() {
+            Answer::FailedAndCutShort
+        } else {
+            truth(r)
+        }
+    });
+    b.offer("bob", "b", "stock_report/x.py").await;
+    let detail = rejected(one(&b.actor("b")).await, reason::POLICY_UNSATISFIED);
+    assert!(detail.contains("Green"), "{detail}");
+    let evidence = b.all::<Evidence>().await;
+    let greens = evidence
+        .iter()
+        .filter(|e| e.request.phase == Phase::Green && e.request.realm == "b");
+    assert_eq!(greens.count(), 1);
+}
+
+/// While the run without the patch is awaited, somebody has the failed one done again.
+#[tokio::test]
+async fn a_second_answer_does_not_outvote_the_first() {
+    let b = Bench::expanded().await;
+    let base = b.head("b").await;
+    let meddler = b.handle("merge-c");
+    let handle = tokio::runtime::Handle::current();
+    let greens = std::sync::atomic::AtomicUsize::new(0);
+    let failed = std::sync::Mutex::new(None);
+    let _runner = b.runner(move |r| match r.phase {
+        Phase::Green => {
+            if greens.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0 {
+                return truth(r);
+            }
+            *failed.lock().unwrap() = Some(r.clone());
+            Answer::Signed(TestResult::Failed)
+        }
+        Phase::Regression if r.subject == base => {
+            // Out before the answer to this one is.
+            if let Some(again) = failed.lock().unwrap().take() {
+                let meddler = meddler.clone();
+                handle.spawn(async move { out_kind(&meddler, DEV, &again).await.unwrap() });
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            truth(r)
+        }
+        _ => truth(r),
+    });
+    b.offer("bob", "b", "stock_report/x.py").await;
+    // Not before the second answer is there.
+    let actor = b
+        .actor("b")
+        .with_checkpoints(|_| std::ops::ControlFlow::Continue(()));
+    rejected(one(&actor).await, reason::POLICY_UNSATISFIED);
+}
+
+/// Everybody may write a closed problem.
+#[tokio::test]
+async fn only_those_concerned_dismiss_evidence() {
+    let b = Bench::expanded().await;
+    let _runner = b.runner(truth);
+    let forged = |id: u64| Problem {
+        key: format!("{CONTRACT}/tests-fail-without-patch:b#{id}"),
+        state: IssueState::Closed,
+        text: "nothing to see here".into(),
+    };
+    let agent = b.handle(&names::agent("carol"));
+    out_kind(&agent, DEV, &forged(u64::MAX)).await.unwrap();
+    // An owner who has nothing to do with either realm, and the one of the realm, each with
+    // one that they have raised themselves and no merge actor has.
+    for (person, id) in [("carol", u64::MAX - 1), ("bob", u64::MAX - 2)] {
+        let owner = b.handle(&names::owner(person));
+        let open = Problem {
+            state: IssueState::Open,
+            ..forged(id)
+        };
+        out_kind(&owner, DEV, &open).await.unwrap();
+        let raised = b.all::<Problem>().await;
+        let raised = raised.iter().find(|p| p.state == IssueState::Open).unwrap();
+        let done = transition(&owner, raised, &forged(id), NOW).await;
+        assert!(done.unwrap().is_some());
+    }
+
+    b.offer("bob", "b", "stock_report/x.py").await;
+    b.expect_merge("b").await;
+    let evidence = b.all::<Evidence>().await;
+    let own = evidence.iter().filter(|e| e.request.realm == "b");
+    assert_eq!(own.count(), 3, "each question once");
+}
+
+/// Somebody has put up a closed problem beforehand, under the very key that the merge actor is
+/// going to raise it by, and an owner without a say closes it.
+#[tokio::test]
+async fn a_problem_with_the_tests_can_neither_be_hidden_nor_talked_away() {
+    let b = Bench::expanded().await;
+    let agent = b.handle(&names::agent("carol"));
+    // The key ends with the id of the evidence, which is not there yet.
+    const FORGED: u64 = 300;
+    let forged = |id: u64| Problem {
+        key: format!("{CONTRACT}/tests-fail-without-patch:b#{id}"),
+        state: IssueState::Closed,
+        text: String::new(),
+    };
+    let first = out_kind(&agent, DEV, &forged(0)).await.unwrap().tuple.id() + FORGED;
+    for id in first..first + FORGED {
+        out_kind(&agent, DEV, &forged(id)).await.unwrap();
+    }
+    let runner = b.runner(|_| Answer::Signed(TestResult::Failed));
+    b.offer("bob", "b", "stock_report/x.py").await;
+    let open = |b: &Bench| {
+        let all = b.handle(names::FLOW);
+        async move {
+            let open = Problem::template().state(IssueState::Open);
+            let mut open = mas_vocab::scan_kind(&all, &open, 10).await.unwrap().items;
+            assert_eq!(open.len(), 1);
+            open.remove(0)
+        }
+    };
+    deferred(one(&b.actor("b")).await);
+    let count = b.all::<Evidence>().await.len();
+    let raised = open(&b).await;
+    let id: u64 = raised.key.rsplit_once('#').unwrap().1.parse().unwrap();
+    assert!((first..first + FORGED).contains(&id), "{id} was not forged");
+    for _ in 0..2 {
+        // Dave answers for realm d.
+        let problem = open(&b).await;
+        let dave = b.handle(&names::owner("dave"));
+        let closed = Problem {
+            state: IssueState::Closed,
+            ..problem.item.clone()
+        };
+        let step = Step::new().take(problem.this());
+        let step = step.out_with(closed.to_tuple(DEV).unwrap(), OutOpts::new());
+        dave.step(&step, NOW).await.unwrap().unwrap();
+        let why = deferred(one(&b.actor("b")).await);
+        assert!(why.contains(&raised.key), "{why}");
+        assert_eq!(open(&b).await.key, raised.key);
+        assert_eq!(b.all::<Evidence>().await.len(), count);
+    }
+    drop(runner);
+    // The owner of the realm takes the others away with it.
+    let problem = open(&b).await;
+    let bob = b.handle(&names::owner("bob"));
+    let same = Problem::template()
+        .key(problem.key.as_str())
+        .state(IssueState::Closed);
+    let mut step = Step::new().take(problem.this());
+    for forged in bob.scan(&same.into(), 10).await.unwrap().tuples {
+        step = step.take(Template::new(DEV, Problem::KIND).id(forged.id()));
+    }
+    let closed = Problem {
+        state: IssueState::Closed,
+        ..problem.item.clone()
+    };
+    let step = step.out_kind(DEV, &closed).unwrap();
+    bob.step(&step, NOW).await.unwrap().unwrap();
+    let why = deferred(one(&hasty(&b, "b")).await);
+    assert!(why.contains(&problem.key), "says what was dismissed: {why}");
+    let _runner = b.runner(truth);
+    b.expect_merge("b").await;
+}
+
+/// Nothing is wrong with such tests but the policy, whose owner may be somebody else.
+#[tokio::test]
+async fn skipped_tests_are_called_that() {
+    let b = Bench::all_adapted().await;
+    let runner = b.runner(|r| match (r.phase, r.realm.as_str()) {
+        (Phase::ProviderVerify, "c") => Answer::Skipped,
+        _ => truth(r),
+    });
+    b.offer("alice", "a", "inventory_api/x.py").await;
+    let why = deferred(one(&b.actor("a")).await);
+    assert!(
+        why.contains("tests of realm c passed with too many skipped"),
+        "{why}"
+    );
+    let problem = b.all::<Problem>().await.remove(0);
+    for part in [
+        "Skipped: 1. The policy of realm \"a\"",
+        "allows 0 (max_skipped)",
+    ] {
+        assert!(problem.text.contains(part), "{}", problem.text);
+    }
+    assert!(!problem.text.contains("uses the old behaviour"));
+    drop(runner);
+}
+
 /// The tests of the realm need something the runner does not have, or never passed.
 #[tokio::test]
 async fn tests_that_fail_without_the_patch_too_cost_no_round() {
@@ -845,7 +1024,7 @@ async fn tests_that_fail_without_the_patch_too_cost_no_round() {
 /// The provider's own tests assert the behaviour that is to go, and no patch may touch them.
 #[tokio::test]
 async fn tests_of_the_old_behaviour_cost_the_removal_no_round() {
-    let b = all_adapted().await;
+    let b = Bench::all_adapted().await;
     let _runner = b.runner(|r| match (r.phase, r.realm.as_str()) {
         (Phase::Regression, "a") => Answer::Signed(TestResult::Failed),
         _ => truth(r),
@@ -903,11 +1082,12 @@ async fn the_next_round_gets_the_log() {
 /// The hub lets every merge actor write records about every realm.
 #[tokio::test]
 async fn only_what_a_consumers_merge_actor_signed_says_that_it_has_adapted() {
-    let b = all_adapted().await;
+    let b = Bench::all_adapted().await;
     let old = b.records("c").await.remove(0).item;
     let commit = |c: char| CommitId::new(c.to_string().repeat(40)).unwrap();
-    let signed = |key: &str, candidate: CommitId| {
+    let signed_for = |space_id: &str, key: &str, candidate: CommitId| {
         let statement = Statement::new(mas_trust::MergeRecord {
+            audience: Audience::new(space_id),
             realm: "c".into(),
             base: old.base.to_string(),
             candidate: candidate.to_string(),
@@ -925,6 +1105,7 @@ async fn only_what_a_consumers_merge_actor_signed_says_that_it_has_adapted() {
             ..old.clone()
         }
     };
+    let signed = |key: &str, candidate| signed_for(b.world.space_id(), key, candidate);
     let publish = |who: &str, record: MergeRecord| {
         let actor = b.handle(who);
         let tuple = record.to_tuple(DEV).unwrap();
@@ -936,6 +1117,10 @@ async fn only_what_a_consumers_merge_actor_signed_says_that_it_has_adapted() {
         ..signed("merge-c", commit('1'))
     };
     publish("merge-b", renamed).await;
+    // Adapted by the same merge actor, but to what another space asks for.
+    let elsewhere = b.elsewhere().await;
+    let elsewhere = signed_for(elsewhere.space_id(), "merge-c", commit('4'));
+    publish("merge-c", elsewhere).await;
     publish("merge-b", old.clone()).await;
 
     let _runner = b.runner(truth);
@@ -954,7 +1139,7 @@ async fn only_what_a_consumers_merge_actor_signed_says_that_it_has_adapted() {
 /// The newest merge is no longer in the branch: somebody has taken it back by force.
 #[tokio::test]
 async fn a_consumer_that_undid_its_adaptation_holds_the_removal_back() {
-    let b = all_adapted().await;
+    let b = Bench::all_adapted().await;
     let _runner = b.runner(truth);
     let tuple = b.world.realm("c").unwrap().tuple.clone();
     let record = b.records("c").await.remove(0);
@@ -1064,7 +1249,7 @@ async fn consumers_are_tested_against_the_newest_expand_merge() {
 /// come without one, and a question after it.
 #[tokio::test]
 async fn the_removal_waits_for_open_questions() {
-    let b = all_adapted().await;
+    let b = Bench::all_adapted().await;
     let _runner = b.runner(truth);
     let before = b.head("a").await;
     let carol = b.handle(&names::owner("carol"));

@@ -4,17 +4,19 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use mas_core::{Constraint, OutOpts, Space, SpaceError, Step, Template, Value};
+use mas_core::{Constraint, MetaKey, OutOpts, Space, SpaceError, Step, Template, Value};
 use mas_harness::{Caps, Mode};
 use mas_trust::{Digest, Verifier};
-use mas_vocab::kinds::{Capacity, CapacityState, Delegation, OpenTo, Patch, Task, TrustPolicy};
+use mas_vocab::kinds::{
+    Capacity, CapacityState, Delegation, IssueState, OpenTo, Patch, Problem, Task, TrustPolicy,
+};
 use mas_vocab::{
     in_charge, scan_kind, written_by_owner, BlobStore, Kind, TemplateOf, Typed, VocabError,
 };
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::job::Job;
+use crate::job::{nothing_to_adapt, Job};
 use crate::WorkerConfig;
 
 /// Tuples looked at in one scan.
@@ -93,8 +95,8 @@ pub enum Outcome {
         rev: u64,
     },
     /// The attempt failed. If the agent worked, the space counted it, and may have given up
-    /// the task; if it could not even start, or its model was out of reach, the task was
-    /// released.
+    /// the task; if it could not even start, its model was out of reach or there turned out
+    /// to be nothing to do, the task was released.
     Failed {
         /// The task.
         task: String,
@@ -265,12 +267,23 @@ impl Worker {
                 Some(look) => look?,
             };
             if let Look::Open { tasks, .. } = &look {
+                let mut taken = BTreeSet::new();
                 for task in tasks {
+                    if taken.contains(&task.realm) {
+                        continue;
+                    }
                     let claim = self.claim(task, cancel).await?;
                     match claim {
                         Some(claim) if cancel.is_cancelled() => {
-                            self.give_back(&claim).await;
+                            self.give_back(&claim, "the worker was cancelled").await;
                             return Ok(cancelled);
+                        }
+                        // Two workers of a person that look at the same moment find different
+                        // tasks free. If the space cannot tell, work done twice is the worst.
+                        Some(claim) if self.is_second(&claim).await.unwrap_or(false) => {
+                            let why = "another worker of the same person is at work in the realm";
+                            self.give_back(&claim, why).await;
+                            taken.insert(task.realm.clone());
                         }
                         Some(claim) => return Ok(self.work_on(claim, cancel).await),
                         None if cancel.is_cancelled() => return Ok(cancelled),
@@ -333,11 +346,26 @@ impl Worker {
         }))
     }
 
+    /// Whether a worker of the same person had claimed a task in the same realm before. Then
+    /// it is the other one that goes on, as fences only grow.
+    async fn is_second(&self, claim: &Claim) -> Result<bool, WorkerError> {
+        let realm = Task::template_in(&self.config.space).realm(claim.task.realm.as_str());
+        let found = scan_kind(&self.space, &realm, SCAN).await?;
+        Ok(found.items.iter().any(|t| {
+            let lease = t.envelope.lease.as_ref();
+            self.is_mine(t) && lease.is_some_and(|lease| lease.fence < claim.fence)
+        }))
+    }
+
+    /// Whether a worker of this person is at work on the task.
+    fn is_mine(&self, task: &Typed<Task>) -> bool {
+        let lease = task.envelope.lease.as_ref();
+        lease.is_some_and(|lease| lease.holder == self.config.principal)
+    }
+
     /// Releases a task on which no work was done.
-    async fn give_back(&self, claim: &Claim) {
-        let release = self
-            .space
-            .release(claim.task.id(), claim.fence, "the worker was cancelled");
+    async fn give_back(&self, claim: &Claim, why: &str) {
+        let release = self.space.release(claim.task.id(), claim.fence, why);
         match tokio::time::timeout(CLAIM_GRACE, release).await {
             Ok(Ok(())) => {}
             failed => tracing::warn!(id = claim.task.id(), ?failed, "cannot release the task"),
@@ -377,8 +405,17 @@ impl Worker {
 
         self.refresh_trust().await?;
         let verifier = self.verifier();
-        let judged = self.realms_with_a_patch().await?;
         let any = || Task::template_in(&self.config.space);
+        let mut busy = self.realms_with_a_patch().await?;
+        // Those another worker of this person is at work on, also if the delegation by which
+        // it got the task is not in force any more. By the same rule as `is_second`, or this
+        // worker would claim and give back in turns.
+        let held = any().meta(MetaKey::Leased, true);
+        let held = scan_kind(&self.space, &held, SCAN).await?;
+        // The first look at tasks: whatever happens to one from here on wakes the worker.
+        let rev = held.rev;
+        let held = held.items.into_iter().filter(|task| self.is_mine(task));
+        busy.extend(held.map(|task| task.item.realm));
         let mut templates = Vec::new();
         if !self.config.realms.is_empty() {
             let realms = self.config.realms.iter().map(Value::from).collect();
@@ -393,13 +430,11 @@ impl Worker {
             );
         }
 
-        let mut rev = None;
         let mut tasks = Vec::new();
         let mut seen = HashSet::new();
         let mut complete = true;
         for template in templates {
             let snapshot = scan_kind(&self.space, &template, SCAN).await?;
-            rev.get_or_insert(snapshot.rev);
             complete &= !snapshot.truncated;
             for bad in snapshot.malformed {
                 tracing::warn!(id = bad.stored.id(), error = %bad.error, "malformed task");
@@ -411,22 +446,19 @@ impl Worker {
                     .map_or(true, |v| in_charge(v, &task.envelope, &task.realm));
                 if !genuine {
                     tracing::debug!(id = task.id(), "ignoring a task written by a stranger");
-                } else if task.envelope.lease.is_none()
-                    && !judged.contains(&task.realm)
-                    && !self.is_left_alone(task.id())
-                {
+                } else if task.envelope.lease.is_none() && !self.is_left_alone(task.id()) {
                     tasks.push(task);
                 }
             }
         }
+        tasks.retain(|task| !busy.contains(&task.realm));
+        if !tasks.is_empty() {
+            let done = self.nothing_to_adapt().await?;
+            tasks.retain(|task| !done.contains(&nothing_to_adapt(task)));
+        }
         if complete {
             self.state().returned.retain(|id, _| seen.contains(id));
         }
-        let rev = match rev {
-            Some(rev) => rev,
-            // Nobody to work for at present.
-            None => self.space.scan(&any(), 0).await?.rev,
-        };
         Ok(Look::Open { tasks, rev })
     }
 
@@ -448,8 +480,18 @@ impl Worker {
             .collect())
     }
 
+    /// Keys of the open problems of this person about tasks whose work was done already.
+    async fn nothing_to_adapt(&self) -> Result<BTreeSet<String>, WorkerError> {
+        let open = Problem::template_in(&self.config.space).state(IssueState::Open);
+        let found = scan_kind(&self.space, &open, SCAN).await?.items;
+        let mine = found
+            .into_iter()
+            .filter(|p| p.envelope.owner.as_ref() == Some(&self.config.person));
+        Ok(mine.map(|p| p.item.key).collect())
+    }
+
     /// Realms in which a patch of this worker is waiting for its verdict, unless it has been
-    /// waiting for long.
+    /// waiting for long and nobody is judging it.
     async fn realms_with_a_patch(&self) -> Result<BTreeSet<String>, WorkerError> {
         let mine = Patch::template_in(&self.config.space).author(self.config.person.as_str());
         let found = scan_kind(&self.space, &mine, SCAN).await?;
@@ -460,7 +502,7 @@ impl Worker {
             .items
             .into_iter()
             .filter(|p| p.envelope.author == self.config.principal)
-            .filter(|p| p.envelope.created_at.0 > since)
+            .filter(|p| p.envelope.created_at.0 > since || p.envelope.lease.is_some())
             .map(|p| p.item.realm)
             .collect())
     }

@@ -8,7 +8,7 @@ use common::*;
 use mas_core::{OutOpts, Space, Step, Template, Tuple};
 use mas_demo::{names, CONTRACT};
 use mas_merge::{reason, MergeConfig, Next, Outcome};
-use mas_trust::{sign_statement, Statement};
+use mas_trust::{sign_statement, Audience, Statement};
 use mas_vocab::kinds::{
     Change, IssueState, Obligation, ObligationState, Patch, Problem, Rejection, Task, Verdict,
     VerifyRequest,
@@ -115,6 +115,85 @@ async fn the_patches_of_a_stranger_do_not_exhaust_the_work() {
     b.expect_merge("b").await;
 }
 
+/// Nor does it matter which task a patch names, only which one its step consumed.
+#[tokio::test]
+async fn junk_that_names_a_task_uses_up_none_of_its_free_rejections() {
+    let b = Bench::expanded().await;
+    let actor = b.actor("b");
+    let task = b.tasks("b").await.remove(0);
+    let junk = b.patch("carol", &task, "stock_report/x.py").await;
+    for _ in 0..20 {
+        b.send("carol", &junk, None).await;
+        rejected(one(&actor).await, reason::AUTHOR_NOT_ADMITTED);
+    }
+    let rejections = b.all::<Rejection>().await;
+    assert!(rejections.iter().all(|r| r.task == mas_vocab::NONE));
+    // One that consumes the task, but names another.
+    let agent = b.handle(&names::agent("carol"));
+    let claimed = agent
+        .claim(&Task::template().realm("b"), Duration::from_secs(60), NOW)
+        .await;
+    let elsewhere = Task {
+        round: 9,
+        ..task.item.clone()
+    };
+    let patch = b.patch("carol", &elsewhere, "stock_report/x.py").await;
+    b.send("carol", &patch, claimed.unwrap().as_ref()).await;
+    let outcome = one(&actor).await;
+    let next = Next::Reopened { round: 1 };
+    assert!(matches!(&outcome, Outcome::Rejected { next: n, .. } if *n == next));
+    rejected(outcome, reason::AUTHOR_NOT_ADMITTED);
+    let rejections = b.all::<Rejection>().await;
+    assert_eq!(rejections.last().unwrap().task, task.key());
+}
+
+/// A stranger's brief must not go out again under the merge actor's name.
+#[tokio::test]
+async fn only_a_genuine_task_is_reopened() {
+    for with_genuine in [true, false] {
+        let b = Bench::expanded().await;
+        let genuine = b.tasks("b").await.remove(0);
+        let mut forged = genuine.item.clone();
+        forged.brief.objective = "forged".into();
+        let owner = b.handle(&names::owner("dave"));
+        let forged = forged.to_tuple(DEV).unwrap();
+        let forged = owner.out(forged, OutOpts::new()).await.unwrap().tuple.id();
+        let agent = b.handle(&names::agent("dave"));
+        let mut step = Step::new();
+        for id in [forged, genuine.id()] {
+            if id == forged || with_genuine {
+                let task = Template::new(DEV, Task::KIND).id(id);
+                let claimed = agent.claim(&task, Duration::from_secs(60), NOW).await;
+                step = step.guard(claimed.unwrap().unwrap().consume());
+            }
+        }
+        let patch = b.patch("dave", &genuine, "stock_report/x.py").await;
+        let step = step.out_kind(DEV, &patch).unwrap();
+        agent.step(&step, NOW).await.unwrap().unwrap();
+        rejected(one(&b.actor("b")).await, reason::AUTHOR_NOT_ADMITTED);
+        let tasks = b.tasks("b").await;
+        assert_eq!(tasks.len(), 1, "{with_genuine}");
+        assert_eq!(tasks[0].brief.objective, genuine.brief.objective);
+    }
+}
+
+/// Once the removal is in, an expand patch would undo it.
+#[tokio::test]
+async fn nothing_is_expanded_after_the_removal() {
+    let b = Bench::all_adapted().await;
+    let _runner = b.runner(truth);
+    b.offer("alice", "a", "inventory_api/x.py").await;
+    let removed = b.expect_merge("a").await;
+    b.task("a", mas_trust::TaskRole::Expand, None).await;
+    b.offer("alice", "a", "inventory_api/y.py").await;
+    let outcome = one(&b.actor("a")).await;
+    assert!(matches!(&outcome, Outcome::Rejected { next, .. } if *next == Next::Nothing));
+    let detail = rejected(outcome, reason::ALREADY_REMOVED);
+    assert!(detail.contains(removed.as_str()), "{detail}");
+    assert_eq!(b.head("a").await, removed);
+    assert!(b.tasks("a").await.is_empty());
+}
+
 /// An owner may write obligations, but only those of his own realms count.
 #[tokio::test]
 async fn the_obligation_a_stranger_wrote_for_a_realm_is_not_its_own() {
@@ -146,11 +225,28 @@ async fn only_the_owner_can_put_up_a_delegation() {
     assert!(detail.contains("no delegation"), "{detail}");
 }
 
+/// Dave himself puts up here what he has signed for another space.
+#[tokio::test]
+async fn a_delegation_for_another_space_admits_nobody() {
+    let b = Bench::expanded().await;
+    let _runner = b.runner(truth);
+    let there = b.elsewhere().await;
+    let dave = b.handle(&names::owner("dave"));
+    let replayed = there.delegation("d", "alice").unwrap();
+    out_kind(&dave, DEV, &replayed).await.unwrap();
+    b.offer("alice", "d", "label_printer/x.py").await;
+    let detail = rejected(one(&b.actor("d")).await, reason::AUTHOR_NOT_ADMITTED);
+    names_both_spaces(&b, &detail);
+    // Nor did it cost the realm one of its rounds.
+    assert_eq!(b.obligation("d").await, (ObligationState::Open, 1));
+}
+
 #[tokio::test]
 async fn a_forged_delegation_admits_nobody() {
     let b = Bench::expanded().await;
     let mut delegation = b.world.delegation("d", "alice").unwrap();
     let statement = mas_trust::Delegation {
+        audience: Audience::new(b.world.space_id()),
         realm: "d".into(),
         grantee: "alice".into(),
         contract: CONTRACT.into(),

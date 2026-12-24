@@ -456,7 +456,8 @@ impl Runner {
                 Ok(Err(error)) => return Err(error.into()),
                 Err(_) => SpaceError::unavailable("no answer"),
             };
-            if !self.try_again(claimed, error.clone(), cancel).await {
+            let what = "publish the evidence";
+            if !self.try_again(claimed, what, error.clone(), cancel).await {
                 return Err(error.into());
             }
         }
@@ -483,15 +484,16 @@ impl Runner {
         self.release(claimed, trouble.to_string(), cancel).await
     }
 
-    /// Pauses before a call is repeated that the space did not answer. `false` if the
-    /// runner is cancelled.
+    /// Pauses before a call is repeated that the space did not answer, and says what for.
+    /// `false` if the runner is cancelled.
     async fn try_again(
         &self,
         claimed: &Claimed,
+        what: &str,
         error: SpaceError,
         cancel: &CancellationToken,
     ) -> bool {
-        tracing::warn!(request = claimed.id(), %error, "waiting for the space");
+        tracing::warn!(request = claimed.id(), %error, "waiting for the space, to {what}");
         let pause = tokio::time::sleep(self.config.lease / 10);
         cancel.run_until_cancelled(pause).await.is_some()
     }
@@ -514,7 +516,8 @@ impl Runner {
                 Err(_) => SpaceError::unavailable("no answer"),
             };
             let unavailable = matches!(error, SpaceError::Unavailable { .. });
-            if !unavailable || !self.try_again(claimed, error.clone(), cancel).await {
+            let what = "release the request";
+            if !unavailable || !self.try_again(claimed, what, error.clone(), cancel).await {
                 tracing::warn!(request = claimed.id(), %error, "cannot release the request");
                 break;
             }

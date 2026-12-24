@@ -32,7 +32,8 @@ pub(crate) const CONTRACT_FILE: &str = "contract/inventory.json";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DemoOptions {
-    /// Identifier of the kernel's space, which evidence names as its audience.
+    /// Identifier of the kernel's space, which policies, delegations, evidence, verdicts and
+    /// merge records name as their audience.
     pub space_id: String,
     /// Consumers whose dependency [`DemoWorld::seed`] does not declare. The flow then never
     /// hears of them, although they still use the contract.
@@ -118,8 +119,8 @@ impl DemoWorld {
     /// already hold a world. The crate documentation says what is where. Other processes
     /// get the same world from [`Self::open`].
     ///
-    /// Everything but the paths depends on the fixtures alone: equal fixtures give equal
-    /// commits, keys, signatures and digests.
+    /// Everything but the paths depends on the fixtures and the options alone: if they are
+    /// equal, so are commits, keys, signatures and digests.
     pub async fn create(
         fixtures_dir: &Path,
         work_dir: &Path,
@@ -147,13 +148,20 @@ impl DemoWorld {
         let root = keys[names::ROOT].public();
         file::write_public_key(&work_dir, &root)?;
         let envelope = sign_statement(&Statement::new(trust_policy(&keys))?, &keys[names::ROOT])?;
-        let verifier = Verifier::new(root.clone(), &envelope)?;
+        let verifier = Verifier::new(root.clone(), &options.space_id, &envelope)?;
 
         let mut realms = Vec::new();
         for (realm, owner, source_paths) in REALMS {
             let key = &keys[&names::owner(owner)];
             realms.push(
-                DemoRealm::create(&fixtures, &work_dir, realm, owner, source_paths, key).await?,
+                DemoRealm::create(
+                    &options.space_id,
+                    &fixtures,
+                    &work_dir,
+                    (realm, owner, source_paths),
+                    key,
+                )
+                .await?,
             );
         }
 
@@ -206,7 +214,8 @@ impl DemoWorld {
 
         let root = file::read_public_key(&work_dir)?;
         let trust_policy = kinds::TrustPolicy::from_tuple(&file.trust_policy)?;
-        let verifier = Verifier::new(root.clone(), &trust_policy.envelope)?;
+        let space_id = &file.options.space_id;
+        let verifier = Verifier::new(root.clone(), space_id, &trust_policy.envelope)?;
         let mut keys = BTreeMap::new();
         for name in key_names() {
             if let Some(key) = load_key(&key_file(&work_dir.join("keys"), &name))? {
@@ -397,11 +406,10 @@ impl DemoWorld {
 
 impl DemoRealm {
     async fn create(
+        space_id: &str,
         fixtures: &Path,
         work_dir: &Path,
-        realm: &str,
-        owner: &str,
-        source_paths: &[&str],
+        (realm, owner, source_paths): (&str, &str, &[&str]),
         owner_key: &KeyPair,
     ) -> Result<Self, DemoError> {
         let bare = work_dir.join("repos").join(format!("{realm}.git"));
@@ -417,9 +425,9 @@ impl DemoRealm {
             .await?;
         let is_provider = realm == PROVIDER;
         let policy = if is_provider {
-            policies::provider(realm, owner)
+            policies::provider(space_id, realm, owner)
         } else {
-            policies::consumer(realm, owner)
+            policies::consumer(space_id, realm, owner)
         };
         Ok(DemoRealm {
             tuple: kinds::Realm {
@@ -557,7 +565,10 @@ async fn contract_versions(
     expand: &Path,
 ) -> Result<(String, String), DemoError> {
     let temp = std::env::temp_dir();
-    let scratch = tempfile::tempdir().map_err(DemoError::io(&temp))?;
+    let mut scratch = tempfile::Builder::new();
+    #[cfg(unix)]
+    scratch.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+    let scratch = scratch.tempdir().map_err(DemoError::io(&temp))?;
     let checkout = scratch.path().join("a");
     Git::new().export_commit(url, commit, &checkout).await?;
     let file = checkout.join(CONTRACT_FILE);

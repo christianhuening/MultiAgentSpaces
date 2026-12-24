@@ -8,7 +8,9 @@ use mas_core::{Claimed, OutOpts, OutResult, Space, Step};
 use mas_demo::{names, repo_fixtures_dir, DemoOptions, DemoWorld, CONTRACT};
 use mas_flow::{FlowConfig, Rules, Tick};
 use mas_kernel::{Handle, Kernel, Location, ManualClock};
-use mas_trust::{sign_statement, Digest, KeyPair, Statement, TaskRole, TrustPolicy as Trusted};
+use mas_trust::{
+    sign_statement, Audience, Digest, KeyPair, Statement, TaskRole, TrustPolicy as Trusted,
+};
 use mas_vocab::kinds::*;
 use mas_vocab::{
     out_kind, scan_kind, task_key, transition, CommitId, Kind, StepExt, Typed, DEFAULT_SPACE,
@@ -151,7 +153,12 @@ impl Setup {
     }
     /// The record with a statement that says what its fields say, signed with this key.
     pub fn signed_by(&self, key: &KeyPair, record: MergeRecord) -> MergeRecord {
+        Self::signed_for(self.world.space_id(), key, record)
+    }
+    /// The same record as it would be signed in the space `space_id`.
+    pub fn signed_for(space_id: &str, key: &KeyPair, record: MergeRecord) -> MergeRecord {
         let statement = Statement::new(mas_trust::MergeRecord {
+            audience: Audience::new(space_id),
             realm: record.realm.clone(),
             base: record.base.to_string(),
             candidate: record.candidate.to_string(),
@@ -167,11 +174,40 @@ impl Setup {
             ..record
         }
     }
+    /// The record of a merge. The task for it has been worked off, if there is one that nobody
+    /// holds.
     pub async fn merge(&self, realm: &str, role: TaskRole, target: &str, candidate: CommitId) {
+        let task = Task::template().realm(realm).role(role).target(target);
+        let done = Step::new().take(task.into());
+        self.flow().step(&done, NOW).await.unwrap();
         let actor = names::merge_actor(realm);
         let record = self.merge_record(realm, role, target, candidate);
+        self.announce(&record).await;
         let out = out_kind(&self.handle(&actor), DEFAULT_SPACE, &record).await;
         assert!(out.unwrap().created);
+    }
+    /// The merge intent that precedes a record. It stays when the merge is recorded.
+    pub async fn announce(&self, record: &MergeRecord) {
+        let intent = MergeIntent {
+            realm: record.realm.clone(),
+            contract: record.contract.clone(),
+            target: record.target.clone(),
+            base: record.base.clone(),
+            candidate: record.candidate.clone(),
+            role: record.role,
+            patch: record.patch,
+            task: record.task.clone(),
+        };
+        let actor = self.handle(&names::merge_actor(&record.realm));
+        let tuple = intent.to_tuple(DEFAULT_SPACE).unwrap();
+        actor.out(tuple, OutOpts::new()).await.unwrap();
+    }
+    /// The merge actor does not find in the branch what it had announced.
+    pub async fn withdraw_intent(&self, realm: &str, role: TaskRole) {
+        let intent = MergeIntent::template().realm(realm).role(role);
+        let step = Step::new().take(intent.into());
+        let actor = self.handle(&names::merge_actor(realm));
+        actor.step(&step, NOW).await.unwrap().unwrap();
     }
     /// Outs a record as the merge actor of `realm`, whatever it says, and returns its id.
     pub async fn plant(&self, realm: &str, record: &MergeRecord) -> u64 {
@@ -277,6 +313,29 @@ impl Setup {
             summary: String::new(),
             touched: Vec::new(),
         }
+    }
+    /// Lets the leases of the realm's merge actor on a patch run out until it is given up.
+    pub async fn wear_out_patch(&self, realm: &str) {
+        let actor = self.handle(&names::merge_actor(realm));
+        let patches = Patch::template().realm(realm);
+        let ttl = Duration::from_secs(60);
+        while actor.rd(&patches, NOW).await.unwrap().is_some() {
+            actor.claim(&patches, ttl, NOW).await.unwrap();
+            self.clock.advance(ttl);
+        }
+    }
+    /// Says as the merge actor of `by` that this patch for the realm is turned down.
+    pub async fn turn_down(&self, by: &str, realm: &str, patch: u64) {
+        let rejection = Rejection {
+            realm: realm.into(),
+            reason: "given-up".into(),
+            patch,
+            task: mas_vocab::NONE.into(),
+            detail: String::new(),
+        };
+        let actor = self.handle(&names::merge_actor(by));
+        let tuple = rejection.to_tuple(DEFAULT_SPACE).unwrap();
+        actor.out(tuple, OutOpts::new()).await.unwrap();
     }
     /// Consumes the only patch for the realm as its merge actor would, or as that of `by`.
     pub async fn consume_patch(&self, by: &str, realm: &str) {

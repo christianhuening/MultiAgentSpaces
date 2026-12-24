@@ -11,7 +11,8 @@ use mas_vocab::{BlobError, CommitId, GitError, VocabError, DEFAULT_SPACE};
 pub struct MergeConfig {
     /// The realm it merges for.
     pub realm: String,
-    /// Identifier of the kernel's space, which evidence must name as its audience.
+    /// Identifier of the kernel's space, which policies, delegations, evidence, verdicts and
+    /// merge records must name as their audience.
     pub space_id: String,
     /// Name of the tuple space.
     pub space: String,
@@ -65,6 +66,9 @@ pub mod reason {
     /// The obligation the patch would discharge is no longer open: it is proven or exhausted,
     /// or is about another version. The work is not reopened.
     pub const OBLIGATION_SETTLED: &str = "obligation-settled";
+    /// An expand patch for a change whose removal has merged: it would bring the old behaviour
+    /// back. The work is not reopened.
+    pub const ALREADY_REMOVED: &str = "already-removed";
     /// Leases on the patch kept running out, so the space gave it up before there was a
     /// decision.
     pub const GIVEN_UP: &str = "given-up";

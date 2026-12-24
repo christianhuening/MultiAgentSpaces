@@ -370,8 +370,20 @@ async fn run_problem(global: &Global, problem: Problem, out: &Output) -> Result<
         }
         Problem::Close { problem, note } => {
             let commit = moves::close_problem(&p, &problem, note.as_deref()).await?;
+            let mut keys = commit
+                .outs
+                .iter()
+                .filter_map(|o| o.tuple.tuple.get_str("key"));
+            let worn_out = keys.find(|key| moves::is_about_a_worn_out_task(key));
             out.show(&commit, || {
-                format!("problem {problem} is closed at revision {}", commit.rev)
+                let mut said = format!("problem {problem} is closed at revision {}", commit.rev);
+                if let Some(key) = worn_out {
+                    said.push_str(&format!(
+                        ". Its task is not out again by that. If the work is still to be done: \
+                         mas problem retry \"{key}\""
+                    ));
+                }
+                said
             })
         }
         Problem::Retry { problem, note } => {

@@ -121,6 +121,32 @@ impl Drop for ProcessGroup {
     }
 }
 
+/// Runs a program in `dir` without input, and with no environment but `PATH` and `env`.
+/// Whatever it has started is gone afterwards. Returns its exit status; `None` if it could not
+/// be started, was killed or took longer than `limit`.
+pub async fn exit_status(
+    program: impl AsRef<std::ffi::OsStr>,
+    args: &[&str],
+    env: &[(&str, &str)],
+    dir: &std::path::Path,
+    limit: Duration,
+) -> Option<i32> {
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .current_dir(dir)
+        .env_clear()
+        .envs(std::env::var_os("PATH").map(|path| ("PATH", path)))
+        .envs(env.iter().copied())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let (mut child, mut group) = ProcessGroup::spawn(&mut command, &RunMark::new()).ok()?;
+    let ended = tokio::time::timeout(limit, child.wait()).await;
+    group.shut_down(&mut child).await;
+    ended.ok()?.ok()?.code()
+}
+
 /// A child whose stdout lines are turned into events.
 pub(crate) struct Job {
     pub(crate) program: PathBuf,

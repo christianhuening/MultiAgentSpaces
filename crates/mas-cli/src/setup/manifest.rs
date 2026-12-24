@@ -3,8 +3,8 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use mas_trust::{
-    HumanApproval, Independence, NonVacuity, OnOff, OracleClass, Phase, Policy, Predicate,
-    PublicKey, RequireLine, SignerRule, SubjectSelector, TaskRole, TestResult,
+    Audience, HumanApproval, Independence, NonVacuity, OnOff, OracleClass, Phase, Policy,
+    Predicate, PublicKey, RequireLine, SignerRule, SubjectSelector, TaskRole, TestResult,
 };
 use mas_vocab::{BranchName, RelPath, RepoUrl};
 use serde::Deserialize;
@@ -28,7 +28,8 @@ const MAX_RUNS: u32 = 100;
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
-    /// Identifier of the hub's space, which evidence names as its audience. Cannot change.
+    /// Identifier of the hub's space, which everything that is signed for it names, from
+    /// policies to merge records. Cannot change.
     pub space_id: String,
     /// Name of the development system, in its trust policy. Cannot change.
     pub trust_domain: String,
@@ -524,6 +525,7 @@ impl Manifest {
         let mut forbid_paths = vec![format!("{}/**", realm.test_dir)];
         forbid_paths.extend(realm.policy.forbid_paths.iter().cloned());
         Policy {
+            audience: Audience::new(&self.space_id),
             realm: realm.name.clone(),
             version,
             signers: SignerRule::default(),
@@ -574,6 +576,7 @@ pub(crate) fn check_framework(name: &str) -> Result<(), String> {
 /// Refuses globs that a delegation could not have.
 fn check_globs(globs: &[String]) -> Result<()> {
     let any = mas_trust::Delegation {
+        audience: Audience::new("s"),
         realm: "r".into(),
         grantee: "g".into(),
         contract: "c".into(),

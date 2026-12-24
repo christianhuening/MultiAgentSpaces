@@ -77,20 +77,28 @@ impl VerifiedStatement {
     }
 }
 
-/// Verifies envelopes offline against a pinned root key and the trust policy it signed.
+/// Verifies envelopes offline, on behalf of one space, against a pinned root key and the
+/// trust policy it signed.
 #[derive(Debug, Clone)]
 pub struct Verifier {
     root: PublicKey,
+    space_id: String,
     trust: TrustPolicy,
     trust_digest: Digest,
 }
 
 impl Verifier {
-    /// Accepts a trust policy if the pinned root signed it.
-    pub fn new(root: PublicKey, trust_policy: &DsseEnvelope) -> Result<Self, TrustError> {
+    /// Accepts a trust policy if the pinned root signed it. `space_id` identifies the space
+    /// the statements come from; those made for another one will be refused.
+    pub fn new(
+        root: PublicKey,
+        space_id: &str,
+        trust_policy: &DsseEnvelope,
+    ) -> Result<Self, TrustError> {
         let (trust, trust_digest) = open_trust_policy(&root, trust_policy)?;
         Ok(Verifier {
             root,
+            space_id: space_id.into(),
             trust,
             trust_digest,
         })
@@ -117,6 +125,21 @@ impl Verifier {
     /// The trust policy in force.
     pub fn trust_policy(&self) -> &TrustPolicy {
         &self.trust
+    }
+
+    /// What a trust policy says that the root signed, whether it is in force, was replaced or
+    /// is yet to be adopted.
+    pub fn read_trust_policy(&self, envelope: &DsseEnvelope) -> Result<TrustPolicy, TrustError> {
+        open_trust_policy(&self.root, envelope).map(|(policy, _)| policy)
+    }
+
+    /// The same verifier as if no key had ever been revoked. Nothing it accepts may be
+    /// trusted for that: it tells what somebody entitled to it has vouched for once from
+    /// what nobody ever did.
+    pub fn without_revocations(&self) -> Verifier {
+        let mut before = self.clone();
+        before.trust.revoked.clear();
+        before
     }
 
     /// Turns an envelope into a [`VerifiedStatement`].
@@ -157,6 +180,14 @@ impl Verifier {
                 return Err(TrustError::TrustDomain(domain));
             }
         }
+        if let Some(audience) = facts.audience {
+            if audience.space_id != self.space_id {
+                return Err(TrustError::Audience {
+                    actual: audience.space_id,
+                    expected: self.space_id.clone(),
+                });
+            }
+        }
         if let Some(claimed) = facts.identity {
             if !signers.iter().any(|s| s.subject == claimed) {
                 return Err(TrustError::IdentityMismatch { claimed });
@@ -172,7 +203,7 @@ impl Verifier {
 
     /// The version of the policy for `realm` that an owner of the realm has signed with this
     /// envelope, whether or not [`Self::verify`] accepts what else the policy says. `None`
-    /// if it is no such policy or no owner of the realm signed it.
+    /// if it is no such policy, is one for another space, or no owner of the realm signed it.
     ///
     /// For telling a policy that is to be ignored from one that cannot be followed. The
     /// owner has replaced all older versions by the latter, so going back to one of them
@@ -183,16 +214,44 @@ impl Verifier {
         realm: &str,
         observed: Observed,
     ) -> Option<u64> {
+        let policy = self.owners_policy(envelope, realm, observed)?;
+        // One that names no space at all may be meant for this one.
+        let audience = policy["audience"]["space_id"].as_str();
+        if audience.is_some_and(|space| space != self.space_id) {
+            return None;
+        }
+        policy["version"].as_u64()
+    }
+
+    /// Whether an owner of the realm has signed this policy in the form without an audience,
+    /// which statements had before they named the space they are for. In a space with such a
+    /// policy, nothing of what was signed then counts.
+    pub fn is_policy_without_audience(
+        &self,
+        envelope: &DsseEnvelope,
+        realm: &str,
+        observed: Observed,
+    ) -> bool {
+        let policy = self.owners_policy(envelope, realm, observed);
+        policy.is_some_and(|p| p.get("audience").is_none())
+    }
+
+    /// The predicate of a policy for `realm` that an owner of it has signed, whatever it says.
+    fn owners_policy(
+        &self,
+        envelope: &DsseEnvelope,
+        realm: &str,
+        observed: Observed,
+    ) -> Option<serde_json::Value> {
         if envelope.payload_type != IN_TOTO_PAYLOAD_TYPE {
             return None;
         }
         let payload = envelope.payload_bytes().ok()?;
-        let statement: serde_json::Value = serde_json::from_slice(&payload).ok()?;
-        let policy = &statement["predicate"];
+        let mut statement: serde_json::Value = serde_json::from_slice(&payload).ok()?;
+        let policy = statement["predicate"].take();
         if statement["predicateType"] != Policy::TYPE || policy["realm"] != realm {
             return None;
         }
-        let version = policy["version"].as_u64()?;
         let needs = Needs {
             roles: &[Role::Owner],
             realm: Some(realm.to_owned()),
@@ -202,7 +261,7 @@ impl Verifier {
         let mut signatures = envelope.signatures.iter();
         signatures
             .any(|s| self.accept(s, &message, &needs, observed).is_ok())
-            .then_some(version)
+            .then_some(policy)
     }
 
     fn accept(

@@ -86,7 +86,8 @@ pub const WORKSPACE_PLACEHOLDER: &str = "{workspace}";
 /// look like credentials or start with `MAS_`, and is limited in time and output.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum CommandAccess {
-    /// Not at all: the model only has the file tools, which cannot leave the workspace.
+    /// Not at all: the model only has the file tools, which cannot leave the workspace except
+    /// to read what [`ApiConfig::readable`] names.
     #[default]
     Disabled,
     /// With all rights of the current user: a command can read and change everything the
@@ -120,6 +121,9 @@ pub struct ApiConfig {
     /// Whether the model may run commands. Off by default, because the harness itself
     /// cannot confine them.
     pub commands: CommandAccess,
+    /// Directories outside the workspace that the file tools may read but not change, as
+    /// paths relative to it, for example `../fixture`. Those that are not there are left out.
+    pub readable: Vec<String>,
     /// Longest time one `run_command` call may take.
     pub command_timeout: Duration,
     /// Most bytes of a file or of command output shown to the model per call.
@@ -148,6 +152,7 @@ impl ApiConfig {
             default_max_turns: 100,
             request_timeout: Duration::from_secs(600),
             commands: CommandAccess::default(),
+            readable: Vec::new(),
             command_timeout: Duration::from_secs(600),
             max_tool_output: 64 * 1024,
             retry: RetryPolicy::default(),
@@ -160,7 +165,7 @@ impl ApiConfig {
 ///
 /// The model gets the tools `read_file`, `write_file`, `list_dir` and `finish`, and
 /// `run_command` if [`ApiConfig::commands`] allows it. The file tools cannot leave the
-/// workspace; see [`CommandAccess`] for commands. The API key is masked in tool results.
+/// workspace, except to read the directories in [`ApiConfig::readable`]; see [`CommandAccess`] for commands. The API key is masked in tool results.
 #[derive(Debug, Clone)]
 pub struct ApiHarness {
     config: ApiConfig,
@@ -349,7 +354,7 @@ impl ApiHarness {
         body.insert("model".into(), json!(config.model));
         body.insert("max_tokens".into(), json!(config.max_tokens));
         body.insert("system".into(), json!(SYSTEM_PROMPT));
-        body.insert("tools".into(), tools::definitions(&config.commands));
+        body.insert("tools".into(), tools::definitions(config));
         body.insert("messages".into(), json!(messages));
 
         let mut retries = 0;
@@ -454,6 +459,7 @@ impl Harness for ApiHarness {
             provider: "anthropic".into(),
             model: Some(self.config.model.clone()),
             billing_path: BillingPath::Api,
+            runs_programs: self.config.commands != CommandAccess::Disabled,
         }
     }
 

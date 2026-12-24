@@ -8,6 +8,7 @@ use mas_vocab::{out_kind, pack_dir, scan_pages, tree_digest, BlobStore, Kind, Ki
 use serde::Serialize;
 
 use crate::checkout::Checkout;
+use crate::files::private_temp_dir;
 use crate::moves::OwnRealm;
 use crate::participant::Participant;
 use crate::rehearsal::{rehearse, Rehearsal};
@@ -80,7 +81,7 @@ pub async fn publish(p: &Participant, source: &KitSource) -> Result<Published> {
 
     let rehearsal = match &source.against {
         Some(dir) => {
-            let scratch = tempfile::tempdir().map_err(Error::io(&std::env::temp_dir()))?;
+            let scratch = private_temp_dir(None, "mas-checkout-")?;
             let checkout = scratch.path().join("checkout");
             copy_checkout(dir, &checkout)?;
             rehearse(&source.dir, &checkout, &realm.test_dir).await?

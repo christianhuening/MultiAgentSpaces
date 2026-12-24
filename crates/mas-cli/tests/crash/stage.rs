@@ -489,15 +489,16 @@ impl Stage {
         assert!(set.unwrap().success());
         let at = self.dir.join("pushes");
         let at = at.to_str().unwrap();
-        // Hooks run on the side of the repository, so the merge actor's git has no say.
+        // Hooks run on the side of the repository, so the merge actor's git has no say. They
+        // write something, as opening a file alone does not change its time.
         let update = format!(
-            "#!/bin/sh\n[ \"$1\" = refs/heads/main ] || exit 0\n: >> '{at}/{realm}.before.'\"$3\"\n\
+            "#!/bin/sh\n[ \"$1\" = refs/heads/main ] || exit 0\necho >> '{at}/{realm}.before.'\"$3\"\n\
              while [ -e '{at}/{realm}.hold-before' ]; do sleep 0.02; done\n\
              [ ! -e '{at}/{realm}.refuse' ]\n"
         );
         let received = format!(
             "#!/bin/sh\nwhile read -r old new ref; do\n\
-             [ \"$ref\" = refs/heads/main ] || continue\n: >> '{at}/{realm}.after.'\"$new\"\n\
+             [ \"$ref\" = refs/heads/main ] || continue\necho >> '{at}/{realm}.after.'\"$new\"\n\
              while [ -e '{at}/{realm}.hold-after' ]; do sleep 0.02; done\ndone\n"
         );
         let hooks = repo.join("hooks");

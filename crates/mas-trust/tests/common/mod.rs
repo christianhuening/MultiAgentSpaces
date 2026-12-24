@@ -2,6 +2,9 @@
 use chrono::{DateTime, TimeZone, Utc};
 use mas_trust::*;
 
+/// Identifies the space of all statements here, unless a test says otherwise.
+pub const SPACE: &str = "space-1";
+
 pub fn key(n: u8) -> KeyPair {
     KeyPair::from_seed([n; 32])
 }
@@ -62,7 +65,12 @@ pub fn sign<P: Predicate>(predicate: P, key: &KeyPair) -> DsseEnvelope {
 }
 
 pub fn verifier_for(policy: TrustPolicy) -> Verifier {
-    Verifier::new(root().public(), &sign(policy, &root())).unwrap()
+    Verifier::new(root().public(), SPACE, &sign(policy, &root())).unwrap()
+}
+
+/// The verifier of a space with the same root and trust policy as all others.
+pub fn verifier_in(space: &str) -> Verifier {
+    Verifier::new(root().public(), space, &sign(trust_policy(), &root())).unwrap()
 }
 
 pub fn verifier() -> Verifier {
@@ -73,9 +81,7 @@ pub fn verifier() -> Verifier {
 pub fn green() -> TestExecution {
     TestExecution {
         result: TestResult::Passed,
-        audience: Audience {
-            space_id: "space-1".into(),
-        },
+        audience: Audience::new(SPACE),
         runner: RunnerIdentity {
             identity: "runner-1".into(),
             trust_domain: "dev.example".into(),
@@ -143,9 +149,9 @@ pub fn run_envelope(realm: &str, commit: &str, e: TestExecution, key: &KeyPair) 
     sign_statement(&Statement::test_execution(realm, commit, e), key).unwrap()
 }
 
-/// Signs as the runner and verifies, for use as evidence.
+/// Signs as the runner and verifies in the space the evidence is for, for use as evidence.
 pub fn verified(realm: &str, commit: &str, e: TestExecution) -> VerifiedStatement {
-    verifier()
+    verifier_in(&e.audience.space_id.clone())
         .verify(
             &run_envelope(realm, commit, e, &runner()),
             Observed::default(),
@@ -157,7 +163,7 @@ pub fn verified(realm: &str, commit: &str, e: TestExecution) -> VerifiedStatemen
 pub fn policy() -> Policy {
     serde_json::from_str(
         r#"{
-        "realm": "B", "version": 1,
+        "audience": {"space_id": "space-1"}, "realm": "B", "version": 1,
         "signers": {"threshold": 1, "roles": ["runner"]},
         "require": [
           {"phase": "control", "oracle": ["pre-existing"], "subject": "base", "fixture_old_path": "off", "expect": "FAILED"},
@@ -176,7 +182,7 @@ pub fn policy() -> Policy {
 
 pub fn context() -> EvaluationContext {
     EvaluationContext {
-        space_id: "space-1".into(),
+        space_id: SPACE.into(),
         realm: "B".into(),
         role: TaskRole::Adapt,
         base: "base".into(),
@@ -197,6 +203,7 @@ pub fn context() -> EvaluationContext {
 
 pub fn delegation() -> Delegation {
     Delegation {
+        audience: Audience::new(SPACE),
         realm: "B".into(),
         grantee: "dave".into(),
         contract: "orders".into(),

@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use chrono::DateTime;
 use mas_core::{Commit, OutResult, Space, SpaceError, Step};
-use mas_trust::{sign_statement, Statement, TaskRole};
+use mas_trust::{sign_statement, Audience, Statement, TaskRole};
 use mas_vocab::kinds::{
     Change, ContextDoc, Delegation, Dependency, IssueState, Lineage, OpenTo, Question, Task,
     TaskBrief,
@@ -140,6 +140,7 @@ impl DemoWorld {
         }
         let realm = self.realm(realm)?;
         let statement = mas_trust::Delegation {
+            audience: Audience::new(self.space_id()),
             realm: realm.tuple.realm.clone(),
             grantee: grantee.into(),
             contract: CONTRACT.into(),

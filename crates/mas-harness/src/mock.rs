@@ -95,6 +95,7 @@ impl Harness for MockHarness {
             provider: "mock".into(),
             model: None,
             billing_path: BillingPath::Mock,
+            runs_programs: true,
         }
     }
 

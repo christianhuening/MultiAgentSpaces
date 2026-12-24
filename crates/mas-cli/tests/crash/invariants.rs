@@ -94,10 +94,11 @@ impl Stage {
         let verifier = self.observer.require_verifier().await.unwrap();
         let verdicts = created(self.events::<Verdict>().await);
         let records = created(self.events::<MergeRecord>().await);
-        let intents = created(self.events::<MergeIntent>().await);
+        let intents = self.events::<MergeIntent>().await;
 
-        // Each move of a main branch follows from exactly one valid verdict and has exactly
-        // one merge record.
+        // Each move of a main branch follows from a valid verdict and has exactly one merge
+        // record. What was decided but not carried out is decided again, so the last verdict
+        // is the one that counts.
         let mut moves = Vec::new();
         for realm in REALMS {
             let of_realm = self.moves(realm);
@@ -111,11 +112,12 @@ impl Stage {
                 .filter(|v| v.realm == m.realm && v.subject.as_str() == m.to && v.satisfied)
                 .filter(|v| v.verify(&verifier).is_ok())
                 .collect();
-            assert_eq!(valid.len(), 1, "valid verdicts for {m:?}");
+            let last = valid.iter().max_by_key(|v| v.envelope.rev);
+            let last = last.unwrap_or_else(|| panic!("no valid verdict for {m:?}"));
             // The hub's clock and the file system's are the same.
             let pushed = self.pushes(m.realm, "before")[&m.to];
             let pushed = pushed.duration_since(UNIX_EPOCH).unwrap().as_millis();
-            let judged = valid[0].envelope.created_at.0;
+            let judged = last.envelope.created_at.0;
             assert!(i128::from(judged) <= pushed as i128, "{m:?} came too early");
 
             let of_move: Vec<_> = records
@@ -126,9 +128,15 @@ impl Stage {
             let record = of_move[0];
             assert_eq!(record.envelope.author, names::merge_actor(m.realm));
             assert!(record.verify(&verifier).is_ok());
-            assert!(record.envelope.rev > valid[0].envelope.rev);
-            let base = |i: &&Typed<MergeIntent>| i.candidate.as_str() == m.to;
-            assert_eq!(intents.iter().filter(base).count(), 1, "intents of {m:?}");
+            assert!(record.envelope.rev > last.envelope.rev);
+            let count = |kind| {
+                let of_move = |(e, i): &&(Event, Typed<MergeIntent>)| {
+                    e.kind == kind && i.candidate.as_str() == m.to
+                };
+                intents.iter().filter(of_move).count()
+            };
+            let left = count(EventKind::Out) - count(EventKind::Taken);
+            assert_eq!(left, 1, "intents of {m:?}");
         }
         assert_eq!(records.len(), moves.len(), "records without a merge");
         let mut done: Vec<_> = records.iter().map(|r| (r.realm.as_str(), r.role)).collect();

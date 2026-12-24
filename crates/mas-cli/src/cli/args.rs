@@ -87,7 +87,7 @@ pub struct Global {
 /// All commands.
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Run the hub until SIGINT, SIGTERM or SIGHUP.
+    /// Run the hub until SIGINT, SIGTERM or SIGHUP. A second SIGINT or SIGTERM ends it at once.
     Serve(Serve),
     /// Demo worlds: repositories, keys, a server configuration and a profile per principal.
     #[command(subcommand)]
@@ -95,7 +95,8 @@ pub enum Command {
     /// Tell the whole story of a breaking change with real processes. Needs no profile.
     Demo(Demo),
 
-    /// Run an actor until SIGINT, SIGTERM or SIGHUP.
+    /// Run an actor until SIGINT, SIGTERM or SIGHUP. A second SIGINT or SIGTERM ends it at once,
+    /// without giving back what it has claimed.
     #[command(subcommand)]
     Run(Run),
 
@@ -368,8 +369,9 @@ pub struct Length {
     /// Do one piece of work, then end. For flow: one pass over the rules.
     #[arg(long)]
     pub once: bool,
-    /// With --once: give up if nothing turns up for this long, with exit status 3. Waits
-    /// forever if omitted.
+    /// With --once: give up if nothing turns up for this long, or the hub does not, with exit
+    /// status 3. Work that has turned up is finished, however long that takes. Waits forever
+    /// if omitted.
     #[arg(long, value_name = "DURATION", requires = "once")]
     pub wait: Option<Span>,
     /// Also stop at the end of standard input.
@@ -397,7 +399,8 @@ without a program of their own. claude: arguments for the CLI, instead of --add-
 --permission-mode acceptEdits --allowedTools 'Bash(python3:*)'.
 
 Limits for each task go into the table [worker] of the profile: max_wall_clock (60m unless set), \
-max_turns and max_budget_usd (no limit unless set).")]
+max_turns (unless set, 100 with api and no limit with claude) and max_budget_usd (claude only; no \
+limit unless set).")]
 pub struct Worker {
     #[command(flatten)]
     pub length: Length,
@@ -428,7 +431,8 @@ pub struct Worker {
     /// api: limit for one answer.
     #[arg(long, default_value_t = 16_000)]
     pub max_tokens: u32,
-    /// api: let the model run commands, unconfined, with all your rights.
+    /// api: let the model run commands, unconfined, with all your rights. Without this it can
+    /// run no tests: it reads your repository and the provider's, and edits yours.
     #[arg(long)]
     pub allow_commands: bool,
     /// See below.

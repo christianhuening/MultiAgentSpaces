@@ -44,6 +44,10 @@ pub enum Answer {
     Misplaced(CommitId),
     /// Signs that the run was killed at the time limit.
     CutShort,
+    /// The same, but one test had failed by then.
+    FailedAndCutShort,
+    /// Signs the expected result, with one test skipped.
+    Skipped,
 }
 
 /// What the scenario's tests really do.
@@ -88,6 +92,21 @@ impl Bench {
         }
     }
 
+    /// Another space with the same root key, people, keys and repositories, as somebody has
+    /// who works on the same services in two spaces.
+    pub async fn elsewhere(&self) -> DemoWorld {
+        let options = DemoOptions {
+            space_id: "elsewhere".into(),
+            ..DemoOptions::default()
+        };
+        let dir = self.dir.path().join("elsewhere");
+        let there = DemoWorld::create(&repo_fixtures_dir(), &dir, options)
+            .await
+            .unwrap();
+        assert_eq!(there.root_public(), self.world.root_public());
+        there
+    }
+
     /// The change is proposed.
     pub async fn proposed() -> Self {
         Self::proposed_at(Arc::new(SystemClock::new())).await
@@ -128,6 +147,18 @@ impl Bench {
             out_kind(&flow, DEV, &obligation).await.unwrap();
             b.task(realm, TaskRole::Adapt, Some(obligation.key())).await;
         }
+        b
+    }
+
+    /// Every consumer has adapted and the provider's contract task is out.
+    pub async fn all_adapted() -> Self {
+        let b = Self::expanded().await;
+        let _runner = b.runner(truth);
+        for (person, realm) in [("bob", "b"), ("carol", "c"), ("dave", "d")] {
+            b.offer(person, realm, "stock_report/x.py").await;
+            b.expect_merge(realm).await;
+        }
+        b.task("a", TaskRole::Contract, None).await;
         b
     }
 
@@ -368,6 +399,24 @@ impl Bench {
         head.unwrap().unwrap()
     }
 
+    /// Runs git in a realm's repository, as somebody outside would.
+    pub fn git(&self, realm: &str, args: &[&str]) -> String {
+        let url = &self.world.realm(realm).unwrap().tuple.repo_url;
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(url.as_str())
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .envs(["AUTHOR", "COMMITTER"].map(|w| (format!("GIT_{w}_NAME"), "x")))
+            .envs(["AUTHOR", "COMMITTER"].map(|w| (format!("GIT_{w}_EMAIL"), "x@x")))
+            .envs(["AUTHOR", "COMMITTER"].map(|w| (format!("GIT_{w}_DATE"), "@1800000000 +0000")))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
     /// How often the realm's branch has been moved since the world was made.
     pub fn moves(&self, realm: &str) -> usize {
         let url = &self.world.realm(realm).unwrap().tuple.repo_url;
@@ -426,6 +475,12 @@ pub fn deferred(outcome: Outcome) -> String {
     }
 }
 
+/// Asserts that a reason names this space and the one of [`Bench::elsewhere`].
+pub fn names_both_spaces(b: &Bench, why: &str) {
+    let here = b.world.space_id();
+    assert!(why.contains(here) && why.contains("elsewhere"), "{why}");
+}
+
 /// Stops an actor at a checkpoint.
 pub fn crash_at(actor: Actor, at: Checkpoint) -> Actor {
     use std::ops::ControlFlow::{Break, Continue};
@@ -440,7 +495,10 @@ pub fn evidence(world: &DemoWorld, r: &VerifyRequest, answer: &Answer) -> Eviden
         Answer::Signed(result) => (*result, names::RUNNER, &r.subject),
         Answer::Forged(key) => (expected, key.as_str(), &r.subject),
         Answer::Misplaced(commit) => (expected, names::RUNNER, commit),
-        Answer::CutShort => (TestResult::Failed, names::RUNNER, &r.subject),
+        Answer::CutShort | Answer::FailedAndCutShort => {
+            (TestResult::Failed, names::RUNNER, &r.subject)
+        }
+        Answer::Skipped => (expected, names::RUNNER, &r.subject),
     };
     let (kit, tree) = match &r.kit {
         KitSelector::PreExisting => {
@@ -467,6 +525,7 @@ pub fn evidence(world: &DemoWorld, r: &VerifyRequest, answer: &Answer) -> Eviden
     };
     let passed = result == TestResult::Passed;
     let test = |name: &str| format!("test_it.T.{name}");
+    let interrupted = |name: &str| format!("{}{}", TestExecution::INTERRUPTED, test(name));
     // No two runs are the same statement.
     static RUNS: AtomicI64 = AtomicI64::new(0);
     let second = 1_700_000_000 + RUNS.fetch_add(1, Ordering::Relaxed);
@@ -508,20 +567,22 @@ pub fn evidence(world: &DemoWorld, r: &VerifyRequest, answer: &Answer) -> Eviden
             },
             non_vacuity: NonVacuityCounts {
                 declared: 2,
-                executed: if matches!(answer, Answer::CutShort) {
-                    3
-                } else {
-                    2
+                executed: match answer {
+                    Answer::CutShort | Answer::FailedAndCutShort => 3,
+                    _ => 2,
                 },
-                skipped: 0,
+                skipped: matches!(answer, Answer::Skipped).into(),
             },
-            passed_tests: if passed {
-                vec![test("a"), test("b")]
-            } else {
-                vec![test("a")]
+            passed_tests: match answer {
+                Answer::FailedAndCutShort => vec![],
+                _ if passed => vec![test("a"), test("b")],
+                _ => vec![test("a")],
             },
             failed_tests: match answer {
-                Answer::CutShort => vec![test("b"), TestExecution::TIMED_OUT.into()],
+                Answer::CutShort => vec![interrupted("b"), TestExecution::TIMED_OUT.into()],
+                Answer::FailedAndCutShort => {
+                    vec![test("a"), interrupted("b"), TestExecution::TIMED_OUT.into()]
+                }
                 _ if passed => vec![],
                 _ => vec![test("b")],
             },

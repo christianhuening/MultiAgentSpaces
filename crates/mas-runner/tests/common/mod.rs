@@ -11,8 +11,8 @@ use mas_demo::{names, repo_fixtures_dir, DemoOptions, DemoWorld, CONTRACT, PROVI
 use mas_kernel::{Clock, Handle, Kernel, Location, SystemClock};
 use mas_runner::{Outcome, Processed, Runner, RunnerConfig};
 use mas_trust::{
-    sign_statement, Digest, DsseEnvelope, FixtureRun, Lineage, OnOff, Phase, Statement, TaskRole,
-    TestExecution, TestResult, TrustPolicy, VerifiedStatement,
+    sign_statement, Audience, Digest, DsseEnvelope, FixtureRun, Lineage, OnOff, Phase, Statement,
+    TaskRole, TestExecution, TestResult, TrustPolicy, VerifiedStatement,
 };
 use mas_vocab::kinds::{Evidence, MergeRecord, TestKit, VerifyRequest};
 use mas_vocab::{
@@ -156,8 +156,19 @@ impl Setup {
 
     /// A merge record of the provider's expand patch, signed by `signer`.
     pub fn expand_record(&self, signer: &str, candidate: &CommitId) -> MergeRecord {
+        self.expand_record_for(self.world.space_id(), signer, candidate)
+    }
+
+    /// The same as `signer` would sign it in the space `space_id`.
+    pub fn expand_record_for(
+        &self,
+        space_id: &str,
+        signer: &str,
+        candidate: &CommitId,
+    ) -> MergeRecord {
         let base = self.head(PROVIDER);
         let statement = Statement::new(mas_trust::MergeRecord {
+            audience: Audience::new(space_id),
             realm: PROVIDER.into(),
             base: base.to_string(),
             candidate: candidate.to_string(),

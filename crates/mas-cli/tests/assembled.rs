@@ -8,16 +8,23 @@ use std::sync::OnceLock;
 use common::{Assembled, A_MINUTE};
 use mas_cli::actors::Extent;
 use mas_cli::evidence::{self, Bundle, Report};
-use mas_cli::{ledger, moves, owner};
-use mas_demo::{names, CONTRACT};
-use mas_trust::{KeyPair, PublicKey, TaskRole};
-use mas_vocab::kinds::{MergeRecord, Patch, Rejection, Task};
-use mas_vocab::{scan_kind, Kind};
+use mas_cli::{doctor, ledger, moves, owner};
+use mas_core::{OutOpts, Space};
+use mas_demo::{names, repo_fixtures_dir, DemoOptions, DemoWorld, CONTRACT};
+use mas_trust::{
+    canonical_json, sign_statement, Audience, DsseEnvelope, KeyPair, Predicate, PublicKey,
+    Revocation, Role, Statement, TaskRole, TrustedKey, Verifier,
+};
+use mas_vocab::kinds::{MergeRecord, Patch, Policy, Rejection, Task, Verdict};
+use mas_vocab::{scan_kind, CommitId, Kind, DEFAULT_SPACE};
 use serde_json::{json, Value};
 
-/// The evidence of a change that went all the way, and the key to check it with.
-fn finished() -> &'static (Bundle, PublicKey) {
-    static ONCE: OnceLock<(Bundle, PublicKey)> = OnceLock::new();
+/// The evidence of a change that went all the way, the key to check it with, and those of
+/// everybody who took part.
+type Finished = (Bundle, PublicKey, Vec<KeyPair>);
+
+fn finished() -> &'static Finished {
+    static ONCE: OnceLock<Finished> = OnceLock::new();
     ONCE.get_or_init(|| {
         tokio::runtime::Runtime::new()
             .unwrap()
@@ -25,7 +32,7 @@ fn finished() -> &'static (Bundle, PublicKey) {
     })
 }
 
-async fn a_change_with_dave_away() -> (Bundle, PublicKey) {
+async fn a_change_with_dave_away() -> Finished {
     let mut s = Assembled::start().await;
     for person in ["alice", "bob", "carol"] {
         s.worker(person, s.honest(), Extent::Forever);
@@ -82,13 +89,14 @@ async fn a_change_with_dave_away() -> (Bundle, PublicKey) {
     let (bundle, left_out) = evidence::export(&dave, CONTRACT).await.unwrap();
     assert!(left_out.is_empty(), "{left_out:?}");
     let root = s.world.world.root_public();
+    let keys = s.world.world.keys().values().cloned().collect();
     s.stop().await;
-    (bundle, root)
+    (bundle, root, keys)
 }
 
 #[test]
 fn a_breaking_change_goes_all_the_way() {
-    let (bundle, root) = finished();
+    let (bundle, root, _) = finished();
     // As a file, and with nothing else at hand.
     let bundle = Bundle::from_json(&bundle.to_json().unwrap()).unwrap();
     let report = evidence::verify(&bundle, root);
@@ -284,7 +292,7 @@ fn a_tampered_bundle_fails_with_the_reason() {
         (
             "the evidence is from another space",
             |b| b["space_id"] = json!("elsewhere"),
-            "the evidence does not satisfy the policy",
+            "statement was made for space \"mas-demo\", this is space \"elsewhere\"",
         ),
         (
             "two tuples with one id",
@@ -329,9 +337,61 @@ fn a_tampered_bundle_fails_with_the_reason() {
     });
 }
 
+/// One that could not be carried out is made again, and the merge rests on the second.
+#[test]
+fn the_last_decision_before_a_merge_is_the_one_that_is_checked() {
+    let mut bundle = serde_json::to_value(&finished().0).unwrap();
+    let of_b = |t: &Value| t["fields"]["realm"] == "b";
+    let mut first = pick(&mut bundle, "verdict", of_b).remove(0).clone();
+    first["tuple"]["payload"]["evaluation"]["lines"] = json!([]);
+    first["envelope"]["id"] = json!(1_000_000);
+    let rev = first["envelope"]["rev"].as_u64().unwrap();
+    first["envelope"]["rev"] = json!(rev - 1);
+    bundle["tuples"].as_array_mut().unwrap().insert(0, first);
+    let report = check(&bundle);
+    assert!(report.verified, "{report}");
+}
+
+/// A consumer whose owner's key was revoked since is still one.
+#[test]
+fn a_consumer_does_not_disappear_with_the_key_of_its_owner() {
+    let (bundle, root, keys) = finished();
+    let mut bundle = serde_json::to_value(bundle).unwrap();
+    let of_c = |t: &Value| t["fields"]["realm"] == "c";
+    drop_tuples(&mut bundle, "obligation", of_c);
+    drop_tuples(&mut bundle, "merge-record", of_c);
+    let mut newer = pick(&mut bundle, "trust-policy", |_| true)
+        .remove(0)
+        .clone();
+    let envelope = newer["tuple"]["payload"]["envelope"].clone();
+    let envelope: DsseEnvelope = serde_json::from_value(envelope).unwrap();
+    let mut trust = Verifier::new(root.clone(), "mas-demo", &envelope)
+        .unwrap()
+        .trust_policy()
+        .clone();
+    let carol = |k: &&TrustedKey| k.role == Role::Owner && k.subject == "carol";
+    let key_id = trust.keys.iter().find(carol).unwrap().key_id.clone();
+    trust.version += 1;
+    trust.revoked.push(Revocation {
+        key_id,
+        distrust_from_rev: 0,
+    });
+    let root_key = keys.iter().find(|k| k.public() == *root).unwrap();
+    let signed = sign_statement(&Statement::new(trust.clone()).unwrap(), root_key).unwrap();
+    newer["tuple"]["payload"]["envelope"] = serde_json::to_value(signed).unwrap();
+    newer["tuple"]["fields"]["version"] = json!(trust.version);
+    newer["envelope"]["id"] = json!(1_000_000);
+    bundle["tuples"].as_array_mut().unwrap().push(newer);
+    let failures = check(&bundle).failures.join("\n");
+    assert!(
+        failures.contains("no earlier merge of theirs: c"),
+        "{failures}"
+    );
+}
+
 #[test]
 fn a_bundle_counts_for_nothing_under_another_root_key() {
-    let (bundle, _) = finished();
+    let bundle = &finished().0;
     let report = evidence::verify(bundle, &KeyPair::generate().public());
     assert!(!report.verified && report.merges.is_empty());
     let failures = report.failures.join("\n");
@@ -374,4 +434,167 @@ fn no_text_in_a_report_looks_like_a_line_of_it() {
     let of_c = lines.iter().filter(|l| l.starts_with("  c (adapt)"));
     assert_eq!(of_c.count(), 1, "{text}");
     assert!(!text.contains('\u{202e}'));
+}
+
+/// The envelope of a tuple as the same keys would sign it in the space `elsewhere`.
+fn moved_elsewhere(tuple: &mut Value) {
+    let envelope = &tuple["tuple"]["payload"]["envelope"];
+    let old: DsseEnvelope = serde_json::from_value(envelope.clone()).unwrap();
+    let mut statement: Value = serde_json::from_slice(&old.payload_bytes().unwrap()).unwrap();
+    let audience = &mut statement["predicate"]["audience"]["space_id"];
+    assert_eq!(*audience, "mas-demo");
+    *audience = json!("elsewhere");
+    // Some are named by their own digest.
+    fn renamed<P: Predicate>(statement: Value) -> Vec<u8> {
+        let predicate = serde_json::from_value(statement["predicate"].clone()).unwrap();
+        Statement::<P>::new(predicate).unwrap().payload().unwrap()
+    }
+    let payload = match tuple["tuple"]["kind"].as_str().unwrap() {
+        "policy" => renamed::<mas_trust::Policy>(statement),
+        "delegation" => renamed::<mas_trust::Delegation>(statement),
+        _ => canonical_json(&statement).unwrap(),
+    };
+    let mut new = DsseEnvelope::unsigned(old.payload_type.clone(), &payload);
+    for signature in &old.signatures {
+        let mut keys = finished().2.iter();
+        let key = keys.find(|k| k.key_id() == signature.keyid).unwrap();
+        new.add_signature(key).unwrap();
+    }
+    tuple["tuple"]["payload"]["envelope"] = serde_json::to_value(new).unwrap();
+}
+
+/// Two spaces with the same root key and the same people can be told apart, whatever is
+/// mixed.
+#[test]
+fn a_bundle_that_mixes_spaces_is_not_verified() {
+    let genuine = serde_json::to_value(&finished().0).unwrap();
+    for kind in [
+        "policy",
+        "delegation",
+        "evidence",
+        "verdict",
+        "merge-record",
+    ] {
+        // In place of a genuine one, and beside them all.
+        for instead in [true, false] {
+            let mut bundle = genuine.clone();
+            let tuple = pick(&mut bundle, kind, |_| true).remove(0);
+            if instead {
+                moved_elsewhere(tuple);
+            } else {
+                let mut more = tuple.clone();
+                more["envelope"]["id"] = json!(1_000_000);
+                moved_elsewhere(&mut more);
+                bundle["tuples"].as_array_mut().unwrap().push(more);
+            }
+            let report = check(&bundle);
+            assert!(!report.verified, "{kind}");
+            assert!(report.to_string().starts_with("NOT VERIFIED"), "{kind}");
+            let why = "statement was made for space \"elsewhere\", this is space \"mas-demo\"";
+            let failures = report.failures.join("\n");
+            let line = format!("{kind} tuple ");
+            let named = report.failures.iter();
+            let mut named = named.filter(|f| f.starts_with(&line) && f.contains(why));
+            assert!(named.next().is_some(), "{kind}: {failures}");
+        }
+    }
+}
+
+/// Everything here was signed by those entitled to, and put up by themselves, but for another
+/// space.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_was_signed_for_another_space_does_not_get_into_the_evidence() {
+    let s = Assembled::hub_only().await;
+    let here = &s.world.world;
+    let options = DemoOptions {
+        space_id: "elsewhere".into(),
+        ..DemoOptions::default()
+    };
+    let dir = s.dir.path().join("there");
+    let there = DemoWorld::create(&repo_fixtures_dir(), &dir, options)
+        .await
+        .unwrap();
+    assert_eq!(there.root_public(), here.root_public());
+
+    let realm = there.realm("b").unwrap();
+    let mut policy = realm.policy.clone();
+    policy.version = 2;
+    let policy = Policy::sign(&policy, there.key(&names::owner("bob")).unwrap()).unwrap();
+    let candidate = CommitId::new("ab".repeat(20)).unwrap();
+    let key = there.key(&names::merge_actor("b")).unwrap();
+    let audience = Audience::new(there.space_id());
+    let lineage = mas_trust::Lineage {
+        contract: CONTRACT.into(),
+        target: there.d1().into(),
+    };
+    let record = Statement::new(mas_trust::MergeRecord {
+        audience: audience.clone(),
+        realm: "b".into(),
+        base: realm.head.to_string(),
+        candidate: candidate.to_string(),
+        observed_ref: "refs/heads/main".into(),
+        role: TaskRole::Adapt,
+        lineage: lineage.clone(),
+    });
+    let record = MergeRecord {
+        realm: "b".into(),
+        contract: lineage.contract.clone(),
+        target: lineage.target.clone(),
+        base: realm.head.clone(),
+        candidate: candidate.clone(),
+        role: TaskRole::Adapt,
+        envelope: mas_trust::sign_statement(&record.unwrap(), key).unwrap(),
+        patch: 1,
+        task: "none".into(),
+    };
+    let nothing = || mas_trust::Digest::of_bytes("");
+    let verdict = Statement::new(mas_trust::Verdict {
+        audience,
+        realm: "b".into(),
+        obligation: None,
+        candidate: candidate.to_string(),
+        policy_digest: nothing(),
+        extra_lines_digest: None,
+        bundle_digest: nothing(),
+        satisfied: true,
+    });
+    let verdict = Verdict {
+        realm: "b".into(),
+        contract: lineage.contract,
+        target: lineage.target,
+        subject: candidate,
+        satisfied: true,
+        envelope: mas_trust::sign_statement(&verdict.unwrap(), key).unwrap(),
+        evaluation: Value::Null,
+    };
+    let delegation = there.delegation("d", "alice").unwrap();
+    let mut planted = Vec::new();
+    for (who, tuple) in [
+        (names::owner("bob"), policy.to_tuple(DEFAULT_SPACE)),
+        (names::owner("dave"), delegation.to_tuple(DEFAULT_SPACE)),
+        (names::merge_actor("b"), verdict.to_tuple(DEFAULT_SPACE)),
+        (names::merge_actor("b"), record.to_tuple(DEFAULT_SPACE)),
+    ] {
+        let p = s.world.participant(&who).unwrap();
+        let out = p.space().out(tuple.unwrap(), OutOpts::new()).await.unwrap();
+        planted.push((out.tuple.tuple.kind.clone(), out.tuple.id()));
+    }
+
+    let why = "statement was made for space \"elsewhere\", this is space \"mas-demo\"";
+    let (bundle, left_out) = evidence::export(&s.observer, CONTRACT).await.unwrap();
+    for (kind, id) in &planted {
+        let line = format!("{kind} tuple {id}: {why}");
+        assert!(left_out.contains(&line), "{line}: {left_out:#?}");
+        assert!(bundle.tuples.iter().all(|t| t.id() != *id), "{kind}");
+    }
+    assert_eq!(left_out.len(), planted.len(), "{left_out:#?}");
+
+    let alice = s.world.participant(&names::agent("alice")).unwrap();
+    let report = doctor::examine(&alice, &doctor::Agent::Command).await;
+    let about = |what: &str| report.checks.iter().find(|c| c.what == what);
+    let delegated = about("delegation from realm d").unwrap();
+    assert_eq!(delegated.finding, doctor::Finding::Warning);
+    assert!(delegated.detail.contains(why), "{}", delegated.detail);
+    assert!(about("realm a").is_some() && about("realm d").is_none());
+    s.stop().await;
 }

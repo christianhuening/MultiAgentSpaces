@@ -100,6 +100,9 @@ fn check<T: Kind + PartialEq + Debug>(
     ));
 }
 
+/// Identifies the space of all statements here.
+const SPACE_ID: &str = "hub";
+
 struct Keys {
     root: KeyPair,
     runner: KeyPair,
@@ -141,9 +144,13 @@ fn trust_policy(k: &Keys) -> kinds::TrustPolicy {
     }
 }
 
+fn verifier(k: &Keys, space_id: &str) -> Verifier {
+    Verifier::new(k.root.public(), space_id, &trust_policy(k).envelope).unwrap()
+}
+
 fn policy(k: &Keys) -> kinds::Policy {
     let policy: mas_trust::Policy = serde_json::from_value(json!({
-        "realm": "B", "version": 2,
+        "audience": {"space_id": SPACE_ID}, "realm": "B", "version": 2,
         "require": [{"phase": "green", "oracle": ["pre-existing"], "subject": "candidate",
                      "expect": "PASSED"}]
     }))
@@ -153,6 +160,7 @@ fn policy(k: &Keys) -> kinds::Policy {
 
 fn delegation(k: &Keys) -> kinds::Delegation {
     let d = mas_trust::Delegation {
+        audience: Audience::new(SPACE_ID),
         realm: "B".into(),
         grantee: "carl".into(),
         contract: "inventory".into(),
@@ -234,9 +242,7 @@ fn evidence(k: &Keys) -> Evidence {
     let at = chrono::DateTime::from_timestamp_millis(NOW - 1000).unwrap();
     let run = TestExecution {
         result: TestResult::Passed,
-        audience: Audience {
-            space_id: "hub".into(),
-        },
+        audience: Audience::new(SPACE_ID),
         runner: RunnerIdentity {
             identity: "runner-1".into(),
             trust_domain: "test".into(),
@@ -291,6 +297,7 @@ fn evidence(k: &Keys) -> Evidence {
 
 fn verdict(k: &Keys) -> kinds::Verdict {
     let v = mas_trust::Verdict {
+        audience: Audience::new(SPACE_ID),
         realm: "B".into(),
         obligation: None,
         candidate: commit('c').into(),
@@ -312,6 +319,7 @@ fn verdict(k: &Keys) -> kinds::Verdict {
 
 fn merge_record(k: &Keys) -> kinds::MergeRecord {
     let m = mas_trust::MergeRecord {
+        audience: Audience::new(SPACE_ID),
         realm: "B".into(),
         base: commit('a').into(),
         candidate: commit('c').into(),
@@ -909,7 +917,7 @@ fn honest_and_lying<T: SignedKind + Clone>(v: &Verifier, item: T, lies: &[Lie<T>
 #[test]
 fn signed_kinds_verify_and_fields_must_agree_with_the_statement() {
     let k = keys();
-    let v = Verifier::new(k.root.public(), &trust_policy(&k).envelope).unwrap();
+    let v = verifier(&k, SPACE_ID);
     honest_and_lying(
         &v,
         policy(&k),
@@ -1043,7 +1051,7 @@ fn check_unbound<T: SignedKind>(v: &Verifier, item: &T, want: &[&str]) {
 #[test]
 fn unbound_fields_are_exactly_the_declared_ones() {
     let k = keys();
-    let v = Verifier::new(k.root.public(), &trust_policy(&k).envelope).unwrap();
+    let v = verifier(&k, SPACE_ID);
     check_unbound(&v, &policy(&k), kinds::Policy::UNBOUND);
     check_unbound(&v, &delegation(&k), kinds::Delegation::UNBOUND);
     check_unbound(&v, &patch(&k), kinds::Patch::UNBOUND);
@@ -1066,11 +1074,35 @@ fn unbound_fields_are_exactly_the_declared_ones() {
     check_unbound(&v, &signed, &["target", "evaluation"]);
 }
 
+/// The same tuple, in a space that shares root key and keys with the one it was made for.
+#[test]
+fn signed_kinds_are_refused_in_another_space() {
+    fn refused<T: SignedKind>(k: &Keys, item: &T) {
+        typed(item).verify(&verifier(k, SPACE_ID)).unwrap();
+        let why = typed(item).verify(&verifier(k, "other")).unwrap_err();
+        assert!(
+            matches!(why, VocabError::Trust(TrustError::Audience { .. })),
+            "{}: {why}",
+            T::KIND
+        );
+        let why = why.to_string();
+        assert!(why.contains(SPACE_ID) && why.contains("other"), "{why}");
+    }
+    let k = keys();
+    refused(&k, &policy(&k));
+    refused(&k, &delegation(&k));
+    refused(&k, &evidence(&k));
+    refused(&k, &verdict(&k));
+    refused(&k, &merge_record(&k));
+    typed(&patch(&k)).verify(&verifier(&k, "other")).unwrap();
+    typed(&kit(&k)).verify(&verifier(&k, "other")).unwrap();
+}
+
 /// The archive's digest is not signed. The signed tree digest exposes a swapped one.
 #[test]
 fn a_swapped_kit_archive_shows_in_the_tree_digest() {
     let k = keys();
-    let v = Verifier::new(k.root.public(), &trust_policy(&k).envelope).unwrap();
+    let v = verifier(&k, SPACE_ID);
     let dir = tempfile::tempdir().unwrap();
     let pack = |name: &str, content: &str| {
         let src = dir.path().join(name);
@@ -1109,7 +1141,7 @@ fn a_swapped_kit_archive_shows_in_the_tree_digest() {
 #[test]
 fn verification_uses_what_the_hub_observed() {
     let k = keys();
-    let v = Verifier::new(k.root.public(), &trust_policy(&k).envelope).unwrap();
+    let v = verifier(&k, SPACE_ID);
     let mut t = typed(&patch(&k));
     let (envelope, observed) = t.signed();
     assert_eq!(envelope, &t.envelope().clone());

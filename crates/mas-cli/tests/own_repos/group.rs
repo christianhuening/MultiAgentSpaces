@@ -146,6 +146,18 @@ impl Group {
         self.git(&["-C", &repo, "show", &format!("main:{file}")])
     }
 
+    /// The commit main is at.
+    pub fn head_of(&self, realm: &str) -> String {
+        let repo = format!("git/{realm}.git");
+        self.git(&["-C", &repo, "rev-parse", "main"]).trim().into()
+    }
+
+    /// The owner sets main back to a commit.
+    pub fn put_back(&self, realm: &str, commit: &str) {
+        let repo = format!("git/{realm}.git");
+        self.git(&["-C", &repo, "update-ref", "refs/heads/main", commit]);
+    }
+
     /// Somebody makes keys at home. Returns the public halves.
     pub fn own_keys(&self, person: &str) -> BTreeMap<String, String> {
         std::fs::create_dir(self.path(person)).unwrap();
@@ -271,7 +283,7 @@ file = "contract/price.json"
         names.map(String::from).to_vec()
     }
 
-    fn profile(&self, principal: &str) -> String {
+    pub fn profile(&self, principal: &str) -> String {
         let (role, name) = principal.split_once('-').unwrap_or((principal, ""));
         let path = match role {
             "admin" | "flow" => format!("setup/operator/{role}.toml"),

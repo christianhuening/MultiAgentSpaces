@@ -19,8 +19,10 @@
 //! space.
 //!
 //! While a patch that this worker offered is being judged, it starts nothing else in the same
-//! realm for [`WorkerConfig::patch_wait`]: once the patch is merged, whatever was begun before
-//! would have to be done again.
+//! realm: once the patch is merged, whatever was begun before would have to be done again. It
+//! waits for as long as the merge actor holds the patch, and otherwise for
+//! [`WorkerConfig::patch_wait`]. For the same reason only one worker of a person at a time
+//! works in a realm, so several pay off for people with several realms.
 //!
 //! # Layout of a run
 //!
@@ -39,11 +41,12 @@
 //!
 //! (`CliHarness` strips `MAS_*` variables; it needs `env_keep` for the two as well.) The
 //! brief names the fixture's absolute path in any case. If the realm's tests are of a kind
-//! the worker knows, `check.py` lies beside the workspace as well, and the brief tells the
-//! agent to run the tests with it: an agent that may only start certain programs can neither
-//! set variables for one nor be expected to guess how the tests will be run. The run's
-//! directory holds nothing else: no keys, no credentials. It is removed when the run ends, however it ends, unless the
-//! process is killed.
+//! the worker knows and the harness lets its agent run programs, `check.py` lies beside the
+//! workspace as well, and the brief tells the agent to run the tests with it: an agent that
+//! may only start certain programs can neither set variables for one nor be expected to guess
+//! how the tests will be run. The run's directory holds nothing else: no keys, no
+//! credentials. It is removed when the run ends, however it ends, unless the process is
+//! killed.
 //!
 //! # What becomes part of the patch
 //!
@@ -65,6 +68,7 @@
 //! |---|---|---|
 //! | patch | consumed in the step that outs `patch` and `usage` | |
 //! | the agent ran, but there is no patch: it failed, changed nothing, reached the wall-clock limit or added a secret | failed with the reason: **counts as an attempt** | `usage` |
+//! | the agent changed nothing, and the realm's tests show why: they pass as they are, with the provider's old behaviour and without | released with the reason; this person's workers leave the task alone while the problem is open | `usage`, `problem` |
 //! | failure before the agent's model did anything: no repository, provider out of reach, login expired ([`HarnessEvent::Unavailable`](mas_harness::HarnessEvent::Unavailable)) | released with the reason | |
 //! | limit hit, refusal | released | `usage`, `capacity{state: limit}` |
 //! | lease lost | not touched | `usage` |

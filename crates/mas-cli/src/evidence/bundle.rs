@@ -39,7 +39,8 @@ pub struct Exported {
 pub struct Bundle {
     /// [`FORMAT`].
     pub format: String,
-    /// Identifier of the space, which all evidence names.
+    /// Identifier of the space, which policies, delegations, evidence, verdicts and merge
+    /// records name.
     pub space_id: String,
     /// The contract.
     pub contract: String,
@@ -155,10 +156,10 @@ pub async fn export(p: &Participant, contract: &str) -> Result<(Bundle, Vec<Stri
     };
 
     let trust = c.all(TrustPolicy::template_in(name)).await?;
-    let root = &p.profile.root;
+    let (root, space_id) = (&p.profile.root, &p.profile.space_id);
     let (good, bad): (Vec<_>, Vec<_>) = trust
         .into_iter()
-        .partition(|t| Verifier::new(root.clone(), &t.item.envelope).is_ok());
+        .partition(|t| Verifier::new(root.clone(), space_id, &t.item.envelope).is_ok());
     c.keep(&good)?;
     for t in bad {
         let why = "is not signed by the root key";

@@ -639,7 +639,12 @@ fn trusting(
         Arc::new(s.handle(names::RUNNER)),
         s.world.blobs().clone(),
         s.world.key(names::RUNNER).unwrap().clone(),
-        Verifier::new(s.world.root_public(), &s.trust_policy(edit)).unwrap(),
+        Verifier::new(
+            s.world.root_public(),
+            s.world.space_id(),
+            &s.trust_policy(edit),
+        )
+        .unwrap(),
         s.config(),
     )
 }

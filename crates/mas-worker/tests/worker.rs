@@ -8,14 +8,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::*;
-use mas_core::{EventKind, Space, Step, Template};
-use mas_demo::{names, CONTRACT};
+use mas_core::{EventKind, OutOpts, Space, Step, Template};
+use mas_demo::{names, repo_fixtures_dir, DemoOptions, DemoWorld, CONTRACT};
 use mas_harness::{
     ApiConfig, ApiHarness, CliBilling, CliHarness, CommandTemplate, Harness, HarnessEvent,
     LimitKind, MockHarness, PlainTextMapper,
 };
 use mas_trust::{sign_statement, Revocation, Role, Statement, TaskRole, Verifier};
-use mas_vocab::kinds::{CapacityState, Delegation, OpenTo, Patch, Realm, Task, TrustPolicy, Usage};
+use mas_vocab::kinds::{
+    CapacityState, Delegation, IssueState, OpenTo, Patch, Problem, Realm, Task, TrustPolicy, Usage,
+};
 use mas_vocab::{out_kind, Git, Kind, DEFAULT_SPACE};
 use mas_worker::{test_env, Outcome, Worker, WorkerConfig, WorkerError};
 use tokio_util::sync::CancellationToken;
@@ -144,7 +146,7 @@ async fn an_adapt_task_becomes_a_signed_patch() {
 #[tokio::test(flavor = "multi_thread")]
 async fn runs_that_deliver_nothing_use_up_the_task() {
     let s = Setup::new().await;
-    let task = s.out_task("b", OpenTo::Owner).await;
+    let task = s.out_task_after_expand("b").await;
     let reason = "the agent changed nothing";
     let runs = s.kernel.config().default_max_attempts;
     for run in 1..=runs {
@@ -173,6 +175,85 @@ async fn runs_that_deliver_nothing_use_up_the_task() {
 
     let worker = s.worker("bob", command(&s.world.agents().noop));
     assert_eq!(worker.work_one(NOW, &token()).await.unwrap(), Outcome::Idle);
+}
+
+/// No patch can prove that it adapted what works already: the tests have to fail before it.
+#[tokio::test(flavor = "multi_thread")]
+async fn work_that_is_done_already_costs_one_run() {
+    let s = Setup::new().await;
+    s.push("b", &s.world.agents().adapt);
+    let task = s.out_task_after_expand("b").await;
+    let key = format!("{CONTRACT}/nothing-to-adapt:{}", task.key());
+    // What a stranger says keeps nobody from working, nor from saying the same.
+    let theirs = Problem {
+        key: key.clone(),
+        state: IssueState::Open,
+        text: "nothing to do".into(),
+    };
+    let carol = s.handle(&names::agent("carol"));
+    out_kind(&carol, DEFAULT_SPACE, &theirs).await.unwrap();
+
+    let work = || async {
+        let worker = s.worker("bob", command(&s.world.agents().noop));
+        worker.work_one(NOW, &token()).await.unwrap()
+    };
+    let outcome = work().await;
+    let reason = "there is nothing to adapt, the tests pass already";
+    let expected = Outcome::Failed {
+        task: task.key(),
+        reason: reason.into(),
+    };
+    assert_eq!(outcome, expected);
+    assert_eq!(s.release_reasons().await, [reason]);
+    assert!(s.fail_reasons().await.is_empty());
+    assert_eq!(s.all::<Usage>().await.len(), 1);
+    let mut mine = s.all::<Problem>().await;
+    mine.retain(|p| p.envelope.author == names::agent("bob"));
+    assert_eq!(mine.len(), 1);
+    assert_eq!((&mine[0].key, mine[0].state), (&key, IssueState::Open));
+    assert!(
+        mine[0].text.contains("--withdraw") && !mine[0].text.contains("retry"),
+        "{}",
+        mine[0].text
+    );
+    assert!(mine[0].text.contains("If no other realm depends on"));
+    assert!(s.runs("bob").is_empty());
+
+    for _ in 0..3 {
+        assert_eq!(work().await, Outcome::Idle);
+    }
+    let bob = s.handle(&names::owner("bob"));
+    let close = Step::new().take(mine[0].this());
+    bob.step(&close, NOW).await.unwrap().unwrap();
+    assert!(matches!(work().await, Outcome::Failed { .. }));
+}
+
+/// What cannot run programs is not told to, and the worker does not run any in its place.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_that_cannot_run_programs_is_not_told_to() {
+    let s = Setup::new().await;
+    s.push("b", &s.world.agents().adapt);
+    s.out_task_after_expand("b").await;
+    let agent = MockHarness::from_fn(|brief, workspace| {
+        let told = brief.constraints.iter().any(|c| c.contains("check.py"));
+        assert!(!told && !workspace.join("../check.py").exists());
+        assert!(workspace.join("../fixture").exists());
+        Vec::new()
+    });
+    let config = WorkerConfig {
+        harness: Arc::new(Blind(agent)),
+        ..s.config("bob", command(&s.world.agents().noop))
+    };
+    let outcome = s
+        .worker_with("bob", config)
+        .work_one(NOW, &token())
+        .await
+        .unwrap();
+    assert!(
+        matches!(&outcome, Outcome::Failed { reason, .. } if reason == "the agent changed nothing"),
+        "{outcome:?}"
+    );
+    assert!(s.all::<Problem>().await.is_empty());
 }
 
 #[cfg(target_os = "linux")]
@@ -371,6 +452,35 @@ async fn delegates_need_an_open_task_and_a_valid_delegation() {
     patch.verify(s.world.verifier()).unwrap();
 }
 
+/// Dave has delegated the same work to alice, but in another space with the same root key
+/// and the same keys.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delegation_for_another_space_is_ignored() {
+    let s = Setup::new().await;
+    s.out_task("d", OpenTo::Delegates).await;
+    let dir = tempfile::tempdir().unwrap();
+    let options = DemoOptions {
+        space_id: "elsewhere".into(),
+        ..DemoOptions::default()
+    };
+    let there = DemoWorld::create(&repo_fixtures_dir(), dir.path(), options)
+        .await
+        .unwrap();
+    assert_eq!(there.root_public(), s.world.root_public());
+    let mut config = s.config("alice", command(&s.world.agents().adapt));
+    config.verifier = Some(s.world.verifier().clone());
+    let alice = s.worker_with("alice", config);
+    let dave = s.handle(&names::owner("dave"));
+    there.delegate(&dave, "d", "alice").await.unwrap();
+    assert_eq!(alice.work_one(NOW, &token()).await.unwrap(), Outcome::Idle);
+
+    let genuine = s.world.delegation("d", "alice").unwrap();
+    let genuine = genuine.to_tuple(DEFAULT_SPACE).unwrap();
+    dave.out(genuine, OutOpts::new()).await.unwrap();
+    let outcome = alice.work_one(NOW, &token()).await.unwrap();
+    assert!(matches!(outcome, Outcome::Patched { .. }), "{outcome:?}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_forged_delegation_is_ignored() {
     let s = Setup::new().await;
@@ -520,17 +630,125 @@ async fn a_patch_that_is_being_judged_holds_back_the_next() {
     };
     s.out(&third).await;
     assert_eq!(work(adapt()).await, Outcome::Idle);
+    // As long as the merge actor holds a patch, it is being judged.
     let merge = s.handle(&names::merge_actor("b"));
     let any = Patch::template().into();
-    while let Some(patch) = merge
-        .claim(&any, Duration::from_secs(9), NOW)
-        .await
-        .unwrap()
-    {
+    let claim = || merge.claim(&any, Duration::from_secs(60), NOW);
+    let held = claim().await.unwrap().unwrap();
+    let impatient = || WorkerConfig {
+        patch_wait: Duration::from_millis(1),
+        ..adapt()
+    };
+    assert_eq!(work(impatient()).await, Outcome::Idle);
+    merge.release(held.id(), held.fence, "").await.unwrap();
+    while let Some(patch) = claim().await.unwrap() {
         let decided = Step::new().consume(patch.id(), patch.fence);
         merge.step(&decided, NOW).await.unwrap().unwrap();
     }
     assert!(matches!(work(adapt()).await, Outcome::Patched { .. }));
+}
+
+/// Whatever the second worker did would have to be done again once the first patch is merged.
+#[tokio::test(flavor = "multi_thread")]
+async fn workers_of_one_person_do_not_share_a_realm() {
+    let s = Setup::new().await;
+    let first = s.out_task("b", OpenTo::Owner).await;
+    let second = Task {
+        contract: "other".into(),
+        obligation: None,
+        ..first.clone()
+    };
+    s.out(&second).await;
+    let adapt = || s.config("bob", command(&s.world.agents().adapt));
+    let space = Faulty::new(s.handle(&names::agent("bob")), Renewals::Work);
+    // Both look while both tasks are free, and the other one is faster.
+    let its = s.all::<Task>().await.pop().unwrap();
+    *space.rival.lock().unwrap() = Some(its.this());
+    let worker = Worker::new(adapt(), space, s.blobs()).unwrap();
+    assert_eq!(worker.work_one(NOW, &token()).await.unwrap(), Outcome::Idle);
+    let reasons = s.release_reasons().await;
+    assert!(
+        matches!(&reasons[..], [r] if r.contains("another worker of the same person")),
+        "{reasons:?}"
+    );
+    // This one sees it at once.
+    let late = s.worker_with("bob", adapt());
+    assert_eq!(late.work_one(NOW, &token()).await.unwrap(), Outcome::Idle);
+    assert_eq!(s.release_reasons().await.len(), 1);
+    assert!(s.all::<Usage>().await.is_empty());
+
+    let tasks = s.all::<Task>().await;
+    let held: Vec<_> = tasks
+        .iter()
+        .filter_map(|t| t.envelope.lease.as_ref().map(|l| (t.id(), l.fence)))
+        .collect();
+    assert_eq!(held.len(), 1);
+    let agent = s.handle(&names::agent("bob"));
+    agent.release(held[0].0, held[0].1, "").await.unwrap();
+    let outcome = late.work_one(NOW, &token()).await.unwrap();
+    assert!(matches!(outcome, Outcome::Patched { .. }), "{outcome:?}");
+}
+
+/// Dave has taken the delegation back by which another worker of alice got its task. It is at
+/// work in the realm all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_held_without_a_delegation_keeps_the_realm_busy() {
+    let s = Setup::new().await;
+    let task = s.out_task("d", OpenTo::Delegates).await;
+    let other = Task {
+        contract: "other".into(),
+        obligation: None,
+        ..task
+    };
+    s.out(&other).await;
+    let alice = s.handle(&names::agent("alice"));
+    let held = Task::template().contract("other");
+    let lease = Duration::from_secs(60);
+    alice.claim(&held, lease, NOW).await.unwrap().unwrap();
+    let dave = s.handle(&names::owner("dave"));
+    s.world.delegate(&dave, "d", "alice").await.unwrap();
+
+    let second = s.worker("alice", command(&s.world.agents().adapt));
+    let outcome = second.work_one(Duration::from_millis(300), &token()).await;
+    assert_eq!(outcome.unwrap(), Outcome::Idle);
+    assert_eq!(s.release_reasons().await.len(), 0);
+}
+
+/// Tests that do not run say nothing, neither that there is nothing to adapt nor that a
+/// change is right.
+#[tokio::test(flavor = "multi_thread")]
+async fn tests_that_are_all_skipped_do_not_pass() {
+    let none = "rm -r tests; mkdir tests; touch tests/__init__.py";
+    let skipped = "for t in tests/test_*.py; do
+           { echo 'import unittest'; echo 'raise unittest.SkipTest(\"later\")'; cat $t; } > new
+           mv new $t
+         done";
+    for edit in [skipped, none] {
+        let s = Setup::new().await;
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("edit");
+        std::fs::write(&program, format!("#!/bin/sh\nset -eu\n{edit}\n")).unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(&program, mode).unwrap();
+        s.push("b", &program);
+        s.out_task_after_expand("b").await;
+        let agent = shell(
+            "set +e; python3 ../check.py > ../said; test $? = 5 || exit 1
+             grep -q 'nothing was tested' ../said",
+        );
+        let outcome = s.worker("bob", agent).work_one(NOW, &token()).await;
+        let why = "no test shows whether there is anything to adapt";
+        assert!(
+            matches!(outcome.as_ref().unwrap(), Outcome::Failed { reason, .. } if reason == why),
+            "{outcome:?}"
+        );
+        let problems = s.all::<Problem>().await;
+        let text = &problems[0].text;
+        assert!(
+            text.contains("were skipped") && !text.contains("pass with"),
+            "{text}"
+        );
+    }
 }
 
 /// An agent whose CLI lets it start `python3` and nothing else can still run the tests as the
@@ -1071,34 +1289,39 @@ async fn a_claim_whose_answer_is_lost_costs_one_attempt() {
 async fn a_short_limit_does_not_replace_a_longer_one() {
     const HOUR: Duration = Duration::from_secs(3600);
     let s = Setup::new().await;
-    let first = s.out_task("b", OpenTo::Owner).await;
-    s.out(&first.with_round(2)).await;
+    // Two realms, as a person's workers do not work in one at the same time.
+    s.out_task("b", OpenTo::Owner).await;
+    s.out_task("c", OpenTo::Owner).await;
+    let worker = |harness| {
+        let config = WorkerConfig {
+            realms: vec!["b".into(), "c".into()],
+            ..s.config("bob", harness)
+        };
+        s.worker_with("bob", config)
+    };
     let hit = |after: Duration| HarnessEvent::LimitHit {
         resets_at: Some(chrono::Utc::now() + after),
         kind: LimitKind::UsageLimit,
     };
     // 1: the second worker has claimed; 2: the first one has reported.
     let stage = Arc::new(AtomicUsize::new(0));
-    let short = s.worker(
-        "bob",
-        MockHarness::from_fn({
-            let stage = stage.clone();
-            move |_, _| {
-                stage.store(1, Ordering::SeqCst);
-                // Without holding up the runtime, nor for ever if the test has failed.
-                tokio::task::block_in_place(|| {
-                    for _ in 0..2000 {
-                        if stage.load(Ordering::SeqCst) == 2 {
-                            break;
-                        }
-                        std::thread::sleep(Duration::from_millis(5));
+    let short = worker(MockHarness::from_fn({
+        let stage = stage.clone();
+        move |_, _| {
+            stage.store(1, Ordering::SeqCst);
+            // Without holding up the runtime, nor for ever if the test has failed.
+            tokio::task::block_in_place(|| {
+                for _ in 0..2000 {
+                    if stage.load(Ordering::SeqCst) == 2 {
+                        break;
                     }
-                });
-                vec![hit(HOUR / 60)]
-            }
-        }),
-    );
-    let long = s.worker("bob", MockHarness::from_fn(move |_, _| vec![hit(HOUR)]));
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            });
+            vec![hit(HOUR / 60)]
+        }
+    }));
+    let long = worker(MockHarness::from_fn(move |_, _| vec![hit(HOUR)]));
     let run = tokio::spawn(async move { short.work_one(NOW, &token()).await });
     until("the claim", || stage.load(Ordering::SeqCst) == 1).await;
     let a = long.work_one(NOW, &token()).await;

@@ -53,6 +53,8 @@ pub struct Caps {
     pub model: Option<String>,
     /// Who pays.
     pub billing_path: BillingPath,
+    /// Whether the agent can run programs, such as the tests of what it works on.
+    pub runs_programs: bool,
 }
 
 /// Which kind of limit stopped a run.

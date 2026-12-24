@@ -4,12 +4,13 @@ use futures_util::future::try_join_all;
 use mas_merge::{MergeActor, MergeConfig};
 use tokio_util::sync::CancellationToken;
 
-use super::{join, longest, pause, set, Deadline, Ended, Extent};
+use super::{join, longest, pause, set, Ended, Extent};
 use crate::participant::Participant;
 use crate::{Error, Result};
 
 /// Decides on patches for the realms of the profile, and merges those that are proven.
 pub async fn merge(p: &Participant, extent: Extent, cancel: &CancellationToken) -> Result<Ended> {
+    let deadline = extent.deadline();
     let key = p.key()?;
     if p.profile.realms.is_empty() {
         return Err(Error::new(format!(
@@ -39,19 +40,15 @@ pub async fn merge(p: &Participant, extent: Extent, cancel: &CancellationToken) 
         .collect();
 
     let what = format!("merge actor for {}", p.profile.realms.join(", "));
-    let Some(()) = join(p, &what, cancel).await? else {
-        return Ok(Ended::Stopped);
-    };
     // The actor finds the trust policy by itself, but complains until there is one.
-    if p.wait_for_verifier(cancel).await?.is_none() {
-        return Ok(Ended::Stopped);
+    if let Err(ended) = join(p, &what, deadline, cancel).await? {
+        return Ok(ended);
     }
-    let Extent::Once { wait } = extent else {
+    if extent == Extent::Forever {
         try_join_all(actors.iter().map(|a| a.run(cancel))).await?;
         return Ok(Ended::Stopped);
-    };
+    }
 
-    let deadline = Deadline::after(wait);
     let look = longest(p.profile.merge.poll, Duration::from_secs(1));
     loop {
         for actor in &actors {

@@ -229,7 +229,13 @@ async fn leaving_early_is_a_failure() {
     assert_eq!(r.result, Failed);
     assert_eq!(r.passed_tests, ["test_x.T.test_a"]);
     // The pseudo-test counts as executed, as every listed one.
-    assert_eq!(r.failed_tests, ["mas-runner:exited", "test_x.T.test_b"]);
+    assert_eq!(
+        r.failed_tests,
+        [
+            "mas-runner:exited",
+            "mas-runner:interrupted:test_x.T.test_b"
+        ]
+    );
     assert_eq!((r.non_vacuity.declared, r.non_vacuity.executed), (3, 3));
 }
 
@@ -329,7 +335,7 @@ for f in ['tests/test_b.py'] + glob.glob('../../mas-checkout-*/subject/tests/tes
 }
 
 #[tokio::test]
-async fn a_test_that_some_run_did_not_reach_is_listed_as_failed() {
+async fn a_test_that_some_run_did_not_reach_is_listed_as_interrupted() {
     let s = Setup::new().await;
     let marker = s.dir.path().join("marker");
     let body = format!(
@@ -345,10 +351,50 @@ async fn a_test_that_some_run_did_not_reach_is_listed_as_failed() {
     assert_eq!((r.runs.n, r.runs.passed), (2, 1));
     assert_eq!(
         r.failed_tests,
-        ["mas-runner:exited", "test_x.T.test_a", "test_x.T.test_b"]
+        [
+            "mas-runner:exited",
+            "mas-runner:interrupted:test_x.T.test_a",
+            "mas-runner:interrupted:test_x.T.test_b"
+        ]
     );
     assert!(r.passed_tests.is_empty());
     assert_eq!(r.non_vacuity.executed, 3);
+    assert!(r.leaves_open(Passed) && r.leaves_open(Failed));
+}
+
+/// Whatever ends a run early does not take back that a test has failed.
+#[tokio::test]
+async fn a_failure_is_told_from_a_run_cut_short() {
+    let s = Setup::new().await;
+    let marker = s.dir.path().join("marker");
+    let once = format!(
+        "    def test_a(self):
+        first = not os.path.exists({marker:?})
+        open({marker:?}, 'w').close()
+        self.assertFalse(first)
+    def test_b(self):
+        if os.path.exists({marker:?} + '2'): os._exit(1)
+        open({marker:?} + '2', 'w').close()
+"
+    );
+    let same = "    def test_a(self): self.fail()\n    def test_b(self): os._exit(1)\n";
+    for (body, runs) in [(once.as_str(), 2), (same, 1)] {
+        let request = s.with_tests(&[("tests/test_x.py", &file(body))]).await;
+        let seen = s.verify(&VerifyRequest { runs, ..request }).await;
+        let r = seen.run();
+        assert_eq!((r.runs.n, r.runs.passed), (runs, 0));
+        assert_eq!(
+            r.failed_tests,
+            [
+                "mas-runner:exited",
+                "mas-runner:interrupted:test_x.T.test_b",
+                "test_x.T.test_a"
+            ]
+        );
+        assert!(!r.leaves_open(Passed), "{runs}");
+        // Which tests fail is another matter.
+        assert!(r.leaves_open(Failed), "{runs}");
+    }
 }
 
 /// Nothing can make such tests comparable, but they must not pass for proven either.
@@ -415,7 +461,13 @@ async fn a_hanging_test_fails_at_the_timeout_and_nothing_survives() {
     assert!(started.elapsed() < Duration::from_secs(10));
     let r = seen.run();
     assert_eq!(r.result, Failed);
-    assert_eq!(r.failed_tests, ["mas-runner:timeout", "test_x.T.test_hang"]);
+    assert_eq!(
+        r.failed_tests,
+        [
+            "mas-runner:interrupted:test_x.T.test_hang",
+            "mas-runner:timeout"
+        ]
+    );
     assert_eq!(r.passed_tests, ["test_x.T.test_a"]);
     assert!(s.log(&seen).await.contains("killed at the timeout"));
     let pids = std::fs::read_to_string(pids).unwrap();

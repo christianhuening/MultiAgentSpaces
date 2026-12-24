@@ -74,6 +74,14 @@ pub enum TrustError {
     /// The statement was issued under another trust domain.
     #[error("statement belongs to trust domain {0:?}")]
     TrustDomain(String),
+    /// The statement was made for another space.
+    #[error("statement was made for space {actual:?}, this is space {expected:?}")]
+    Audience {
+        /// The space it names.
+        actual: String,
+        /// The space it was offered in.
+        expected: String,
+    },
 }
 
 fn list(rejections: &[(KeyId, SignatureRejection)]) -> String {

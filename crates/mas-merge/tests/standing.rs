@@ -16,7 +16,7 @@ use mas_demo::{names, CONTRACT};
 use mas_kernel::Handle;
 use mas_merge::{reason, Checkpoint, MergeActor, MergeConfig, MergeError, Outcome};
 use mas_trust::{
-    sign_statement, DsseEnvelope, KeyPair, Lineage, Role, Statement, TaskRole, TrustedKey,
+    sign_statement, Audience, DsseEnvelope, KeyPair, Lineage, Role, Statement, TaskRole, TrustedKey,
 };
 use mas_vocab::kinds::{
     MergeIntent, MergeRecord, ObligationState, Patch, Realm, Rejection, Verdict, VerifyRequest,
@@ -157,6 +157,7 @@ async fn squat(kind: &str) {
     let base = b.head("b").await;
     let key = b.world.key("merge-c").unwrap();
     let statement = Statement::new(mas_trust::MergeRecord {
+        audience: Audience::new(b.world.space_id()),
         realm: "b".into(),
         base: base.to_string(),
         candidate: candidate.to_string(),
@@ -392,6 +393,34 @@ async fn a_refused_policy_does_not_bring_an_older_one_back() {
     out_kind(&b.handle(&bob), DEV, &fifth).await.unwrap();
     let outcome = one(&actor).await;
     assert!(matches!(outcome, Outcome::Merged { .. }), "{outcome:?}");
+}
+
+/// Bob owns the realm in two spaces. What he asks for there does not become the rule here,
+/// although it is newer, and one that this actor cannot follow does not stop it either.
+#[tokio::test]
+async fn a_policy_of_another_space_changes_nothing() {
+    let b = Bench::expanded().await;
+    let _runner = b.runner(truth);
+    let mut lax = b.elsewhere().await.realm("b").unwrap().policy.clone();
+    lax.version = 9;
+    lax.forbid_paths.clear();
+    let mut unknown = serde_json::to_value(&lax).unwrap();
+    unknown["version"] = 10.into();
+    unknown["quorum"] = 2.into();
+    let bob = names::owner("bob");
+    let replayed = mas_vocab::kinds::Policy::sign(&lax, b.world.key(&bob).unwrap()).unwrap();
+    out_kind(&b.handle(&bob), DEV, &replayed).await.unwrap();
+    publish_policy(&b, &bob, 10, unknown).await;
+
+    b.offer("bob", "b", "tests/x.py").await;
+    rejected(one(&b.actor("b")).await, reason::FORBIDDEN_PATH);
+    b.offer("bob", "b", "stock_report/x.py").await;
+    b.expect_merge("b").await;
+    let verdict = verdicts(&b).await.remove(0);
+    let verified = verdict.verify(b.world.verifier()).unwrap();
+    let statement = verified.get::<mas_trust::Verdict>().unwrap();
+    let own = &b.world.realm("b").unwrap().signed_policy;
+    assert_eq!(statement.policy_digest, own.digest);
 }
 
 /// Publishes a policy at the last moment: right before the step with the verdict.

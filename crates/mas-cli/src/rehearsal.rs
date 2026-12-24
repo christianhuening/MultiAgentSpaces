@@ -9,19 +9,18 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
-use mas_runner::interpreter;
+use mas_runner::{interpreter, python_unittest};
 use mas_trust::OnOff;
 use mas_vocab::{pack_dir, unpack_archive, RelPath};
 use nix::sys::signal::Signal;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use crate::files::random_token;
+use crate::files::{private_temp_dir, random_token};
 use crate::process::{command, signal_group};
 use crate::text::block;
 use crate::{Error, Result};
 
-const ADAPTER: &str = include_str!("../../mas-runner/src/python_unittest.py");
 const LIMIT: Duration = Duration::from_secs(300);
 /// Most bytes read from the report and from the log.
 const MOST: u64 = 16 * 1024 * 1024;
@@ -97,9 +96,9 @@ async fn run(
     provider: &Path,
     if_not_importable: &str,
 ) -> Result<Rehearsal> {
-    let private = tempfile::tempdir().map_err(Error::io(&std::env::temp_dir()))?;
+    let private = private_temp_dir(None, "mas-tests-")?;
     let script = private.path().join("python_unittest.py");
-    std::fs::write(&script, ADAPTER).map_err(Error::io(&script))?;
+    std::fs::write(&script, python_unittest()).map_err(Error::io(&script))?;
     let token = random_token()?;
     let python = interpreter(python).unwrap_or_else(|| python.to_owned());
     let mut run = command(&python, ["-I", "-B"]);
@@ -283,6 +282,20 @@ mod tests {
         assert_eq!(done.failed, ["test_it.T.test_new"]);
         assert_eq!(done.skipped, ["test_it.T.test_skipped"]);
         assert!(!done.passed());
+    }
+
+    /// Where the program is, there are also checkouts.
+    #[tokio::test]
+    async fn others_cannot_look_into_temporary_directories() {
+        let done = try_kit(&format!(
+            "{HEAD}\
+             class T(unittest.TestCase):\n\
+             \x20   def test_mode(self):\n\
+             \x20       place = os.path.dirname(sys.modules['__main__'].__file__)\n\
+             \x20       self.assertEqual(os.stat(place).st_mode & 0o777, 0o700)\n"
+        ))
+        .await;
+        assert!(done.unwrap().passed());
     }
 
     #[tokio::test]

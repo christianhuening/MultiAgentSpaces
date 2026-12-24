@@ -10,26 +10,28 @@ use mas_core::{
 };
 use mas_trust::{FixtureRef, TaskRole, Verifier};
 use mas_vocab::kinds::{
-    Change, Dependency, IssueState, MergeRecord, Obligation, ObligationState, OpenTo, Problem,
-    Question, Realm, Task, TrustPolicy,
+    Change, Dependency, IssueState, MergeIntent, MergeRecord, Obligation, ObligationState, OpenTo,
+    Problem, Question, Realm, Task, TrustPolicy,
 };
-use mas_vocab::{one_line, Kind, StepExt, Typed, VocabError, DEFAULT_SPACE, FIRST_ROUND};
+use mas_vocab::{one_line, roles, Kind, StepExt, Typed, VocabError, DEFAULT_SPACE, FIRST_ROUND};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::briefs;
-use crate::world::{Duty, Unreadable, Unverified, World};
+use crate::world::{Blocker, Duty, Unreadable, Unverified, World};
 
 /// A step that cannot commit now is tried again in the next pass.
 const NOW: Duration = Duration::ZERO;
 
 /// Changes to these kinds can give the rules something to do.
-const WATCHED: [&str; 9] = [
+const WATCHED: [&str; 10] = [
     // Can make a merge record or change count, or no longer count.
     TrustPolicy::KIND,
     Realm::KIND,
     Change::KIND,
     MergeRecord::KIND,
+    // Withdrawn if what was recorded with a key revoked since is not in the branch.
+    MergeIntent::KIND,
     Dependency::KIND,
     Obligation::KIND,
     Task::KIND,
@@ -76,7 +78,8 @@ pub struct Tick {
     /// not.
     pub restored: Vec<String>,
     /// Keys of the obligations and tasks withdrawn: because nobody in charge of the realm had
-    /// written them, or because the realm no longer depends on the contract.
+    /// written them, because the realm no longer depends on the contract, or because the work
+    /// has merged.
     pub withdrawn: Vec<String>,
     /// Keys of the tasks opened to delegates, including those created again because the
     /// owner's had been given up after too many failed attempts.
@@ -84,8 +87,9 @@ pub struct Tick {
     /// Keys of the removal tasks created. If several copies under the same principal
     /// issue one at the same moment, each may report it; the task exists once.
     pub removals: Vec<String>,
-    /// Keys of the problems raised: about dependencies that came too late, and about tasks
-    /// given up for which nobody else is left, neither delegates nor another realm.
+    /// Keys of the problems raised: about dependencies that came too late, about removals
+    /// that no consumer is left to prove, and about tasks given up for which nobody else is
+    /// left, neither delegates nor another realm.
     pub problems: Vec<String>,
     /// What could not be done for a reason of its own, e.g. a brief over the size limit.
     /// The rest of the pass went on.
@@ -296,8 +300,9 @@ impl<S: Space> Rules<S> {
     }
 
     /// Takes away what counts for nothing, but would be in the way: the hub keeps one live
-    /// obligation or task per key, whoever wrote it. Then the unproven obligations of realms
-    /// whose owner has withdrawn the dependency, with their tasks.
+    /// obligation or task per key, whoever wrote it. Then the tasks for work that has merged
+    /// since they were written, and the unproven obligations of realms whose owner has
+    /// withdrawn the dependency, with their tasks.
     async fn tidy(&self, world: &World, tick: &mut Tick) -> Result<(), VocabError> {
         // Neither somebody's lease nor a backoff allows a take.
         let free = |t: &&Typed<Task>| {
@@ -309,8 +314,14 @@ impl<S: Space> Rules<S> {
                 tick.withdrawn.push(o.key());
             }
         }
-        let foreign = world.tasks.iter().filter(|t| !world.is_genuine(t));
-        for t in foreign.filter(free) {
+        // One that is newer than the merge is there to repair it.
+        let is_done = |t: &Typed<Task>| {
+            let merged = world.merged(&t.realm, t.role, &t.contract, &t.target);
+            merged.is_some_and(|m| m.id() > t.id())
+        };
+        let needless = world.tasks.iter();
+        let needless = needless.filter(|t| !world.is_genuine(t) || is_done(t));
+        for t in needless.filter(free) {
             if self.step(&Step::new().take(t.this())).await?.is_some() {
                 tick.withdrawn.push(t.key());
             }
@@ -318,7 +329,8 @@ impl<S: Space> Rules<S> {
         for o in &world.obligations {
             let depends = world.consumers(&o.contract).any(|d| d.realm == o.realm);
             let judged = world.patches.iter().any(|p| {
-                (&p.realm, &p.contract, p.role) == (&o.realm, &o.contract, TaskRole::Adapt)
+                (&p.realm, &p.contract, &p.target, p.role)
+                    == (&o.realm, &o.contract, &o.target, TaskRole::Adapt)
             });
             if depends || judged || !ObligationState::BLOCKING.contains(&o.state) {
                 continue;
@@ -336,7 +348,7 @@ impl<S: Space> Rules<S> {
                 continue;
             }
             let step = Step::new()
-                .absent(world.newer_dependency(&o.contract, &o.realm))
+                .absent(world.newer_dependency(&o.contract, Some(&o.realm)))
                 .take(o.this());
             let step = tasks.iter().fold(step, |step, t| step.take(t.this()));
             if self.step(&step).await?.is_some() {
@@ -370,20 +382,25 @@ impl<S: Space> Rules<S> {
                 }
             }
         }
-        let provable = |o: &&Typed<Obligation>| {
-            (&o.contract, &o.target) == (&change.contract, &change.to)
-                && ObligationState::PROVABLE.contains(&o.state)
-        };
-        for o in world.obligations.iter().filter(provable) {
+        for o in &world.obligations {
             let role = TaskRole::Adapt;
-            if world
-                .merged(&o.realm, role, &o.contract, &o.target)
-                .is_some()
-            {
+            let merged = world.merged(&o.realm, role, &o.contract, &o.target);
+            if (&o.contract, &o.target) != (&change.contract, &change.to) || merged.is_some() {
+                continue;
+            }
+            // Proven by a merge that counts no more.
+            let undone = o.state == ObligationState::Proven && world.had_adapted(&o.realm, change);
+            if !undone && !ObligationState::PROVABLE.contains(&o.state) {
                 continue;
             }
             if let Some((task, guards)) = world.lost_task(space, change, &o.realm, role).await? {
-                lost.push((task.with_round(o.round), guards.read(o.this())));
+                let guards = guards.absent(world.newer_merge(change, &o.realm, role));
+                let guards = if undone {
+                    guards.replace(o, &o.with_state(ObligationState::Open))?
+                } else {
+                    guards.read(o.this())
+                };
+                lost.push((task.with_round(o.round), guards));
             }
         }
         for (task, guards) in lost {
@@ -434,6 +451,10 @@ impl<S: Space> Rules<S> {
         // The removal waits for every dependency there is, so one that is not covered now
         // was declared after the removal was issued.
         let late = world.removal_issued(&self.space, change).await?;
+        let others = world.others_first(change, expand, realm);
+        if !late && !others.is_empty() {
+            return Ok(());
+        }
         let problem = Problem {
             key: Problem::key_for(contract, &format!("late-dependency/{realm}/{}", change.to)),
             state: IssueState::Open,
@@ -478,11 +499,13 @@ impl<S: Space> Rules<S> {
             Some(settled) => guards.take(settled.this()),
             None => guards.absent(world.newer_obligation(contract, realm)),
         };
+        // This pass may have created one for another contract of the provider just now.
+        let guards = guards.absent(world.newer_work(change, realm));
         let mut step = guards
             .out_kind(space, &obligation)?
             .out_kind(space, &task)?;
         if late {
-            step = step.out_kind(space, &problem)?;
+            step = out_problem(step, space, &problem)?;
         }
         if let Some(commit) = self.step(&step).await? {
             tick.fanned_out.push(obligation.key());
@@ -527,10 +550,30 @@ impl<S: Space> Rules<S> {
     ) -> Result<(), VocabError> {
         // Checked first because the brief names every consumer and its commit, and is
         // fixed when the step is issued. The step decides.
-        if !world.blockers(change).is_empty() || world.removal_issued(&self.space, change).await? {
+        let blockers = world.blockers(change);
+        let nobody_left = blockers == [Blocker::NoConsumers];
+        if !(blockers.is_empty() || nobody_left)
+            || world.removal_issued(&self.space, change).await?
+        {
             return Ok(());
         }
         let (contract, target) = (&change.contract, &change.to);
+        if nobody_left {
+            let problem = Problem {
+                key: Problem::key_for(contract, &format!("no-consumer/{target}")),
+                state: IssueState::Open,
+                text: format!(
+                    "The new behaviour of {contract:?}, version {target}, is there, but no realm \
+                     depends on the contract. A removal of the old behaviour is proven by the \
+                     consumers' tests, so without any it cannot be done here, and later \
+                     changes of the contract wait for it. If a realm uses the contract, its owner \
+                     has to declare that: with consumes in space.toml and mas apply. It then \
+                     adapts, and the change goes on. Close this problem once that is settled."
+                ),
+            };
+            let guards = Step::new().absent(world.newer_dependency(contract, None));
+            return self.raise(guards, problem, tick).await;
+        }
         let consumers: Vec<_> = world
             .obligations
             .iter()
@@ -707,7 +750,8 @@ impl<S: Space> Rules<S> {
         self.raise(world.no_news(change, role), problem, tick).await
     }
 
-    /// Outs a problem under the guards, unless it was raised before, closed or not.
+    /// Outs a problem under the guards, unless the rules raised it before, closed or not. What
+    /// others put up under its key is their word, not that of the rules.
     async fn raise(
         &self,
         guards: Step,
@@ -715,8 +759,14 @@ impl<S: Space> Rules<S> {
         tick: &mut Tick,
     ) -> Result<(), VocabError> {
         let space = self.config.space.as_str();
-        let known = Problem::template_in(space).key(&problem.key);
-        let step = guards.absent(known.into()).out_kind(space, &problem)?;
+        let known = Problem::template_in(space)
+            .key(&problem.key)
+            .meta(MetaKey::Role, roles::FLOW);
+        let before = self.space.events(&known, 0, 1, NOW).await?;
+        if !before.events.is_empty() {
+            return Ok(());
+        }
+        let step = out_problem(guards.absent(known.into()), space, &problem)?;
         if self.step(&step).await?.is_some() {
             tick.problems.push(problem.key);
         }
@@ -734,6 +784,12 @@ impl<S: Space> Rules<S> {
     }
 }
 
+/// Adds a problem to a step, without a dedup key: whatever somebody else had put up under it
+/// before would swallow this one.
+fn out_problem(step: Step, space: &str, problem: &Problem) -> Result<Step, VocabError> {
+    Ok(step.out_with(problem.to_tuple(space)?, OutOpts::new()))
+}
+
 /// The problem that a task was given up. It is about this tuple: if the task is put out
 /// again and given up again, that is another one.
 fn given_up(dead: &Typed<Task>, but: &str) -> Problem {
@@ -743,7 +799,8 @@ fn given_up(dead: &Typed<Task>, but: &str) -> Problem {
         state: IssueState::Open,
         text: format!(
             "Task {key} was given up: {} attempts at it failed or were never finished, {but}. \
-             Find out why, then put the task out again and close this problem.",
+             Find out why, then put the task out again: mas problem retry NUMBER, with the \
+             number that mas problem list shows. That closes this problem as well.",
             dead.envelope.attempt
         ),
     }

@@ -108,7 +108,7 @@ pub struct Merge {
 pub struct Report {
     /// Whether everything in the bundle holds.
     pub verified: bool,
-    /// The space, as named in the evidence.
+    /// The space, as named in everything the owners, runners and merge actors have signed.
     pub space_id: String,
     /// The contract.
     pub contract: String,
@@ -255,6 +255,7 @@ pub fn verify(bundle: &Bundle, root: &PublicKey) -> Report {
         failures: Vec::new(),
     };
 
+    let space_id = &bundle.space_id;
     let mut trust = Vec::new();
     for stored in &bundle.tuples {
         if stored.tuple.kind != TrustPolicy::KIND {
@@ -262,10 +263,12 @@ pub fn verify(bundle: &Bundle, root: &PublicKey) -> Report {
         }
         let checked = Typed::<TrustPolicy>::try_from(stored.clone())
             .map_err(|e| e.to_string())
-            .and_then(|t| match Verifier::new(root.clone(), &t.item.envelope) {
-                Ok(_) => Ok(t),
-                Err(e) => Err(e.to_string()),
-            });
+            .and_then(
+                |t| match Verifier::new(root.clone(), space_id, &t.item.envelope) {
+                    Ok(_) => Ok(t),
+                    Err(e) => Err(e.to_string()),
+                },
+            );
         match checked {
             Ok(t) => trust.push(t),
             Err(e) => report
@@ -274,7 +277,8 @@ pub fn verify(bundle: &Bundle, root: &PublicKey) -> Report {
         }
     }
     trust.sort_by_key(|t| t.version);
-    let Some(verifier) = newest_verifier(root, trust.iter().map(|t| &t.item.envelope)) else {
+    let envelopes = trust.iter().map(|t| &t.item.envelope);
+    let Some(verifier) = newest_verifier(root, space_id, envelopes) else {
         report.failures.push(format!(
             "the bundle has no trust policy signed by the root key {}",
             root.key_id()
@@ -339,14 +343,15 @@ fn check_merge(
     let (patch, _) = patch.ok_or("the bundle does not have its signed patch")?;
 
     // The decision.
-    let mut verdicts = contents.verdicts.iter().filter(|(v, _)| {
+    let verdicts = contents.verdicts.iter().filter(|(v, _)| {
         v.realm == *realm
             && v.subject == record.candidate
             && v.satisfied
             && v.envelope.rev <= record.envelope.rev
     });
+    // A decision that was not carried out at once is made again before the merge.
     let (verdict, statement) = verdicts
-        .next()
+        .max_by_key(|(v, _)| v.envelope.rev)
         .ok_or("the bundle has no positive verdict on this commit from before the merge")?;
     let verdict_says: &mas_trust::Verdict = statement
         .get()
@@ -526,10 +531,12 @@ fn consumers(
     runs: &[Run],
 ) -> Result<Vec<Consumer>, String> {
     let (contract, target) = (&record.contract, &record.target);
+    // A dependency outlives the key of the owner who declared it.
+    let ever = verifier.without_revocations();
     let dependencies = contents.dependencies.iter().filter(|d| {
         d.contract == *contract
             && d.envelope.rev <= decided
-            && written_by_owner(verifier, &d.envelope, &d.realm)
+            && written_by_owner(&ever, &d.envelope, &d.realm)
     });
     let obligations = contents.obligations.iter().filter(|o| {
         o.contract == *contract && o.target == *target && in_charge(verifier, &o.envelope, &o.realm)

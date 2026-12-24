@@ -8,9 +8,9 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use mas_core::{OutOpts, SpaceError, Step};
-use mas_harness::{Brief, ContextDoc, HarnessEvent, Limits};
+use mas_harness::{exit_status, Brief, ContextDoc, HarnessEvent, Limits};
 use mas_trust::{sign_statement, FixtureRef, Statement, TaskRole};
-use mas_vocab::kinds::{Patch, Realm, Usage};
+use mas_vocab::kinds::{IssueState, Patch, Problem, Realm, Task, Usage};
 use mas_vocab::{realm_by_owner, scan_pages, CommitId, Git, Kind, RelPath, StepExt, VocabError};
 use tokio::sync::Notify;
 use tokio::time::Instant;
@@ -36,6 +36,10 @@ const LAST_WRITES: Duration = Duration::from_secs(5);
 const MAX_SUMMARY: usize = 16 * 1024;
 /// Longest one written to the log.
 const MAX_SAID: usize = 1024;
+/// The slug under which it is raised that a task's work is done already.
+const NOTHING_TO_ADAPT: &str = "nothing-to-adapt:";
+/// Exit status of check.py if there was no test to run.
+const NOTHING_TESTED: i32 = 5;
 /// The test framework the worker can tell an agent how to use.
 const PYTHON_UNITTEST: &str = "python-unittest";
 
@@ -48,6 +52,12 @@ enum End {
     Unavailable(String),
     Limit(Option<chrono::DateTime<chrono::Utc>>),
     Refused(String),
+    /// The realm's tests do not fail with the new version as they are. With the text for
+    /// people.
+    NothingToAdapt {
+        reason: &'static str,
+        text: String,
+    },
 }
 
 impl End {
@@ -181,6 +191,13 @@ impl<'a> Job<'a> {
                     until,
                 }
             }
+            End::NothingToAdapt { reason, text } => {
+                // First, as it is what keeps this person's workers off the task.
+                self.raise(text).await;
+                self.release(reason).await;
+                let reason = reason.to_owned();
+                Outcome::Failed { task, reason }
+            }
         };
         if let Some(usage) = &usage {
             self.record(usage).await;
@@ -206,6 +223,27 @@ impl<'a> Job<'a> {
         if self.insist("release the task", release).await {
             tracing::info!("gave back {}", self.key);
         }
+    }
+
+    /// Raises the problem that the task's work is done already.
+    async fn raise(&self, text: String) {
+        let problem = Problem {
+            key: nothing_to_adapt(&self.claim.task),
+            state: IssueState::Open,
+            text,
+        };
+        let tuple = match problem.to_tuple(&self.worker.config.space) {
+            Ok(tuple) => tuple,
+            Err(error) => {
+                tracing::warn!(task = %self.key, %error, "cannot raise the problem");
+                return;
+            }
+        };
+        // Not the kind's own key: a problem that was closed or that is somebody else's would
+        // swallow this one.
+        let opts = || OutOpts::new().dedup(self.name("nothing-to-adapt"));
+        let out = || self.worker.space.out(tuple.clone(), opts());
+        self.insist("raise the problem", out).await;
     }
 
     /// Outs the usage of a run without a patch, or of one whose patch was not confirmed.
@@ -240,11 +278,15 @@ impl<'a> Job<'a> {
     where
         F: Future<Output = Result<T, SpaceError>>,
     {
+        let mut told = false;
         let tries = async {
             loop {
                 match write().await {
                     Err(error) if is_passing(&error) && !self.cancel.is_cancelled() => {
-                        tracing::debug!(task = %self.key, %error, "cannot {what} yet");
+                        if !std::mem::replace(&mut told, true) {
+                            let task = &self.key;
+                            tracing::warn!(%task, %error, "waiting for the space, to {what}");
+                        }
                         let pause = tokio::time::sleep(RETRY);
                         let _ = self.cancel.run_until_cancelled(pause).await;
                     }
@@ -385,18 +427,15 @@ impl<'a> Job<'a> {
             Arc::new(self.step("listing the workspace", deadline, list).await?)
         };
 
+        let runs_programs = config.harness_for(task.role).caps().runs_programs;
         let mut brief = self.brief();
         if let Some(fixture) = &task.fixture {
             let dest = dir.join("fixture");
             self.export_fixture(fixture, &dest, deadline).await?;
             brief.context.push(fixture_doc(fixture, &dest));
         }
-        if realm.framework == PYTHON_UNITTEST {
-            std::fs::write(
-                dir.join("check.py"),
-                check_script(&realm.test_dir, task.role),
-            )
-            .map_err(|e| End::failed("creating a workspace", e))?;
+        if runs_programs && realm.framework == PYTHON_UNITTEST {
+            write_check(dir, &realm.test_dir, task.role)?;
             brief.constraints.push(how_to_test(task.role).into());
         }
 
@@ -417,6 +456,16 @@ impl<'a> Job<'a> {
                 "the agent changed nothing and said: {}",
                 clip(&self.secrets.mask(&summary), MAX_SAID)
             );
+            // An agent that cannot run programs was denied that by its person, so the worker
+            // does not run any either.
+            if runs_programs {
+                match self.is_there_anything(&realm, &base, dir, deadline).await {
+                    Err(End::Failed(why)) => {
+                        tracing::warn!(task = %self.key, %why, "cannot tell whether that is right");
+                    }
+                    result => result?,
+                }
+            }
             return Err(End::Failed("the agent changed nothing".into()));
         }
         let diff = Arc::new(diff);
@@ -438,6 +487,79 @@ impl<'a> Job<'a> {
             .sign(&base, digest, &summary, diff.touched.clone())
             .map_err(|e| End::failed("signing the patch", e))?;
         self.offer(&patch, usage.as_ref(), until).await
+    }
+
+    /// Fails with [`End::NothingToAdapt`] if no test of a consumer fails at the base, neither
+    /// with the old behaviour of its provider nor without. They are run in a checkout of
+    /// their own, where the agent has changed nothing.
+    async fn is_there_anything(
+        &self,
+        realm: &Realm,
+        base: &CommitId,
+        dir: &Path,
+        deadline: Instant,
+    ) -> Result<(), End> {
+        let task = &self.claim.task;
+        let Some(fixture) = task
+            .fixture
+            .as_ref()
+            .filter(|_| task.role == TaskRole::Adapt && realm.framework == PYTHON_UNITTEST)
+        else {
+            return Ok(());
+        };
+        let again = dir.join("unchanged");
+        std::fs::create_dir(&again).map_err(|e| End::failed("creating a workspace", e))?;
+        let checkout = again.join("workspace");
+        let git = Git::new();
+        let clone = git.clone_at(&realm.repo_url, base, &checkout);
+        self.step("cloning the realm", deadline, clone).await?;
+        self.export_fixture(fixture, &again.join("fixture"), deadline)
+            .await?;
+        write_check(&again, &realm.test_dir, task.role)?;
+        let left = deadline.saturating_duration_since(Instant::now());
+        let tests = exit_status("python3", &["-B", "../check.py"], &[], &checkout, left);
+        let status = tokio::select! {
+            biased;
+            () = self.stop.cancelled() => return Err(End::Stopped),
+            status = tests => status,
+        };
+        let (name, contract, target) = (&task.realm, &task.contract, &task.target);
+        let commits = format!(
+            "commit {base} of {name:?}, commit {} of {:?}",
+            fixture.commit, fixture.realm
+        );
+        let (reason, found) = match status {
+            Some(0) => (
+                "there is nothing to adapt, the tests pass already",
+                format!(
+                    "The tests of realm {name:?} pass with version {target} of {contract:?} \
+                     already, with the old behaviour and without it ({commits}). So there is \
+                     nothing for an agent to adapt, and no patch could show that it adapted \
+                     anything"
+                ),
+            ),
+            Some(NOTHING_TESTED) => (
+                "no test shows whether there is anything to adapt",
+                format!(
+                    "No test of realm {name:?} shows whether it works with version {target} of \
+                     {contract:?}: there are none, or all were skipped ({commits}). So an agent \
+                     cannot find out what to adapt, and no patch could show that it adapted \
+                     anything"
+                ),
+            ),
+            _ => return Ok(()),
+        };
+        let text = format!(
+            "{found}: for that, tests have to fail before it. Running an agent again changes \
+             nothing about that. If {name:?} uses what changes, see to it that a test in its \
+             repository runs and fails without the old behaviour, then close this problem. If it \
+             does not, take {contract:?} out of what it consumes and publish that with mas apply \
+             --withdraw, then close this problem; the removal of the old behaviour is then not \
+             tested with {name:?}. If no other realm depends on {contract:?}, nothing is left \
+             that could prove the removal, so the old behaviour stays and the change is not \
+             finished: then only the test helps."
+        );
+        Err(End::NothingToAdapt { reason, text })
     }
 
     /// Stores the diff. The work is done and paid for, so a store that fails is asked
@@ -656,7 +778,7 @@ impl<'a> Job<'a> {
         }
         let step = step.idem(self.name("offer"));
         let mut until = until;
-        let mut last = false;
+        let (mut last, mut told) = (false, false);
         let commit = loop {
             let made = self.worker.space.step(&step, Duration::ZERO);
             // Whether it was made is unknown; the idempotency key makes it safe to ask.
@@ -673,6 +795,9 @@ impl<'a> Job<'a> {
             if last {
                 let what = "offering the patch, with unknown result";
                 return Err(End::failed(what, why));
+            }
+            if !std::mem::replace(&mut told, true) {
+                tracing::warn!(task = %self.key, %why, "waiting for the space, to offer the patch");
             }
             if Instant::now() + RETRY >= until {
                 // One more try, with time of its own, before calling it a failure.
@@ -701,6 +826,17 @@ async fn blocking<T: Send + 'static>(
     tokio::task::spawn_blocking(f)
         .await
         .map_err(std::io::Error::other)?
+}
+
+/// Key of the problem that there is nothing to adapt.
+pub(crate) fn nothing_to_adapt(task: &Task) -> String {
+    Problem::key_for(&task.contract, &format!("{NOTHING_TO_ADAPT}{}", task.key()))
+}
+
+/// Puts the program that runs the tests into a run directory.
+fn write_check(dir: &Path, test_dir: &RelPath, role: TaskRole) -> Result<(), End> {
+    std::fs::write(dir.join("check.py"), check_script(test_dir, role))
+        .map_err(|e| End::failed("creating a workspace", e))
 }
 
 /// The program with which an agent runs the tests, for a run directory of the worker.

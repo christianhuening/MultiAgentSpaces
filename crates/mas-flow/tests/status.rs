@@ -141,8 +141,7 @@ async fn status_shows_work_in_progress() {
     let o = status.consumers[0].obligation.as_ref().unwrap();
     assert_eq!((o.state, o.round), (ObligationState::Open, FIRST_ROUND));
 
-    // The expand task was never worked off in this test.
-    assert_eq!(status.tasks.len(), 4);
+    assert_eq!(status.tasks.len(), 3);
     let task = status.tasks.iter().find(|t| t.realm == "b").unwrap();
     assert_eq!(task.lease, claimed.tuple.envelope.lease);
     assert_eq!((task.attempt, task.dead), (0, false));
@@ -280,6 +279,43 @@ async fn merge_records_that_do_not_count_are_named_and_not_believed() {
     let status = look(&s).await;
     assert_eq!(status.changes[0].expanded, None);
     assert_eq!(status.unverified.len(), 3);
+}
+
+/// The merge actors work in two spaces. What they did in the other one opens no gate here,
+/// and people are told which space it was.
+#[tokio::test]
+async fn merges_of_another_space_open_no_gate() {
+    let s = Setup::fanned_out().await;
+    let d1 = s.world.d1();
+    let mut replayed = Vec::new();
+    for (n, realm) in ["b", "c", "d"].into_iter().enumerate() {
+        let record = s.merge_record(realm, TaskRole::Adapt, d1, commit(0xb0 + n as u32));
+        let key = s.world.key(&names::merge_actor(realm)).unwrap();
+        let record = Setup::signed_for("elsewhere", key, record);
+        replayed.push(s.plant(realm, &record).await);
+        s.set(realm, ObligationState::Proven).await;
+    }
+    assert!(s.tick().await.removals.is_empty());
+    let status = look(&s).await;
+    let Removal::Blocked(by) = &status.changes[0].removal else {
+        panic!("{status}")
+    };
+    let missing = ["b", "c", "d"].map(String::from).to_vec();
+    assert_eq!(by[..], [Blocker::MergeNotRecorded(missing)]);
+    let ids: Vec<_> = status.unverified.iter().map(|u| u.id).collect();
+    assert_eq!(ids, replayed);
+    let why = format!(
+        "statement was made for space \"elsewhere\", this is space {:?}",
+        s.world.space_id()
+    );
+    assert!(status.to_string().contains(&why), "{status}");
+
+    // Those of this space do.
+    for (n, realm) in ["b", "c", "d"].into_iter().enumerate() {
+        let candidate = commit(0xb0 + n as u32);
+        s.merge(realm, TaskRole::Adapt, d1, candidate).await;
+    }
+    assert_eq!(s.tick().await.removals.len(), 1);
 }
 
 #[tokio::test]

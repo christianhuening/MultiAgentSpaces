@@ -16,11 +16,13 @@ pub async fn worker(
     extent: Extent,
     cancel: &CancellationToken,
 ) -> Result<Ended> {
+    let deadline = extent.deadline();
     let person = p.person()?;
     let tuning = &p.profile.worker;
     let work_dir = WorkDir::open(tuning.work_dir.as_deref(), "worker")?;
     let mut secrets = harness.secrets();
     secrets.push(p.profile.token.reveal().to_owned());
+    harness.check_budget(tuning.max_budget_usd)?;
     let harness = harness.build()?;
     let mut config = WorkerConfig {
         space: p.profile.space.clone(),
@@ -48,11 +50,9 @@ pub async fn worker(
     set(&mut config.limit_default, tuning.limit_pause);
 
     let what = format!("worker of {person} ({})", harness.name);
-    let Some(()) = join(p, &what, cancel).await? else {
-        return Ok(Ended::Stopped);
-    };
-    let Some(verifier) = p.wait_for_verifier(cancel).await? else {
-        return Ok(Ended::Stopped);
+    let verifier = match join(p, &what, deadline, cancel).await? {
+        Ok(verifier) => verifier,
+        Err(ended) => return Ok(ended),
     };
     config.verifier = Some(verifier);
     let space = Arc::new(p.space().clone());
@@ -63,7 +63,7 @@ pub async fn worker(
             worker.run(cancel.clone()).await?;
             Ok(Ended::Stopped)
         }
-        Extent::Once { wait } => once(&worker, Deadline::after(wait), cancel).await,
+        Extent::Once { .. } => once(&worker, deadline, cancel).await,
     }
 }
 

@@ -7,10 +7,7 @@ use mas_trust::{Role, TaskRole, Verifier};
 use mas_vocab::kinds::{
     ContextDoc, Delegation, IssueState, Obligation, ObligationState, Problem, Question, Realm, Task,
 };
-use mas_vocab::{
-    in_charge, realm_by_owner, scan_kind, scan_pages, transition, written_by_merge_actor, Kind,
-    StepExt, Typed,
-};
+use mas_vocab::{in_charge, realm_by_owner, scan_kind, scan_pages, Kind, StepExt, Typed};
 
 use crate::participant::Participant;
 use crate::{Error, Result};
@@ -18,6 +15,9 @@ use crate::{Error, Result};
 const NOW: Duration = Duration::ZERO;
 /// Tuples read in one go.
 const PAGE: usize = 1_000;
+/// How the slug of a problem begins that says that a task's runs are used up, or its rounds.
+const GIVEN_UP: &str = "given-up:";
+const EXHAUSTED: &str = "exhausted:";
 
 /// A realm of the caller, who is accepted as its owner.
 pub(crate) struct OwnRealm {
@@ -124,18 +124,34 @@ fn tuple_id(problem: &str) -> Option<u64> {
     problem.trim_start_matches('#').parse().ok()
 }
 
-/// The open problem with this key or tuple id.
-async fn open_problem(p: &Participant, problem: &str) -> Result<Typed<Problem>> {
-    let open = problems(p, None, false).await?;
+/// The problem with this key or tuple id. An open one goes before a closed one, which only
+/// counts with `also_closed`.
+async fn find_problem(p: &Participant, problem: &str, also_closed: bool) -> Result<Typed<Problem>> {
+    let mut all = problems(p, None, also_closed).await?;
+    all.sort_by_key(|o| o.state != IssueState::Open);
     let id = tuple_id(problem);
-    let found = open
+    let found = all
         .into_iter()
         .find(|o| o.key == problem || Some(o.id()) == id);
     found.ok_or_else(|| {
+        let which = if also_closed { "" } else { "open " };
         Error::new(format!(
-            "there is no open problem {problem}. \"mas problem list\" shows them"
+            "there is no {which}problem {problem}. \"mas problem list\" shows them"
         ))
     })
+}
+
+/// Closes the problem. Whoever put them there and whatever state they are in, all tuples with
+/// its key go: another open one would hold things up as before, and one that has the dedup key
+/// would swallow the closed one.
+async fn close(p: &Participant, problem: &Typed<Problem>, note: Option<&str>) -> Result<Step> {
+    let space = &p.profile.space;
+    let same = Problem::template_in(space).key(problem.key.as_str());
+    let same = p.space().scan(&same.into(), PAGE).await?.tuples;
+    let step = same.iter().fold(Step::new(), |step, t| {
+        step.take(Template::new(space, Problem::KIND).id(t.id()))
+    });
+    Ok(step.out_kind(space, &closed(problem, note))?)
 }
 
 fn closed(problem: &Problem, note: Option<&str>) -> Problem {
@@ -162,18 +178,28 @@ pub async fn close_problem(p: &Participant, problem: &str, note: Option<&str>) -
             p.space().step(&Step::new().take(tuple), NOW).await?
         }
         None => {
-            let open = open_problem(p, problem).await?;
-            transition(p.space(), &open, &closed(&open, note), NOW).await?
+            let open = find_problem(p, problem, false).await?;
+            let step = close(p, &open, note).await?;
+            p.space().step(&step, NOW).await?
         }
     };
     done.ok_or_else(|| Error::new("somebody else has closed the problem meanwhile"))
 }
 
+/// Whether a problem says that a task was given up, so that closing it leaves work undone.
+pub fn is_about_a_worn_out_task(problem: &str) -> bool {
+    let slug = problem.split_once('/').map_or("", |(_, slug)| slug);
+    slug.starts_with(GIVEN_UP) || slug.starts_with(EXHAUSTED)
+}
+
 /// Puts the task out again that a problem says was worn out, opens the obligation behind it
-/// again if that is exhausted, and closes the problem, all or nothing. Takes the owner of the
-/// task's realm. Returns the new task.
+/// again if that is exhausted, and closes the problem unless it is closed, all or nothing.
+/// Takes the owner of the task's realm. Returns the new task.
+///
+/// Anybody can raise a problem and put out a task. Only a task that the flow rules, an owner
+/// of the realm or its merge actor wrote is put out again, as the caller answers for it then.
 pub async fn retry(p: &Participant, problem: &str, note: Option<&str>) -> Result<Task> {
-    let open = open_problem(p, problem).await?;
+    let open = find_problem(p, problem, true).await?;
     let no_task = || {
         Error::new(format!(
             "problem {} is not about a worn-out task. If it is settled, close it with mas \
@@ -182,21 +208,41 @@ pub async fn retry(p: &Participant, problem: &str, note: Option<&str>) -> Result
         ))
     };
     let (_, slug) = open.key.split_once('/').ok_or_else(no_task)?;
-    let mut task = if let Some(rest) = slug.strip_prefix("given-up:") {
-        let (_, id) = rest.rsplit_once('#').ok_or_else(no_task)?;
-        let id: u64 = id.parse().map_err(|_| no_task())?;
-        dead_task(p, id).await?
-    } else if let Some(key) = slug.strip_prefix("exhausted:") {
-        rejected_task(p, key).await?
-    } else {
-        return Err(no_task());
+    let given_up = slug.strip_prefix(GIVEN_UP);
+    let given_up = given_up.and_then(|rest| rest.rsplit_once('#'));
+    let key = given_up.map(|(key, _)| key);
+    let key = key.or_else(|| slug.strip_prefix(EXHAUSTED));
+    let key = key.ok_or_else(no_task)?;
+    let realm = key.split('/').next().unwrap_or_default();
+    let own = OwnRealm::enter(p, realm).await?;
+    let (before, mut task) = match given_up {
+        Some((_, id)) => {
+            let id: u64 = id.parse().map_err(|_| no_task())?;
+            let dead = dead_task(p, &own.verifier, key, id).await?;
+            (id, dead.item)
+        }
+        // One round more for the task that was rejected in its last.
+        None => {
+            let mut all = tasks_so_far(p, &own.verifier, key).await?;
+            let last = all
+                .pop()
+                .ok_or_else(|| Error::new(format!("the history has no task {key}")))?;
+            (last.id(), last.with_round(last.round.saturating_add(1)))
+        }
     };
-    let own = OwnRealm::enter(p, &task.realm).await?;
-    let mut step = Step::new();
-    if slug.starts_with("exhausted:") {
+    let since = tasks_so_far(p, &own.verifier, &task.key()).await?;
+    if since.iter().any(|t| t.id() > before) {
+        return Err(Error::new(format!(
+            "task {} was put out again already",
+            task.key()
+        )));
+    }
+    let done = format!("The task was put out again in round {}.", task.round);
+    let mut step = close(p, &open, Some(&done)).await?;
+    if given_up.is_none() {
         // Nobody has told the next agent why the last round failed. Others can raise a
         // problem, too, but must not write into the brief.
-        if written_by_merge_actor(&own.verifier, &open.envelope, &task.realm) {
+        if in_charge(&own.verifier, &open.envelope, &task.realm) {
             task.brief.context.push(ContextDoc {
                 name: "rejection of the last round".into(),
                 content: open.text.clone(),
@@ -215,10 +261,7 @@ pub async fn retry(p: &Participant, problem: &str, note: Option<&str>) -> Result
     if let Some(note) = note {
         task.brief.constraints.push(note.to_owned());
     }
-    let done = format!("The task was put out again in round {}.", task.round);
-    let step = step
-        .replace(&open, &closed(&open, Some(&done)))?
-        .out_kind(&p.profile.space, &task)?;
+    let step = step.out_kind(&p.profile.space, &task)?;
     let same = Task::template_in(&p.profile.space)
         .realm(&task.realm)
         .role(task.role)
@@ -261,53 +304,54 @@ async fn exhausted(p: &Participant, verifier: &Verifier, task: &Task) -> Result<
     }
 }
 
-async fn dead_task(p: &Participant, id: u64) -> Result<Task> {
-    let id = i64::try_from(id).map_err(|_| Error::new("no such task"))?;
+/// The task `key` that was given up as tuple `id`.
+async fn dead_task(
+    p: &Participant,
+    verifier: &Verifier,
+    key: &str,
+    id: u64,
+) -> Result<Typed<Task>> {
+    let number = i64::try_from(id).map_err(|_| Error::new("no such task"))?;
     let template = Task::template_in(&p.profile.space)
-        .meta(MetaKey::Id, id)
+        .meta(MetaKey::Id, number)
         .meta(MetaKey::Dead, true);
     let found = scan_kind(p.space(), &template, 1).await?.items.pop();
-    Ok(found
-        .ok_or_else(|| Error::new(format!("tuple {id} is no task that was given up")))?
-        .item)
+    let found = found.filter(|t| t.key() == key && in_charge(verifier, &t.envelope, &t.realm));
+    found.ok_or_else(|| Error::new(format!("tuple {id} is no task {key} that was given up")))
 }
 
-/// The task that was rejected in its last round, for one round more. It was consumed, so
-/// only the history has it.
-async fn rejected_task(p: &Participant, key: &str) -> Result<Task> {
-    let missing = || Error::new(format!("the history has no task {key}"));
+/// All tasks with this key that there have been, in the order they were put out, without those
+/// of strangers. The history has also those that were consumed.
+async fn tasks_so_far(p: &Participant, verifier: &Verifier, key: &str) -> Result<Vec<Typed<Task>>> {
     let parts: Vec<&str> = key.split('/').collect();
     let [realm, _, contract, target, round] = parts[..] else {
-        return Err(missing());
+        return Ok(Vec::new());
     };
-    let round: u32 = round.parse().map_err(|_| missing())?;
+    let Ok(round) = round.parse::<u32>() else {
+        return Ok(Vec::new());
+    };
     let template = Task::template_in(&p.profile.space)
         .realm(realm)
         .contract(contract)
         .target(target)
         .round(round);
     let mut since = 0;
-    let mut last = None;
+    let mut found = Vec::new();
     loop {
         let batch = p
             .space()
             .events(&template.clone().into(), since, PAGE, NOW)
             .await?;
-        let end = batch.events.is_empty();
+        if batch.events.is_empty() {
+            return Ok(found);
+        }
         since = batch.next_rev;
-        for event in batch.events {
-            if event.kind != EventKind::Out {
-                continue;
-            }
-            last = Task::from_tuple(&event.tuple.tuple)
-                .ok()
-                .filter(|t| t.key() == key)
-                .or(last);
-        }
-        if end {
-            break;
-        }
+        let outs = batch
+            .events
+            .into_iter()
+            .filter(|e| e.kind == EventKind::Out);
+        let tasks = outs.filter_map(|e| Typed::<Task>::try_from(e.tuple).ok());
+        found
+            .extend(tasks.filter(|t| t.key() == key && in_charge(verifier, &t.envelope, &t.realm)));
     }
-    let task = last.ok_or_else(missing)?;
-    Ok(task.with_round(round.saturating_add(1)))
 }

@@ -349,10 +349,18 @@ fn the_version_of_a_refused_policy_is_its_owners_word() {
     unusable["require"].as_array_mut().unwrap().remove(1);
     let mut unknown = unusable.clone();
     unknown["quorum"] = 2.into();
-    for predicate in [&unusable, &unknown] {
+    // Of an older make, or for a space that cannot be told.
+    let mut nowhere = unknown.clone();
+    nowhere.as_object_mut().unwrap().remove("audience");
+    let mut unclear = unknown.clone();
+    unclear["audience"] = "space-2".into();
+    for predicate in [&unusable, &unknown, &nowhere, &unclear] {
         let envelope = sealed(predicate.clone(), &owner_b());
         assert!(v.verify(&envelope, known).is_err());
         assert_eq!(v.policy_version(&envelope, "B", known), Some(7));
+        let elsewhere = verifier_in("space-2").policy_version(&envelope, "B", known);
+        let names_a_space = predicate["audience"]["space_id"].is_string();
+        assert_eq!(elsewhere, (!names_a_space).then_some(7));
         assert_eq!(v.policy_version(&envelope, "C", known), None);
         for key in [owner_c(), merge_b(), runner(), agent_bob(), key(99)] {
             let envelope = sealed(predicate.clone(), &key);
@@ -361,6 +369,9 @@ fn the_version_of_a_refused_policy_is_its_owners_word() {
     }
     let good = sign(policy(), &owner_b());
     assert_eq!(v.policy_version(&good, "B", known), Some(1));
+    // What the owner wants elsewhere does not stop the realm here.
+    let elsewhere = verifier_in("space-2");
+    assert_eq!(elsewhere.policy_version(&good, "B", known), None);
 
     // Not a version, not a policy, not what was signed, not signed by then.
     unusable["version"] = "7".into();
@@ -380,6 +391,87 @@ fn the_version_of_a_refused_policy_is_its_owners_word() {
     let earlier = Observed::at(9, t(1));
     assert_eq!(v.policy_version(&good, "B", earlier), Some(1));
     assert_eq!(v.policy_version(&good, "B", known), None);
+}
+
+/// Two spaces with the same root key and the same keys, as `mas init --root-key` makes them.
+#[test]
+fn a_statement_holds_only_in_the_space_it_was_made_for() {
+    let (p, c) = (policy(), context());
+    let verdict = verdict_statement(&p, &c, &evaluate(&p, &c, &[])).unwrap();
+    let merge_record = merge_record_statement(&c, "refs/heads/main").unwrap();
+    let bound = [
+        run_envelope("B", "cand", green(), &runner()),
+        sign(policy(), &owner_b()),
+        sign(delegation(), &owner_b()),
+        sign(verdict.predicate, &merge_b()),
+        sign(merge_record.predicate, &merge_b()),
+    ];
+    let here = verifier();
+    let mut there = verifier_in("space-2");
+    let mut newer = trust_policy();
+    newer.version = 2;
+    for _ in 0..2 {
+        for envelope in &bound {
+            here.verify(envelope, Observed::default()).unwrap();
+            let refused = there.verify(envelope, Observed::default()).unwrap_err();
+            assert!(matches!(refused, TrustError::Audience { .. }), "{refused}");
+            assert_eq!(
+                refused.to_string(),
+                "statement was made for space \"space-1\", this is space \"space-2\""
+            );
+        }
+        // Another trust policy does not make another space.
+        there.update(&sign(newer.clone(), &root())).unwrap();
+    }
+    // What nobody has signed is refused for that, whatever space it names.
+    let mut forged = bound[1].clone();
+    forged.signatures.clear();
+    forged.add_signature(&key(99)).unwrap();
+    assert_eq!(
+        rejection(there.verify(&forged, Observed::default())),
+        SignatureRejection::UnknownKey
+    );
+    // These hold wherever their signers are trusted.
+    for envelope in [
+        sign(kit(OracleClass::Provider), &owner_b()),
+        sign(patch(), &agent_bob()),
+    ] {
+        there.verify(&envelope, Observed::default()).unwrap();
+    }
+}
+
+#[test]
+fn what_is_bound_to_a_space_has_to_name_one() {
+    let refused = |payload: &serde_json::Value, key: &KeyPair| {
+        let payload = canonical_json(payload).unwrap();
+        let mut envelope = DsseEnvelope::unsigned(IN_TOTO_PAYLOAD_TYPE, &payload);
+        envelope.add_signature(key).unwrap();
+        verifier()
+            .verify(&envelope, Observed::default())
+            .unwrap_err()
+    };
+    let (p, c) = (policy(), context());
+    let verdict = verdict_statement(&p, &c, &evaluate(&p, &c, &[])).unwrap();
+    let merge_record = merge_record_statement(&c, "refs/heads/main").unwrap();
+    for (payload, key) in [
+        (Statement::new(p).unwrap().payload(), owner_b()),
+        (Statement::new(delegation()).unwrap().payload(), owner_b()),
+        (verdict.payload(), merge_b()),
+        (merge_record.payload(), merge_b()),
+    ] {
+        let mut statement: serde_json::Value = serde_json::from_slice(&payload.unwrap()).unwrap();
+        statement["predicate"]["audience"]["space_id"] = " ".into();
+        let why = refused(&statement, &key).to_string();
+        assert_eq!(why, "invalid audience: space_id is empty");
+        let predicate = statement["predicate"].as_object_mut().unwrap();
+        predicate.remove("audience").unwrap();
+        let why = refused(&statement, &key).to_string();
+        assert!(why.contains("missing field `audience`"), "{why}");
+    }
+    let mut blank = policy();
+    blank.audience = Audience::new("");
+    let statement = Statement::new(blank).unwrap();
+    assert!(sign_statement(&statement, &owner_b()).is_err());
 }
 
 #[test]
@@ -486,7 +578,7 @@ fn expired_key_is_rejected() {
 
 #[test]
 fn trust_policy_must_be_signed_by_the_pinned_root() {
-    let new = |env: &DsseEnvelope| Verifier::new(root().public(), env);
+    let new = |env: &DsseEnvelope| Verifier::new(root().public(), SPACE, env);
     assert!(matches!(
         new(&sign(trust_policy(), &key(99))),
         Err(TrustError::NotSignedByRoot)

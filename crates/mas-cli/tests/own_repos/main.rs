@@ -12,9 +12,12 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use group::{code, own_files, said, Group, A_MINUTE};
-use mas_cli::Profile;
-use mas_core::{Step, Tuple};
-use mas_trust::KeyPair;
+use mas_cli::setup::Manifest;
+use mas_cli::{Participant, Profile};
+use mas_core::{OutOpts, Step, Template, Tuple};
+use mas_trust::{canonical_json, DsseEnvelope, KeyPair, TaskRole};
+use mas_vocab::kinds::{IssueState, OpenTo, Policy, Problem, Task, TaskBrief};
+use mas_vocab::{Dependencies, Kind};
 
 const PROPOSE: [&str; 9] = [
     "propose",
@@ -57,6 +60,18 @@ impl Group {
         let new = own_files().join("price-new.json");
         let args = [&PROPOSE[..], &["--new", new.to_str().unwrap()], more].concat();
         self.run("owner-ann", &args)
+    }
+
+    /// Somebody has closed a problem that is not there yet, and so has its dedup key.
+    fn squat(&self, key: &str) {
+        let closed = Problem {
+            key: key.into(),
+            state: IssueState::Closed,
+            text: "never mind".into(),
+        };
+        let closed = closed.to_tuple("dev").unwrap();
+        let closed = Step::new().out_with(closed, OutOpts::new().dedup(key));
+        self.step("agent-ben", &closed);
     }
 
     /// Whether the removal of the old behaviour is merged.
@@ -466,16 +481,46 @@ fn an_owner_gets_on_after_trouble() {
     let id = problem["id"].to_string();
     let output = g.run("owner-ben", &["problem", "retry", &id]);
     assert_eq!(code(&output), 1, "{}", said(&output));
+    // Closing it by mistake is not the end.
+    let closed = g.run("owner-ann", &["problem", "close", &id]);
+    let hint = said(&closed);
+    assert!(
+        hint.contains("mas problem retry \"price/given-up:"),
+        "{hint}"
+    );
+    assert_eq!(open(&g), serde_json::json!([]));
+    let key = problem["key"].as_str().unwrap();
+    // The number of a task is no reason to put out another one.
+    let (its_key, number) = key.rsplit_once('#').unwrap();
+    let mixed_up = format!("{its_key}0#{number}");
+    let other = Problem {
+        key: mixed_up.clone(),
+        state: IssueState::Open,
+        text: "?".into(),
+    };
+    let other = Step::new().out(other.to_tuple("dev").unwrap());
+    g.step("agent-ben", &other);
+    let output = g.run("owner-ann", &["problem", "retry", &mixed_up]);
+    assert_eq!(code(&output), 1);
+    assert!(said(&output).contains("is no task"), "{}", said(&output));
+    g.json("owner-ann", &["problem", "close", &mixed_up]);
+
     let retry = [
         "problem",
         "retry",
-        &id,
+        key,
         "--note",
         "Begin with the contract file.",
     ];
     g.json("owner-ann", &retry);
     assert_eq!(open(&g), serde_json::json!([]));
-    assert_eq!(code(&g.run("owner-ann", &retry)), 1, "it is closed");
+    let again = g.run("owner-ann", &retry);
+    assert_eq!(code(&again), 1);
+    assert!(
+        said(&again).contains("was put out again already"),
+        "{}",
+        said(&again)
+    );
     let task = &g.json("admin", &["scan", "task", "role=expand"])["tuples"][0];
     assert!(task.to_string().contains("Begin with the contract file."));
 
@@ -548,6 +593,9 @@ fn a_task_rejected_for_the_last_time_gets_another_round() {
     let done = g.propose(&["--removal-kit", "price-cents-gone"]);
     assert_eq!(code(&done), 0, "{}", said(&done));
 
+    let task = &g.json("admin", &["scan", "task", "role=expand"])["tuples"][0];
+    let target = task["tuple"]["fields"]["target"].as_str().unwrap();
+    g.squat(&format!("price/exhausted:catalog/expand/price/{target}/1"));
     g.start(&["runner", "merge-catalog"]);
     g.worker_with("ann", &[("expand", "wrong")]);
     let open = |g: &Group| g.json("owner-ann", &["problem", "list", "--contract", "price"]);
@@ -595,9 +643,40 @@ fn a_task_rejected_for_the_last_time_gets_another_round() {
         "{}",
         said(&output)
     );
+    // Nor does she get a task of her own put out under ben's name, nor the closed problem
+    // swallowed by one that has its key already.
+    let slug = key.split_once("exhausted:").unwrap().1;
+    let forged = Task {
+        realm: "shop".into(),
+        contract: "price".into(),
+        target: slug.split('/').nth(3).unwrap().into(),
+        role: TaskRole::Adapt,
+        round: 1,
+        open_to: OpenTo::Owner,
+        obligation: None,
+        brief: TaskBrief {
+            objective: "FORGED by ann".into(),
+            ..TaskBrief::default()
+        },
+        base_hint: None,
+        fixture: None,
+    };
+    assert_eq!(forged.key(), slug);
+    g.step(
+        "owner-ann",
+        &Step::new().out(forged.to_tuple("dev").unwrap()),
+    );
+    g.squat(key);
     g.json("owner-ben", &["problem", "retry", key]);
     assert_eq!(state(&g), ("open".into(), 2.into()));
-    let task = &g.json("admin", &["scan", "task", "realm=shop"])["tuples"][0];
+    let left = g.json("admin", &["scan", "problem", &format!("key={key}")]);
+    let left = left["tuples"].as_array().unwrap();
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert_eq!(left[0]["envelope"]["author"], "owner-ben");
+    assert_eq!(left[0]["tuple"]["fields"]["state"], "closed");
+    let tasks = g.json("admin", &["scan", "task", "realm=shop", "round=2"]);
+    let task = &tasks["tuples"][0];
+    assert!(!task.to_string().contains("FORGED"), "{task}");
     let context = &task["tuple"]["payload"]["brief"]["context"];
     let reason = problem["text"].as_str().unwrap();
     assert!(
@@ -615,6 +694,222 @@ fn a_task_rejected_for_the_last_time_gets_another_round() {
     });
     g.stop_actors();
     assert_eq!(open(&g), serde_json::json!([]));
+}
+
+/// The key of shop's merge actor was stolen. Nothing it signed counts any more, and ben has put
+/// his branch back.
+#[test]
+fn work_merged_with_a_stolen_key_is_done_again() {
+    let mut g = Group::new();
+    let ben = g.own_keys("ben");
+    g.write_manifest(&ben);
+    g.ok(&["init", "space.toml", "--out", "setup"]);
+    g.serve();
+    g.ok(&["apply", "space.toml", "--dir", "setup"]);
+    g.publish_kits();
+    let done = g.propose(&["--removal-kit", "price-cents-gone"]);
+    assert_eq!(code(&done), 0, "{}", said(&done));
+    let before = g.head_of("shop");
+    let go = |g: &mut Group| {
+        g.start(&["flow", "runner", "merge-catalog", "merge-shop"]);
+        g.worker("ann", &["expand"]);
+        g.worker("ben", &["adapt"]);
+    };
+    let merges = |g: &Group| {
+        let found = g.json("admin", &["scan", "merge-record", "realm=shop"]);
+        found["tuples"].as_array().unwrap().len()
+    };
+    go(&mut g);
+    g.until("shop is adapted", A_MINUTE, |g| merges(g) == 1);
+    g.stop_actors();
+    assert_ne!(g.head_of("shop"), before);
+
+    g.put_back("shop", &before);
+    let reissue = ["reissue", "space.toml", "--dir", "setup"];
+    let revoke = ["--revoke", "merge-shop", "--from-rev", "0"];
+    g.ok(&[&reissue[..], &revoke[..]].concat());
+    g.serve();
+    g.ok(&["apply", "space.toml", "--dir", "setup"]);
+    go(&mut g);
+    g.until("shop is adapted again", A_MINUTE, |g| merges(g) == 2);
+    g.stop_actors();
+    assert_ne!(g.head_of("shop"), before);
+    assert!(g
+        .file_on_main("shop", "shop/__init__.py")
+        .contains("Decimal"));
+    g.nothing_has_leaked();
+}
+
+/// Which realms depend on `price` by the space's history.
+fn consumers(g: &Group) -> Vec<String> {
+    let admin = Participant::load(&g.path(&g.profile("admin"))).unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let found = runtime.block_on(async {
+        let verifier = admin.require_verifier().await.unwrap();
+        Dependencies::read(admin.space(), "dev", &verifier, Some("price")).await
+    });
+    let mut realms: Vec<_> = found
+        .unwrap()
+        .in_force
+        .iter()
+        .map(|d| d.realm.clone())
+        .collect();
+    realms.sort();
+    realms
+}
+
+/// Only the principal that declared a dependency can end it, and he may be gone.
+#[test]
+fn whoever_takes_a_realm_over_can_withdraw_its_dependencies() {
+    let mut g = Group::new();
+    let ben = g.own_keys("ben");
+    g.write_manifest(&ben);
+    g.ok(&["init", "space.toml", "--out", "setup"]);
+    g.serve();
+    g.ok(&["apply", "space.toml", "--dir", "setup"]);
+    // Somebody takes a tuple away. The dependency stays, until its owner withdraws it.
+    let any = |realm: &str| Template::new("dev", "dependency").eq("realm", realm);
+    g.step("owner-ben", &Step::new().take(any("invoice")));
+    assert_eq!(consumers(&g), ["invoice", "shop"]);
+    let manifest = std::fs::read_to_string(g.path("space.toml")).unwrap();
+    let consumes = "consumes = [\"price\"]\n[realms.policy]";
+    let without = manifest.replace(consumes, "[realms.policy]");
+    assert_ne!(without, manifest);
+    std::fs::write(g.path("space.toml"), &without).unwrap();
+    let kept = g.json("owner-ann", &["apply", "space.toml"]);
+    let warning = kept["warnings"][0].as_str().unwrap();
+    assert!(warning.contains("invoice depends on price"), "{warning}");
+    let gone = g.json("owner-ann", &["apply", "space.toml", "--withdraw"]);
+    assert!(
+        gone.to_string()
+            .contains("invoice depends on price: withdrawn"),
+        "{gone}"
+    );
+    assert_eq!(consumers(&g), ["shop"]);
+
+    // ben leaves, and ann takes his realm over, without what it consumed.
+    let shop = "name = \"shop\"\nowner = \"ben\"";
+    let mut hers = without.replace(shop, "name = \"shop\"\nowner = \"ann\"");
+    let ben = hers.find("[[people]]\nname = \"ben\"").unwrap();
+    let after = hers.find("[[realms]]").unwrap();
+    hers.replace_range(ben..after, "");
+    let hers = hers.replace("consumes = [\"price\"]\n", "");
+    std::fs::write(g.path("space.toml"), &hers).unwrap();
+    let now = g.json("admin", &["info"])["rev"].as_u64().unwrap();
+    let from = (now + 1).to_string();
+    let leave = [
+        "reissue",
+        "space.toml",
+        "--dir",
+        "setup",
+        "--revoke",
+        "owner-ben",
+        "--revoke",
+        "agent-ben",
+        "--from-rev",
+        &from,
+    ];
+    let issued = g.ok_json(&leave).to_string();
+    let tells = "whoever owns the realms of owner-ben from now on: apply them before";
+    assert!(issued.contains(tells), "{issued}");
+    assert!(!issued.contains("start workers again"), "{issued}");
+    g.serve();
+    g.ok(&["apply", "space.toml", "--dir", "setup"]);
+    assert_eq!(consumers(&g), ["shop"]);
+    let gone = g.ok_json(&["apply", "space.toml", "--dir", "setup", "--withdraw"]);
+    assert!(
+        gone.to_string()
+            .contains("shop depends on price: withdrawn"),
+        "{gone}"
+    );
+    assert_eq!(consumers(&g), Vec::<String>::new());
+    let nothing = g.ok_json(&["apply", "space.toml", "--dir", "setup", "--withdraw"]);
+    assert!(!nothing.to_string().contains("withdrawn"), "{nothing}");
+}
+
+/// The policy of a realm as an earlier version of mas signed it.
+fn policy_of_before(g: &Group, realm: &str, key: &str, version: u64) -> Tuple {
+    let key = KeyPair::load(g.path(key)).unwrap();
+    let manifest = Manifest::load(&g.path("space.toml")).unwrap();
+    let policy = manifest.policy(manifest.realm(realm).unwrap(), version);
+    let now = Policy::sign(&policy, &key).unwrap();
+    let mut tuple = serde_json::to_value(now.to_tuple("dev").unwrap()).unwrap();
+    let payload = now.envelope.payload_bytes().unwrap();
+    let mut statement: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+    let policy = statement["predicate"].as_object_mut().unwrap();
+    policy.remove("audience").unwrap();
+    let payload = canonical_json(&statement).unwrap();
+    let mut old = DsseEnvelope::unsigned(now.envelope.payload_type, &payload);
+    old.add_signature(&key).unwrap();
+    tuple["payload"]["envelope"] = serde_json::to_value(old).unwrap();
+    serde_json::from_value(tuple).unwrap()
+}
+
+/// Ben has not installed the new version yet. That concerns his realm only.
+#[test]
+fn a_policy_of_an_earlier_version_stops_its_own_realm_only() {
+    let mut g = Group::new();
+    let ben = g.own_keys("ben");
+    g.write_manifest(&ben);
+    g.ok(&["init", "space.toml", "--out", "setup"]);
+    g.serve();
+    let apply = ["apply", "space.toml", "--dir", "setup"];
+    g.ok(&apply);
+    let tells = "version 2 of the policy of shop was signed with an earlier version of mas";
+    let doctor = |g: &Group| g.ok_json(&["--profile", &g.profile("owner-ann"), "doctor"]);
+
+    // Not his realm.
+    let not_his = policy_of_before(&g, "invoice", "ben/owner.json", 2);
+    g.step("owner-ben", &Step::new().out(not_his));
+    assert!(!doctor(&g).to_string().contains("earlier version"));
+    let old = policy_of_before(&g, "shop", "ben/owner.json", 2);
+    let merged = Tuple::new("dev", "merge-record").field("realm", "catalog");
+    g.step("owner-ben", &Step::new().out(old));
+    g.step("merge-catalog", &Step::new().out(merged));
+    let found = doctor(&g).to_string();
+    assert!(found.contains(tells), "{found}");
+    let of_ann = g.run("owner-ann", &["apply", "space.toml"]);
+    assert_eq!(code(&of_ann), 0, "{}", said(&of_ann));
+    assert!(said(&of_ann).contains(tells), "{}", said(&of_ann));
+    let flow = g.run("flow", &["run", "flow", "--once", "--wait", "10s"]);
+    assert_eq!(code(&flow), 3, "nothing to do: {}", said(&flow));
+    assert!(said(&flow).contains(tells), "{}", said(&flow));
+
+    let mended = g.ok_json(&apply).to_string();
+    let anew = "policy of shop, version 3, signed and published";
+    assert!(mended.contains(anew), "{mended}");
+    assert!(!mended.contains("earlier version"), "{mended}");
+    assert!(!doctor(&g).to_string().contains("earlier version"));
+}
+
+/// Its statements do not count any more. To go on would mean to pay for all work again, and
+/// to get stuck then.
+#[test]
+fn a_space_of_an_earlier_version_is_not_continued() {
+    let mut g = Group::new();
+    let ben = g.own_keys("ben");
+    g.write_manifest(&ben);
+    g.ok(&["init", "space.toml", "--out", "setup"]);
+    g.serve();
+    g.json("admin", &["apply", "space.toml"]);
+    let old = policy_of_before(&g, "shop", "ben/owner.json", 1);
+    g.step("owner-ben", &Step::new().out(old));
+    // Nothing has been paid for yet.
+    let doctor = ["doctor", "--harness", "command"];
+    let output = g.run("owner-ben", &doctor);
+    assert!(!said(&output).contains("mas init"), "{}", said(&output));
+    let merged = Tuple::new("dev", "merge-record").field("realm", "shop");
+    g.step("merge-shop", &Step::new().out(merged));
+    for (who, args) in [
+        ("owner-ben", &doctor[..]),
+        ("owner-ben", &["apply", "space.toml"]),
+        ("flow", &["run", "flow", "--once", "--wait", "10s"]),
+    ] {
+        let output = g.run(who, args);
+        assert_eq!(code(&output), 1, "{args:?}: {}", said(&output));
+        let why = "the space cannot be continued: make a new one with mas init";
+        assert!(said(&output).contains(why), "{args:?}: {}", said(&output));
+    }
 }
 
 /// What would only be noticed when work on a change is under way.
@@ -660,6 +955,36 @@ fn repositories_that_cannot_take_part_are_found_out_before() {
         said_so.contains("FAILED   tests of shop with price: "),
         "{said_so}"
     );
+    // What is skipped proves nothing, unless both policies say that it may be.
+    let test = "    def test_empty_cart";
+    let skipped = format!("    @unittest.skip(\"later\")\n{test}");
+    let skipped = at_first.replace(test, &skipped);
+    assert_ne!(skipped, at_first);
+    g.commit("shop", "tests/test_shop.py", &skipped);
+    let (ended, said_so) = doctor(&g);
+    assert_eq!(ended, 1);
+    let line = "FAILED   tests of shop with price: none fails, but 1 of 2 are skipped: ";
+    assert!(said_so.contains(line), "{said_so}");
+    assert!(said_so.contains("max_skipped"), "{said_so}");
+    let manifest = std::fs::read_to_string(g.path("space.toml")).unwrap();
+    let owns = |owner: &str| format!("owner = \"{owner}\"\nrepo = \"");
+    let lenient = "policy = { max_skipped = 1 }\n";
+    let by_ben = manifest.replace(&owns("ben"), &format!("{lenient}{}", owns("ben")));
+    std::fs::write(g.path("space.toml"), &by_ben).unwrap();
+    g.json("owner-ben", &["apply", "space.toml"]);
+    let (ended, said_so) = doctor(&g);
+    assert_eq!(ended, 1);
+    assert!(
+        said_so.contains("The policy of catalog allows 0"),
+        "{said_so}"
+    );
+    let catalog = "name = \"catalog\"\n";
+    let by_both = by_ben.replace(catalog, &format!("{catalog}{lenient}"));
+    std::fs::write(g.path("space.toml"), &by_both).unwrap();
+    g.json("owner-ann", &["apply", "space.toml"]);
+    let (ended, said_so) = doctor(&g);
+    assert_eq!(ended, 0, "{said_so}");
+    assert!(said_so.contains("none fails, 1 are skipped"), "{said_so}");
     g.commit("shop", "tests/test_shop.py", &at_first);
     assert_eq!(doctor(&g).0, 0);
 
@@ -725,6 +1050,25 @@ fn a_setup_is_private_and_mistakes_change_nothing() {
     assert!(!g.path("setup/people/ben/owner.json").exists());
     let profile = std::fs::read_to_string(g.path("setup/people/ben/owner.toml")).unwrap();
     assert!(profile.contains(g.path("ben/owner.json").to_str().unwrap()));
+
+    let who_gets_what = std::fs::read_to_string(g.path("setup/HANDOUT.txt")).unwrap();
+    for says in ["except hub/server.toml", "delegate, close and problem"] {
+        let text = who_gets_what.split_whitespace().collect::<Vec<_>>();
+        assert!(text.join(" ").contains(says), "{says}: {who_gets_what}");
+    }
+
+    // A budget that cannot be kept to is refused before there is a task.
+    let limited = "\n[worker]\nmax_budget_usd = 5.0\n";
+    g.append("setup/people/ann/agent.toml", limited);
+    let by_api = ["--harness", "api", "--model", "m", "--wait", "1ms"];
+    let worker = [&["run", "worker", "--once"], &by_api[..]].concat();
+    let doctor = ["doctor", "--harness", "api"];
+    for args in [&worker[..], &doctor[..]] {
+        let output = g.run("agent-ann", args);
+        assert_eq!(code(&output), 1);
+        let why = "max_budget_usd works with --harness claude only";
+        assert!(said(&output).contains(why), "{}", said(&output));
+    }
 
     // A key is never made in the place of another, nor shown if others can read it.
     let output = g.mas(&["key", "new", "ben/owner.json"]);

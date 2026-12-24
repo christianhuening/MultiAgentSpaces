@@ -10,6 +10,9 @@ use std::time::{Duration, Instant};
 
 use mas_cli::world::WorldDir;
 use mas_demo::names;
+use mas_trust::{FixtureRef, TaskRole};
+use mas_vocab::kinds::Task;
+use mas_vocab::out_kind;
 use nix::sys::signal::{kill, Signal};
 use nix::unistd::Pid;
 use serde_json::{json, Value};
@@ -42,7 +45,7 @@ impl Drop for Running {
 }
 
 struct World {
-    _temp: TempDir,
+    temp: TempDir,
     dir: WorldDir,
 }
 
@@ -62,7 +65,7 @@ impl World {
     async fn new() -> Self {
         let temp = tempfile::tempdir().unwrap();
         let dir = common::world(&temp).await;
-        World { _temp: temp, dir }
+        World { temp, dir }
     }
 
     fn serve(&self) -> Running {
@@ -88,6 +91,8 @@ impl World {
         let mut command = mas();
         // By the variable, as one would set it in a shell.
         command.env("MAS_PROFILE", self.dir.profile_path(principal));
+        // What is killed leaves something behind.
+        command.env("TMPDIR", self.temp.path());
         command
     }
 
@@ -101,6 +106,43 @@ impl World {
 
     fn run(&self, principal: &str, args: &[&str]) -> Output {
         self.as_(principal).args(args).output().unwrap()
+    }
+
+    /// Starts an actor. What it says goes to the file returned.
+    fn actor(&self, principal: &str, args: &[&str]) -> (Running, PathBuf) {
+        let log = self
+            .dir
+            .world
+            .work_dir()
+            .join(principal)
+            .with_extension("log");
+        let mut command = self.as_(principal);
+        command.arg("run").args(args);
+        command.stderr(std::fs::File::create(&log).unwrap());
+        (Running(command.spawn().unwrap()), log)
+    }
+
+    /// Starts a worker of alice with an agent that runs until it is killed, and waits until
+    /// it does.
+    fn worker_with_endless_agent(&self) -> (Running, Pid) {
+        let file = self.dir.world.work_dir().join("agent.pid");
+        let _ = std::fs::remove_file(&file);
+        let script = format!("echo $$ > '{}'; sleep 600", file.display());
+        let command = ["worker", "--harness", "command", "--", "sh", "-c", &script];
+        let (worker, _) = self.actor("agent-alice", &command);
+        until("the agent runs", || {
+            std::fs::read_to_string(&file).is_ok_and(|text| text.ends_with('\n'))
+        });
+        let pid = std::fs::read_to_string(&file).unwrap();
+        (worker, Pid::from_raw(pid.trim().parse().unwrap()))
+    }
+}
+
+fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !done() {
+        assert!(Instant::now() < deadline, "waiting: {what}");
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -406,6 +448,11 @@ async fn actors_wait_for_the_hub() {
 
 /// Answers of a model that runs `command` and then says that it is done.
 async fn api(command: &str) -> wiremock::MockServer {
+    api_with("run_command", json!({ "command": command })).await
+}
+
+/// The same for a model that uses another tool.
+async fn api_with(tool: &str, input: Value) -> wiremock::MockServer {
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -420,7 +467,7 @@ async fn api(command: &str) -> wiremock::MockServer {
     let server = MockServer::start().await;
     let post = || Mock::given(method("POST")).and(path("/v1/messages"));
     let first = post().and(header("x-api-key", API_KEY));
-    let first = first.respond_with(answer("run_command", json!({ "command": command })));
+    let first = first.respond_with(answer(tool, input));
     first.up_to_n_times(1).mount(&server).await;
     let last = answer(
         "finish",
@@ -487,6 +534,42 @@ async fn a_worker_with_an_api_key() {
     let log = stdout(&w.run(names::ADMIN, &["--json", "log"]));
     assert!(log.contains("\"patch\"") && !log.contains(API_KEY));
 
+    // Without --allow-commands the model can still read the provider's code, but not run any.
+    let world = &w.dir.world;
+    let task = Task {
+        realm: "b".into(),
+        fixture: Some(FixtureRef {
+            realm: "a".into(),
+            commit: world.realm("a").unwrap().head.to_string(),
+        }),
+        role: TaskRole::Adapt,
+        ..world.expand_task()
+    };
+    let flow = w.dir.participant(names::FLOW).unwrap();
+    out_kind(flow.space(), "dev", &task).await.unwrap();
+    let file = json!({ "path": "../fixture/inventory_api/__init__.py" });
+    let server = api_with("read_file", file).await;
+    let mut worker = w.as_("agent-bob");
+    worker.args(["run", "worker", "--once", "--wait", "10s"]);
+    worker.args(["--harness", "api", "--model", "test-model"]);
+    worker.args(["--key-env", "MAS_TEST_ACCOUNT", "--api-url", &server.uri()]);
+    let output = worker.env("MAS_TEST_ACCOUNT", API_KEY).output().unwrap();
+    let said = stderr(&output);
+    assert!(said.contains("the agent changed nothing"), "{said}");
+    let asked = server.received_requests().await.unwrap();
+    let asked: Vec<Value> = asked.iter().map(|r| r.body_json().unwrap()).collect();
+    let brief = asked[0]["messages"][0]["content"].to_string();
+    assert!(
+        brief.contains("../fixture") && !brief.contains("check.py"),
+        "{brief}"
+    );
+    let result = &asked[1]["messages"][2]["content"][0];
+    assert_eq!(result["is_error"], false, "{result}");
+    assert!(
+        result["content"].as_str().unwrap().contains("def "),
+        "{result}"
+    );
+
     // Without the variable there is nothing to start with.
     let mut worker = w.as_("agent-alice");
     worker.args(["run", "worker", "--once", "--harness", "api"]);
@@ -531,42 +614,153 @@ async fn a_stopped_worker_gives_its_task_back() {
         "owner-alice",
         &["propose", w.dir.proposal().to_str().unwrap()],
     );
-    let agent_pid = w.dir.world.work_dir().join("agent.pid");
-    let script = format!("echo $$ > '{}'; sleep 600", agent_pid.display());
     for signal in [Signal::SIGTERM, Signal::SIGHUP] {
         if signal == Signal::SIGHUP && hangup_is_ignored() {
             continue;
         }
-        let _ = std::fs::remove_file(&agent_pid);
-        let mut worker = w.as_("agent-alice");
-        worker.args([
-            "run",
-            "worker",
-            "--harness",
-            "command",
-            "--",
-            "sh",
-            "-c",
-            &script,
-        ]);
-        let worker = Running(worker.stderr(Stdio::null()).spawn().unwrap());
-        let deadline = Instant::now() + Duration::from_secs(20);
-        let pid = loop {
-            let text = std::fs::read_to_string(&agent_pid).unwrap_or_default();
-            if let Some(pid) = text.strip_suffix('\n') {
-                break Pid::from_raw(pid.parse().unwrap());
-            }
-            assert!(Instant::now() < deadline, "the agent does not start");
-            std::thread::sleep(Duration::from_millis(50));
-        };
+        let (worker, agent) = w.worker_with_endless_agent();
+        // Like `timeout`, which sends its signal to the process and to its group.
+        worker.signal(signal);
         assert_eq!(worker.stop_with(signal), Some(0), "{signal}");
         // Not after its lease has run out, and without an attempt less.
         let task = w.json(names::ADMIN, &["rd", "task", "@leased=false"]);
         assert_eq!(task["envelope"]["attempt"], 0, "{signal}");
-        let gone = || kill(pid, None).is_err();
-        while !gone() {
-            assert!(Instant::now() < deadline, "the agent is still running");
-            std::thread::sleep(Duration::from_millis(50));
+        until("the agent ends", || kill(agent, None).is_err());
+    }
+}
+
+/// Whoever does not want to wait until the hub has taken the task back need not.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_signal_ends_a_process_at_once() {
+    let w = World::new().await;
+    let hub = w.serve();
+    w.dir.seed().await.unwrap();
+    w.json(
+        "owner-alice",
+        &["propose", w.dir.proposal().to_str().unwrap()],
+    );
+    for (first, second, status) in [
+        (Signal::SIGINT, Signal::SIGINT, 130),
+        (Signal::SIGHUP, Signal::SIGTERM, 143),
+    ] {
+        if first == Signal::SIGHUP && hangup_is_ignored() {
+            continue;
+        }
+        let (mut worker, agent) = w.worker_with_endless_agent();
+        // It takes connections, but answers nothing, and the worker waits for five seconds.
+        hub.signal(Signal::SIGSTOP);
+        worker.signal(first);
+        std::thread::sleep(Duration::from_millis(700));
+        assert_eq!(worker.0.try_wait().unwrap(), None);
+        let begun = Instant::now();
+        assert_eq!(worker.stop_with(second), Some(status));
+        assert!(begun.elapsed() < Duration::from_secs(2));
+        until("the agent ends", || kill(agent, None).is_err());
+        hub.signal(Signal::SIGCONT);
+        // Then the lease runs out.
+        let free = ["rd", "task", "@leased=false", "--wait", "20s"];
+        w.json(names::ADMIN, &free);
+    }
+}
+
+const ACTORS: [(&str, &[&str]); 4] = [
+    (names::FLOW, &["flow"]),
+    (names::RUNNER, &["runner"]),
+    ("merge-a", &["merge"]),
+    ("agent-alice", &["worker", "--harness", "command"]),
+];
+
+/// A hub that never comes is no reason to wait for longer than one was told to, whether it
+/// has been there before or not.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_actor_does_not_wait_for_longer_than_it_was_told_to() {
+    let w = World::new().await;
+    let start = |wait| {
+        ACTORS.map(|(principal, run)| {
+            let once = ["--once", "--wait", wait];
+            // What follows the harness is the agent, which is never needed.
+            let agent: &[&str] = if run.len() > 1 { &["--", "true"] } else { &[] };
+            w.actor(principal, &[run, &once, agent].concat())
+        })
+    };
+    let begun = Instant::now();
+    for (mut actor, log) in start("1s") {
+        assert_eq!(actor.0.wait().unwrap().code(), Some(3), "{log:?}");
+        let said = std::fs::read_to_string(&log).unwrap();
+        for part in ["waiting for the hub at http://127.0.0.1:", "any longer"] {
+            assert!(said.contains(part), "{said}");
         }
     }
+    let waited = begun.elapsed();
+    assert!(waited >= Duration::from_secs(1) && waited < Duration::from_secs(15));
+
+    let hub = w.serve();
+    w.dir.seed().await.unwrap();
+    // One pass over the rules is all that flow does.
+    let mut actors = start("4s").into_iter().skip(1).collect::<Vec<_>>();
+    for (_, log) in &actors {
+        until("it has joined", || {
+            std::fs::read_to_string(log)
+                .unwrap()
+                .contains(" running as ")
+        });
+    }
+    drop(hub);
+    for (actor, log) in &mut actors {
+        assert_eq!(actor.0.wait().unwrap().code(), Some(3), "{log:?}");
+    }
+    assert!(begun.elapsed() < Duration::from_secs(60));
+}
+
+/// What it has claimed, it finishes, and says what keeps it.
+#[tokio::test(flavor = "multi_thread")]
+async fn claimed_work_outlasts_the_wait() {
+    let w = World::new().await;
+    let hub = w.serve();
+    w.dir.seed().await.unwrap();
+    let proposal = w.dir.proposal();
+    w.json("owner-alice", &["propose", proposal.to_str().unwrap()]);
+    let expand = w.dir.world.agents().expand.clone();
+    let worker = ["worker", "--once", "--harness", "command", "--"];
+    let worker = [&worker[..], &[expand.to_str().unwrap()]].concat();
+    let (mut worker, _) = w.actor("agent-alice", &worker);
+    assert_eq!(worker.0.wait().unwrap().code(), Some(0));
+    let _merge = w.actor("merge-a", &["merge"]);
+
+    // A Python that waits until it may start.
+    let dir = w.dir.world.work_dir();
+    let (started, go) = (dir.join("started"), dir.join("go"));
+    let python = file(
+        dir,
+        "python",
+        &format!(
+            "#!/bin/sh\n: > '{}'\nwhile [ ! -e '{}' ]; do sleep 0.05; done\nexec python3 \"$@\"\n",
+            started.display(),
+            go.display()
+        ),
+    );
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    std::fs::set_permissions(&python, mode).unwrap();
+    let profile = w.dir.profile_path(names::RUNNER);
+    let text = std::fs::read_to_string(&profile).unwrap();
+    let python = format!("[runner]\npython = {python:?}");
+    std::fs::write(&profile, text.replace("[runner]", &python)).unwrap();
+
+    let (mut runner, log) = w.actor(names::RUNNER, &["runner", "--once", "--wait", "2s"]);
+    until("the tests are being run", || started.exists());
+    let begun = Instant::now();
+    drop(hub);
+    std::fs::write(&go, "").unwrap();
+    until("it says what it waits for", || {
+        let said = std::fs::read_to_string(&log).unwrap();
+        said.contains("waiting for the space, to release the request")
+    });
+    std::thread::sleep(Duration::from_secs(3).saturating_sub(begun.elapsed()));
+    assert_eq!(runner.0.try_wait().unwrap(), None);
+    let _hub = w.serve();
+    assert_eq!(runner.0.wait().unwrap().code(), Some(0));
+    // It cannot tell any more whether its key is still good, so another runner is to do it.
+    // The lease has not run out.
+    let free = ["rd", "verify-request", "@leased=false"];
+    assert_eq!(w.json(names::ADMIN, &free)["envelope"]["attempt"], 0);
 }

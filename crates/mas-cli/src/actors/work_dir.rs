@@ -1,19 +1,25 @@
-//! The directories actors work in, and what becomes of them after a crash.
+//! The directories in which actors and the demo work, and what becomes of them after a
+//! crash.
 
 use std::fs::{self, File};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use nix::fcntl::{Flock, FlockArg};
 use tempfile::TempDir;
 
-use crate::files::create_private_dir;
+use crate::files::{create_private_dir, private_temp_dir};
 use crate::{Error, Result};
 
 /// Beginning of the names. Whatever is called like this and not locked is rubbish.
 const PREFIX: &str = "mas-actor-";
+/// A file with this name in one says that it is not rubbish.
+const KEEP: &str = "keep";
+/// How long to try to remove one.
+const REMOVAL: Duration = Duration::from_secs(5);
 
-/// A directory that nobody else can enter, for the checkouts of one actor. It is removed
+/// A directory that nobody else can enter, for what one process works on. It is removed
 /// when this is dropped. If the process is killed before, the next actor that is started
 /// with the same parent directory removes it.
 #[derive(Debug)]
@@ -36,11 +42,7 @@ impl WorkDir {
         };
         sweep(&parent);
         loop {
-            let dir = tempfile::Builder::new()
-                .prefix(&format!("{PREFIX}{actor}-"))
-                .permissions(fs::Permissions::from_mode(0o700))
-                .tempdir_in(&parent)
-                .map_err(Error::io(&parent))?;
+            let dir = private_temp_dir(Some(&parent), &format!("{PREFIX}{actor}-"))?;
             // Without the lock, somebody else is sweeping and has been faster.
             if let Some(lock) = lock(dir.path()).map_err(Error::io(dir.path()))? {
                 return Ok(WorkDir { dir, _lock: lock });
@@ -51,6 +53,28 @@ impl WorkDir {
     /// Where it is.
     pub fn path(&self) -> &Path {
         self.dir.path()
+    }
+
+    /// Removes it, and says so if that is impossible. Processes that were killed a moment
+    /// ago may still put something into it, so this is tried for a while.
+    pub async fn remove(self) -> Result<()> {
+        let begun = Instant::now();
+        loop {
+            match fs::remove_dir_all(self.path()) {
+                Ok(()) => return Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(e) if begun.elapsed() > REMOVAL => return Err(Error::io(self.path())(e)),
+                Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        }
+    }
+
+    /// Leaves it where it is, also when others clean up.
+    pub fn keep(self) -> Result<()> {
+        let WorkDir { dir, _lock } = self;
+        let path = dir.keep();
+        // Before the lock is given up.
+        fs::write(path.join(KEEP), "").map_err(Error::io(&path))
     }
 }
 
@@ -84,6 +108,7 @@ fn lock(path: &Path) -> std::io::Result<Option<Flock<File>>> {
 fn sweep(parent: &Path) {
     for path in abandoned(parent) {
         match lock(&path) {
+            Ok(Some(_)) if path.join(KEEP).exists() => {}
             Ok(Some(_lock)) => match fs::remove_dir_all(&path) {
                 Ok(()) => tracing::debug!("removed {}, left by a crash", path.display()),
                 Err(e) => tracing::warn!("cannot remove {}: {e}", path.display()),
@@ -108,6 +133,8 @@ fn abandoned(parent: &Path) -> Vec<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
     use super::*;
 
     fn names(dir: &Path) -> Vec<String> {
@@ -155,6 +182,22 @@ mod tests {
         left.sort();
         assert_eq!(names(&parent), left);
         assert_eq!(names(&mine), ["precious"]);
+    }
+
+    #[tokio::test]
+    async fn what_is_kept_stays_and_what_is_removed_is_gone() {
+        let temp = tempfile::tempdir().unwrap();
+        let open = || WorkDir::open(Some(temp.path()), "demo").unwrap();
+        let (kept, removed) = (open(), open());
+        let path = kept.path().to_owned();
+        fs::write(path.join("file"), "").unwrap();
+        kept.keep().unwrap();
+        fs::write(removed.path().join("file"), "").unwrap();
+        removed.remove().await.unwrap();
+        drop(open());
+        let left = temp.path().join(names(temp.path()).remove(0));
+        assert_eq!((names(temp.path()).len(), left), (1, path.clone()));
+        assert_eq!(names(&path), ["file", KEEP]);
     }
 
     /// Many start at once and sweep while others are between creating and locking.

@@ -87,6 +87,7 @@ fn each_line_fails_for_each_reason() {
             "audience",
             |e| e.audience.space_id = "space-2".into(),
             Reason::Audience {
+                expected: SPACE.into(),
                 actual: "space-2".into(),
             },
         ),
@@ -465,7 +466,7 @@ fn signer_roles_and_threshold() {
 
 fn provider_policy() -> Policy {
     serde_json::from_str(
-        r#"{"realm": "A", "version": 1, "require": [
+        r#"{"audience": {"space_id": "space-1"}, "realm": "A", "version": 1, "require": [
             {"phase": "regression", "oracle": ["pre-existing"], "subject": "candidate", "expect": "PASSED"},
             {"phase": "provider-verify", "oracle": ["pre-existing"], "subject": "candidate",
              "fixture_old_path": "off", "expect": "PASSED", "applies_to": ["contract"]}
@@ -557,6 +558,12 @@ fn unusable_policies_fail_closed() {
     p.realm = "C".into();
     assert!(blocked(&p).contains("realm"));
     let mut p = policy();
+    p.audience = Audience::new("space-2");
+    assert_eq!(
+        blocked(&p),
+        "policy is for space \"space-2\", this is space \"space-1\""
+    );
+    let mut p = policy();
     for l in &mut p.require {
         l.applies_to = Some(vec![TaskRole::Expand]);
     }
@@ -566,7 +573,7 @@ fn unusable_policies_fail_closed() {
 #[test]
 fn policy_json_is_strict_and_defaults_are_strict() {
     let minimal: Policy = serde_json::from_str(
-        r#"{"realm":"B","version":1,"require":[
+        r#"{"audience":{"space_id":"space-1"},"realm":"B","version":1,"require":[
             {"phase":"green","oracle":["pre-existing"],"subject":"candidate","expect":"PASSED"}]}"#,
     )
     .unwrap();
@@ -583,9 +590,12 @@ fn policy_json_is_strict_and_defaults_are_strict() {
     let mut typo = json.clone();
     typo["forbid_path"] = serde_json::json!([]);
     assert!(serde_json::from_value::<Policy>(typo).is_err());
-    let mut approval = json;
+    let mut approval = json.clone();
     approval["human_approval"] = "owner".into();
     assert!(serde_json::from_value::<Policy>(approval).is_err());
+    let mut anywhere = json;
+    anywhere.as_object_mut().unwrap().remove("audience");
+    assert!(serde_json::from_value::<Policy>(anywhere).is_err());
 }
 
 #[test]

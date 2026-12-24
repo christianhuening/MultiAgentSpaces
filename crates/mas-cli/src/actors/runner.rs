@@ -5,7 +5,7 @@ use mas_core::SpaceError;
 use mas_runner::{Runner, RunnerConfig};
 use tokio_util::sync::CancellationToken;
 
-use super::{join, longest, pause, set, Deadline, Ended, Extent, WorkDir};
+use super::{join, longest, pause, set, Ended, Extent, WorkDir};
 use crate::participant::Participant;
 use crate::Result;
 
@@ -26,29 +26,24 @@ pub async fn runner(p: &Participant, extent: Extent, cancel: &CancellationToken)
     set(&mut config.python, tuning.python.clone());
     set(&mut config.test_path, tuning.test_path.clone());
 
-    let deadline = match extent {
-        Extent::Forever => None,
-        Extent::Once { wait } => Some(Deadline::after(wait)),
-    };
-    if let Some(deadline) = deadline {
+    let deadline = extent.deadline();
+    if let Extent::Once { .. } = extent {
         // The library waits this long for a request in one go.
         config.claim_wait = deadline
             .left(longest(tuning.poll, Duration::from_secs(5)))
             .max(Duration::from_millis(1));
     }
 
-    let Some(()) = join(p, "runner", cancel).await? else {
-        return Ok(Ended::Stopped);
-    };
-    let Some(verifier) = p.wait_for_verifier(cancel).await? else {
-        return Ok(Ended::Stopped);
+    let verifier = match join(p, "runner", deadline, cancel).await? {
+        Ok(verifier) => verifier,
+        Err(ended) => return Ok(ended),
     };
     let space = Arc::new(p.space().clone());
     let runner = Runner::new(space, Arc::new(p.blobs()), key, verifier, config)?;
-    let Some(deadline) = deadline else {
+    if extent == Extent::Forever {
         runner.run(cancel).await?;
         return Ok(Ended::Stopped);
-    };
+    }
     loop {
         match runner.run_once(cancel).await {
             Ok(Some(done)) => {

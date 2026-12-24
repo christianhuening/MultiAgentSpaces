@@ -53,7 +53,7 @@ pub struct WorkerConfig {
     /// a refresh, so an idle worker should not make too many.
     pub capacity_ttl: Duration,
     /// For how long at most a patch that is not decided keeps this worker from starting
-    /// another task in the same realm.
+    /// another task in the same realm, unless the merge actor holds it.
     pub patch_wait: Duration,
     /// How long to pause after a refusal, or a limit without a known end.
     pub limit_default: Duration,

@@ -116,10 +116,16 @@ pub fn sign_statement<P: Predicate>(
     Ok(envelope)
 }
 
-/// Checks applied on signing and again on verification: the predicate's own rules, and
-/// that the subject is the one the predicate implies.
+/// Checks applied on signing and again on verification: the predicate's own rules, that a
+/// space is named if the type asks for one, and that the subject is the one the predicate
+/// implies.
 fn check<P: Predicate>(statement: &Statement<P>) -> Result<(), TrustError> {
     statement.predicate.validate()?;
+    if let Some(audience) = statement.predicate.audience() {
+        if audience.space_id.trim().is_empty() {
+            return Err(invalid("audience", "space_id is empty"));
+        }
+    }
     let subject_ok = match statement.predicate.derived_subject()? {
         Some(expected) => statement.subject == expected,
         None => match statement.subject.as_slice() {
@@ -193,6 +199,12 @@ pub trait Predicate: Serialize + DeserializeOwned + Clone {
         None
     }
 
+    /// The only space the statement holds in; `None` if it holds wherever its signer is
+    /// trusted.
+    fn audience(&self) -> Option<&Audience> {
+        None
+    }
+
     /// Hub revision the statement itself records, if any. The signer chooses it, so the
     /// verifier only lets it count against the statement. Likewise [`Self::stated_time`].
     fn stated_rev(&self) -> Option<u64> {
@@ -230,6 +242,7 @@ macro_rules! any_predicate {
             pub needs: Needs,
             pub identity: Option<String>,
             pub trust_domain: Option<String>,
+            pub audience: Option<Audience>,
         }
 
         /// Decodes and checks a raw statement by its predicate type.
@@ -251,6 +264,7 @@ macro_rules! any_predicate {
                     },
                     identity: p.claimed_identity().map(str::to_owned),
                     trust_domain: p.trust_domain().map(str::to_owned),
+                    audience: p.audience().cloned(),
                     any: AnyPredicate::$name(Box::new(p)),
                 }));
             })*
@@ -276,6 +290,14 @@ any_predicate!(
     Verdict,
     MergeRecord
 );
+
+macro_rules! audience {
+    () => {
+        fn audience(&self) -> Option<&Audience> {
+            Some(&self.audience)
+        }
+    };
+}
 
 macro_rules! from_any {
     ($name:ident) => {
@@ -496,6 +518,7 @@ impl Predicate for Policy {
     fn realm(&self) -> Option<&str> {
         Some(&self.realm)
     }
+    audience!();
     from_any!(Policy);
 }
 
@@ -503,6 +526,8 @@ impl Predicate for Policy {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Delegation {
+    /// The space it holds in.
+    pub audience: Audience,
     /// Realm whose owner delegates.
     pub realm: String,
     /// Person who may offer patches.
@@ -533,6 +558,7 @@ impl Predicate for Delegation {
     fn realm(&self) -> Option<&str> {
         Some(&self.realm)
     }
+    audience!();
     from_any!(Delegation);
 }
 
@@ -672,22 +698,47 @@ impl TestExecution {
     pub const TIMED_OUT: &'static str = "mas-runner:timeout";
     /// The same for a run whose process ended before it had reported on its tests.
     pub const EXITED: &'static str = "mas-runner:exited";
+    /// Put before the id of a test that such a run did not get to the end of. The test has
+    /// not failed, but not passed in every run either.
+    pub const INTERRUPTED: &'static str = "mas-runner:interrupted:";
 
     /// Whether a run ended before its tests did. That may be the fault of the code tested, or
-    /// of the machine; it shows neither that the tests fail nor that they pass.
+    /// of the machine; by itself it shows neither that the tests fail nor that they pass.
     pub fn was_cut_short(&self) -> bool {
         self.failed_tests
             .iter()
             .any(|t| [Self::TIMED_OUT, Self::EXITED].contains(&t.as_str()))
     }
+
+    /// Whether it leaves open if the tests do what is `expected` of them, so that they have to
+    /// be run again. A test that failed has failed, whatever cut a run short; but where tests
+    /// are to fail, it takes all runs to tell which.
+    pub fn leaves_open(&self, expected: TestResult) -> bool {
+        let failed = |t: &String| {
+            ![Self::TIMED_OUT, Self::EXITED].contains(&t.as_str())
+                && !t.starts_with(Self::INTERRUPTED)
+        };
+        self.was_cut_short()
+            && (expected == TestResult::Failed || !self.failed_tests.iter().any(failed))
+    }
 }
 
-/// Replay protection across spaces.
+/// The space a statement is made for. Two spaces can share a root key and the keys it
+/// vouches for; without this, what is signed for one would hold in the other.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Audience {
     /// Identifier of the space.
     pub space_id: String,
+}
+
+impl Audience {
+    /// The space with this identifier.
+    pub fn new(space_id: impl Into<String>) -> Self {
+        Audience {
+            space_id: space_id.into(),
+        }
+    }
 }
 
 /// The runner that signs.
@@ -829,7 +880,6 @@ impl Predicate for TestExecution {
     fn validate(&self) -> Result<(), TrustError> {
         let fixture = self.fixture.as_ref();
         let facts = [
-            ("audience.space_id", Some(&self.audience.space_id)),
             ("runner.identity", Some(&self.runner.identity)),
             ("kit.author", Some(&self.kit.author)),
             ("tests.source_commit", self.tests.source_commit.as_ref()),
@@ -871,6 +921,7 @@ impl Predicate for TestExecution {
     fn stated_time(&self) -> Option<DateTime<Utc>> {
         Some(self.finished_at)
     }
+    audience!();
     from_any!(TestExecution);
 }
 
@@ -880,6 +931,8 @@ impl Predicate for TestExecution {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Verdict {
+    /// The space decided in.
+    pub audience: Audience,
     /// Realm decided for.
     pub realm: String,
     /// Obligation the candidate would discharge, if any.
@@ -909,6 +962,7 @@ impl Predicate for Verdict {
     fn realm(&self) -> Option<&str> {
         Some(&self.realm)
     }
+    audience!();
     from_any!(Verdict);
 }
 
@@ -917,6 +971,9 @@ impl Predicate for Verdict {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MergeRecord {
+    /// The space the work was done in. The commit is the same everywhere, but it was
+    /// verified against what this space asks for.
+    pub audience: Audience,
     /// Realm merged into.
     pub realm: String,
     /// Commit the ref pointed at before.
@@ -942,5 +999,6 @@ impl Predicate for MergeRecord {
     fn realm(&self) -> Option<&str> {
         Some(&self.realm)
     }
+    audience!();
     from_any!(MergeRecord);
 }

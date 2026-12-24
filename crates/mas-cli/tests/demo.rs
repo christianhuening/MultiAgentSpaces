@@ -414,6 +414,92 @@ fn an_interrupted_demo_takes_everything_with_it() {
     }
 }
 
+/// Its directory has the keys of everybody in it, though only of a made-up world.
+#[test]
+fn an_interrupted_demo_leaves_no_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    let run = |signal: Signal, at: Duration| {
+        let tmp = temp.path().join(format!("{signal}-{}", at.as_millis()));
+        std::fs::create_dir(&tmp).unwrap();
+        let mut demo = mas();
+        demo.arg("demo").env("TMPDIR", &tmp);
+        demo.stdout(Stdio::null()).stderr(Stdio::piped());
+        let demo = demo.spawn().unwrap();
+        let left = || std::fs::read_dir(&tmp).unwrap().count();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while left() == 0 {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // In the middle of whatever it is doing by then.
+        std::thread::sleep(at);
+        kill(Pid::from_raw(demo.id().try_into().unwrap()), signal).unwrap();
+        let output = demo.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(left(), 0, "{signal} after {at:?}");
+        no_processes(&tmp);
+    };
+    let ignored = Command::new("sh")
+        .args(["-c", "trap 'exit 3' HUP; kill -HUP $$; exit 0"])
+        .status();
+    let ignored = ignored.unwrap().success();
+    std::thread::scope(|threads| {
+        for (signal, times) in [
+            (Signal::SIGTERM, [30, 600, 5_000]),
+            (Signal::SIGHUP, [150, 1_500, 9_000]),
+        ] {
+            if signal == Signal::SIGHUP && ignored {
+                continue;
+            }
+            threads.spawn(move || {
+                for at in times {
+                    run(signal, Duration::from_millis(at));
+                }
+            });
+        }
+    });
+}
+
+/// If it had no chance to clean up, the next one does, but not what somebody wanted to keep.
+#[test]
+fn what_a_killed_demo_leaves_goes_with_the_next() {
+    let temp = tempfile::tempdir().unwrap();
+    let demo = |more: &[&str]| {
+        let mut demo = mas();
+        demo.arg("demo").args(more).env("TMPDIR", temp.path());
+        demo.stdout(Stdio::null()).stderr(Stdio::piped());
+        demo.spawn().unwrap()
+    };
+    let left = || {
+        let entries = std::fs::read_dir(temp.path()).unwrap();
+        let paths: Vec<_> = entries.map(|e| e.unwrap().path()).collect();
+        paths
+    };
+    let mut killed = demo(&[]);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !left().iter().any(|dir| dir.join("world").exists()) {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    killed.kill().unwrap();
+    killed.wait().unwrap();
+    no_processes(temp.path());
+    let rubbish = left();
+    assert_eq!(rubbish.len(), 1);
+    let mode = std::fs::metadata(&rubbish[0]).unwrap().permissions();
+    let mode = std::os::unix::fs::PermissionsExt::mode(&mode);
+    assert_eq!(mode & 0o777, 0o700);
+
+    let kept = demo(&["--keep"]).wait_with_output().unwrap();
+    succeeded(&kept);
+    let kept = left();
+    assert!(kept.len() == 1 && kept != rubbish);
+    let next = demo(&["--fixtures", "/does-not-exist"]);
+    assert!(!next.wait_with_output().unwrap().status.success());
+    assert_eq!(left(), kept);
+    assert!(kept[0].join("world/evidence.json").exists());
+}
+
 #[test]
 fn a_demo_that_goes_wrong_says_why() {
     let temp = tempfile::tempdir().unwrap();

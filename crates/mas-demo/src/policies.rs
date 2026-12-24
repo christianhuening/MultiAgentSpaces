@@ -1,7 +1,7 @@
 //! The realm policies and the evidence the change demands of the provider itself.
 
 use mas_trust::{
-    Digest, HumanApproval, Independence, NonVacuity, OnOff, OracleClass, Phase, Policy,
+    Audience, Digest, HumanApproval, Independence, NonVacuity, OnOff, OracleClass, Phase, Policy,
     RequireLine, SignerRule, SubjectSelector, TaskRole, TestResult,
 };
 use mas_vocab::kinds::ChangeRequire;
@@ -26,8 +26,9 @@ fn line(
     }
 }
 
-fn policy(realm: &str, owner: &str, require: Vec<RequireLine>) -> Policy {
+fn policy(space_id: &str, realm: &str, owner: &str, require: Vec<RequireLine>) -> Policy {
     Policy {
+        audience: Audience::new(space_id),
         realm: realm.into(),
         version: 1,
         signers: SignerRule::default(),
@@ -41,7 +42,7 @@ fn policy(realm: &str, owner: &str, require: Vec<RequireLine>) -> Policy {
 }
 
 /// The policy of section 4.4.
-pub(crate) fn consumer(realm: &str, owner: &str) -> Policy {
+pub(crate) fn consumer(space_id: &str, realm: &str, owner: &str) -> Policy {
     use SubjectSelector::{Base, Candidate};
     let (on, off) = (Some(OnOff::On), Some(OnOff::Off));
     let green = RequireLine {
@@ -53,11 +54,11 @@ pub(crate) fn consumer(realm: &str, owner: &str) -> Policy {
         green,
         line(Phase::Regression, Candidate, on, TestResult::Passed),
     ];
-    policy(realm, owner, require)
+    policy(space_id, realm, owner, require)
 }
 
 /// The provider's own tests for every patch, and its consumers' for the removal.
-pub(crate) fn provider(realm: &str, owner: &str) -> Policy {
+pub(crate) fn provider(space_id: &str, realm: &str, owner: &str) -> Policy {
     use SubjectSelector::Candidate;
     let consumers = RequireLine {
         applies_to: Some(vec![TaskRole::Contract]),
@@ -74,7 +75,7 @@ pub(crate) fn provider(realm: &str, owner: &str) -> Policy {
             kit_author_ne_patch_author: false,
             ..Independence::default()
         },
-        ..policy(realm, owner, require)
+        ..policy(space_id, realm, owner, require)
     }
 }
 

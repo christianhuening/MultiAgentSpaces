@@ -14,8 +14,13 @@ use tokio::process::Command;
 
 use crate::process::{self, Captured};
 
-const PYTHON_UNITTEST: &str = include_str!("python_unittest.py");
 const REPORT_LIMIT: usize = 16 * 1024 * 1024;
+
+/// The Python program that lists and runs `unittest` tests for the runner, for others who
+/// want to see what the runner will see. How to talk to it is said at its beginning.
+pub fn python_unittest() -> &'static str {
+    include_str!("python_unittest.py")
+}
 
 /// A test framework the runner has an adapter for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -220,6 +225,11 @@ impl Problem {
     }
 }
 
+/// The failed pseudo-test that stands for a test which a run did not get to the end of.
+pub(crate) fn interrupted(test: &str) -> String {
+    format!("{}{test}", TestExecution::INTERRUPTED)
+}
+
 /// How `unittest` names the test that stands for a module it could not import.
 const FAILED_IMPORT: &str = "unittest.loader._FailedTest.";
 
@@ -266,9 +276,11 @@ impl Run {
             outcomes.clear();
             Some(Problem::Report(why))
         } else if !report.done {
-            // The test it was in the middle of did not pass.
+            // The test it was in the middle of did not pass, but did not fail either.
             for test in report.started {
-                outcomes.entry(test).or_insert(Outcome::Failed);
+                if !outcomes.contains_key(&test) {
+                    outcomes.insert(interrupted(&test), Outcome::Failed);
+                }
             }
             Some(exit.map_or(Problem::Timeout, Problem::Exited))
         } else if report
@@ -305,6 +317,11 @@ impl Run {
                 .insert(problem.test_id().into(), Outcome::Failed);
         }
         self.problem.get_or_insert(problem);
+    }
+
+    /// Whether it ended before its tests did.
+    pub(crate) fn was_cut_short(&self) -> bool {
+        matches!(self.problem, Some(Problem::Timeout | Problem::Exited(_)))
     }
 
     pub(crate) fn count(&self, outcome: Outcome) -> usize {
@@ -362,7 +379,7 @@ impl Sandbox {
             .prefix("mas-adapter-")
             .tempdir_in(&self.work_dir)?;
         let script = private.path().join("python_unittest.py");
-        std::fs::write(&script, PYTHON_UNITTEST)?;
+        std::fs::write(&script, python_unittest())?;
         let mut token = [0u8; 16];
         getrandom::getrandom(&mut token).map_err(io::Error::other)?;
         let token = hex::encode(token);
@@ -489,7 +506,7 @@ mod tests {
     #[test]
     fn incomplete_and_impossible_reports_never_pass() {
         let run = judge(&[READY, FOUND, A_STARTS]);
-        assert_eq!(run.outcomes["a"], Outcome::Failed);
+        assert_eq!(run.outcomes[&interrupted("a")], Outcome::Failed);
         assert_eq!(run.outcomes["mas-runner:exited"], Outcome::Failed);
         assert!(!run.outcomes.contains_key("b"));
 

@@ -8,12 +8,12 @@ use std::time::Duration;
 use mas_core::{Constraint, EventKind, Guard, MetaKey, Range, Space, Step, Stored, Template};
 use mas_trust::{TaskRole, Verifier};
 use mas_vocab::kinds::{
-    Change, Dependency, IssueState, MergeRecord, Obligation, ObligationState, Patch, Problem,
-    Question, Realm, Task, TrustPolicy,
+    Change, Dependency, IssueState, MergeIntent, MergeRecord, Obligation, ObligationState, Patch,
+    Problem, Question, Realm, Rejection, Task, TrustPolicy,
 };
 use mas_vocab::{
-    check_change, in_charge, roles, scan_kind, written_by_owner, Dependencies, Kind, Merges,
-    TemplateOf, Typed, VocabError,
+    check_change, in_charge, roles, scan_kind, written_by_merge_actor, written_by_owner, CommitId,
+    Dependencies, Kind, Merges, TemplateOf, Typed, VocabError,
 };
 use serde::Serialize;
 use tracing::debug;
@@ -41,10 +41,12 @@ pub struct Unreadable {
 ///   stands, or whose key was revoked since;
 /// - a change that was not proposed by an owner of a realm that provides the contract;
 /// - an obligation marked as waived: there is no statement by which its owner could sign that;
+/// - a realm that somebody other than its owner declared;
 /// - a dependency, obligation or task that neither the realm's owner nor, for the latter two,
 ///   the flow rules or the realm's merge actor wrote.
 ///
-/// A dependency that somebody other than its owner took away is listed too. It stays in force.
+/// Listed too, although it stays in force: a dependency that somebody other than its owner
+/// took away, or whose owner's key has been revoked since.
 ///
 /// The hub's permissions know roles, not realms, so an owner or merge actor of any realm may
 /// have written it.
@@ -96,8 +98,13 @@ pub enum Blocker {
     /// expand patch has merged.
     ExpandNotMerged,
     /// These realms declared a dependency and have no obligation for this change yet: the
-    /// fan-out has not got to them, or they still work on an earlier change.
+    /// fan-out has not got to them, or they still work on an earlier change or on another
+    /// contract of the provider.
     FanOutIncomplete(Vec<String>),
+    /// No realm depends on the contract or has adapted to this change. Its consumers' tests
+    /// are what proves a removal, so nothing could prove this one, and the merge actor would
+    /// never take a patch for it.
+    NoConsumers,
     /// Tuples that do not follow the vocabulary: dependencies and obligations on the
     /// contract, since nobody knows whose they are, and whatever matches a guard of the
     /// gate, such as an open question or problem. Somebody has to withdraw them.
@@ -130,6 +137,9 @@ impl fmt::Display for Blocker {
             Blocker::ExpandNotMerged => f.write_str("the expand patch has not merged"),
             Blocker::FanOutIncomplete(realms) => {
                 write!(f, "no obligation yet for {}", realms.join(", "))
+            }
+            Blocker::NoConsumers => {
+                f.write_str("no realm depends on the contract, so no tests could prove the removal")
             }
             Blocker::Unreadable { kind, ids } => {
                 let ids: Vec<_> = ids.iter().map(u64::to_string).collect();
@@ -180,6 +190,9 @@ pub(crate) struct World {
     pub merges: Merges,
     /// Id of the last merge record seen, valid or not.
     last_merge: u64,
+    /// By the merge actors of the realms they are about, whatever has become of their keys.
+    /// Only read if there are merge records that do not count.
+    intents: Vec<Typed<MergeIntent>>,
     /// Changes and merge records that do not count, and waivers.
     pub unverified: Vec<Unverified>,
     pub dependencies: Dependencies,
@@ -193,9 +206,12 @@ pub(crate) struct World {
     pub tasks: Vec<Typed<Task>>,
     /// Id of the last task seen, readable or not.
     last_task: u64,
-    /// Undecided, whoever wrote them. Includes dead-lettered ones, which the merge actor turns
-    /// down.
+    /// Undecided, whoever wrote them. Includes dead-lettered ones until the merge actor has
+    /// turned them down or merged them after all. They cannot be taken, so they stay in the
+    /// space after that.
     pub patches: Vec<Typed<Patch>>,
+    /// Id of the last patch seen, readable or not.
+    last_patch: u64,
     /// Open ones.
     pub questions: Vec<Typed<Question>>,
     /// Open ones, about any contract.
@@ -244,6 +260,10 @@ impl<S: Space + ?Sized> Scanner<'_, S> {
     }
 }
 
+fn is_for(obligation: &Obligation, change: &Change) -> bool {
+    (&obligation.contract, &obligation.target) == (&change.contract, &change.to)
+}
+
 /// Matches tuples created after the one with this id.
 fn after(id: u64) -> Constraint {
     Constraint::Range(Range {
@@ -282,8 +302,20 @@ impl World {
             verifier.clone()
         };
         let mut realms = scan.all(Realm::template_in(name)).await?;
-        realms.retain(|r| written_by_owner(&verifier, &r.envelope, &r.realm));
         let mut unverified = Vec::new();
+        realms.retain(|r| {
+            let genuine = written_by_owner(&verifier, &r.envelope, &r.realm);
+            let provides = || {
+                r.provides
+                    .iter()
+                    .find(|c| contract.map_or(true, |of| *c == of))
+            };
+            if let Some(contract) = provides().filter(|_| !genuine) {
+                let why = "not declared by an owner of the realm";
+                unverified.push(Unverified::new(r, &r.realm, contract, why));
+            }
+            genuine
+        });
         let mut changes = scan
             .all(Change::template_in(name).contract(which()))
             .await?;
@@ -306,6 +338,13 @@ impl World {
                 .iter()
                 .map(|(m, e)| Unverified::new(m, &m.realm, &m.contract, e)),
         );
+        let mut intents = Vec::new();
+        if !merges.rejected.is_empty() {
+            let before = verifier.without_revocations();
+            intents = scan.all(MergeIntent::template_in(name)).await?;
+            intents.retain(|i| written_by_merge_actor(&before, &i.envelope, &i.realm));
+            scan.forget::<MergeIntent>(|_| false);
+        }
         // Unreadable ones can only be found among those that are there.
         scan.all(Dependency::template_in(name).contract(which()))
             .await?;
@@ -317,10 +356,17 @@ impl World {
         unverified.extend(dependencies.in_force.iter().filter_map(|d| {
             let taker = dependencies.taken.get(&d.id())?;
             let why = format!(
-                "taken away by {taker}, who did not declare it; it stays in force until its \
-                 owner declares and withdraws it"
+                "taken away by {taker}, who did not declare it or does not speak for the realm any \
+                 more; it stays in force until its owner declares and withdraws it"
             );
             Some(Unverified::new(d, &d.realm, &d.contract, why))
+        }));
+        let orphaned = dependencies.in_force.iter();
+        let orphaned = orphaned.filter(|d| dependencies.orphaned.contains(&d.id()));
+        unverified.extend(orphaned.map(|d| {
+            let why = "the key of the owner who declared it is revoked; it stays in force until \
+                       a present owner of the realm declares or withdraws it, with mas apply";
+            Unverified::new(d, &d.realm, &d.contract, why)
         }));
         let obligations = scan
             .all(Obligation::template_in(name).contract(which()))
@@ -359,7 +405,23 @@ impl World {
         let patches = Patch::template_in(name)
             .contract(which())
             .meta(MetaKey::Dead, Constraint::Exists);
-        let patches = scan.all(patches).await?;
+        let mut patches = scan.all(patches).await?;
+        let last_patch = scan.last(&patches);
+        if patches.iter().any(|p| p.envelope.dead) {
+            let rejections = scan.all(Rejection::template_in(name)).await?;
+            let turned_down = |p: &Typed<Patch>| {
+                rejections.iter().any(|r| {
+                    (r.patch, &r.realm) == (p.id(), &p.realm)
+                        && written_by_merge_actor(&verifier, &r.envelope, &r.realm)
+                })
+            };
+            let merged = |p: &Typed<Patch>| {
+                let last = merges.newest(&p.realm, p.role, &p.contract, &p.target);
+                last.is_some_and(|m| m.id() > p.id())
+            };
+            patches.retain(|p| !p.envelope.dead || !(turned_down(p) || merged(p)));
+            scan.forget::<Rejection>(|_| false);
+        }
         let questions = Question::template_in(name)
             .contract(which())
             .state(IssueState::Open);
@@ -375,6 +437,7 @@ impl World {
             changes,
             merges,
             last_merge,
+            intents,
             unverified,
             dependencies,
             obligations,
@@ -383,6 +446,7 @@ impl World {
             tasks,
             last_task,
             patches,
+            last_patch,
             questions,
             problems,
             unreadable: scan.unreadable,
@@ -438,11 +502,11 @@ impl World {
             .find(|o| o.contract == contract && o.realm == realm)
     }
 
-    /// Matches declarations by a realm these scans missed.
-    pub fn newer_dependency(&self, contract: &str, realm: &str) -> Template {
+    /// Matches declarations by a realm, or by any, that these scans missed.
+    pub fn newer_dependency(&self, contract: &str, realm: Option<&str>) -> Template {
         Dependency::template_in(&self.space)
             .contract(contract)
-            .realm(realm)
+            .realm(realm.map_or(Constraint::Exists, Constraint::from))
             .meta(MetaKey::Id, after(self.dependencies.last))
             .into()
     }
@@ -452,6 +516,20 @@ impl World {
         Obligation::template_in(&self.space)
             .contract(contract)
             .realm(realm)
+            .meta(MetaKey::Id, after(self.last_obligation))
+            .into()
+    }
+
+    /// Matches unproven obligations of the realm towards other contracts of the provider that
+    /// these scans missed.
+    pub fn newer_work(&self, change: &Change, realm: &str) -> Template {
+        let provider = self.realm(&change.realm);
+        let others = provider.into_iter().flat_map(|r| &r.provides);
+        let others = others.filter(|c| **c != change.contract);
+        Obligation::template_in(&self.space)
+            .contract(Constraint::In(others.map(|c| c.as_str().into()).collect()))
+            .realm(realm)
+            .state(ObligationState::BLOCKING)
             .meta(MetaKey::Id, after(self.last_obligation))
             .into()
     }
@@ -562,6 +640,8 @@ impl World {
             .collect();
         if !uncovered.is_empty() {
             found.push(Blocker::FanOutIncomplete(uncovered));
+        } else if !self.obligations.iter().any(|o| is_for(o, change)) {
+            found.push(Blocker::NoConsumers);
         }
         // A guard matches fields and does not care whether the rest can be read.
         let absent = self.nothing_open(change);
@@ -591,7 +671,7 @@ impl World {
         let unsettled: Vec<_> = self
             .obligations
             .iter()
-            .filter(|o| o.contract == change.contract && o.target == change.to)
+            .filter(|o| is_for(o, change))
             .filter(|o| ObligationState::BLOCKING.contains(&o.state))
             .map(|o| (o.realm.clone(), o.state))
             .collect();
@@ -602,7 +682,7 @@ impl World {
         let unrecorded: Vec<_> = self
             .obligations
             .iter()
-            .filter(|o| o.contract == change.contract && o.target == change.to)
+            .filter(|o| is_for(o, change))
             .filter(|o| o.state == ObligationState::Proven)
             .filter(|o| {
                 self.merged(&o.realm, TaskRole::Adapt, &o.contract, &o.target)
@@ -668,19 +748,20 @@ impl World {
                     .into(),
             )
             .absent(self.newer_task(change, TaskRole::Contract, self.last_task))
-            .absent(self.newer_merge(change, TaskRole::Contract))
+            .absent(self.newer_merge(change, &change.realm, TaskRole::Contract))
     }
 
     /// Guards against news about the provider's work for a change that these scans missed.
     pub fn no_news(&self, change: &Change, role: TaskRole) -> Step {
         Step::new()
             .absent(self.newer_task(change, role, self.last_task))
-            .absent(self.newer_merge(change, role))
+            .absent(self.newer_merge(change, &change.realm, role))
     }
 
-    fn newer_merge(&self, change: &Change, role: TaskRole) -> Template {
+    /// Matches records of a realm's work on a change that these scans missed.
+    pub fn newer_merge(&self, change: &Change, realm: &str, role: TaskRole) -> Template {
         MergeRecord::template_in(&self.space)
-            .realm(&change.realm)
+            .realm(realm)
             .role(role)
             .contract(&change.contract)
             .target(&change.to)
@@ -740,9 +821,81 @@ impl World {
         in_charge(&self.verifier, &task.envelope, &task.realm)
     }
 
+    /// The provider's other contracts that the realm has to adapt to before this change.
+    ///
+    /// A provider has one switch for the old behaviour of all its contracts, and the commit
+    /// with a later expansion has the earlier ones in it. With several of them to adapt to, no
+    /// patch for a single one could pass with the old behaviour off.
+    pub fn others_first(
+        &self,
+        change: &Change,
+        expand: &Typed<MergeRecord>,
+        realm: &str,
+    ) -> Vec<&Change> {
+        let first = |c: &&Typed<Change>| {
+            if !c.breaking || c.realm != change.realm || c.contract == change.contract {
+                return false;
+            }
+            if self.provider_merge(c, TaskRole::Contract).is_some() {
+                return false;
+            }
+            match self.duty(c, realm) {
+                Duty::Assigned => self
+                    .obligation(&c.contract, realm)
+                    .is_some_and(|o| ObligationState::BLOCKING.contains(&o.state)),
+                Duty::Missing | Duty::Settled(_) => {
+                    let expanded = self.provider_merge(c, TaskRole::Expand);
+                    expanded.is_some_and(|e| e.id() < expand.id())
+                        && self.unfinished_before(c).is_none()
+                        && self.consumers(&c.contract).any(|d| d.realm == realm)
+                }
+                Duty::Busy => false,
+            }
+        };
+        let first = self.changes.iter().filter(first);
+        first.map(|c| &c.item).collect()
+    }
+
+    /// The candidates that the realm's merge actor has recorded for this kind of work with a
+    /// key that was revoked since.
+    fn merged_before<'a>(
+        &'a self,
+        realm: &'a str,
+        role: TaskRole,
+        change: &'a Change,
+    ) -> impl Iterator<Item = &'a CommitId> {
+        let before = self.verifier.without_revocations();
+        let records = self.merges.rejected.iter().map(|(m, _)| m);
+        records
+            .filter(move |m| {
+                (m.realm.as_str(), m.role, &m.contract, &m.target)
+                    == (realm, role, &change.contract, &change.to)
+                    && m.verify(&before).is_ok()
+            })
+            .map(|m| &m.candidate)
+    }
+
+    /// Whether the realm once had adapted to a change by a merge that counts no more.
+    pub fn had_adapted(&self, realm: &str, change: &Change) -> bool {
+        let mut merged = self.merged_before(realm, TaskRole::Adapt, change);
+        merged.next().is_some()
+    }
+
+    /// Whether this work was recorded with a key that was revoked since, and the merge actor
+    /// has yet to see what is in the branch. If the merge is, it records it again under its
+    /// new key. If not, it withdraws the merge intent, and the work is to be done again. A
+    /// record without an intent was not written by the merge actor but with its stolen key.
+    fn is_in_doubt(&self, realm: &str, role: TaskRole, change: &Change) -> bool {
+        let mut merged = self.merged_before(realm, role, change);
+        merged.any(|commit| {
+            let mut intents = self.intents.iter();
+            intents.any(|i| i.realm == realm && i.candidate == *commit)
+        })
+    }
+
     /// The last task for this work, if it was consumed and nothing came of it: there is no
-    /// task, no patch for it is waiting for a decision, and none was turned down for good.
-    /// With it, the guards under which that is still so.
+    /// task, no patch for it is waiting for a decision, none was turned down for good, and
+    /// none has merged. With it, the guards under which that is still so.
     ///
     /// A worker consumes the task and offers its patch in one step, and the merge actor
     /// consumes the patch together with writing what follows. But any agent may consume any
@@ -763,7 +916,7 @@ impl World {
         let judged = self.patches.iter().any(|p| {
             (p.realm.as_str(), p.role, &p.contract, &p.target) == (realm, role, contract, target)
         });
-        if waiting || judged {
+        if waiting || judged || self.is_in_doubt(realm, role, change) {
             return Ok(None);
         }
         let tasks = Task::template_in(&self.space)
@@ -777,21 +930,39 @@ impl World {
         let Some(last) = last.filter(|l| self.tasks.iter().all(|t| t.id() != l.id())) else {
             return Ok(None);
         };
+        // Turned down in its last round, it is not lost. Anybody can raise a problem under
+        // that key; what counts is that the realm's merge actor has, closed or not.
+        let slug = format!("exhausted:{}", last.key());
+        let exhausted = Problem::template_in(&self.space).key(Problem::key_for(contract, &slug));
+        let mut last_problem = 0;
+        let mut since = last.envelope.rev;
+        loop {
+            let batch = space
+                .events(&exhausted, since, EVENTS, Duration::ZERO)
+                .await?;
+            if batch.events.is_empty() {
+                break;
+            }
+            since = batch.next_rev;
+            for event in batch.events {
+                if written_by_merge_actor(&self.verifier, &event.tuple.envelope, realm) {
+                    return Ok(None);
+                }
+                last_problem = last_problem.max(event.tuple.id());
+            }
+        }
+        // Those seen are gone by now or turned down.
         let patches = Patch::template_in(&self.space)
             .realm(realm)
             .role(role)
             .contract(contract)
-            .target(target);
-        let exhausted = format!("exhausted:{}", last.key());
+            .target(target)
+            .meta(MetaKey::Id, after(self.last_patch))
+            .meta(MetaKey::Dead, Constraint::Exists);
         let guards = Step::new()
             .absent(tasks.meta(MetaKey::Id, after(self.last_task)).into())
-            .absent(patches.clone().into())
-            .absent(patches.meta(MetaKey::Dead, true).into())
-            .absent(
-                Problem::template_in(&self.space)
-                    .key(Problem::key_for(contract, &exhausted))
-                    .into(),
-            );
+            .absent(patches.into())
+            .absent(exhausted.meta(MetaKey::Id, after(last_problem)).into());
         Ok(Some((last.item, guards)))
     }
 

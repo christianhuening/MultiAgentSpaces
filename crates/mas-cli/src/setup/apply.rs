@@ -1,14 +1,15 @@
 //! From the manifest into the space, each tuple by the principal who answers for it.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
-use mas_core::{Space, Step};
+use mas_core::{Space, Step, Template};
 use mas_trust::{DsseEnvelope, Verifier};
 use mas_vocab::kinds::{Dependency, Lineage, Policy, Realm, TrustPolicy};
 use mas_vocab::{
     out_kind, rd_kind, realm_by_owner, roles, scan_kind, scan_pages, transition, written_by_owner,
-    Kind, RelPath, StepExt, Typed,
+    Dependencies, Kind, RelPath, StepExt, Typed,
 };
 use serde::Serialize;
 
@@ -84,6 +85,9 @@ pub async fn apply(manifest: &Manifest, from: Source<'_>, withdraw: bool) -> Res
                         .await?
                         .publish(withdraw, &mut applied)
                         .await?;
+                    let verifier = caller.require_verifier().await?;
+                    let old = caller.check_policies(&verifier).await?;
+                    applied.warnings.extend(old);
                 }
                 role => {
                     return Err(Error::new(format!(
@@ -140,6 +144,11 @@ async fn apply_all(
     for owner in &owners {
         let owner = Owner::enter(owner, manifest).await?;
         owner.publish(withdraw, applied).await?;
+    }
+    if let Some(owner) = owners.last() {
+        let verifier = owner.require_verifier().await?;
+        let old = owner.check_policies(&verifier).await?;
+        applied.warnings.extend(old);
     }
     Ok(())
 }
@@ -204,7 +213,8 @@ async fn publish_trust(
     applied: &mut Applied,
 ) -> Result<()> {
     let who = &admin.profile.principal;
-    let offered = Verifier::new(admin.profile.root.clone(), envelope)?;
+    let space_id = &admin.profile.space_id;
+    let offered = Verifier::new(admin.profile.root.clone(), space_id, envelope)?;
     let version = offered.trust_policy().version;
     if let Some(current) = admin.verifier().await? {
         let current = current.trust_policy();
@@ -258,6 +268,7 @@ impl<'a> Owner<'a> {
             )));
         }
         let verifier = p.require_verifier().await?;
+        p.check_policies(&verifier).await?;
         let this = Owner {
             p,
             person,
@@ -428,13 +439,10 @@ impl<'a> Owner<'a> {
             }
             self.note(applied, what, !known);
         }
-        for old in found
-            .iter()
-            .filter(|d| !entry.consumes.contains(&d.contract))
-        {
-            let what = format!("{name} depends on {}", old.contract);
+        for (contract, declared) in self.other_dependencies(name, &entry.consumes).await? {
+            let what = format!("{name} depends on {contract}");
             if withdraw {
-                self.take(old, &what).await?;
+                self.withdraw(name, &contract, declared).await?;
                 self.note(applied, format!("{what}: withdrawn"), true);
             } else {
                 applied.warnings.push(format!(
@@ -444,6 +452,72 @@ impl<'a> Owner<'a> {
             }
         }
         Ok(())
+    }
+
+    /// The contracts that the realm depends on by the word of the space, but for those in
+    /// `keep`: because the dependency is in force, whether its tuple is there or not, or
+    /// because there is a tuple that says so. With the author of the one in force.
+    async fn other_dependencies(
+        &self,
+        realm: &str,
+        keep: &[String],
+    ) -> Result<BTreeMap<String, Option<String>>> {
+        let (space, name) = (self.p.space(), &self.p.profile.space);
+        let known = Dependencies::read(space, name, &self.verifier, None).await?;
+        let template = Dependency::template_in(name).realm(realm);
+        let there = scan_pages(space, &template, PAGE).await?.items;
+        let there = there.into_iter().map(|d| (d.item.contract, None));
+        let in_force = known.in_force.into_iter().filter(|d| d.realm == realm);
+        let in_force = in_force.map(|d| (d.item.contract, Some(d.envelope.author)));
+        let mut found: BTreeMap<_, _> = there.chain(in_force).collect();
+        found.retain(|contract, _| !keep.contains(contract));
+        Ok(found)
+    }
+
+    /// Takes a dependency back, in force by the word of `declared` or of nobody.
+    ///
+    /// Only the principal that declared a dependency can end it. If that is somebody else,
+    /// for instance because the realm has changed hands, or if the tuple is gone, this owner
+    /// takes the dependency over first.
+    async fn withdraw(&self, realm: &str, contract: &str, declared: Option<String>) -> Result<()> {
+        let (space, name) = (self.p.space(), &self.p.profile.space);
+        let what = format!("{realm} depends on {contract}");
+        let template = Dependency::template_in(name)
+            .realm(realm)
+            .contract(contract);
+        let there = scan_pages(space, &template, PAGE).await?.items;
+        let clear = there
+            .iter()
+            .fold(Step::new(), |step, d| step.take(d.this()));
+        let me = &self.p.profile.principal;
+        let mine = there.iter().any(|d| d.envelope.author == *me);
+        let last = if mine || declared.is_none() {
+            clear
+        } else {
+            let own = Dependency {
+                realm: realm.into(),
+                contract: contract.into(),
+            };
+            let step = clear.out_kind(name, &own)?;
+            let commit = space.step(&step, NOW).await?;
+            let commit = commit.ok_or_else(|| meanwhile(&what))?;
+            let mut step = Step::new();
+            for out in &commit.outs {
+                if !out.created {
+                    return Err(Error::new(format!(
+                        "tuple {} takes the place of the dependency of {realm} on {contract} \
+                         but cannot be read",
+                        out.tuple.id()
+                    )));
+                }
+                step = step.take(Template::new(name, Dependency::KIND).id(out.tuple.id()));
+            }
+            step
+        };
+        match space.step(&last, NOW).await? {
+            Some(_) => Ok(()),
+            None => Err(meanwhile(&what)),
+        }
     }
 
     async fn lineage(
@@ -493,13 +567,15 @@ impl<'a> Owner<'a> {
             let what = format!("realm {}", old.realm);
             if withdraw {
                 // What nobody can answer for would hold every removal up.
-                let template = Dependency::template_in(&self.p.profile.space).realm(&old.realm);
-                for dependency in scan_pages(self.p.space(), &template, PAGE).await?.items {
-                    let what = format!("{} depends on {}", old.realm, dependency.contract);
-                    self.take(&dependency, &what).await?;
+                for (contract, declared) in self.other_dependencies(&old.realm, &[]).await? {
+                    self.withdraw(&old.realm, &contract, declared).await?;
+                    let what = format!("{} depends on {contract}", old.realm);
                     self.note(applied, format!("{what}: withdrawn"), true);
                 }
-                self.take(&old, &what).await?;
+                let step = Step::new().take(old.this());
+                if self.p.space().step(&step, NOW).await?.is_none() {
+                    return Err(meanwhile(&what));
+                }
                 self.note(applied, format!("{what}: withdrawn"), true);
             } else {
                 applied.warnings.push(format!(
@@ -509,14 +585,6 @@ impl<'a> Owner<'a> {
             }
         }
         Ok(())
-    }
-
-    async fn take<T: Kind>(&self, old: &Typed<T>, what: &str) -> Result<()> {
-        let step = Step::new().take(old.this());
-        match self.p.space().step(&step, NOW).await? {
-            Some(_) => Ok(()),
-            None => Err(meanwhile(what)),
-        }
     }
 }
 

@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -186,6 +186,38 @@ impl Setup {
         }
     }
 
+    /// Lets a program edit a realm's repository, whoever may do that, and returns the commit.
+    pub fn push(&self, realm: &str, program: &Path) -> String {
+        let url = self.world.realm(realm).unwrap().tuple.repo_url.to_string();
+        let copy = tempfile::tempdir_in(self.dir.path()).unwrap();
+        let copy = copy.path().join("copy");
+        git_ok(
+            self.dir.path(),
+            &["clone", "-q", &url, copy.to_str().unwrap()],
+        );
+        let edited = Command::new(program).current_dir(&copy).status().unwrap();
+        assert!(edited.success());
+        git_ok(&copy, &["add", "-A"]);
+        let who = ["-c", "user.name=t", "-c", "user.email=t@t.invalid"];
+        git_ok(
+            &copy,
+            &[&who[..], &["commit", "-q", "-m", "edited"]].concat(),
+        );
+        git_ok(&copy, &["push", "-q", "origin", "HEAD"]);
+        git_ok(&copy, &["rev-parse", "HEAD"]).trim().to_owned()
+    }
+
+    /// The adapt task for a consumer whose provider serves the new version as well.
+    pub async fn out_task_after_expand(&self, realm: &str) -> Task {
+        let expanded = self.push("a", &self.world.agents().expand);
+        let mut task = self.task(realm, OpenTo::Owner);
+        if let Some(fixture) = &mut task.fixture {
+            fixture.commit = expanded;
+        }
+        self.out(&task).await;
+        task
+    }
+
     pub async fn all<T: Kind>(&self) -> Vec<Typed<T>> {
         let flow = self.handle(names::FLOW);
         let snapshot = scan_kind(&flow, &T::template(), 100).await.unwrap();
@@ -300,6 +332,8 @@ pub struct Faulty {
     pub claim_delay: AtomicU64,
     /// Successful claims, answered or not.
     pub claims: AtomicUsize,
+    /// What another process with the same handle claims just before the next claim.
+    pub rival: Mutex<Option<Template>>,
 }
 
 fn count_down(n: &AtomicUsize) -> bool {
@@ -319,6 +353,7 @@ impl Faulty {
             lose_claims: AtomicUsize::new(0),
             claim_delay: AtomicU64::new(0),
             claims: AtomicUsize::new(0),
+            rival: Mutex::new(None),
         })
     }
 
@@ -371,6 +406,11 @@ impl Space for Faulty {
         ttl: Duration,
         timeout: Duration,
     ) -> Result<Option<Claimed>> {
+        let rival = self.rival.lock().unwrap().take();
+        if let Some(rival) = rival {
+            let first = self.inner().await?.claim(&rival, ttl, timeout).await?;
+            assert!(first.is_some());
+        }
         let claimed = self.inner().await?.claim(template, ttl, timeout).await?;
         if claimed.is_some() {
             self.claims.fetch_add(1, Ordering::SeqCst);
@@ -432,6 +472,27 @@ impl BlobStore for FaultyBlobs {
     }
     async fn contains(&self, digest: &Digest) -> Result<bool, BlobError> {
         self.inner.contains(digest).await
+    }
+}
+
+/// An agent that cannot run programs.
+pub struct Blind(pub MockHarness);
+
+#[async_trait]
+impl Harness for Blind {
+    fn caps(&self) -> Caps {
+        Caps {
+            runs_programs: false,
+            ..self.0.caps()
+        }
+    }
+    async fn run(
+        &self,
+        brief: Brief,
+        workspace: &Path,
+        cancel: CancellationToken,
+    ) -> Result<BoxStream<'static, HarnessEvent>, HarnessError> {
+        self.0.run(brief, workspace, cancel).await
     }
 }
 

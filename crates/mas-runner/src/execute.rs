@@ -21,7 +21,7 @@ use mas_vocab::{
 };
 use tempfile::TempDir;
 
-use crate::adapter::{AdapterError, Framework, Outcome, Problem, Run, Target};
+use crate::adapter::{interrupted, AdapterError, Framework, Outcome, Problem, Run, Target};
 use crate::files::{self, Contents};
 use crate::runner::{Runner, CALL_TIMEOUT};
 
@@ -546,8 +546,9 @@ struct Tally {
 }
 
 impl Tally {
-    /// A test counts with its worst outcome. One that passed in some runs but was not
-    /// completed in others has failed, so that everything executed is in one of the lists.
+    /// A test counts with its worst outcome. One that passed in some runs but is missing in
+    /// others has failed, or was interrupted if those were cut short, so that everything
+    /// executed is in one of the lists.
     /// A run's problem is listed as a failed test, too, and counts as executed: readers hold
     /// `executed` against the length of the lists.
     fn of(runs: &[Run]) -> Self {
@@ -557,11 +558,17 @@ impl Tally {
             entry.0 = entry.0.max(*outcome);
             entry.1 += 1;
         }
-        let (mut passed, mut failed, mut skipped) = (Vec::new(), Vec::new(), 0);
+        let (mut passed, mut failed, mut skipped) = (Vec::new(), BTreeSet::new(), 0);
         for (id, (outcome, seen)) in worst {
+            let missing = || runs.iter().filter(|r| !r.outcomes.contains_key(id));
             match outcome {
                 Outcome::Passed if seen == runs.len() => passed.push(id.to_owned()),
-                Outcome::Passed | Outcome::Failed => failed.push(id.to_owned()),
+                Outcome::Passed if missing().all(Run::was_cut_short) => {
+                    failed.insert(interrupted(id));
+                }
+                Outcome::Passed | Outcome::Failed => {
+                    failed.insert(id.to_owned());
+                }
                 Outcome::Skipped => skipped += 1,
             }
         }
@@ -577,7 +584,7 @@ impl Tally {
                 passed: count(good),
             },
             passed,
-            failed,
+            failed: failed.into_iter().collect(),
             skipped,
         }
     }

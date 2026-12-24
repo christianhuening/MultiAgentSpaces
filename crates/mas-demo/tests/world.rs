@@ -106,6 +106,7 @@ async fn policies_are_those_of_the_specification() {
     let parse = |v| serde_json::from_value::<Policy>(v).unwrap();
     for (realm, owner) in [("b", "bob"), ("c", "carol"), ("d", "dave")] {
         let want = parse(json!({
+            "audience": {"space_id": world.space_id()},
             "realm": realm,
             "version": 1,
             "signers": {"threshold": 1, "roles": ["runner"]},
@@ -126,6 +127,7 @@ async fn policies_are_those_of_the_specification() {
         assert_eq!(world.realm(realm).unwrap().policy, want);
     }
     let want = parse(json!({
+        "audience": {"space_id": world.space_id()},
         "realm": "a",
         "version": 1,
         "require": [
