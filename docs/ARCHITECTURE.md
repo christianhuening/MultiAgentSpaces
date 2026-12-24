@@ -31,8 +31,12 @@ crates/
   mas-flow      deterministic rules: fan-out, stall detection, removal gate
   mas-merge     per-realm merge actor: admission, verification requests, two-phase merge, reconciler
   mas-worker    realm agent: claims tasks, drives a harness, offers patches
-  mas-cli       the `mas` binary: serve | keys | out | rd | scan | watch | claim | runner |
-                flow | merge | worker | ledger | demo
+  mas-demo      the reference scenario's world: repositories, keys, policies, kits
+  mas-cli       the `mas` binary; holds no rules of the protocol. Setup: key | init | reissue |
+                apply | doctor. Hub and actors: serve | run {flow,runner,merge,worker}. Owners:
+                kit | propose | delegate | undelegate | ask | close | problem. Insight: status |
+                ledger | info | evidence | watch | log | replay. By hand: out | rd | scan | claim |
+                renew | release | fail | step | blob. Demo: world | demo
 ```
 
 Dependency direction: `mas-core` ← `mas-kernel`, `mas-client`, `mas-vocab`;
@@ -147,7 +151,10 @@ single writer makes it well defined.
 - A late `consume`/`holds`/`renew` with a stale fence fails. This is how a worker that
   lost its lease is prevented from committing.
 - **Lease clocks are frozen while the kernel is down.** On restart every lease and
-  `not_before` is shifted by the downtime, so a restart never mass-expires claims.
+  `not_before` is shifted by the downtime, so a restart never mass-expires claims. A
+  holder must therefore not conclude from silence that its lease is lost: it goes on
+  renewing until the space answers `LeaseLost`. If only the connection was broken, the
+  fence keeps a late result from counting.
 - TTL expiry removes the tuple (`ttl` event).
 - Expiries due at the same instant may be split over several revisions (bounded
   commits); one tuple's `expired` and `dead` stay in one revision.
@@ -266,6 +273,10 @@ kits, whose tests come from the kit archive.
 What it proves: the named runner identity executed those tests (by digest), against
 that commit and that provider fixture, and observed that result. What it does not
 prove: that the tests are adequate (premise 1), or that the runner was not compromised.
+The runner's adapter keeps the code under test from faking results by accident, not on
+purpose: that code shares the test process and can change the framework. If parts of
+`unittest` are found replaced at the end, the run fails. A passing run is evidence
+against mistakes, not against a dishonest author.
 
 Oracle classes: `provider` (written by the contract owner), `pre-existing` (the
 consumer's own tests as they were at the base commit, taken by the runner, not by the
@@ -331,7 +342,7 @@ One space, `dev`, in the prototype. `payload` carries the DSSE envelope where "s
 | `lineage` | `contract`, `head` | contract | contract owner | no |
 | `change` | `contract`, `from`, `to`, `breaking`, `realm` | contract/to | contract owner | no |
 | `dependency` | `realm`, `contract` | realm/contract | consumer owner | no |
-| `obligation` | `contract`, `realm`, `target`, `state`, `round` | contract/realm | flow, merge actor | no |
+| `obligation` | `contract`, `realm`, `target`, `state`, `round` | contract/realm | flow, merge actor, owner | no |
 | `task` | `realm`, `role`, `contract`, `target`, `round` | realm/role/contract/target/round | flow | no |
 | `test-kit` | `digest`, `realm`, `role`, `oracle`, `author` | digest | kit author, runner | yes |
 | `patch` | `realm`, `base`, `diff`, `task`, `author`, `role`, `contract`, `target` | realm/base/diff | agents | agent |
@@ -358,6 +369,17 @@ Permissions are per role, not per realm. `realm` and `change` tuples therefore c
 if an owner of the realm they name wrote them, and a change only if that realm provides
 the contract. Flow, merge actor and runner share these checks (`mas-vocab::authority`).
 `status()` lists what does not count under `unverified`.
+
+Unsigned tuples count by who wrote them:
+
+- An `obligation` or `task` counts if the flow, the realm's merge actor or, where the
+  rules allow it, the realm's owner wrote it. The flow puts stolen obligations and lost
+  tasks out again.
+- A `dependency` counts if the owner of the realm declared it. By the space's history it
+  stays in force until that owner withdraws it; if somebody else takes the tuple, nothing
+  changes. One declared by a stranger makes nobody wait.
+- A `delegation` counts only while the tuple that the realm's owner put out is there. A new
+  one for the same grantee and contract replaces the old one.
 
 `obligation.state`: `open` → `proven` | `stalled` | `waived` | `exhausted`.
 Every state but `proven` blocks the removal, and `proven` counts only together with a
@@ -405,7 +427,7 @@ Service A changes an API contract in a breaking way; B, C and D consume it.
    only if the flow rules wrote the task; one written by another realm's merge actor
    neither replaces it nor blocks it.
    A's contract patch is admitted only with `provider-verify` evidence (each consumer's
-   merged commit, with its own tests, passing against A's candidate) **and** a pinned
+   main branch as it is now, with its own tests, passing against A's candidate) **and** a pinned
    removal kit that positively asserts the old behaviour is gone. Consumer runs alone
    cannot tell a removal from a no-op.
 
@@ -487,8 +509,8 @@ harness never talks to the space.
 Claims `verify-request` tuples. For each: fetch the subject commit into a fresh
 directory; for `pre-existing` kits overlay the test directory from the base commit;
 materialise the provider fixture commit and set the old-path switch; run the kit
-through a **runner-owned** framework adapter (so the code under test cannot report its
-own results); compute declared/executed/skipped; sign the statement; out `evidence`.
+through a **runner-owned** framework adapter (so output of the code under test is never
+read as a result; for the limits see §4.3); compute declared/executed/skipped; sign the statement; out `evidence`.
 The prototype isolates by fresh directory and scrubbed environment only. Container or
 microVM isolation, and network denial, are required before any real use and are not in
 v0.1.
@@ -571,7 +593,11 @@ The flow rules (task fixture), the merge actor and the runner (declared tests in
 |---|---|
 | `adapt` (consumer) | `control`: subject = base, kit `pre-existing`, tests from base, fixture old path off. `green`: subject = candidate, tests from base, old path off, `runs` = policy `min_runs`. `regression`: subject = candidate, tests from base, old path on. |
 | `expand` (provider) | `regression`: subject = candidate, kit `pre-existing`, tests from base, no fixture. Plus one request per pinned line in `change.payload.require.expand` (provider kits run with the candidate itself as fixture). |
-| `contract` (provider) | `regression` as above; pinned lines from `change.payload.require.contract`; and one `provider-verify` per proven consumer: subject = the consumer's merged commit, kit `pre-existing`, tests from that commit, fixture = this realm's candidate. |
+| `contract` (provider) | `regression` as above; pinned lines from `change.payload.require.contract`; and one `provider-verify` per consumer: subject = the head of the consumer's branch now, kit `pre-existing`, tests from that commit, fixture = this realm's candidate. |
+
+The merge actor checks that each consumer's head still contains its adaptation, and looks
+at the heads once more before it merges. The provider's merge actor therefore needs read
+access to the consumers' repositories.
 
 Requests are derived from every applicable line of the realm policy and the change, not
 from this table; for the policies above the result is the same. Where a line leaves the
@@ -633,6 +659,17 @@ answers for it. A reconciler handles
 Scans have no upper limit: an actor pages through all matches, so tuples that do not
 count cannot hide or block the genuine ones.
 
+- A patch with a stale base, one that was given up, one with a bad signature and one by
+  somebody without permission do not use up a round. After 20 of them they do.
+- A run that was cut off is asked for again, up to three times, before it counts.
+- If tests fail with a patch, the same tests are run without it. If they fail there too, no
+  round is used and the problem `<contract>/tests-fail-without-patch:<realm>#<id>` is
+  raised. Closing it makes the tests run again.
+- The brief of the next round has the ends of at most three logs (4 KiB each) and the
+  rejected diff (at most 16 KiB).
+- The realm's owner opens an exhausted obligation again with `mas problem retry`, with a
+  new round.
+
 ### 11.7 Worker loop
 
 Configuration: person, agent key, owned realms, harness. Claims `task` tuples for
@@ -649,3 +686,63 @@ same step. Usage events are summed into one `usage` tuple per run.
   `release`, no attempt is burned. After a limit it publishes `capacity{state: limit}` with
   a TTL; after an outage it backs off locally. It leaves a task alone after `max_refusals`
   refusals, a count kept in memory.
+- A worker that is asked to stop (SIGINT, SIGTERM, or SIGHUP unless ignored at the start)
+  ends its agent and releases its task, so neither the lease nor an attempt is lost. If it
+  is killed or cannot reach the space, the lease runs out and the attempt counts.
+- It waits up to 5 minutes for the decision on its own undecided patch before it starts
+  another task in that realm, and it follows newer trust policies.
+- The environment for tests depends on the role: an adapting agent gets the provider's
+  checkout, a provider's agent its own. `../check.py` in the run directory runs the tests
+  with the old behaviour on and off.
+
+### 11.8 Processes
+
+An agent or test run ends with the process that started it, even if that is killed: a
+guard process leads its process group and kills it when the parent is gone. Each actor
+keeps its temporary files in one locked directory that only its user can read; the next
+actor to start with the same parent directory removes abandoned ones. After a request to
+stop, writes to a space that does not answer are given up after about 5 seconds, except
+the offer of a finished patch. The runner's `python` may be a name, which is resolved to
+the real interpreter, or a path, which is started as it is and may be a wrapper that
+confines tests. An actor whose token the hub does not know ends.
+
+## 12. Evidence bundles
+
+`mas evidence export` writes the trust policies, realm policies, kits, changes,
+dependencies, obligations, patches, delegations, evidence, verdicts and merge records of
+one contract to one file. `mas evidence verify` needs that file and the root public key,
+no hub and no profile. It verifies every signature, evaluates the policies again and
+compares the verdicts. A removal needs an earlier merge of every declared consumer, and
+the report lists the consumers covered.
+
+It does not prove: revisions and times (they are the hub's word), that the tests really
+ran (the runner's word), that a commit is what its patch makes of its base, that all
+consumers declared themselves, that the bundle is complete, or where the main branches
+are today.
+
+## 13. Setting up a group
+
+A group describes itself in one file without secrets, `space.toml`: people, realms,
+contracts and policy settings. `mas init` makes the root key, a key and a token per
+participant, the root-signed trust policy, the hub's configuration and one profile per
+participant. People can make their keys themselves and give only the public halves. The
+root key goes offline and is needed again only for `mas reissue`: somebody joins or
+leaves, or a key is revoked. `mas apply` puts the manifest into the space (the admin the
+trust policy; each owner their own realms, policies, dependencies and first contract
+versions) and can be repeated without effect. The hub has to be started again to learn
+new tokens and forget withdrawn ones.
+
+What a repository must do to take part:
+
+1. Its tests are found by `unittest` below `test_dir`. It has no symbolic links or
+   submodules. (`python-unittest` is the only framework adapter in v0.1.)
+2. The provider's first patch keeps the old behaviour and leaves it out with
+   `MAS_OLD_PATH=off`.
+3. Consumers' tests and kits import the provider from `MAS_FIXTURE_DIR`.
+4. A consumer's tests fail against the new version with the old behaviour off; otherwise
+   its adaptation cannot be proven.
+5. A removal kit sets `MAS_OLD_PATH=on` before importing the provider and fails while the
+   old behaviour can still be had. A change without a removal kit is never finished and
+   holds up later changes of the contract.
+6. After the first patch has merged and before the removal, the provider's own assertions
+   about the old behaviour are taken out of its tests, by hand, on the main branch.

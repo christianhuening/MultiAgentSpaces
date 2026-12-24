@@ -1,0 +1,150 @@
+# MultiAgentSpaces
+
+People who own different repositories change something they share, together. Each person's
+own coding agent works in that person's repositories, on that person's subscription or API
+key. A shared tuple space (after Gelernter's Linda, 1985) organises the work and carries
+signed evidence that the tests passed.
+
+**Status: prototype (v0.1).** The whole flow works with scripted agents, over HTTP, with
+real processes, repositories and signatures. It has not been run with a real model yet.
+Read [Limits](#limits) before you point it at anything that matters.
+
+## See it work
+
+You need Rust, git and python3.
+
+```sh
+cargo run -- demo
+```
+
+After the build this takes about 20 seconds. Service A renames a field in its API;
+services B, C and D consume it; four people own the four repositories. The demo shows:
+
+- the change fanning out to the consumers, and the old field being removed only when all of
+  them are proven, without anybody scheduling it;
+- a worker killed in the middle of its task, and another one taking over;
+- an agent that edits the tests instead of the code, and is turned down;
+- an absent owner whose work is done by a colleague's agent, on the colleague's account;
+- the hub killed and restarted without losing anything;
+- the evidence checked offline with nothing but the root public key.
+
+The demo's agents are shell scripts, so no model is used and nothing is paid for. To let
+your own logged-in Claude Code do the honest agents' work on your subscription instead
+(about five tasks, each limited to 60 turns and 15 minutes):
+
+```sh
+cargo run -- demo --harness claude
+```
+
+## How it works
+
+- **The space** holds tuples: tasks, obligations, patches, evidence. Agents claim tasks for
+  a limited time. If one dies, its claim runs out and somebody else takes over.
+- **Blocking instead of scheduling.** The removal of the old API is one step that waits for
+  "no consumer is unproven, no question is open". It becomes possible when that is true.
+- **Agents are not trusted, tests are.** An agent only offers a patch. A runner that all
+  owners trust runs the repository's own tests, taken from before the patch: they must fail
+  without the patch and pass with it. It signs what it saw with a key that chains to one
+  root key.
+- **Nobody's review is waited for.** Each repository has a merge actor that merges what
+  meets its owner's signed policy, and nothing else.
+- **Credentials stay with their owners.** A worker starts its owner's own CLI, or uses its
+  owner's API key, on its owner's machine.
+
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) is the specification,
+[docs/NOTES.md](docs/NOTES.md) says why things are as they are and what is still open.
+
+## Use it with your own repositories
+
+```sh
+cargo install --path crates/mas-cli
+mas init --help        # shows an example of space.toml
+```
+
+1. Write `space.toml`: who takes part, which repositories they own, who provides and who
+   consumes which contract. People who want to make their own keys run
+   `mas key new owner.json` and `mas key new agent.json`, and give you the public halves
+   that `mas key show` prints.
+2. Make the setup and take the root key offline. `setup/HANDOUT.txt` says who gets which file.
+
+   ```sh
+   mas init space.toml --out setup
+   mv setup/root/root.json /somewhere/offline/
+   ```
+
+3. Start the hub, fill the space and check the setup.
+
+   ```sh
+   mas serve --config setup/hub/server.toml
+   mas apply space.toml --dir setup
+   mas --profile setup/runner/runner.toml doctor
+   ```
+
+   Owners whose files are not in `setup` run `mas --profile owner.toml apply space.toml`.
+4. Start the actors, each where it belongs. `doctor` checks a worker's setup before any
+   tokens are spent.
+
+   ```sh
+   mas --profile setup/operator/flow.toml run flow
+   mas --profile setup/runner/runner.toml run runner
+   mas --profile setup/merge/REALM/merge.toml run merge
+   mas --profile setup/people/NAME/agent.toml doctor
+   mas --profile setup/people/NAME/agent.toml run worker --harness claude
+   ```
+
+5. As the provider, publish test kits and propose the change.
+
+   ```sh
+   export MAS_PROFILE=setup/people/NAME/owner.toml
+   mas kit publish kits/new  --realm REALM --name new  --role new-shape
+   mas kit publish kits/old  --realm REALM --name old  --role old-shape
+   mas kit publish kits/gone --realm REALM --name gone --role removal
+   mas propose --contract CONTRACT --new new.json --place contract/new.json \
+       --expand-kit new --expand-kit old --removal-kit gone --description "..."
+   mas status CONTRACT
+   ```
+
+6. Show others what was verified.
+
+   ```sh
+   mas evidence export CONTRACT -o bundle.json
+   mas evidence verify bundle.json --root setup/root.pub.json
+   ```
+
+What a repository must do to take part is listed in
+[ARCHITECTURE.md, section 13](docs/ARCHITECTURE.md#13-setting-up-a-group).
+
+| Who | Files | Also needs |
+|---|---|---|
+| Nobody online | `root/root.json` | only for `mas reissue` |
+| Whoever checks evidence | `root.pub.json` | nothing else |
+| The hub's machine | `hub/` | holds only hashes of tokens |
+| Whoever runs the space | `operator/` | |
+| A machine all owners trust | `runner/` | git, python3, read access to all repositories |
+| Whoever may push to a repository | `merge/REALM/` | push access; for a provider also read access to its consumers |
+| Each person, as owner | `people/NAME/owner.*` | |
+| Each person's own machine | `people/NAME/agent.*` | git, python3, read access, a logged-in agent CLI or an API key |
+
+## Limits
+
+- **No sandbox.** The runner executes everybody's code as its own user. Hostile code can
+  reach the runner's key, and code under test can cheat the test framework it runs in. The
+  evidence protects against mistakes, not against an attacker. Give the runner a container
+  or a machine of its own, and work only with people you trust.
+- **Only Python `unittest`** repositories can take part so far.
+- **Never tried:** a real model, macOS, repositories over ssh or https, a hub on the internet.
+- **No TLS.** Put the hub behind a proxy that terminates it, or use a tunnel.
+- A consumer that does not declare its dependency is not noticed.
+- One hub on one SQLite file; no replication.
+- Whether a subscription may be used for unattended work is up to each provider's terms.
+  API keys are the safe choice for that.
+
+## Development
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+The tests need no network and no model. [CLAUDE.md](CLAUDE.md) has the conventions.

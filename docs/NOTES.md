@@ -95,6 +95,13 @@ Honest limits recorded by the red team:
 | D23 | A policy the merge actor cannot follow | The realm stops and names the policy | Falling back to the older version revived laxer rules; found by review | Keep |
 | D24 | Who may speak for a realm | `realm` and `change` count only from an owner of that realm; one shared check for flow, merge actor and runner | Permissions are per role, so any owner could steer or block somebody else's contract; found by review | Until permissions are per realm |
 | D25 | Waivers | Settle nothing in v0.1 | An unsigned waiver let any merge actor open another realm's gate; found by review | Add a signed `waiver` statement when question 3 below is decided |
+| D26 | Consumers of a removal | The dependencies in force by the space's history, tried at the consumers' current main | Whoever may take a tuple could hide a consumer; and the commit where a consumer once adapted says nothing about its main today; found by review | Keep |
+| D27 | Which rejections use up a round | Only failures of the patch itself; stale bases, interrupted runs, strangers' patches and tests that fail without the patch do not | Correct work was exhausted by circumstances; found by review | Keep |
+| D28 | Participant | One 0600 profile (token, key path, pinned root key) per principal | One file to hand to a person; nothing else is needed to take part | Yes |
+| D29 | Group setup | Declarative manifest, `init` / `apply` / `reissue` | Idempotent; each owner can apply only their own part; root key stays offline | Yes |
+| D30 | Offline check | Evaluates the policies again instead of believing verdicts, and lists what it does not prove | A verdict is a claim of the merge actor | Keep |
+| D31 | Stopped worker | Releases its task; a killed one costs an attempt | A clean stop is no failure | Keep |
+| D32 | Change without a removal kit | `mas propose` refuses it unless told otherwise | Such a change can neither be finished nor amended | Keep |
 
 ## How the code was built, and what that says about it
 

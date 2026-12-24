@@ -12,5 +12,15 @@ rust-version = "1.80"
 [profile.dev]
 debug = "line-tables-only"
 
+# Tests and the demo sign and verify a lot; unoptimised cryptography takes half their time.
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+
+[profile.dev.package.ed25519-dalek]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
+
 [profile.release]
 lto = "thin"
