@@ -53,11 +53,13 @@
 //!   or `consume` guards changes nothing and gets no key.
 //! - `renew` sets the lease to run from now; doing so twice is harmless. So is
 //!   [`Client::put_blob`], which is content-addressed.
-//! - `release` is repeated only if no connection was made. Otherwise the call fails
-//!   with `Unavailable`: the lease may or may not have been given back. A repetition
-//!   could not tell, since it fails with `LeaseLost` in the first case.
+//! - `release` and `fail` are repeated only if no connection was made. Otherwise the
+//!   call fails with `Unavailable`: the lease may or may not have been given back. A
+//!   repetition could not tell, since it fails with `LeaseLost` in the first case. It
+//!   can do no harm either: a fence is good for one of them, so an attempt is never
+//!   counted twice.
 //! - **`claim` is repeated but is not idempotent.** If the answer to a successful claim
-//!   is lost, nobody knows the fence of that lease and nobody can renew, release or
+//!   is lost, nobody knows the fence of that lease and nobody can renew, end or
 //!   consume under it. The tuple stays leased until the lease expires, which counts as
 //!   an attempt (and dead-letters the tuple if it was the last one). The repetition
 //!   claims a different tuple or waits. Keep lease times short and renew.
@@ -374,6 +376,11 @@ impl Space for Client {
     async fn release(&self, id: u64, fence: u64, reason: &str) -> Result<()> {
         let body = wire::Release { id, fence, reason };
         self.post("release", &body, Repeat::IfNotSent).await
+    }
+
+    async fn fail(&self, id: u64, fence: u64, reason: &str) -> Result<()> {
+        let body = wire::Release { id, fence, reason };
+        self.post("fail", &body, Repeat::IfNotSent).await
     }
 
     async fn step(&self, step: &Step, timeout: Duration) -> Result<Option<Commit>> {

@@ -25,10 +25,22 @@ pub mod roles {
 /// sections 6 and 11.5 to 11.7.
 ///
 /// Every role may read everything and raise questions and problems. The kernel knows
-/// roles, not realms: these rules do not stop an owner or merge actor from touching
-/// another realm's tuples. Signatures do, for everything that decides a merge, but not for
-/// the fields in [`crate::SignedKind::UNBOUND`]: a merge actor can republish another
-/// realm's genuine merge record under another role, contract or target.
+/// roles, not realms: these rules do not stop an owner or merge actor from writing or
+/// taking another realm's tuples. Whoever acts on a tuple has to find out what it is worth:
+///
+/// - Of signed kinds, a tuple is worth what [`crate::Typed::verify`] says, whoever wrote it.
+///   What it does not cover is the word of the writer: the fields in
+///   [`crate::SignedKind::UNBOUND`], such as contract and target of a verdict that names no
+///   obligation, and the payload beside the envelope. A merge actor can republish another
+///   realm's genuine merge record with another `patch` or `task`.
+/// - `realm`, `change`, `obligation`, `task` and `dependency` are not signed, and yet
+///   something is decided by them. Realms and changes count if [`crate::written_by_owner`]
+///   and [`crate::check_change`] say so. An obligation is no evidence: every state but
+///   `proven` holds back the removal of the old behaviour, and `proven` counts only together
+///   with a valid merge record of the realm. A task gives nobody any rights, and the flow
+///   rules do not take one that another realm's merge actor wrote for their removal task.
+///   A dependency that another realm's owner withdraws is gone, however: if that happens
+///   before the fan-out, nobody waits for that consumer.
 pub fn standard_rules(space: &str) -> Vec<Rule> {
     use roles::*;
     use Verb::{Claim, Out, Take};

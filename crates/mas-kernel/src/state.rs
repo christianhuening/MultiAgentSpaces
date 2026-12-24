@@ -127,6 +127,7 @@ impl State {
             Change::Out { tuple }
             | Change::Claimed { tuple }
             | Change::Released { tuple, .. }
+            | Change::Failed { tuple, .. }
             | Change::Expired { tuple, .. }
             | Change::Dead { tuple } => vec![(tuple.id(), Some(tuple.clone()))],
             Change::Taken { tuple } | Change::Ttl { tuple } => vec![(tuple.id(), None)],

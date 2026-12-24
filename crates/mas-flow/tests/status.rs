@@ -2,17 +2,26 @@
 
 mod common;
 
+use std::time::Duration;
+
 use common::{commit, Setup, NOW};
 use mas_core::{OutOpts, Space, Step, Template, Tuple};
-use mas_demo::{names, CONTRACT};
+use mas_demo::{names, CONTRACT, TRUST_DOMAIN};
 use mas_flow::{status, Blocker, Removal, Status};
-use mas_trust::{Digest, FixtureRun, OnOff, Phase, TaskRole, TestResult};
+use mas_trust::{
+    sign_statement, Audience, BaseRef, Digest, Discharges, FixtureRun, KitRef, LogRef,
+    NonVacuityCounts, OnOff, OracleClass, Phase, Revocation, RunCounts, RunnerIdentity, Statement,
+    TaskRole, TestExecution, TestResult, TestsRef,
+};
 use mas_vocab::kinds::*;
-use mas_vocab::{obligation_key, out_kind, CommitId, Kind, KitSelector, DEFAULT_SPACE};
+use mas_vocab::{
+    obligation_key, out_kind, CommitId, Kind, KitSelector, DEFAULT_SPACE, FIRST_ROUND,
+};
 
 async fn look(s: &Setup) -> Status {
     // Anybody may ask, not only the rules.
-    status(&s.owner("carol"), CONTRACT).await.unwrap()
+    let carol = s.owner("carol");
+    status(&carol, s.world.verifier(), CONTRACT).await.unwrap()
 }
 
 /// The blockers, after checking that a pass indeed does not issue the removal.
@@ -109,20 +118,15 @@ async fn status_shows_work_in_progress() {
         policy: None,
     };
     let runner = s.handle(names::RUNNER);
-    // The content is not status's business, so any envelope will do.
-    let envelope = s.world.realm("b").unwrap().signed_policy.envelope.clone();
-    for (n, result) in [TestResult::Failed, TestResult::Passed]
-        .into_iter()
-        .enumerate()
-    {
-        let evidence = Evidence {
-            request: request(commit(5 + n as u32), Phase::Green, OnOff::Off),
-            result,
-            statement: Digest::of_bytes([n as u8]),
-            kit_manifest: Digest::of_bytes("kit"),
-            envelope: envelope.clone(),
-            log: Digest::of_bytes("log"),
-        };
+    let green = |n| request(commit(n), Phase::Green, OnOff::Off);
+    let failed = evidence(&s, green(5), TestResult::Failed);
+    let passed = evidence(&s, green(6), TestResult::Passed);
+    // Newer, but the runner did not sign it like this.
+    let lie = Evidence {
+        result: TestResult::Failed,
+        ..evidence(&s, green(7), TestResult::Passed)
+    };
+    for evidence in [failed, passed, lie] {
         out_kind(&runner, DEFAULT_SPACE, &evidence).await.unwrap();
     }
     let pending = request(commit(6), Phase::Regression, OnOff::On);
@@ -135,7 +139,7 @@ async fn status_shows_work_in_progress() {
     let realms: Vec<_> = status.consumers.iter().map(|c| c.realm.as_str()).collect();
     assert_eq!(realms, ["b", "c", "d"]);
     let o = status.consumers[0].obligation.as_ref().unwrap();
-    assert_eq!((o.state, o.round), (ObligationState::Open, 0));
+    assert_eq!((o.state, o.round), (ObligationState::Open, FIRST_ROUND));
 
     // The expand task was never worked off in this test.
     assert_eq!(status.tasks.len(), 4);
@@ -147,6 +151,9 @@ async fn status_shows_work_in_progress() {
     assert_eq!(status.pending[0].phase, Phase::Regression);
     assert_eq!(status.evidence.len(), 1, "only the newest");
     assert_eq!(status.evidence[0].result, TestResult::Passed);
+    assert_eq!(status.evidence[0].subject, commit(6));
+    assert_eq!(status.unverified.len(), 1);
+    assert_eq!(status.unverified[0].kind, Evidence::KIND);
 
     let printed = status.to_string();
     for part in [
@@ -156,16 +163,130 @@ async fn status_shows_work_in_progress() {
         "open to owner, attempt 0/5, claimed by agent-bob",
         "verify b adapt regression 0000000000 with pre-existing: waiting for a runner",
         "evidence b adapt green 0000000000 with pre-existing: PASSED",
+        "unverified evidence tuple ",
+        " by runner, about realm b: ",
     ] {
         assert!(printed.contains(part), "{part:?} missing in\n{printed}");
     }
     serde_json::to_string(&status).unwrap();
 }
 
+/// The runner's word on a request.
+fn evidence(s: &Setup, request: VerifyRequest, result: TestResult) -> Evidence {
+    let passed = result == TestResult::Passed;
+    let test = |yes: bool| Vec::from_iter(yes.then(|| "t.T.test".to_owned()));
+    let kit = Digest::of_bytes("kit");
+    let run = TestExecution {
+        result,
+        audience: Audience {
+            space_id: s.world.space_id().into(),
+        },
+        runner: RunnerIdentity {
+            identity: names::RUNNER.into(),
+            trust_domain: TRUST_DOMAIN.into(),
+        },
+        phase: request.phase,
+        kit: KitRef {
+            manifest_digest: kit.clone(),
+            role: "pre-existing".into(),
+            oracle: OracleClass::PreExisting,
+            author: names::RUNNER.into(),
+        },
+        tests: TestsRef {
+            tree_digest: Digest::of_bytes("tests"),
+            source_commit: Some(request.tests_from.to_string()),
+        },
+        fixture: request.fixture.clone(),
+        lineage: mas_trust::Lineage {
+            contract: request.contract.clone(),
+            target: request.target.clone(),
+        },
+        discharges: request.obligation.clone().map(|obligation| Discharges {
+            obligation,
+            attempt: 1,
+        }),
+        base: BaseRef {
+            commit: request.base.to_string(),
+        },
+        runs: RunCounts {
+            n: 1,
+            passed: passed.into(),
+        },
+        non_vacuity: NonVacuityCounts {
+            declared: 1,
+            executed: 1,
+            skipped: 0,
+        },
+        passed_tests: test(passed),
+        failed_tests: test(!passed),
+        policy: None,
+        log: LogRef { rev: 1 },
+        started_at: Default::default(),
+        finished_at: Default::default(),
+    };
+    let statement = Statement::test_execution(&request.realm, request.subject.as_str(), run);
+    let envelope = sign_statement(&statement, s.world.key(names::RUNNER).unwrap()).unwrap();
+    Evidence {
+        request,
+        result,
+        statement: envelope.statement_digest().unwrap(),
+        kit_manifest: kit,
+        envelope,
+        log: Digest::of_bytes("log"),
+    }
+}
+
+/// What people are told has merged is what a merge actor signed, by the newest trust policy.
+#[tokio::test]
+async fn merge_records_that_do_not_count_are_named_and_not_believed() {
+    let s = Setup::new().await;
+    let d1 = s.world.d1();
+    let key_b = s.world.key(&names::merge_actor("b")).unwrap();
+    let forged = s.signed_by(
+        key_b,
+        s.merge_record("a", TaskRole::Contract, d1, commit(1)),
+    );
+    let mut want = vec![s.plant("b", &forged).await];
+    let forged = MergeRecord {
+        role: TaskRole::Expand,
+        ..s.merge_record("a", TaskRole::Contract, "d9", commit(2))
+    };
+    want.push(s.plant("b", &forged).await);
+    let status = look(&s).await;
+    assert_eq!(status.changes[0].expanded, None);
+    let Removal::Blocked(by) = &status.changes[0].removal else {
+        panic!("{status}")
+    };
+    assert_eq!(by[0], Blocker::ExpandNotMerged);
+    let ids: Vec<_> = status.unverified.iter().map(|u| u.id).collect();
+    assert_eq!(ids, want);
+    let line = format!(
+        "unverified merge-record tuple {} by merge-b, about realm a: ",
+        want[0]
+    );
+    assert!(status.to_string().contains(&line), "{status}");
+
+    s.expand().await;
+    assert_eq!(look(&s).await.changes[0].expanded, Some(commit(0xa)));
+    let key_id = s.world.key(&names::merge_actor("a")).unwrap().key_id();
+    let distrust_from_rev = 0;
+    s.trust(names::ROOT, 2, |t| {
+        t.revoked.push(Revocation {
+            key_id,
+            distrust_from_rev,
+        })
+    })
+    .await;
+    let status = look(&s).await;
+    assert_eq!(status.changes[0].expanded, None);
+    assert_eq!(status.unverified.len(), 3);
+}
+
 #[tokio::test]
 async fn an_unknown_contract_has_an_empty_status() {
     let s = Setup::new().await;
-    let status = status(&s.flow(), "nothing").await.unwrap();
+    let verifier = s.world.verifier();
+    let status = status(&s.flow(), verifier, "nothing").await.unwrap();
     assert_eq!(status.head, None);
     assert!(status.changes.is_empty() && status.tasks.is_empty());
     assert!(status
@@ -190,7 +311,8 @@ fn broken(s: &Setup, kind: &str) -> Tuple {
             .field("contract", CONTRACT)
             .field("realm", "a")
             .field("role", "contract")
-            .field("target", s.world.d1()),
+            .field("target", s.world.d1())
+            .field("candidate", commit(9).as_str()),
         _ => t.field("contract", CONTRACT),
     }
 }
@@ -202,11 +324,10 @@ async fn ready_means_that_the_next_pass_issues_the_removal() {
         Question::KIND,
         Obligation::KIND,
         Dependency::KIND,
-        MergeRecord::KIND,
     ] {
         let s = Setup::fanned_out().await;
         let who = match kind {
-            Obligation::KIND | MergeRecord::KIND => s.handle(&names::merge_actor("b")),
+            Obligation::KIND => s.handle(&names::merge_actor("b")),
             _ => s.owner("carol"),
         };
         s.prove_all().await;
@@ -219,14 +340,11 @@ async fn ready_means_that_the_next_pass_issues_the_removal() {
         };
         assert_eq!(blockers(&s).await, [want], "{kind}");
 
-        // Merge records are there to stay.
-        if kind != MergeRecord::KIND {
-            let step = Step::new().take(Template::new(DEFAULT_SPACE, kind).id(id));
-            who.step(&step, NOW).await.unwrap().unwrap();
-            let removal = look(&s).await.changes[0].removal.clone();
-            assert_eq!(removal, Removal::Satisfiable, "{kind}");
-            assert_eq!(s.tick().await.removals.len(), 1, "{kind}");
-        }
+        let step = Step::new().take(Template::new(DEFAULT_SPACE, kind).id(id));
+        who.step(&step, NOW).await.unwrap().unwrap();
+        let removal = look(&s).await.changes[0].removal.clone();
+        assert_eq!(removal, Removal::Satisfiable, "{kind}");
+        assert_eq!(s.tick().await.removals.len(), 1, "{kind}");
     }
 }
 
@@ -273,12 +391,73 @@ async fn an_unreadable_tuple_the_gate_ignores_blocks_nothing() {
         (Question::KIND, "contract", "another"),
         (Question::KIND, "state", "closed"),
         (Problem::KIND, "state", "closed"),
-        // Nobody could withdraw it.
-        (MergeRecord::KIND, "realm", "b"),
+        // Looks like a record of the removal, but proves none. Nobody could withdraw it.
+        (MergeRecord::KIND, "realm", "a"),
     ] {
         let tuple = broken(&s, kind).field(field, value);
         actor.out(tuple, OutOpts::new()).await.unwrap();
     }
     assert_eq!(look(&s).await.changes[0].removal, Removal::Satisfiable);
     assert_eq!(s.tick().await.removals.len(), 1);
+}
+
+#[tokio::test]
+async fn a_merge_record_without_a_contract_is_reported() {
+    let s = Setup::new().await;
+    let actor = s.handle(&names::merge_actor("b"));
+    let mut ids = Vec::new();
+    let bare = || Tuple::new(DEFAULT_SPACE, MergeRecord::KIND).field("realm", "a");
+    for tuple in [bare(), bare().field("contract", 7)] {
+        ids.push(actor.out(tuple, OutOpts::new()).await.unwrap().tuple.id());
+    }
+    let other = bare().field("contract", "another");
+    actor.out(other, OutOpts::new()).await.unwrap();
+    let status = look(&s).await;
+    let found: Vec<_> = status.unreadable.iter().map(|u| u.id).collect();
+    assert_eq!(found, ids);
+    assert!(status.unreadable.iter().all(|u| u.contract.is_none()));
+}
+
+#[tokio::test]
+async fn a_removal_that_was_given_up_is_not_under_way() {
+    let s = Setup::fanned_out().await;
+    s.prove_all().await;
+    s.tick().await;
+    let alice = s.handle(&names::agent("alice"));
+    let live = Task::template().role(TaskRole::Contract);
+    let task = s.tasks(TaskRole::Contract).await.remove(0);
+    let ttl = Duration::from_secs(120);
+    while alice.rd(&live, NOW).await.unwrap().is_some() {
+        s.clock.advance(ttl);
+        let _ = alice.claim(&live, ttl, NOW).await.unwrap();
+    }
+    let status = look(&s).await;
+    assert_eq!(status.changes[0].removal, Removal::GivenUp);
+    assert!(status.to_string().contains("removal given up"), "{status}");
+    out_kind(&s.owner("alice"), DEFAULT_SPACE, &task.item)
+        .await
+        .unwrap();
+    assert_eq!(look(&s).await.changes[0].removal, Removal::Issued);
+}
+
+#[tokio::test]
+async fn a_waiver_and_a_change_nobody_vouches_for_are_named() {
+    let s = Setup::fanned_out().await;
+    s.set("b", ObligationState::Waived).await;
+    let forged = Change {
+        from: s.world.d1().into(),
+        to: "d9".into(),
+        ..s.world.change()
+    };
+    let bob = s.owner("bob");
+    let out = out_kind(&bob, DEFAULT_SPACE, &forged).await.unwrap();
+    let status = look(&s).await;
+    assert_eq!(status.changes.len(), 1);
+    let found: Vec<_> = status.unverified.iter().map(|u| u.id).collect();
+    assert_eq!(found, [out.tuple.id(), s.obligation("b").await.id()]);
+    let blocked = blockers(&s).await;
+    assert!(
+        matches!(&blocked[..], [Blocker::Obligations(o)] if o.len() == 3),
+        "{blocked:?}"
+    );
 }

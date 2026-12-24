@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use chrono::DateTime;
 use mas_core::{
-    Commit, Constraint, Envelope, MetaKey, OutOpts, OutResult, Space, SpaceError, Step, Stored,
-    Template, Tuple,
+    Commit, Constraint, Envelope, MetaKey, OutOpts, OutResult, Range, Space, SpaceError, Step,
+    Stored, Template, Tuple,
 };
 use mas_trust::{DsseEnvelope, Observed, Predicate, TrustError, VerifiedStatement, Verifier};
 
@@ -365,6 +365,43 @@ pub async fn scan_kind<T: Kind>(
         }
     }
     Ok(out)
+}
+
+/// All matches, however many there are, read `page` at a time.
+///
+/// For kinds that others can fill up with tuples that do not count: a scan that stops at a
+/// limit never gets to the ones that do. A single page is a snapshot at one revision. With
+/// more, `rev` is that of the first, whatever is added meanwhile is there or not, and a
+/// tuple that is replaced meanwhile can be there together with its successor.
+pub async fn scan_pages<T: Kind>(
+    space: &(impl Space + ?Sized),
+    template: &TemplateOf<T>,
+    page: usize,
+) -> Result<TypedSnapshot<T>, VocabError> {
+    if template.meta.contains_key(&MetaKey::Id) {
+        // Pages are told apart by id. A template about ids has to do with one page.
+        return scan_kind(space, template, usize::MAX).await;
+    }
+    let page = page.max(1);
+    let mut all = scan_kind(space, template, page).await?;
+    while all.truncated {
+        // Matches come in the order of their ids.
+        let last = all.items.last().map(Typed::id);
+        let last = last.max(all.malformed.last().map(|m| m.stored.id()));
+        let Some(last) = last.and_then(|id| i64::try_from(id).ok()) else {
+            break;
+        };
+        let newer = Range {
+            min: Some(last.saturating_add(1)),
+            max: None,
+        };
+        let rest = template.clone().meta(MetaKey::Id, Constraint::Range(newer));
+        let next = scan_kind(space, &rest, page).await?;
+        all.items.extend(next.items);
+        all.malformed.extend(next.malformed);
+        all.truncated = next.truncated;
+    }
+    Ok(all)
 }
 
 /// Replaces `old` by `new` in one step: takes exactly the tuple that was read and outs

@@ -20,10 +20,31 @@
 //! # Ok(()) }
 //! ```
 //!
+//! # Taking part from another process
+//!
+//! [`DemoWorld::open`] gives a second process the same world. It reads what `create` has
+//! left in the work directory:
+//!
+//! | Path | Contents |
+//! |---|---|
+//! | `repos/<realm>.git` | bare repository of each service |
+//! | `keys/<name>.json` | key pair of each actor, by the names in [`names`] |
+//! | `keys/root.pub.json` | the root **public** key, which verifiers pin: `{key_id, public}` |
+//! | `blobs/` | blob store with the kits' archives |
+//! | `world.json` | everything else: options, trust policy, realms with their policies, kits, contract versions, and where the scripted agents are. Written last, so it marks a complete world |
+//!
+//! Only the key files are secret. A participant needs the ones it signs with and no others,
+//! least of all `keys/root.json`: with that one missing everything but
+//! [`DemoWorld::key`]`(names::ROOT)` works.
+//!
+//! The directory cannot be moved, since the URLs of the repositories are absolute paths, and
+//! the scripted agents stay in the fixtures.
+//!
 //! **The keys are derived from public seeds.** They make runs reproducible and protect
 //! nothing.
 
 mod error;
+mod file;
 mod kits;
 pub mod names;
 mod policies;

@@ -19,6 +19,7 @@
 //! | `POST /v1/space/claim` | `{template, ttl_ms?, timeout_ms?}` | `Claimed` or `null` |
 //! | `POST /v1/space/renew` | `{id, fence, ttl_ms?}` | `Lease` |
 //! | `POST /v1/space/release` | `{id, fence, reason?}` | `null` |
+//! | `POST /v1/space/fail` | `{id, fence, reason?}` | `null` |
 //! | `POST /v1/space/step` | `{step, timeout_ms?}` | `Commit` or `null` |
 //! | `GET /v1/info` | | `{space_id, rev, principal: Principal}` |
 //! | `GET /v1/log?from=0&max=100` | role `admin` only | `[LogRecord]` with `rev > from` |

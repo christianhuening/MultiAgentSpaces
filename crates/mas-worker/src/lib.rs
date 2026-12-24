@@ -46,15 +46,17 @@
 //! A diff is not published if it adds the worker's own signing key or any other key file,
 //! or the value of an environment variable whose name looks like a credential's, or one of
 //! [`WorkerConfig::secrets`]. What the diff's removed or context lines contain as well does
-//! not count, since the repository has it already. This catches accidents; an encoded value
-//! is not recognised.
+//! not count, since the repository has it already. The worker's own key is recognised as raw
+//! bytes, in hexadecimal and in base64, all others only as they are. This catches accidents,
+//! not an agent that hides what it gives away.
 //!
 //! # Failure
 //!
 //! | The run ends with | Task | Also |
 //! |---|---|---|
 //! | patch | consumed in the step that outs `patch` and `usage` | |
-//! | failure, empty diff, wall-clock limit | released with the reason | `usage` if the agent ran |
+//! | the agent ran, but there is no patch: it failed, changed nothing, reached the wall-clock limit or added a secret | failed with the reason: **counts as an attempt** | `usage` |
+//! | failure before the agent's model did anything: no repository, provider out of reach, login expired ([`HarnessEvent::Unavailable`](mas_harness::HarnessEvent::Unavailable)) | released with the reason | |
 //! | limit hit, refusal | released | `usage`, `capacity{state: limit}` |
 //! | lease lost | not touched | `usage` |
 //! | worker cancelled | **not** released: the lease runs out and counts as an attempt | `usage` |
@@ -63,13 +65,12 @@
 //! for [`WorkerConfig::finish_timeout`]. A `usage` tuple carries a dedup key per claim, so
 //! none is recorded twice. A longer limit is never replaced by a shorter one.
 //!
-//! Releasing a task never counts as an attempt in the kernel, so the kernel's attempt
-//! counter does not bound failures that are reported this way. The worker therefore keeps
-//! its own count per task: it waits longer after every failure
-//! ([`WorkerConfig::failure_backoff`]) and leaves the task alone after
-//! [`WorkerConfig::max_failures`] runs of the agent. A failure before the agent starts
-//! costs nothing and only makes the worker wait. The count is lost with the process and not
-//! shared.
+//! Failed runs are counted by the space, whichever worker made them: it makes everybody
+//! wait longer after each and gives the task up after its `max_attempts`. Releasing a task
+//! counts nothing, so what the worker releases it has to remember itself: it waits longer
+//! each time ([`WorkerConfig::failure_backoff`]) and leaves a task alone that the model
+//! declined [`WorkerConfig::max_refusals`] times. This memory is lost with the process and
+//! not shared.
 
 mod config;
 mod job;

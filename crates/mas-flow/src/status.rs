@@ -2,16 +2,22 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::{Mutex, PoisonError};
 
 use mas_core::{Lease, Space};
-use mas_trust::{Phase, TaskRole, TestResult};
+use mas_trust::{Phase, TaskRole, TestResult, Verifier};
 use mas_vocab::kinds::{Evidence, Lineage, ObligationState, OpenTo, VerifyRequest};
 use mas_vocab::{CommitId, Field, Kind, VocabError, DEFAULT_SPACE};
 use serde::Serialize;
 
-use crate::world::{Blocker, Scanner, Unreadable, World};
+use crate::world::{Blocker, Scanner, Unreadable, Unverified, World};
 
 /// A snapshot of everything about one contract. `Display` prints it for operators.
+///
+/// Merges and test results are reported only as far as signatures vouch for them, and changes
+/// only if an owner of a realm that provides the contract proposed them. Whatever claims to be
+/// one and is not is listed under `unverified`, and so is an obligation marked as waived. The
+/// rest stands as it is in the space.
 ///
 /// Each kind of tuple is read at its own revision, the first one being `rev`: while the
 /// space is busy, parts of the snapshot can be a few revisions apart.
@@ -23,7 +29,7 @@ pub struct Status {
     pub rev: u64,
     /// Current version, if the contract is known.
     pub head: Option<String>,
-    /// All changes, oldest first.
+    /// All changes that count, oldest first.
     pub changes: Vec<ChangeStatus>,
     /// Realms that depend on the contract or have an obligation, by name.
     pub consumers: Vec<RealmStatus>,
@@ -31,7 +37,7 @@ pub struct Status {
     pub tasks: Vec<TaskStatus>,
     /// Requests the runner has not answered.
     pub pending: Vec<RequestStatus>,
-    /// The newest evidence for each realm, role, phase and kit.
+    /// The newest valid evidence for each realm, role, phase and kit.
     pub evidence: Vec<EvidenceStatus>,
     /// Loci of open questions on the contract.
     pub questions: Vec<String>,
@@ -39,6 +45,9 @@ pub struct Status {
     pub problems: Vec<String>,
     /// Tuples left out because they do not follow the vocabulary.
     pub unreadable: Vec<Unreadable>,
+    /// Merge records, evidence and changes left out, and obligations said to be waived,
+    /// because nobody entitled to them vouches for them.
+    pub unverified: Vec<Unverified>,
 }
 
 /// One change of the contract.
@@ -66,6 +75,9 @@ pub enum Removal {
     Satisfiable,
     /// The task was created.
     Issued,
+    /// The task was created and given up after too many failed attempts, and nobody has put
+    /// it out again. The rules raise a problem when that happens.
+    GivenUp,
     /// The removal has merged as this commit.
     Merged(CommitId),
 }
@@ -111,7 +123,7 @@ pub struct TaskStatus {
     pub open_to: OpenTo,
     /// Who holds it, until when.
     pub lease: Option<Lease>,
-    /// How many leases on it have expired.
+    /// How many attempts at it have failed or ended with an expired lease.
     pub attempt: u32,
     /// After how many it is given up.
     pub max_attempts: u32,
@@ -137,7 +149,8 @@ pub struct RequestStatus {
     pub claimed_by: Option<String>,
 }
 
-/// A test result. What the tuple says; signatures are not checked here.
+/// A test result, signed by a trusted runner. Whether it satisfies a policy is for the merge
+/// actor to say.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct EvidenceStatus {
     /// Realm tested.
@@ -155,17 +168,27 @@ pub struct EvidenceStatus {
 }
 
 /// [`status_in`] the space `dev`.
-pub async fn status(space: &(impl Space + ?Sized), contract: &str) -> Result<Status, VocabError> {
-    status_in(space, DEFAULT_SPACE, contract).await
+pub async fn status(
+    space: &(impl Space + ?Sized),
+    verifier: &Verifier,
+    contract: &str,
+) -> Result<Status, VocabError> {
+    status_in(space, verifier, DEFAULT_SPACE, contract).await
 }
 
-/// Where the contract stands in the named space. Only reads.
+/// Where the contract stands in the named space. Only reads. Signatures are checked by
+/// `verifier`, or by the newest trust policy in the space if its root signed a newer one.
 pub async fn status_in(
     space: &(impl Space + ?Sized),
+    verifier: &Verifier,
     space_name: &str,
     contract: &str,
 ) -> Result<Status, VocabError> {
-    let mut world = World::read(space, space_name, Some(contract)).await?;
+    let verifier = Mutex::new(verifier.clone());
+    let mut world = World::read(space, space_name, Some(contract), &verifier).await?;
+    let verifier = verifier
+        .into_inner()
+        .unwrap_or_else(PoisonError::into_inner);
     let mut scan = Scanner {
         space,
         rev: None,
@@ -182,6 +205,7 @@ pub async fn status_in(
         .all(Evidence::template_in(space_name).contract(contract))
         .await?;
     world.unreadable = scan.unreadable;
+    let mut unverified = std::mem::take(&mut world.unverified);
 
     let mut changes = Vec::new();
     for change in &world.changes {
@@ -192,7 +216,11 @@ pub async fn status_in(
         let removal = if let Some(commit) = merged(TaskRole::Contract) {
             Removal::Merged(commit)
         } else if world.removal_issued(space, change).await? {
-            Removal::Issued
+            let role = TaskRole::Contract;
+            match world.given_up(space, change, role).await? {
+                Some(_) => Removal::GivenUp,
+                None => Removal::Issued,
+            }
         } else {
             match world.blockers(change) {
                 b if b.is_empty() => Removal::Satisfiable,
@@ -249,6 +277,11 @@ pub async fn status_in(
     // In order of creation, so the newest stays.
     let mut newest = BTreeMap::new();
     for e in evidence {
+        if let Err(error) = e.verify(&verifier) {
+            let r = &e.request;
+            unverified.push(Unverified::new(&e, &r.realm, &r.contract, &error));
+            continue;
+        }
         let r = e.item.request;
         let kit = r.kit.to_string();
         newest.insert(
@@ -276,6 +309,7 @@ pub async fn status_in(
         questions: world.questions.iter().map(|q| q.locus.clone()).collect(),
         problems: world.problems.iter().map(|p| p.key.clone()).collect(),
         unreadable: world.unreadable,
+        unverified,
     })
 }
 
@@ -310,6 +344,7 @@ impl fmt::Display for Removal {
             }
             Removal::Satisfiable => f.write_str("ready to be issued"),
             Removal::Issued => f.write_str("issued"),
+            Removal::GivenUp => f.write_str("given up"),
             Removal::Merged(commit) => write!(f, "merged as {}", short(commit.as_str())),
         }
     }
@@ -400,6 +435,13 @@ impl fmt::Display for Status {
         }
         for u in &self.unreadable {
             writeln!(f, "  unreadable {} tuple {}: {}", u.kind, u.id, u.error)?;
+        }
+        for u in &self.unverified {
+            writeln!(
+                f,
+                "  unverified {} tuple {} by {}, about realm {}: {}",
+                u.kind, u.id, u.author, u.realm, u.error
+            )?;
         }
         Ok(())
     }

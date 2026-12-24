@@ -45,6 +45,7 @@ pub struct Renew {
     pub ttl_ms: u64,
 }
 
+/// Body of `release` and of `fail`.
 #[derive(Serialize)]
 pub struct Release<'a> {
     pub id: u64,

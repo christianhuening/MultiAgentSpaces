@@ -52,12 +52,13 @@ pub struct WorkerConfig {
     pub limit_max: Duration,
     /// Longest time between two looks for work while idle; new tasks are noticed at once.
     pub poll_interval: Duration,
-    /// Failed runs of the agent after which this worker leaves a task alone. Failures
-    /// before the agent starts, such as a git host that is down, cost nothing and do not
-    /// count.
-    pub max_failures: u32,
-    /// Pause before trying a task again after its first failure; doubles with each further
-    /// one, up to an hour, or five minutes if the agent did not even start.
+    /// Refusals by the model after which this worker leaves a task alone. Runs of the agent
+    /// that fail are counted by the space instead, for all workers together.
+    pub max_refusals: u32,
+    /// Pause before trying a task again that was released because the model declined it or
+    /// because something failed before the agent's model did anything; doubles with each
+    /// further time, up to an hour or five minutes respectively. After a failed run it is the
+    /// space that makes everybody wait.
     pub failure_backoff: Duration,
     /// Values that must not appear in a patch, in addition to those of environment
     /// variables with credential-like names: for example a space token read from a file.
@@ -95,7 +96,7 @@ impl WorkerConfig {
             limit_default: Duration::from_secs(15 * 60),
             limit_max: Duration::from_secs(8 * 24 * 60 * 60),
             poll_interval: Duration::from_secs(5),
-            max_failures: 5,
+            max_refusals: 5,
             failure_backoff: Duration::from_secs(5),
             secrets: Vec::new(),
         }
@@ -118,8 +119,8 @@ impl WorkerConfig {
         if self.renew_interval >= self.lease_ttl {
             return Err("renew_interval must be shorter than lease_ttl".into());
         }
-        if self.max_failures == 0 {
-            return Err("max_failures is zero".into());
+        if self.max_refusals == 0 {
+            return Err("max_refusals is zero".into());
         }
         Ok(())
     }

@@ -528,6 +528,11 @@ impl Space for Handle {
         call(&self.tx, move |e| e.release(&who, id, fence, &reason)).await
     }
 
+    async fn fail(&self, id: u64, fence: u64, reason: &str) -> Result<()> {
+        let (who, reason) = (self.who.clone(), reason.to_owned());
+        call(&self.tx, move |e| e.fail(&who, id, fence, &reason)).await
+    }
+
     async fn step(&self, step: &Step, timeout: Duration) -> Result<Option<Commit>> {
         let who = self.who.clone();
         let step = Arc::new(step.clone());

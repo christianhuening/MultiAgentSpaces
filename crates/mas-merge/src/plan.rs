@@ -26,7 +26,21 @@ fn applies(line: &RequireLine, role: TaskRole) -> bool {
 
 /// States in which an obligation can still be proven.
 pub(crate) fn provable(state: ObligationState) -> bool {
-    matches!(state, ObligationState::Open | ObligationState::Stalled)
+    ObligationState::PROVABLE.contains(&state)
+}
+
+/// How the provider's old path is set in the runs for a line; `None` means they need no
+/// fixture.
+fn old_path(line: &RequireLine, role: TaskRole) -> Option<OnOff> {
+    match line.fixture_old_path {
+        Some(setting) => Some(setting),
+        // Section 11.4: only the regression run gets the old behaviour.
+        None if role == TaskRole::Adapt && line.phase != Phase::Regression => Some(OnOff::Off),
+        None if role == TaskRole::Adapt => Some(OnOff::On),
+        // A removal must hold even where the old behaviour could be had.
+        None if line.kit.is_some() => Some(OnOff::On),
+        None => None,
+    }
 }
 
 /// A deferral because of a line that no request can answer. Judging a patch by it would turn
@@ -35,27 +49,32 @@ fn unanswerable(name: &str, why: impl std::fmt::Display) -> Halt {
     Halt::Defer(format!("{name} cannot be answered: {why}"))
 }
 
-/// A `control` line needs a `green` line over the same tests as soon as there are any green
-/// lines (section 4.4).
-fn check_pairs(controls: &[Line], greens: &[Line]) -> Result<(), Halt> {
-    let is = |l: &&Line, phase, expect| l.line.phase == phase && l.line.expect == expect;
-    let mut greens = greens
-        .iter()
-        .filter(|l| is(l, Phase::Green, TestResult::Passed))
-        .peekable();
-    if greens.peek().is_none() {
-        return Ok(());
+/// Every `control` line needs a `green` line (section 4.4): one whose run differs from its
+/// own in nothing but the patch. This compares the runs that will be asked for.
+fn check_pairs(controls: &[Line], greens: &[Line], role: TaskRole) -> Result<(), Halt> {
+    let is_control =
+        |l: &&Line| l.line.phase == Phase::Control && l.line.expect == TestResult::Failed;
+    let is_green = |l: &&Line| {
+        l.line.phase == Phase::Green
+            && l.line.expect == TestResult::Passed
+            && l.line.subject == SubjectSelector::Candidate
+    };
+    for control in controls.iter().filter(is_control) {
+        let greens: Vec<_> = greens.iter().filter(is_green).map(|g| g.line).collect();
+        let same_kit = |g: &&RequireLine| g.kit == control.line.kit;
+        let same_path = |g: &RequireLine| old_path(g, role) == old_path(control.line, role);
+        let why = if greens.is_empty() {
+            "there is no green line for the candidate"
+        } else if !greens.iter().any(same_kit) {
+            "no green line is about the same kit"
+        } else if !greens.iter().copied().filter(same_kit).any(same_path) {
+            "no green line for that kit has the same setting of the old path"
+        } else {
+            continue;
+        };
+        return Err(unanswerable(&control.name, why));
     }
-    let mut controls = controls
-        .iter()
-        .filter(|l| is(l, Phase::Control, TestResult::Failed));
-    match controls.find(|c| !greens.clone().any(|g| g.line.kit == c.line.kit)) {
-        Some(control) => {
-            let why = "no green line is about the same kit";
-            Err(unanswerable(&control.name, why))
-        }
-        None => Ok(()),
-    }
+    Ok(())
 }
 
 /// Adds a request, or raises the runs of the one that asks for the same.
@@ -143,14 +162,14 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             let expanded = self
                 .merged(verifier, &change.realm, role, contract, target)
                 .await?;
-            let Some(provider) = expanded.first() else {
+            let Some(provider) = expanded else {
                 return Err(Halt::Defer(format!(
                     "realm {} has not merged its expand patch",
                     change.realm
                 )));
             };
             FixtureRef {
-                realm: provider.realm.clone(),
+                realm: provider.realm,
                 commit: provider.candidate.to_string(),
             }
         } else {
@@ -173,8 +192,8 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             let why = format!("the policy has no line for {role:?} patches");
             return Err(Halt::Defer(why));
         }
-        check_pairs(&lines, &lines)?;
-        check_pairs(&all[lines.len()..], &all)?;
+        check_pairs(&lines, &lines, patch.role)?;
+        check_pairs(&all[lines.len()..], &all, patch.role)?;
         if patch.role == TaskRole::Contract {
             // Consumers' runs cannot tell a removal from a change that does nothing, and
             // the kit cannot tell whether consumers still work (section 6 step 6). Without
@@ -236,16 +255,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
                 }
                 continue;
             }
-            let old_path = match line.fixture_old_path {
-                Some(setting) => Some(setting),
-                // Section 11.4: only the regression run gets the old behaviour.
-                None if adapting && line.phase != Phase::Regression => Some(OnOff::Off),
-                None if adapting => Some(OnOff::On),
-                // A removal must hold even where the old behaviour could be had.
-                None if line.kit.is_some() => Some(OnOff::On),
-                None => None,
-            };
-            let fixture = old_path.map(|old_path| FixtureRun {
+            let fixture = old_path(line, patch.role).map(|old_path| FixtureRun {
                 realm: fixture.realm.clone(),
                 commit: fixture.commit.clone(),
                 old_path,
@@ -347,7 +357,8 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         Ok(kit)
     }
 
-    /// The merge records of all consumers. None may still have to adapt.
+    /// The merge records of all consumers. None may still have to adapt, and that somebody
+    /// wrote that one need not (`waived`) is not enough: no owner has signed it.
     async fn consumers(
         &self,
         rules: &Rules,
@@ -364,9 +375,6 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
                     obligation.realm, obligation.state
                 )));
             }
-            if obligation.state != ObligationState::Proven {
-                continue;
-            }
             let merged = self
                 .merged(
                     &rules.verifier,
@@ -376,8 +384,8 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
                     &patch.target,
                 )
                 .await?;
-            match merged.into_iter().next_back() {
-                Some(record) => records.push(record.item),
+            match merged {
+                Some(record) => records.push(record),
                 None => {
                     return Err(Halt::Defer(format!(
                         "no valid merge record for realm {}",

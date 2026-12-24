@@ -1,30 +1,33 @@
 //! The rules and the loop that applies them.
 
 use std::fmt;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::future::select_all;
-use mas_core::{Commit, Constraint, MetaKey, Range, Space, SpaceError, Step, Template, Timestamp};
-use mas_trust::{FixtureRef, TaskRole};
+use mas_core::{
+    Commit, Constraint, MetaKey, OutOpts, Range, Space, SpaceError, Step, Template, Timestamp,
+};
+use mas_trust::{FixtureRef, TaskRole, Verifier};
 use mas_vocab::kinds::{
     Change, Dependency, IssueState, MergeRecord, Obligation, ObligationState, OpenTo, Problem,
-    Question, Task,
+    Question, Realm, Task, TrustPolicy,
 };
-use mas_vocab::{Kind, StepExt, Typed, VocabError, DEFAULT_SPACE};
+use mas_vocab::{Kind, StepExt, Typed, VocabError, DEFAULT_SPACE, FIRST_ROUND};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::briefs;
-use crate::world::{Duty, Unreadable, World};
-
-/// The round in which every obligation and task created by the rules starts.
-pub const FIRST_ROUND: u32 = 0;
+use crate::world::{Duty, Unreadable, Unverified, World};
 
 /// A step that cannot commit now is tried again in the next pass.
 const NOW: Duration = Duration::ZERO;
 
 /// Changes to these kinds can give the rules something to do.
-const WATCHED: [&str; 7] = [
+const WATCHED: [&str; 9] = [
+    // Can make a merge record or change count, or no longer count.
+    TrustPolicy::KIND,
+    Realm::KIND,
     Change::KIND,
     MergeRecord::KIND,
     Dependency::KIND,
@@ -70,19 +73,22 @@ pub struct Tick {
     /// Keys of the obligations created, each with its adapt task.
     pub fanned_out: Vec<String>,
     /// Keys of the tasks opened to delegates, including those created again because the
-    /// owner's had been given up after too many expired leases.
+    /// owner's had been given up after too many failed attempts.
     pub stalled: Vec<String>,
     /// Keys of the removal tasks created. If several copies under the same principal
     /// issue one at the same moment, each may report it; the task exists once.
     pub removals: Vec<String>,
     /// Keys of the problems raised: about dependencies that came too late, and about tasks
-    /// that delegates have worn out too.
+    /// given up for which nobody else is left, neither delegates nor another realm.
     pub problems: Vec<String>,
     /// What could not be done for a reason of its own, e.g. a brief over the size limit.
     /// The rest of the pass went on.
     pub failures: Vec<String>,
     /// Tuples that were ignored because they do not follow the vocabulary.
     pub unreadable: Vec<Unreadable>,
+    /// Merge records, changes and waivers that were ignored because nobody entitled to them
+    /// vouches for them.
+    pub unverified: Vec<Unverified>,
     /// Time until the next unclaimed task stalls, if there is one.
     pub next_stall: Option<Duration>,
 }
@@ -152,13 +158,21 @@ fn is_temporary(e: &VocabError) -> bool {
 #[derive(Debug, Clone)]
 pub struct Rules<S> {
     space: S,
+    /// Shared, so that no clone goes back to an older trust policy.
+    verifier: Arc<Mutex<Verifier>>,
     config: FlowConfig,
 }
 
 impl<S: Space> Rules<S> {
-    /// The rules on `space`.
-    pub fn new(space: S, config: FlowConfig) -> Self {
-        Rules { space, config }
+    /// The rules on `space`. Merge records count only if `verifier`, which is pinned to the
+    /// root key, accepts them. Every pass adopts the newest trust policy in the space that
+    /// the root signed; there is no way back to an older one.
+    pub fn new(space: S, verifier: Verifier, config: FlowConfig) -> Self {
+        Rules {
+            space,
+            verifier: Arc::new(Mutex::new(verifier)),
+            config,
+        }
     }
 
     /// The settings.
@@ -189,6 +203,9 @@ impl<S: Space> Rules<S> {
                     }
                     for u in &tick.unreadable {
                         debug!(id = u.id, kind = %u.kind, error = %u.error, "ignored a tuple");
+                    }
+                    for u in &tick.unverified {
+                        debug!(id = u.id, kind = %u.kind, error = %u.error, "not believed");
                     }
                     let wait = tick.next_stall.unwrap_or(Duration::MAX);
                     let wait = wait.max(Duration::from_millis(1)).min(self.config.resync);
@@ -221,10 +238,11 @@ impl<S: Space> Rules<S> {
     /// Never waits. What a pass creates is taken up by the next one, so repeat it until
     /// [`Tick::is_idle`] to reach a fixed point.
     pub async fn tick(&self) -> Result<Tick, VocabError> {
-        let world = World::read(&self.space, &self.config.space, None).await?;
+        let world = World::read(&self.space, &self.config.space, None, &self.verifier).await?;
         let mut tick = Tick {
             rev: world.rev,
             unreadable: world.unreadable.clone(),
+            unverified: world.unverified.clone(),
             ..Tick::default()
         };
         for change in world.changes.iter().filter(|c| c.breaking) {
@@ -302,7 +320,7 @@ impl<S: Space> Rules<S> {
             state: ObligationState::Open,
             round: FIRST_ROUND,
         };
-        let head = world.merges.iter().rev().find(|m| m.realm == *realm);
+        let head = world.last_merge_into(realm);
         let task = Task {
             realm: realm.clone(),
             contract: contract.clone(),
@@ -357,17 +375,10 @@ impl<S: Space> Rules<S> {
             .obligations
             .iter()
             .filter(|o| o.contract == *contract && o.target == *target)
-            .map(|o| briefs::Consumer {
-                realm: &o.realm,
-                merged: match o.state {
-                    ObligationState::Waived => None,
-                    _ => world
-                        .merged(&o.realm, TaskRole::Adapt, contract, target)
-                        .map(|m| &m.item),
-                },
-            })
+            .filter_map(|o| world.merged(&o.realm, TaskRole::Adapt, contract, target))
+            .map(|m| &m.item)
             .collect();
-        let head = world.merges.iter().rev().find(|m| m.realm == change.realm);
+        let head = world.last_merge_into(&change.realm);
         let task = Task {
             realm: change.realm.clone(),
             contract: contract.clone(),
@@ -380,11 +391,23 @@ impl<S: Space> Rules<S> {
             base_hint: Some(head.unwrap_or(expand).candidate.clone()),
             fixture: None,
         };
+        let mut step = world.gate(change, expand);
+        // Whoever wrote a task under this key beforehand, its brief is not this one. One that
+        // is held stays until its holder is done with it.
+        let free = |t: &&Typed<Task>| {
+            let e = &t.envelope;
+            !e.dead && e.lease.is_none() && e.not_before.is_none()
+        };
+        let same = world.tasks.iter().filter(|t| t.key() == task.key());
+        for other in same.filter(free) {
+            step = step.take(other.this());
+        }
         // The guards alone would let a second task through once the first has been worked
-        // on without success. The key does not: it is good for one commit, ever.
-        let step = world
-            .gate(change)
-            .out_kind(&self.config.space, &task)?
+        // on without success. The step's key does not: it is good for one commit, ever. So
+        // that this commit has the task in it, the task goes without a dedup key: another
+        // one that holds it would be taken for it.
+        let step = step
+            .out_with(task.to_tuple(&self.config.space)?, OutOpts::new())
             .idem(format!("flow/removal/{}/{contract}/{target}", change.realm));
         if let Some(commit) = self.step(&step).await? {
             if commit.rev > world.rev {
@@ -394,8 +417,14 @@ impl<S: Space> Rules<S> {
         Ok(())
     }
 
-    /// Rule 2, for all adapt tasks.
+    /// Rule 2, for all tasks.
     async fn stall(&self, world: &World, tick: &mut Tick) -> Result<(), VocabError> {
+        for change in &world.changes {
+            for role in [TaskRole::Expand, TaskRole::Contract] {
+                let done = self.report_dead(world, change, role, tick).await;
+                note(tick, format!("{role:?} work on {}", change.contract), done)?;
+            }
+        }
         for task in &world.tasks {
             if task.role == TaskRole::Adapt && task.envelope.dead {
                 let done = self.replace_dead(world, task, tick).await;
@@ -415,7 +444,7 @@ impl<S: Space> Rules<S> {
         let now = self.hub_time().await?;
         for task in waiting {
             let due = task.envelope.created_at.after(self.config.stall_after);
-            // While it backs off after an expired lease it can be neither claimed nor taken.
+            // While it backs off after a failed attempt it can be neither claimed nor taken.
             let due = due.max(task.envelope.not_before.unwrap_or(due));
             if due > now {
                 let left = due.since(now);
@@ -447,9 +476,10 @@ impl<S: Space> Rules<S> {
         Ok(())
     }
 
-    /// For an adapt task given up after too many expired leases, which can be neither
-    /// claimed nor taken any more: if the owner's agents wore it out, delegates get a new
-    /// one, whatever its age. If delegates did too, that is a problem for people.
+    /// For an adapt task given up after too many attempts that failed or whose lease
+    /// expired, which can be neither claimed nor taken any more: if the owner's agents wore
+    /// it out, delegates get a new one, whatever its age. If delegates did too, that is a
+    /// problem for people.
     async fn replace_dead(
         &self,
         world: &World,
@@ -495,20 +525,26 @@ impl<S: Space> Rules<S> {
             }
             return Ok(());
         }
-        let key = dead.key();
-        let problem = Problem {
-            key: Problem::key_for(&dead.contract, &format!("given-up:{key}")),
-            state: IssueState::Open,
-            text: format!(
-                "Task {key} was given up: {} leases on it expired without a result, although \
-                 delegates could claim it too. Find out why, then put the task out again or \
-                 have the obligation {} waived, and close this problem.",
-                dead.envelope.attempt,
-                obligation.key()
-            ),
-        };
+        let problem = given_up(dead, "although delegates could claim it too");
         self.raise(guards.read(obligation.this()), problem, tick)
             .await
+    }
+
+    /// The same for the provider's own tasks. No delegates are asked to do its work, so when
+    /// one is given up that is a problem at once: the migration would end there, and nothing
+    /// else would say so.
+    async fn report_dead(
+        &self,
+        world: &World,
+        change: &Typed<Change>,
+        role: TaskRole,
+        tick: &mut Tick,
+    ) -> Result<(), VocabError> {
+        let Some(dead) = world.given_up(&self.space, change, role).await? else {
+            return Ok(());
+        };
+        let problem = given_up(dead, "and the change cannot go on without it");
+        self.raise(world.no_news(change, role), problem, tick).await
     }
 
     /// Outs a problem under the guards, unless it was raised before, closed or not.
@@ -538,13 +574,28 @@ impl<S: Space> Rules<S> {
     }
 }
 
+/// The problem that a task was given up. It is about this tuple: if the task is put out
+/// again and given up again, that is another one.
+fn given_up(dead: &Typed<Task>, but: &str) -> Problem {
+    let key = dead.key();
+    Problem {
+        key: Problem::key_for(&dead.contract, &format!("given-up:{key}#{}", dead.id())),
+        state: IssueState::Open,
+        text: format!(
+            "Task {key} was given up: {} attempts at it failed or were never finished, {but}. \
+             Find out why, then put the task out again and close this problem.",
+            dead.envelope.attempt
+        ),
+    }
+}
+
 /// The obligation an adapt task is for, if it can still be proven. It may be stalled
 /// already, if a later round was opened to the owner only.
 fn provable<'a>(world: &'a World, task: &Task) -> Option<&'a Typed<Obligation>> {
     world
         .obligation(&task.contract, &task.realm)
         .filter(|o| o.target == task.target)
-        .filter(|o| matches!(o.state, ObligationState::Open | ObligationState::Stalled))
+        .filter(|o| ObligationState::PROVABLE.contains(&o.state))
 }
 
 /// Keeps an error with one item from stopping the pass.

@@ -204,8 +204,18 @@ impl Setup {
             .collect()
     }
 
+    /// The reasons given with tasks that were returned without counting an attempt.
     pub async fn release_reasons(&self) -> Vec<String> {
-        let events = self.events_of(EventKind::Released, "task").await;
+        self.reasons(EventKind::Released).await
+    }
+
+    /// The reasons given with attempts that count.
+    pub async fn fail_reasons(&self) -> Vec<String> {
+        self.reasons(EventKind::Failed).await
+    }
+
+    async fn reasons(&self, kind: EventKind) -> Vec<String> {
+        let events = self.events_of(kind, "task").await;
         events.into_iter().map(|e| e.reason.unwrap()).collect()
     }
 
@@ -372,6 +382,9 @@ impl Space for Faulty {
     }
     async fn release(&self, id: u64, fence: u64, reason: &str) -> Result<()> {
         self.inner()?.release(id, fence, reason).await
+    }
+    async fn fail(&self, id: u64, fence: u64, reason: &str) -> Result<()> {
+        self.inner()?.fail(id, fence, reason).await
     }
     async fn step(&self, step: &Step, timeout: Duration) -> Result<Option<Commit>> {
         let commit = self.inner()?.step(step, timeout).await?;

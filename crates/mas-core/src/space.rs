@@ -125,6 +125,11 @@ pub trait Space: Send + Sync {
     /// Gives a held lease back without counting an attempt.
     async fn release(&self, id: u64, fence: u64, reason: &str) -> Result<()>;
 
+    /// Gives a held lease back and counts the attempt: the tuple changes as if the lease
+    /// had run out, so it backs off, or is dead-lettered if that was the last attempt.
+    /// For work that was done and came to nothing.
+    async fn fail(&self, id: u64, fence: u64, reason: &str) -> Result<()>;
+
     /// Waits until all guards hold at one instant, then applies all ops atomically.
     /// Fails at once, rather than waiting, when a `consume` or `holds` guard names a
     /// lease that is not held.
@@ -166,6 +171,9 @@ macro_rules! forward {
             }
             async fn release(&self, id: u64, fence: u64, reason: &str) -> Result<()> {
                 (**self).release(id, fence, reason).await
+            }
+            async fn fail(&self, id: u64, fence: u64, reason: &str) -> Result<()> {
+                (**self).fail(id, fence, reason).await
             }
             async fn step(&self, step: &Step, timeout: Duration) -> Result<Option<Commit>> {
                 (**self).step(step, timeout).await

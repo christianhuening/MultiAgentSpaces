@@ -92,6 +92,43 @@ async fn every_operation_round_trips() {
 }
 
 #[tokio::test]
+async fn a_failure_counts_and_dead_letters_over_http() {
+    let server = server().await;
+    let ann = server.client(ANN);
+    let opts = OutOpts::new().max_attempts(1);
+    ann.out(task(1), opts).await.unwrap();
+    let c = ann.claim(&tasks(), TTL, NOW).await.unwrap().unwrap();
+    ann.fail(c.id(), c.fence, "no diff").await.unwrap();
+    let dead = ann.rd(&tasks().dead(true), NOW).await.unwrap().unwrap();
+    assert_eq!((dead.envelope.attempt, dead.envelope.lease), (1, None));
+    let events = ann.events(&tasks(), 0, 100, NOW).await.unwrap().events;
+    use EventKind::*;
+    let kinds: Vec<EventKind> = events.iter().map(|e| e.kind).collect();
+    assert_eq!(kinds, [Out, Claimed, Failed, Dead]);
+    assert_eq!(events[2].reason.as_deref(), Some("no diff"));
+    assert_eq!(server.ops().await, ["out", "claim", "fail"]);
+}
+
+/// Like a release: a repetition could not tell success from a lost lease. It counts at
+/// most once in any case.
+#[tokio::test]
+async fn a_lost_answer_to_a_failure_is_reported_and_counts_once() {
+    let server = server().await;
+    let proxy = LossyProxy::before(&server).await;
+    let ann = proxy.client(ANN);
+    ann.out(task(1), OutOpts::new()).await.unwrap();
+    let c = ann.claim(&tasks(), TTL, NOW).await.unwrap().unwrap();
+    proxy.lose(1);
+    let e = ann.fail(c.id(), c.fence, "").await.unwrap_err();
+    assert!(matches!(e, SpaceError::Unavailable { .. }), "{e}");
+    let e = ann.fail(c.id(), c.fence, "").await.unwrap_err();
+    let (id, fence) = (c.id(), c.fence);
+    assert_eq!(e, SpaceError::LeaseLost { id, fence });
+    let task = ann.rd(&tasks(), NOW).await.unwrap().unwrap();
+    assert_eq!(task.envelope.attempt, 1);
+}
+
+#[tokio::test]
 async fn info_and_log() {
     let server = server().await;
     let (ann, root) = (server.client(ANN), server.client(ROOT));
@@ -379,6 +416,8 @@ async fn permission_and_kernel_errors_keep_their_variant() {
     assert_eq!(e.unwrap_err(), denied(Verb::Take));
 
     let e = ann.release(4, 2, "").await.unwrap_err();
+    assert_eq!(e, SpaceError::LeaseLost { id: 4, fence: 2 });
+    let e = ann.fail(4, 2, "").await.unwrap_err();
     assert_eq!(e, SpaceError::LeaseLost { id: 4, fence: 2 });
     let e = ann.step(&Step::new(), NOW).await.unwrap_err();
     assert!(matches!(e, SpaceError::Invalid { .. }), "{e}");

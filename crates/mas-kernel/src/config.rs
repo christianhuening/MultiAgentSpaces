@@ -147,7 +147,7 @@ impl Config {
         }
     }
 
-    /// Backoff after the `attempt`-th expiry (counted from 1).
+    /// Backoff after the `attempt`-th expiry or failure (counted from 1).
     pub(crate) fn backoff(&self, attempt: u32) -> Duration {
         let factor = 1u64
             .checked_shl(attempt.saturating_sub(1))

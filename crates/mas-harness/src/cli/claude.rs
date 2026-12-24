@@ -33,6 +33,9 @@ pub struct ClaudeMapper {
     reported: Totals,
     /// Usage by message id, reported only if the run ends without any result.
     unconfirmed: HashMap<String, Totals>,
+    /// Something was used. Messages the CLI makes up itself, such as the one about an
+    /// expired login, come with zeros.
+    worked: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -40,6 +43,12 @@ struct Totals {
     input: u64,
     output: u64,
     cost: Option<f64>,
+}
+
+impl Totals {
+    fn is_nothing(&self) -> bool {
+        self.input == 0 && self.output == 0 && self.cost.unwrap_or(0.0) == 0.0
+    }
 }
 
 impl ClaudeMapper {
@@ -53,6 +62,7 @@ impl ClaudeMapper {
             outcome: None,
             reported: Totals::default(),
             unconfirmed: HashMap::new(),
+            worked: false,
         }
     }
 
@@ -146,12 +156,14 @@ impl ClaudeMapper {
         if main_thread {
             self.assistant_error = str_at(message, "/error").map(String::from);
         }
-        if let (Some(id), Some(usage)) = (
-            str_at(message, "/message/id"),
-            message.pointer("/message/usage"),
-        ) {
+        let usage = message.pointer("/message/usage").map(api_usage);
+        self.worked |= match usage {
+            Some(usage) => !usage.is_nothing(),
+            None => str_at(message, "/error").is_none(),
+        };
+        if let (Some(id), Some(usage)) = (str_at(message, "/message/id"), usage) {
             // One API message can be split over several lines that repeat its usage.
-            self.unconfirmed.insert(id.to_owned(), api_usage(usage));
+            self.unconfirmed.insert(id.to_owned(), usage);
         }
         let blocks = message
             .pointer("/message/content")
@@ -174,6 +186,7 @@ impl ClaudeMapper {
     fn result(&mut self, message: &Value) -> Vec<HarnessEvent> {
         if self.billing_path == BillingPath::Subscription {
             if let Some(provider) = cloud_provider(message) {
+                self.worked = true;
                 // Reporting this as subscription usage would be false.
                 return vec![HarnessEvent::failed(format!(
                     "billing path mismatch: expected subscription, but provider {provider:?} \
@@ -182,6 +195,11 @@ impl ClaudeMapper {
             }
         }
         let events = self.result_usage(message).into_iter().collect();
+        let numbers = ["usage", "modelUsage", "total_cost_usd"];
+        // Whoever reached a limit of the run has worked, and without numbers nobody knows.
+        self.worked |= !self.reported.is_nothing()
+            || str_at(message, "/subtype").is_some_and(|s| s.starts_with("error_max"))
+            || numbers.iter().all(|name| message.get(name).is_none());
         let outcome = self.result_outcome(message);
         self.outcome = Some(match (outcome, self.outcome.take()) {
             // An empty follow-up result must not hide the answer.
@@ -237,8 +255,7 @@ impl ClaudeMapper {
                 .cost
                 .map(|cost| (cost - before.cost.unwrap_or(0.0)).max(0.0)),
         };
-        let nothing = delta.input == 0 && delta.output == 0 && delta.cost.unwrap_or(0.0) == 0.0;
-        (first || !nothing).then(|| self.usage(delta))
+        (first || !delta.is_nothing()).then(|| self.usage(delta))
     }
 
     fn result_outcome(&self, message: &Value) -> HarnessEvent {
@@ -369,6 +386,10 @@ impl EventMapper for ClaudeMapper {
                 cost: None,
             });
         vec![self.usage(totals)]
+    }
+
+    fn model_worked(&self) -> bool {
+        self.worked
     }
 }
 

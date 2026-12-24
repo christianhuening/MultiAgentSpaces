@@ -326,6 +326,62 @@ fn claimed_identities_must_belong_to_a_signer() {
     ));
 }
 
+/// A policy that cannot be followed still is the one its owner wants, unlike one that
+/// somebody else has signed.
+#[test]
+fn the_version_of_a_refused_policy_is_its_owners_word() {
+    let sealed = |predicate: serde_json::Value, key: &KeyPair| {
+        let statement = serde_json::json!({
+            "_type": STATEMENT_TYPE,
+            "subject": [],
+            "predicateType": <Policy as Predicate>::TYPE,
+            "predicate": predicate,
+        });
+        let payload = canonical_json(&statement).unwrap();
+        let mut envelope = DsseEnvelope::unsigned(IN_TOTO_PAYLOAD_TYPE, &payload);
+        envelope.add_signature(key).unwrap();
+        envelope
+    };
+    let v = verifier();
+    let known = Observed::at(10, t(1));
+    let mut unusable = serde_json::to_value(policy()).unwrap();
+    unusable["version"] = 7.into();
+    unusable["require"].as_array_mut().unwrap().remove(1);
+    let mut unknown = unusable.clone();
+    unknown["quorum"] = 2.into();
+    for predicate in [&unusable, &unknown] {
+        let envelope = sealed(predicate.clone(), &owner_b());
+        assert!(v.verify(&envelope, known).is_err());
+        assert_eq!(v.policy_version(&envelope, "B", known), Some(7));
+        assert_eq!(v.policy_version(&envelope, "C", known), None);
+        for key in [owner_c(), merge_b(), runner(), agent_bob(), key(99)] {
+            let envelope = sealed(predicate.clone(), &key);
+            assert_eq!(v.policy_version(&envelope, "B", known), None);
+        }
+    }
+    let good = sign(policy(), &owner_b());
+    assert_eq!(v.policy_version(&good, "B", known), Some(1));
+
+    // Not a version, not a policy, not what was signed, not signed by then.
+    unusable["version"] = "7".into();
+    let envelope = sealed(unusable, &owner_b());
+    assert_eq!(v.policy_version(&envelope, "B", known), None);
+    let other = sign(delegation(), &owner_b());
+    assert_eq!(v.policy_version(&other, "B", known), None);
+    let mut forged = sealed(unknown, &owner_b());
+    forged.payload = good.payload.clone();
+    assert_eq!(v.policy_version(&forged, "B", known), None);
+    let mut trust = trust_policy();
+    trust.revoked.push(Revocation {
+        key_id: owner_b().key_id(),
+        distrust_from_rev: 10,
+    });
+    let v = verifier_for(trust);
+    let earlier = Observed::at(9, t(1));
+    assert_eq!(v.policy_version(&good, "B", earlier), Some(1));
+    assert_eq!(v.policy_version(&good, "B", known), None);
+}
+
 #[test]
 fn unacceptable_co_signatures_are_dropped() {
     let mut env = run_envelope("B", "cand", green(), &runner());
@@ -586,12 +642,15 @@ fn revocations_must_name_a_listed_key() {
 
 #[test]
 fn test_executions_must_say_who_what_and_where() {
-    let blank: [fn(&mut TestExecution); 9] = [
+    let blank: [fn(&mut TestExecution); 11] = [
         |e| e.kit.author.clear(),
         |e| e.runner.identity.clear(),
         |e| e.audience.space_id.clear(),
         |e| e.base.commit.clear(),
-        |e| e.tests.source_commit.clear(),
+        |e| e.tests.source_commit = Some(String::new()),
+        // The tests of the realm come from a commit, those of a published kit do not.
+        |e| e.tests.source_commit = None,
+        |e| e.kit.oracle = OracleClass::Provider,
         |e| e.fixture.as_mut().unwrap().realm.clear(),
         |e| e.fixture.as_mut().unwrap().commit.clear(),
         |e| e.discharges.as_mut().unwrap().obligation.clear(),
@@ -619,6 +678,12 @@ fn test_executions_must_say_who_what_and_where() {
             "{i}"
         );
     }
+    let mut published = green();
+    published.kit.oracle = OracleClass::Provider;
+    published.tests.source_commit = None;
+    let json = serde_json::to_value(&published).unwrap();
+    assert!(json["tests"].get("source_commit").is_none());
+    verified("B", "cand", published);
 }
 
 #[test]

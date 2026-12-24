@@ -99,7 +99,7 @@ pub struct Envelope {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trace: Option<String>,
     pub created_at: Timestamp,
-    /// Number of leases on this tuple that expired.
+    /// Number of leases on this tuple that expired or that their holder ended as failed.
     pub attempt: u32,
     pub max_attempts: u32,
     /// Backoff: not claimable or takeable before this instant.

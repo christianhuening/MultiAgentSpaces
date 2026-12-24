@@ -28,6 +28,15 @@ pub enum DemoError {
     /// The fixtures are not what this crate expects.
     #[error("unusable fixtures: {0}")]
     Fixtures(String),
+    /// A file that [`DemoWorld::open`](crate::DemoWorld::open) needs is not what
+    /// [`DemoWorld::create`](crate::DemoWorld::create) writes.
+    #[error("{path} describes no usable world: {reason}")]
+    World {
+        /// The file.
+        path: String,
+        /// What is wrong with it.
+        reason: String,
+    },
     /// A signature, key or policy problem.
     #[error(transparent)]
     Trust(#[from] TrustError),
@@ -60,6 +69,13 @@ impl DemoError {
         move |source| DemoError::Io {
             path: path.display().to_string(),
             source,
+        }
+    }
+
+    pub(crate) fn world(path: &Path, reason: impl ToString) -> DemoError {
+        DemoError::World {
+            path: path.display().to_string(),
+            reason: reason.to_string(),
         }
     }
 

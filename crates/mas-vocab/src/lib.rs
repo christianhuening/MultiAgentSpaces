@@ -6,9 +6,11 @@
 //!
 //! - [`kinds`] has one struct per tuple kind. All implement [`Kind`]; [`TemplateOf`]
 //!   builds templates over their fields, [`Typed`] is one read back from the space, and
-//!   [`out_kind`], [`rd_kind`], [`scan_kind`], [`transition`] and [`StepExt`] move them
-//!   through a [`mas_core::Space`].
-//! - [`standard_rules`] is the default permission table.
+//!   [`out_kind`], [`rd_kind`], [`scan_kind`], [`scan_pages`], [`transition`] and
+//!   [`StepExt`] move them through a [`mas_core::Space`].
+//! - [`standard_rules`] is the default permission table. It keeps order among roles;
+//!   [`check_change`], [`Merges`], [`written_by_owner`] and [`written_by_merge_actor`] say
+//!   which of the tuples it lets through count.
 //! - [`BlobStore`] holds what is too large for a tuple.
 //! - [`tree_digest`], [`pack_dir`] and [`unpack_archive`] turn test directories into
 //!   digests and archives and back.
@@ -26,6 +28,7 @@
 //! assert_eq!((t.space.as_str(), t.kind.as_str()), (DEFAULT_SPACE, "task"));
 //! ```
 
+mod authority;
 mod blob;
 mod field;
 mod git;
@@ -35,16 +38,19 @@ pub mod kinds;
 mod rules;
 mod tree;
 
+pub use authority::{
+    check_change, realm_by_owner, written_by_merge_actor, written_by_owner, Merges,
+};
 pub use blob::{BlobError, BlobStore, FsBlobStore, MemBlobStore};
 pub use field::{Field, FieldArg, FieldReader};
 pub use git::{Advance, Candidate, Git, GitError, WorkspaceDiff, CANDIDATE_REF_PREFIX};
 pub use ident::{
     obligation_key, task_key, BranchName, CommitId, IdentError, KitSelector, RelPath, RepoUrl,
-    NONE, PRE_EXISTING,
+    FIRST_ROUND, NONE, PRE_EXISTING,
 };
 pub use kind::{
-    out_kind, out_kind_with, rd_kind, scan_kind, transition, Kind, Malformed, SignedKind, StepExt,
-    TemplateOf, Typed, TypedSnapshot, VocabError, DEFAULT_SPACE,
+    out_kind, out_kind_with, rd_kind, scan_kind, scan_pages, transition, Kind, Malformed,
+    SignedKind, StepExt, TemplateOf, Typed, TypedSnapshot, VocabError, DEFAULT_SPACE,
 };
 pub use rules::{roles, standard_rules};
 pub use tree::{pack_dir, tree_digest, unpack_archive, TreeError};

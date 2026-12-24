@@ -1,4 +1,4 @@
-//! Which environment variables a CLI child must not see, by billing path.
+//! Which environment variables a child must not see, by billing path.
 //!
 //! Sources: "Authentication precedence" and "Environment variables" of the Claude Code
 //! documentation, read 2026-12-23. An `ANTHROPIC_*` variable that is not known to be
@@ -79,6 +79,14 @@ pub(super) fn to_strip(billing: &CliBilling, keep: &[String]) -> Vec<OsString> {
                 .is_some_and(|name| is_stripped(name, billing, keep))
         })
         .collect()
+}
+
+/// What a child for which nobody pays must not inherit: everything that seat mode strips,
+/// and the subscription's token.
+pub(crate) fn credentials() -> Vec<OsString> {
+    let mut names = to_strip(&CliBilling::Seat, &[]);
+    names.push(SEAT_TOKEN.into());
+    names
 }
 
 #[cfg(test)]

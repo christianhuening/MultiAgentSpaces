@@ -250,7 +250,7 @@ fn evidence(k: &Keys) -> Evidence {
         },
         tests: TestsRef {
             tree_digest: Digest::of_bytes("tree"),
-            source_commit: r.tests_from.to_string(),
+            source_commit: Some(r.tests_from.to_string()),
         },
         fixture: r.fixture.clone(),
         lineage: mas_trust::Lineage {
@@ -316,6 +316,11 @@ fn merge_record(k: &Keys) -> kinds::MergeRecord {
         base: commit('a').into(),
         candidate: commit('c').into(),
         observed_ref: "refs/heads/main".into(),
+        role: TaskRole::Adapt,
+        lineage: mas_trust::Lineage {
+            contract: "inventory".into(),
+            target: "d1".into(),
+        },
     };
     kinds::MergeRecord {
         realm: "B".into(),
@@ -477,7 +482,8 @@ fn work_kinds() {
         (ObligationState::Stalled, true),
         (ObligationState::Exhausted, true),
         (ObligationState::Proven, false),
-        (ObligationState::Waived, false),
+        // Nobody has signed it.
+        (ObligationState::Waived, true),
     ] {
         let t = obligation.with_state(state).to_tuple("dev").unwrap();
         assert_eq!(blocking.matches(&stored(t)), blocks, "{state}");
@@ -968,7 +974,12 @@ fn signed_kinds_verify_and_fields_must_agree_with_the_statement() {
     honest_and_lying(
         &v,
         merge_record(&k),
-        &[("candidate", |m| m.candidate = commit('b'))],
+        &[
+            ("candidate", |m| m.candidate = commit('b')),
+            ("contract", |m| m.contract = "labels".into()),
+            ("target", |m| m.target = "d2".into()),
+            ("role", |m| m.role = TaskRole::Contract),
+        ],
     );
 }
 

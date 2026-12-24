@@ -4,14 +4,15 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use mas_core::{Claimed, OutResult, Space, Step};
+use mas_core::{Claimed, OutOpts, OutResult, Space, Step};
 use mas_demo::{names, repo_fixtures_dir, DemoOptions, DemoWorld, CONTRACT};
 use mas_flow::{FlowConfig, Rules, Tick};
 use mas_kernel::{Handle, Kernel, Location, ManualClock};
-use mas_trust::{sign_statement, Statement, TaskRole};
+use mas_trust::{sign_statement, KeyPair, Statement, TaskRole, TrustPolicy as Trusted};
 use mas_vocab::kinds::*;
 use mas_vocab::{
     out_kind, scan_kind, task_key, transition, CommitId, Kind, StepExt, Typed, DEFAULT_SPACE,
+    FIRST_ROUND,
 };
 use tempfile::TempDir;
 
@@ -87,7 +88,10 @@ impl Setup {
         }
     }
     pub fn rules(&self) -> Rules<Handle> {
-        Rules::new(self.flow(), Self::config())
+        self.rules_on(self.flow(), Self::config())
+    }
+    pub fn rules_on<S: Space>(&self, space: S, config: FlowConfig) -> Rules<S> {
+        Rules::new(space, self.world.verifier().clone(), config)
     }
     pub async fn tick(&self) -> Tick {
         let tick = self.rules().tick().await.unwrap();
@@ -119,24 +123,48 @@ impl Setup {
         target: &str,
         candidate: CommitId,
     ) -> MergeRecord {
-        let actor = names::merge_actor(realm);
+        self.record_of(CONTRACT, realm, role, target, candidate)
+    }
+    pub fn record_of(
+        &self,
+        contract: &str,
+        realm: &str,
+        role: TaskRole,
+        target: &str,
+        candidate: CommitId,
+    ) -> MergeRecord {
         let base = self.world.realm(realm).unwrap().head.clone();
-        let statement = Statement::new(mas_trust::MergeRecord {
+        let record = MergeRecord {
             realm: realm.into(),
-            base: base.to_string(),
-            candidate: candidate.to_string(),
-            observed_ref: "refs/heads/main".into(),
-        });
-        MergeRecord {
-            realm: realm.into(),
-            contract: CONTRACT.into(),
+            contract: contract.into(),
             target: target.into(),
             base,
             candidate,
             role,
-            envelope: sign_statement(&statement.unwrap(), self.world.key(&actor).unwrap()).unwrap(),
+            // Of the right type, for the moment.
+            envelope: self.world.trust_policy().envelope.clone(),
             patch: 1,
-            task: task_key(realm, role, CONTRACT, target, 0),
+            task: task_key(realm, role, contract, target, FIRST_ROUND),
+        };
+        let actor = names::merge_actor(realm);
+        self.signed_by(self.world.key(&actor).unwrap(), record)
+    }
+    /// The record with a statement that says what its fields say, signed with this key.
+    pub fn signed_by(&self, key: &KeyPair, record: MergeRecord) -> MergeRecord {
+        let statement = Statement::new(mas_trust::MergeRecord {
+            realm: record.realm.clone(),
+            base: record.base.to_string(),
+            candidate: record.candidate.to_string(),
+            observed_ref: "refs/heads/main".into(),
+            role: record.role,
+            lineage: mas_trust::Lineage {
+                contract: record.contract.clone(),
+                target: record.target.clone(),
+            },
+        });
+        MergeRecord {
+            envelope: sign_statement(&statement.unwrap(), key).unwrap(),
+            ..record
         }
     }
     pub async fn merge(&self, realm: &str, role: TaskRole, target: &str, candidate: CommitId) {
@@ -144,6 +172,26 @@ impl Setup {
         let record = self.merge_record(realm, role, target, candidate);
         let out = out_kind(&self.handle(&actor), DEFAULT_SPACE, &record).await;
         assert!(out.unwrap().created);
+    }
+    /// Outs a record as the merge actor of `realm`, whatever it says, and returns its id.
+    pub async fn plant(&self, realm: &str, record: &MergeRecord) -> u64 {
+        let actor = self.handle(&names::merge_actor(realm));
+        let tuple = record.to_tuple(DEFAULT_SPACE).unwrap();
+        let out = actor.out(tuple, OutOpts::new()).await.unwrap();
+        assert!(out.created);
+        out.tuple.id()
+    }
+    /// Publishes a trust policy that says what the first one does, but for `edit`.
+    pub async fn trust(&self, signer: &str, version: u64, edit: impl FnOnce(&mut Trusted)) {
+        let mut trust = self.world.verifier().trust_policy().clone();
+        trust.version = version;
+        edit(&mut trust);
+        let statement = Statement::new(trust).unwrap();
+        let envelope = sign_statement(&statement, self.world.key(signer).unwrap()).unwrap();
+        let policy = TrustPolicy { version, envelope };
+        let admin = self.handle(names::ADMIN);
+        let tuple = policy.to_tuple(DEFAULT_SPACE).unwrap();
+        admin.out(tuple, OutOpts::new()).await.unwrap();
     }
     pub async fn expand(&self) {
         let d1 = self.world.d1();
@@ -194,8 +242,24 @@ impl Setup {
         agent.step(&step, NOW).await.unwrap().unwrap();
     }
 
+    /// Alice declares that her realm provides the contract too.
+    pub async fn provide(&self, contract: &str) {
+        let mut all = self.all::<Realm>().await;
+        all.retain(|r| r.realm == "a");
+        let mut realm = all[0].item.clone();
+        if !realm.provides.iter().any(|c| c == contract) {
+            realm.provides.push(contract.into());
+            let alice = self.owner("alice");
+            transition(&alice, &all[0], &realm, NOW)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+    }
+
     /// Alice proposes another version on top of `from`.
     pub async fn propose(&self, contract: &str, from: Option<&str>, to: &str, change: Change) {
+        self.provide(contract).await;
         let mut step = Step::new();
         if let Some(from) = from {
             step = step.take(Lineage::template().contract(contract).head(from).into());

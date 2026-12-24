@@ -107,6 +107,36 @@ impl RequireLine {
             None
         }
     }
+
+    /// Whether the line is about patches of this role.
+    fn applies(&self, role: TaskRole) -> bool {
+        self.applies_to.as_ref().map_or(true, |r| r.contains(&role))
+    }
+
+    /// Whether the line asks for tests that fail before the patch, which some other line
+    /// must want to see pass with it.
+    pub(crate) fn is_control(&self) -> bool {
+        self.phase == Phase::Control && self.expect == TestResult::Failed
+    }
+
+    /// Whether the line asks for tests that pass with the patch.
+    pub(crate) fn is_green(&self) -> bool {
+        self.phase == Phase::Green
+            && self.expect == TestResult::Passed
+            && self.subject == SubjectSelector::Candidate
+    }
+
+    /// Whether one run could fit this line, another one `control`, and the two differ in
+    /// nothing but the patch: same tests, same setting of the old path.
+    pub(crate) fn may_answer(&self, control: &RequireLine) -> bool {
+        fn compatible<T: PartialEq>(a: &Option<T>, b: &Option<T>) -> bool {
+            a.is_none() || b.is_none() || a == b
+        }
+        self.is_green()
+            && compatible(&self.fixture_old_path, &control.fixture_old_path)
+            && compatible(&self.kit, &control.kit)
+            && self.oracle.iter().any(|o| control.oracle.contains(o))
+    }
 }
 
 fn one() -> u32 {
@@ -169,7 +199,10 @@ impl Policy {
     }
 
     /// Refuses policies that would admit anything or that contain rules that can never
-    /// take effect.
+    /// take effect, and those by which patches of some role could never land because a
+    /// `control` line applies to them that no `green` line can answer: one that asks for a
+    /// pass on the candidate and leaves room for the same kit and the same setting of the
+    /// old path.
     pub fn validate(&self) -> Result<(), TrustError> {
         let bad = |why: &str| {
             Err(TrustError::Invalid {
@@ -191,6 +224,13 @@ impl Policy {
         }
         if let Some(why) = self.require.iter().find_map(RequireLine::defect) {
             return bad(why);
+        }
+        for role in [TaskRole::Expand, TaskRole::Adapt, TaskRole::Contract] {
+            let lines = || self.require.iter().filter(|l| l.applies(role));
+            let answered = |control: &RequireLine| lines().any(|l| l.may_answer(control));
+            if lines().any(|l| l.is_control() && !answered(l)) {
+                return bad("a control line has no green line to answer it");
+            }
         }
         glob_set(&self.forbid_paths, true).map(|_| ())
     }

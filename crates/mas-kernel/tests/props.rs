@@ -33,6 +33,10 @@ enum Action {
     Release {
         claim: usize,
     },
+    /// Give back with the attempt counted.
+    Fail {
+        claim: usize,
+    },
     /// Consume under a lease and out a successor; optionally with a guard that fails.
     Consume {
         claim: usize,
@@ -69,6 +73,7 @@ fn action() -> impl Strategy<Value = Action> {
             .prop_map(|(who, kind, ttl)| Action::Claim { who, kind, ttl }),
         2 => (any::<usize>(), 1u64..100).prop_map(|(claim, ttl)| Action::Renew { claim, ttl }),
         1 => any::<usize>().prop_map(|claim| Action::Release { claim }),
+        2 => any::<usize>().prop_map(|claim| Action::Fail { claim }),
         3 => (any::<usize>(), any::<bool>()).prop_map(|(claim, spoil)| Action::Consume { claim, spoil }),
         1 => any::<usize>().prop_map(|claim| Action::Steal { claim }),
         2 => (who, kind.clone(), kind).prop_map(|(who, first, second)| Action::TakeTwo { who, first, second }),
@@ -256,6 +261,28 @@ impl World {
                     self.refused(got, rev);
                 }
             }
+            Action::Fail { claim } => {
+                let Some(i) = pick(claim) else { return };
+                let valid = self.valid(i);
+                let (who, id, fence) = self.claim(i);
+                let p = self.who(who);
+                let before = self.all().into_iter().find(|s| s.id() == id);
+                let got = self.e().fail(&p, id, fence, "no");
+                assert_eq!(got.is_ok(), valid, "{got:?}");
+                if !valid {
+                    self.refused(got, rev);
+                    return;
+                }
+                self.leases.remove(&id);
+                let (mut expected, after) = (before.unwrap(), self.all());
+                let e = &mut expected.envelope;
+                e.lease = None;
+                e.attempt += 1;
+                e.dead = e.attempt >= e.max_attempts;
+                let backoff = (10 << (e.attempt - 1)).min(30);
+                e.not_before = (!e.dead).then(|| Timestamp(self.now() + backoff));
+                assert!(after.contains(&expected), "{expected:?} not in {after:?}");
+            }
             Action::Consume { claim, spoil } => {
                 let Some(i) = pick(claim) else { return };
                 let valid = self.valid(i);
@@ -291,6 +318,8 @@ impl World {
                 let (who, id, fence) = self.claim(i);
                 let thief = self.who((who + 1) % PEOPLE.len());
                 let got = self.e().step(&thief, &Step::new().consume(id, fence));
+                self.refused(got, rev);
+                let got = self.e().fail(&thief, id, fence, "no");
                 self.refused(got, rev);
             }
             Action::TakeTwo { who, first, second } => {
@@ -434,7 +463,7 @@ impl World {
                 (None, EventKind::Out) => Is::Open,
                 (Some(Is::Open), EventKind::Claimed) => Is::Leased,
                 (Some(Is::Leased), EventKind::Released) => Is::Open,
-                (Some(Is::Leased), EventKind::Expired) => {
+                (Some(Is::Leased), EventKind::Expired | EventKind::Failed) => {
                     *attempts.entry(id).or_default() += 1;
                     Is::Open
                 }

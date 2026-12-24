@@ -98,6 +98,13 @@ pub trait EventMapper: Send {
     fn interrupted(&mut self) -> Vec<HarnessEvent> {
         Vec::new()
     }
+
+    /// Whether the model has worked, or may have, according to the lines so far. If not, a
+    /// failure at the end is reported as [`HarnessEvent::Unavailable`]. For a CLI whose
+    /// output does not tell, the answer is the default: yes.
+    fn model_worked(&self) -> bool {
+        true
+    }
 }
 
 /// Makes a fresh mapper for each run.

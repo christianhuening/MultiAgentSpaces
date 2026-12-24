@@ -208,7 +208,7 @@ exec sleep 60"#,
     );
     let events = fake.run(Brief::new("x")).await;
     assert!(
-        matches!(&events[..], [HarnessEvent::Failed { error }] if error.contains("billing path")),
+        matches!(&events[..], [HarnessEvent::Unavailable { error }] if error.contains("billing path")),
         "{events:?}"
     );
     assert_gone(read_pid(&fake.workspace().join("pid")).await).await;
@@ -241,11 +241,42 @@ echo 'segfault near sk-ant-api03-secretsecret' >&2
 exit 7"#,
     );
     let events = fake.run(Brief::new("x")).await;
-    let Some(HarnessEvent::Failed { error }) = events.last() else {
+    let Some(HarnessEvent::Unavailable { error }) = events.last() else {
         panic!("{events:?}")
     };
     assert!(error.contains("exit status: 7"), "{error}");
     assert!(error.contains("segfault near [redacted]"), "{error}");
+}
+
+/// Only a run in which the model did something has failed.
+#[tokio::test]
+async fn a_run_without_the_model_is_told_from_a_failure() {
+    async fn last(lines: &str) -> HarnessEvent {
+        let fake = Fake::seat(&format!("cat <<'EOF'\n{lines}\nEOF\nexit 1"));
+        fake.run(Brief::new("x")).await.pop().unwrap()
+    }
+    let result = |status: u64, rest: &str| {
+        format!(
+            r#"{{"type":"result","subtype":"success","is_error":true,"api_error_status":{status},"result":"no"{rest}}}"#
+        )
+    };
+    let zeros = r#","total_cost_usd":0,"usage":{"input_tokens":0,"output_tokens":0}"#;
+    let error = String::from("no");
+    let unavailable = HarnessEvent::Unavailable {
+        error: error.clone(),
+    };
+    let failed = HarnessEvent::Failed { error };
+    let synthetic = r#"{"type":"assistant","error":"authentication_failed","message":{"id":"m","content":[{"type":"text","text":"Invalid API key"}],"usage":{"input_tokens":0,"output_tokens":0}}}"#;
+    let expired = format!("{synthetic}\n{}", result(401, zeros));
+    assert_eq!(last(&expired).await, unavailable);
+    let used = r#","total_cost_usd":0.1,"usage":{"input_tokens":5,"output_tokens":0}"#;
+    assert_eq!(last(&result(500, used)).await, failed);
+    // Reported with an earlier message only.
+    let worked = r#"{"type":"assistant","message":{"id":"m","content":[],"usage":{"input_tokens":8,"output_tokens":2}}}"#;
+    let later = format!("{worked}\n{}", result(500, zeros));
+    assert_eq!(last(&later).await, failed);
+    // Nobody knows.
+    assert_eq!(last(&result(500, "")).await, failed);
 }
 
 /// Prints one event, starts a grandchild, ignores SIGTERM and hangs.

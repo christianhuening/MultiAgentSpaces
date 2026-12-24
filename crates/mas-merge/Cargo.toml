@@ -16,9 +16,8 @@ mas-core = { path = "../mas-core", version = "0.1.0" }
 mas-trust = { path = "../mas-trust", version = "0.1.0" }
 mas-vocab = { path = "../mas-vocab", version = "0.1.0" }
 serde_json = "1"
-tempfile = "3"
 thiserror = "2"
-tokio = { version = "1", features = ["macros", "process", "time"] }
+tokio = { version = "1", features = ["macros", "time"] }
 tokio-util = "0.7"
 tracing = "0.1"
 
@@ -26,5 +25,7 @@ tracing = "0.1"
 async-trait = "0.1"
 chrono = { version = "0.4", default-features = false }
 mas-demo = { path = "../mas-demo" }
+mas-flow = { path = "../mas-flow" }
 mas-kernel = { path = "../mas-kernel" }
+tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread"] }

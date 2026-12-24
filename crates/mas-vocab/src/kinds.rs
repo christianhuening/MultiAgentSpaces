@@ -438,7 +438,9 @@ str_enum! {
         Proven,
         /// Its task was not picked up in time; delegates may take it.
         Stalled,
-        /// The owner gave it up.
+        /// Somebody wrote that the owner gave it up. Every merge actor and the flow rules may
+        /// write that about any realm, and v0.1 has no statement by which an owner could sign
+        /// it. So it settles nothing: see [`ObligationState::BLOCKING`].
         Waived,
         /// Too many rounds failed.
         Exhausted,
@@ -446,11 +448,20 @@ str_enum! {
 }
 
 impl ObligationState {
-    /// The states that hold back the removal of the old behaviour.
-    pub const BLOCKING: [ObligationState; 3] = [
+    /// The states that hold back the removal of the old behaviour: all but
+    /// [`ObligationState::Proven`], which only counts together with a signed merge record.
+    pub const BLOCKING: [ObligationState; 4] = [
         ObligationState::Open,
         ObligationState::Stalled,
+        ObligationState::Waived,
         ObligationState::Exhausted,
+    ];
+    /// The states from which an adaptation that lands proves the obligation and one that is
+    /// turned down leads to another round. A waiver stops nobody from adapting after all.
+    pub const PROVABLE: [ObligationState; 3] = [
+        ObligationState::Open,
+        ObligationState::Stalled,
+        ObligationState::Waived,
     ];
 }
 
@@ -468,7 +479,7 @@ kind! {
     fields {
         /// Where it stands.
         state: ObligationState,
-        /// Which attempt, from 1.
+        /// Which attempt, from [`crate::FIRST_ROUND`].
         round: u32,
     }
     payload {}
@@ -549,7 +560,7 @@ kind! {
     fields {
         /// What kind of work.
         role: TaskRole,
-        /// Which attempt, from 1.
+        /// Which attempt, from [`crate::FIRST_ROUND`].
         round: u32,
         /// Who may claim it.
         open_to: OpenTo,
@@ -1049,11 +1060,9 @@ kind! {
 kind! {
     /// Records that the branch was advanced (second phase of a merge).
     ///
-    /// The signed statement covers `realm`, `base` and `candidate` only. `role`, `contract`,
-    /// `target`, `patch` and `task` are the word of whoever wrote the tuple, even after
-    /// [`crate::Typed::verify`]. `contract` and `target` can be confirmed by verified
-    /// [`Evidence`] about the same realm, base and candidate; `role` appears in no
-    /// statement but the patch's, in its task key.
+    /// The signed statement covers every matchable field, so after [`crate::Typed::verify`]
+    /// it does not matter who wrote the tuple. `patch` and `task` remain the word of the
+    /// writer.
     MergeRecord = "merge-record", dedup |s| Some(format!("{}/{}", s.realm, s.candidate));
     names {
         /// Realm merged into.
@@ -1337,10 +1346,13 @@ signed!(Verdict, unbound ["contract", "target", "evaluation"], |s, _v, p| [
     ("subject", s.subject.as_str() == p.candidate),
     ("satisfied", s.satisfied == p.satisfied),
 ]);
-signed!(MergeRecord, unbound ["contract", "target", "role", "patch", "task"], |s, _v, p| [
+signed!(MergeRecord, unbound ["patch", "task"], |s, _v, p| [
     ("realm", s.realm == p.realm),
+    ("contract", s.contract == p.lineage.contract),
+    ("target", s.target == p.lineage.target),
     ("base", s.base.as_str() == p.base),
     ("candidate", s.candidate.as_str() == p.candidate),
+    ("role", s.role == p.role),
 ]);
 
 impl SignedKind for TestKit {

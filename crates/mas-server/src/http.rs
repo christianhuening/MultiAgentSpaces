@@ -115,6 +115,7 @@ pub fn router(kernel: Kernel, state: ServerState) -> Router {
         .route("/v1/space/claim", post(claim))
         .route("/v1/space/renew", post(renew))
         .route("/v1/space/release", post(release))
+        .route("/v1/space/fail", post(fail))
         .route("/v1/space/step", post(step))
         .route("/v1/info", get(info))
         .route("/v1/log", get(log))
@@ -348,6 +349,7 @@ async fn renew(State(app): State<App>, Extension(space): Extension<Handle>, body
     answer(&space.renew(r.id, r.fence, ttl).await?)
 }
 
+/// Body of `release` and of `fail`.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ReleaseIn {
@@ -364,6 +366,11 @@ async fn release(
 ) -> Answer {
     let r: ReleaseIn = input(&app, body).await?;
     answer(&space.release(r.id, r.fence, &r.reason).await?)
+}
+
+async fn fail(State(app): State<App>, Extension(space): Extension<Handle>, body: Body) -> Answer {
+    let r: ReleaseIn = input(&app, body).await?;
+    answer(&space.fail(r.id, r.fence, &r.reason).await?)
 }
 
 #[derive(Deserialize)]

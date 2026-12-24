@@ -63,29 +63,19 @@ pub(crate) fn adapt(
     }
 }
 
-/// How a consumer was settled.
-pub(crate) struct Consumer<'a> {
-    pub realm: &'a str,
-    /// What proved it; `None` if it was waived.
-    pub merged: Option<&'a MergeRecord>,
-}
-
-/// For the provider: remove the old behaviour.
+/// For the provider: remove the old behaviour. `consumers` are the merges by which they
+/// have moved to the new version.
 pub(crate) fn contract(
     change: &Change,
     tuple: Option<&Realm>,
-    consumers: &[Consumer<'_>],
+    consumers: &[&MergeRecord],
 ) -> TaskBrief {
     let Change {
         contract, from, to, ..
     } = change;
     let mut list = String::new();
-    for c in consumers {
-        let how = match c.merged {
-            Some(m) => format!("proven, merged as {}", m.candidate),
-            None => "waived by its owner, not proven".to_owned(),
-        };
-        list.push_str(&format!("{}: {how}\n", c.realm));
+    for m in consumers {
+        list.push_str(&format!("{}: proven, merged as {}\n", m.realm, m.candidate));
     }
     if list.is_empty() {
         list.push_str("No realm has declared a dependency on this contract.\n");

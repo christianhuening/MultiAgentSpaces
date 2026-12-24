@@ -4,15 +4,15 @@ use std::time::Duration;
 
 use mas_core::{Claimed, Commit, EventKind, MetaKey, OutOpts, Space, Step, Stored, Template};
 use mas_trust::{
-    evaluate_with, sign_statement, verdict_statement, Evaluation, Statement, TaskRole, Verifier,
+    evaluate_with, sign_statement, verdict_statement, Evaluation, Lineage, Statement, TaskRole,
+    Verifier,
 };
 use mas_vocab::kinds::{self, ContextDoc, IssueState, Obligation, ObligationState, Task};
 use mas_vocab::{BlobStore, CommitId, GitError, Kind, StepExt, Typed, VocabError};
 
-use crate::ancestry::contains;
 use crate::config::{reason, Checkpoint, Halt, Next, Outcome};
 use crate::plan::{provable, Plan};
-use crate::rules::{is_genuine, newer_than, Rules};
+use crate::rules::{newer_than, Rules};
 use crate::{MergeActor, MergeError};
 
 /// Longest explanation put into a rejection and into the next brief.
@@ -55,8 +55,7 @@ fn stored<T: Kind>(commit: &Commit) -> Option<Typed<T>> {
     outs.find_map(|o| Typed::try_from(o.tuple.clone()).ok())
 }
 
-/// Whether `record` is this actor's valid record of what `intent` announced. Contract, target
-/// and role are not signed, but must agree.
+/// Whether `record` is this actor's valid record of what `intent` announced.
 fn records_intent(
     record: &Typed<kinds::MergeRecord>,
     intent: &kinds::MergeIntent,
@@ -67,7 +66,7 @@ fn records_intent(
         && (&record.contract, &record.target, record.role)
             == (&intent.contract, &intent.target, intent.role)
         && record.candidate == intent.candidate
-        && is_genuine(record, verifier)
+        && record.verify(verifier).is_ok()
 }
 
 impl<S: Space, B: BlobStore> MergeActor<S, B> {
@@ -311,7 +310,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
                 actual: Some(head), ..
             }) => {
                 // Somebody may have built on the candidate before its merge was recorded.
-                let built_on = contains(&realm.repo_url, &head, &intent.candidate);
+                let built_on = self.git.contains(&realm.repo_url, &head, &intent.candidate);
                 if !self.bounded(built_on).await? {
                     return self.overtaken(rules, intent, held, &head).await;
                 }
@@ -333,6 +332,11 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             base: intent.base.to_string(),
             candidate: intent.candidate.to_string(),
             observed_ref: format!("refs/heads/{}", rules.realm.branch),
+            role: intent.role,
+            lineage: Lineage {
+                contract: intent.contract.clone(),
+                target: intent.target.clone(),
+            },
         })?;
         let record = kinds::MergeRecord {
             realm: intent.realm.clone(),

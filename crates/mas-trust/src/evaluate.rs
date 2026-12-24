@@ -123,6 +123,10 @@ pub enum LineFailure {
     },
     /// A `provider-verify` line, but the context names no consumer to verify.
     NoConsumers,
+    /// A `control` line that expects a failure, but no applicable `green` line that could
+    /// show the same tests to pass on the candidate with the old path set the same way.
+    /// Whatever the evidence, nothing could show that the patch made a difference.
+    NoGreenLine,
 }
 
 /// Why a statement does not satisfy a line.
@@ -213,6 +217,10 @@ pub enum Reason {
     /// A control run and this green run did not execute the same kit and tests.
     #[error("green run {green} executed another kit or other tests")]
     GreenRanOtherTests { green: Digest },
+    /// A control run and this green run had different settings of the provider's old path,
+    /// so what made the difference need not be the patch.
+    #[error("green run {green} had another setting of the old path")]
+    GreenOldPath { green: Digest },
     /// Tests that failed in the control run are not among those the green run passed.
     #[error("not passed by green run {green}: {}", tests.join(", "))]
     FailingTestsNotPassed { green: Digest, tests: Vec<String> },
@@ -281,7 +289,7 @@ impl std::fmt::Display for LineFailure {
             Self::NoEvidence { consumer }
             | Self::Rejected { consumer, .. }
             | Self::SignerThreshold { consumer, .. } => consumer.as_ref(),
-            Self::NoConsumers => None,
+            Self::NoConsumers | Self::NoGreenLine => None,
         };
         if let Some(c) = consumer {
             write!(f, "consumer {} at {}: ", c.realm, c.commit)?;
@@ -298,6 +306,7 @@ impl std::fmt::Display for LineFailure {
                 required, present, ..
             } => write!(f, "{present} of {required} required signers"),
             Self::NoConsumers => f.write_str("no consumer to verify against"),
+            Self::NoGreenLine => f.write_str("no green line answers this control line"),
         }
     }
 }
@@ -312,10 +321,12 @@ impl std::fmt::Display for LineFailure {
 /// accepted roles. Statements by different runners are combined only if they executed the
 /// same kit and the same tests.
 ///
-/// If the policy has both `control` lines expecting `FAILED` and `green` lines expecting
-/// `PASSED`, each of the former must also be answered by one of the latter: with the same
-/// kit and test tree, every test that failed in the control run passed in the green run.
-/// A failure to do so is reported on the control line.
+/// Each `control` line expecting `FAILED` must also be answered by a `green` line expecting
+/// `PASSED` on the candidate: with the same kit, the same test tree and the same setting of
+/// the provider's old path (or no fixture in either run), every test that failed in the
+/// control run passed in the green run. A failure to do so is reported on the control line.
+/// If there is no such green line at all, the control line cannot be satisfied
+/// ([`LineFailure::NoGreenLine`]); [`Policy::validate`] refuses a policy like that.
 ///
 /// A `provider-verify` line must be satisfied once per consumer in the context. A failing
 /// statement does not cancel a fitting one.
@@ -455,6 +466,16 @@ impl Fit<'_> {
         (&self.run.kit.manifest_digest, &self.run.tests.tree_digest)
     }
 
+    /// How the provider's old path was set, if there was a fixture.
+    fn old_path(&self) -> Option<OnOff> {
+        self.run.fixture.as_ref().map(|f| f.old_path)
+    }
+
+    /// Whether the same tests were executed under the same conditions.
+    fn comparable(&self, other: &Fit) -> bool {
+        self.tests() == other.tests() && self.old_path() == other.old_path()
+    }
+
     /// Tests that failed here and did not pass in `green`.
     fn failing_not_passed_by(&self, green: &Fit) -> Vec<String> {
         let passed = ids(&green.run.passed_tests);
@@ -567,10 +588,12 @@ fn evaluate_target(
 }
 
 /// Ties each control line to a green line: the tests seen to fail on the base must be
-/// the ones seen to pass on the candidate. Without this the two could be about unrelated
-/// tests, and nothing would show that the patch made a difference.
+/// the ones seen to pass on the candidate, with the old path set the same way. Without this
+/// the two could be about unrelated tests or differ in more than the patch, and nothing
+/// would show that the patch made a difference.
 ///
-/// Runs only once all green lines are satisfied, so that missing green evidence is
+/// Without any green line that could answer it, a control line cannot be satisfied. Pairs
+/// are formed only once all green lines are satisfied, so that missing green evidence is
 /// reported there and not a second time here. An unanswered control line becomes
 /// unsatisfied; otherwise both lines name the statements that form the pair.
 ///
@@ -583,15 +606,26 @@ fn pair_controls_with_greens(
     lines: &mut [LineResult],
     answering: &[LineResult],
 ) {
-    let of = |phase, expect| {
-        move |l: &&LineResult| {
-            l.line.phase == phase
-                && l.line.expect == expect
-                && l.outcome != LineOutcome::NotApplicable
-        }
-    };
+    let applies = |l: &LineResult| l.outcome != LineOutcome::NotApplicable;
     let is_satisfied = |l: &LineResult| matches!(l.outcome, LineOutcome::Satisfied { .. });
-    let is_green = of(Phase::Green, TestResult::Passed);
+    let is_green = |l: &&LineResult| applies(l) && l.line.is_green();
+    let is_control = |l: &LineResult| applies(l) && l.line.is_control();
+    let green_lines: Vec<RequireLine> = lines
+        .iter()
+        .chain(answering)
+        .filter(is_green)
+        .map(|l| l.line.clone())
+        .collect();
+    let unanswerable =
+        |l: &LineResult| is_control(l) && !green_lines.iter().any(|g| g.may_answer(&l.line));
+    for l in lines.iter_mut().filter(|l| unanswerable(l)) {
+        let mut failures = match &mut l.outcome {
+            LineOutcome::Unsatisfied { failures } => std::mem::take(failures),
+            _ => Vec::new(),
+        };
+        failures.push(LineFailure::NoGreenLine);
+        l.outcome = LineOutcome::Unsatisfied { failures };
+    }
     let mut green_lines = lines.iter().chain(answering).filter(is_green);
     if !green_lines.all(is_satisfied) {
         return;
@@ -603,15 +637,11 @@ fn pair_controls_with_greens(
         .filter(|(_, l)| is_green(l))
         .map(|(i, l)| (i, fits(policy, &l.line, context, None, evidence).0))
         .collect();
-    if greens.is_empty() {
-        return;
-    }
     let own = lines.len();
-    let is_control = of(Phase::Control, TestResult::Failed);
     let mut answers: BTreeMap<usize, BTreeSet<Digest>> = BTreeMap::new();
     for l in lines
         .iter_mut()
-        .filter(|l| is_control(&&**l) && is_satisfied(l))
+        .filter(|l| is_control(l) && is_satisfied(l))
     {
         let (controls, _) = fits(policy, &l.line, context, None, evidence);
         l.outcome = match find_pair(&controls, &greens, policy.signers.threshold) {
@@ -633,8 +663,8 @@ fn pair_controls_with_greens(
     }
 }
 
-/// Finds control and green statements about the same tests, each side reaching the
-/// threshold, such that every test failing in the former passed in the latter. Returns
+/// Finds control and green statements about the same tests under the same conditions, each
+/// side reaching the threshold, such that every test failing in the former passed in the latter. Returns
 /// the control statements, the index of the green line and the green statements.
 ///
 /// The search takes the tests one green run passed as the yardstick for both sides. With
@@ -649,7 +679,7 @@ fn find_pair(
     for (line, fitting) in greens {
         for yardstick in fitting {
             let passed = ids(&yardstick.run.passed_tests);
-            let same_tests = |f: &&Fit| f.tests() == yardstick.tests();
+            let same_tests = |f: &&Fit| f.comparable(yardstick);
             let control = reach_threshold(
                 controls
                     .iter()
@@ -681,6 +711,10 @@ fn find_pair(
             let missing = control.failing_not_passed_by(green);
             if control.tests() != green.tests() {
                 reasons.push(Reason::GreenRanOtherTests {
+                    green: green.digest.clone(),
+                });
+            } else if control.old_path() != green.old_path() {
+                reasons.push(Reason::GreenOldPath {
                     green: green.digest.clone(),
                 });
             } else if !missing.is_empty() {
@@ -780,12 +814,13 @@ fn mismatches(
     // `pre-existing` means the tests of the base commit or, in provider-verify, those of
     // the consumer's merged commit. What that commit was based on does not matter there.
     let pre_existing = run.kit.oracle == OracleClass::PreExisting;
-    let actual = &run.tests.source_commit;
+    // Never missing where it is looked at: the verifier insists on it.
+    let actual = run.tests.source_commit.as_deref().unwrap_or_default();
     if let Some(c) = consumer {
-        if pre_existing && *actual != c.commit {
+        if pre_existing && actual != c.commit {
             why.push(Reason::TestsNotFromConsumer {
                 expected: c.commit.clone(),
-                actual: actual.clone(),
+                actual: actual.into(),
             });
         }
     } else {
@@ -795,10 +830,10 @@ fn mismatches(
                 actual: run.base.commit.clone(),
             });
         }
-        if pre_existing && *actual != context.base {
+        if pre_existing && actual != context.base {
             why.push(Reason::TestsNotFromBase {
                 expected: context.base.clone(),
-                actual: actual.clone(),
+                actual: actual.into(),
             });
         }
     }
@@ -967,5 +1002,7 @@ pub fn merge_record_statement(
         base: context.base.clone(),
         candidate: context.candidate.clone(),
         observed_ref: observed_ref.into(),
+        role: context.role,
+        lineage: context.lineage.clone(),
     })
 }

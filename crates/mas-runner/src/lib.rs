@@ -47,10 +47,12 @@
 //!
 //! In `provider-verify` the fixture is the patch being judged. There the tests are listed
 //! next to the commit in the provider's `merge-record` of its expand patch, which is the
-//! version the consumer adapted to. As long as there is none, the request is released.
+//! version the consumer adapted to; if there are several, the newest one counts. As long as
+//! there is none that the provider's merge actor signed, the request is released.
 //!
-//! For a published kit, `tests.source_commit` repeats the request's `tests_from` and says
-//! nothing about where the tests came from; the kit's manifest digest and the tree digest do.
+//! The tests of a published kit come from its archive and not from a commit, so evidence
+//! about it has no `tests.source_commit`, whatever `tests_from` the request names. The kit's
+//! manifest digest and the tree digest say which tests they were.
 //!
 //! # What the evidence does not withstand
 //!
@@ -67,9 +69,9 @@
 //! * use the network, fill the disk, change other checkouts, and leave processes behind
 //!   that clear their environment and leave their process group.
 //!
-//! The programs `git` that the runner starts inherit its environment, and other processes of
-//! the same user can read theirs. Do not hand secrets to a process with a runner in
-//! environment variables.
+//! The `git` programs that the runner starts do not inherit its environment (see
+//! [`mas_vocab::Git`]), but where the runner's own memory is open to code under test, so is
+//! its environment. Do not hand secrets to a process with a runner in environment variables.
 //!
 //! Containers or microVMs with a separate user are required before any real use.
 #![cfg(unix)]

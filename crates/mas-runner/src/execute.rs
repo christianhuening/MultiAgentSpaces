@@ -16,8 +16,8 @@ use mas_trust::{
 };
 use mas_vocab::kinds::{Evidence, MergeRecord, Realm, TestKit, VerifyRequest};
 use mas_vocab::{
-    pack_dir, scan_kind, tree_digest, unpack_archive, BlobError, CommitId, Git, GitError, Kind,
-    KitSelector, RelPath, TreeError, VocabError, PRE_EXISTING,
+    pack_dir, scan_kind, scan_pages, tree_digest, unpack_archive, BlobError, CommitId, Git,
+    GitError, Kind, KitSelector, Merges, RelPath, TreeError, VocabError, PRE_EXISTING,
 };
 use tempfile::TempDir;
 
@@ -25,8 +25,8 @@ use crate::adapter::{AdapterError, Framework, Outcome, Problem, Run, Target};
 use crate::files::{self, Contents};
 use crate::runner::{Runner, CALL_TIMEOUT};
 
-/// Merge records looked through for one that can be believed.
-const RECORDS: usize = 100;
+/// Merge records read by one scan. All are looked at, however many somebody has forged.
+const PAGE: usize = 1_000;
 
 /// Why a request could not be carried out. Says nothing about the subject.
 #[derive(Debug, thiserror::Error)]
@@ -71,7 +71,7 @@ struct Kit {
     /// What `tree` stands for, file by file.
     contents: Arc<Contents>,
     declared: BTreeSet<String>,
-    source_commit: String,
+    source_commit: Option<String>,
     minted: Option<TestKit>,
 }
 
@@ -298,22 +298,19 @@ impl Runner {
     }
 
     /// The provider's expand commit for the request's contract and target, as its merge
-    /// actor recorded it: the provider version consumers adapted to.
+    /// actor signed it: the provider version consumers adapt to. If there are several, the
+    /// newest counts, as it does for the flow rules and the merge actors ([`Merges`]).
     async fn expanded(&self, request: &VerifyRequest, provider: &str) -> Result<CommitId, Trouble> {
         let template = MergeRecord::template_in(&self.config.space)
             .realm(provider)
             .role(TaskRole::Expand)
             .contract(&request.contract)
             .target(&request.target);
-        let found = scan_kind(&*self.space, &template, RECORDS).await?;
-        let verifier = self.verifier();
-        // Role, contract and target are not signed, so the signer must have written the tuple.
-        let believed = found.items.into_iter().find(|r| {
-            let verified = r.verify(&verifier);
-            verified.is_ok_and(|v| v.signers().iter().any(|s| s.subject == r.envelope.author))
-        });
-        match believed {
-            Some(record) => Ok(record.item.candidate),
+        let found = scan_pages(&*self.space, &template, PAGE).await?;
+        let merges = Merges::sift(&self.verifier(), found.items);
+        let (role, target) = (TaskRole::Expand, &request.target);
+        match merges.newest(provider, role, &request.contract, target) {
+            Some(record) => Ok(record.candidate.clone()),
             None => Err(refused(format!(
                 "there is no merge record of an expand patch of realm {provider:?} for {:?}, \
                  so the tests to expect are unknown",
@@ -391,7 +388,7 @@ impl Runner {
             tree,
             contents: Arc::new(contents),
             declared: declared.into_iter().collect(),
-            source_commit: source.to_string(),
+            source_commit: Some(source.to_string()),
             minted: Some(kit),
         })
     }
@@ -463,7 +460,7 @@ impl Runner {
             tree,
             contents: Arc::new(contents),
             declared: manifest.declared_tests.iter().cloned().collect(),
-            source_commit: request.tests_from.to_string(),
+            source_commit: None,
             minted: None,
         };
         Ok((kit, found.rev.max(seen)))

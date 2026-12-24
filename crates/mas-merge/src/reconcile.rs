@@ -7,7 +7,6 @@ use mas_core::{Claimed, Space, Step, Template};
 use mas_vocab::{kinds, BlobStore, Kind, Typed};
 use tokio_util::sync::CancellationToken;
 
-use crate::ancestry::contains;
 use crate::config::{reason, Halt, Outcome};
 use crate::rules::Rules;
 use crate::{MergeActor, MergeError, Report};
@@ -132,7 +131,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             }
             return Ok(Outcome::Deferred { why });
         }
-        let landed = contains(&realm.repo_url, &head, &intent.candidate);
+        let landed = self.git.contains(&realm.repo_url, &head, &intent.candidate);
         if !self.bounded(landed).await? {
             return self.overtaken(rules, intent, held, &head).await;
         }

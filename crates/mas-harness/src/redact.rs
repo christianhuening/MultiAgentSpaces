@@ -43,7 +43,8 @@ impl Secrets {
             HarnessEvent::Progress { text }
             | HarnessEvent::Refused { reason: text }
             | HarnessEvent::Done { summary: text }
-            | HarnessEvent::Failed { error: text } => *text = self.scrub(text),
+            | HarnessEvent::Failed { error: text }
+            | HarnessEvent::Unavailable { error: text } => *text = self.scrub(text),
             HarnessEvent::Usage { .. } | HarnessEvent::LimitHit { .. } => {}
         }
         event

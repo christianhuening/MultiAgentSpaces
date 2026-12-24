@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::{Seen, Setup};
+use mas_core::Space;
 use mas_demo::{names, CONTRACT, PROVIDER};
 use mas_runner::{Outcome, Processed};
 use mas_trust::OnOff::{Off, On};
@@ -15,7 +16,7 @@ use mas_trust::{
     evaluate, Discharges, EvaluationContext, FixtureRef, Lineage, OracleClass, Phase, TaskRole,
 };
 use mas_vocab::kinds::{TestKit, VerifyRequest};
-use mas_vocab::{obligation_key, CommitId};
+use mas_vocab::{obligation_key, out_kind, CommitId, Kind, DEFAULT_SPACE};
 use tokio_util::sync::CancellationToken;
 
 /// The three requests a merge actor makes when a consumer adapts.
@@ -140,7 +141,7 @@ async fn an_adapted_consumer_is_proven() {
         Some(("b", adapted.as_str()))
     );
     assert_eq!(g.audience.space_id, s.world.space_id());
-    assert_eq!(g.tests.source_commit, base.as_str());
+    assert_eq!(g.tests.source_commit.as_deref(), Some(base.as_str()));
     assert_eq!(g.base.commit, base.as_str());
     assert_eq!((g.runs.n, g.runs.passed), (2, 2));
     assert_eq!((c.runs.n, c.runs.passed), (1, 0));
@@ -214,6 +215,7 @@ async fn provider_kits_tell_the_steps_apart() {
         assert_eq!(run.kit.oracle, OracleClass::Provider);
         assert_eq!(run.kit.author, "alice");
         assert_eq!(run.tests.tree_digest, kit.tree);
+        assert_eq!(run.tests.source_commit, None);
         assert_eq!(run.fixture, request.fixture);
         assert_eq!(run.discharges, None);
         assert_eq!(run.non_vacuity.declared, run.non_vacuity.executed);
@@ -246,7 +248,8 @@ async fn a_merged_consumer_is_verified_with_its_own_tests() {
         };
         let seen = s.verify(&request).await;
         assert_eq!(seen.result(), Passed);
-        assert_eq!(seen.run().tests.source_commit, merged.as_str());
+        let source = &seen.run().tests.source_commit;
+        assert_eq!(source.as_deref(), Some(merged.as_str()));
 
         let base = s.head(realm);
         let behind = VerifyRequest {
@@ -413,6 +416,54 @@ for i, v in enumerate(prov.CASES):
         assert_eq!(seen.run().failed_tests, failed, "{prov}");
         assert_eq!(seen.run().non_vacuity.declared, 3, "{prov}");
     }
+}
+
+/// Which expand commit says what tests there are. Every merge actor may write merge records
+/// about every realm, as many as it likes and before there is anything to record.
+#[tokio::test]
+async fn the_newest_genuine_expand_merge_says_which_tests_there_are() {
+    let s = Setup::new().await;
+    let (a, b) = (names::merge_actor(PROVIDER), names::merge_actor("b"));
+    for i in 0..150 {
+        let commit = CommitId::new(format!("{i:040x}")).unwrap();
+        let record = s.expand_record(&b, &commit);
+        let out = out_kind(&s.handle(&b), DEFAULT_SPACE, &record).await;
+        assert!(out.unwrap().created);
+    }
+    let test = format!(
+        "{PROV}import prov
+class T(unittest.TestCase): pass
+for i, v in enumerate(prov.CASES):
+    setattr(T, 'test_%d' % i, lambda self, v=v: self.assertEqual(v, 1))
+"
+    );
+    let first = s.provider(&s.head(PROVIDER), "CASES = [1]\n").await;
+    s.merge_expand(&first).await;
+    let (merged, runner) = impatient(&s, &[("tests/test_x.py", &test)]).await;
+    let declared = |expanded: CommitId, note: &'static str| {
+        let (s, runner, merged) = (&s, &runner, &merged);
+        async move {
+            let text = format!("CASES = [1, 1, 1]  # {note}\n");
+            let candidate = s.provider(&expanded, &text).await;
+            let request = VerifyRequest {
+                tests_from: merged.clone(),
+                role: TaskRole::Contract,
+                obligation: None,
+                ..s.request("b", merged, Phase::ProviderVerify, Some((&candidate, On)))
+            };
+            let seen = s.verify_with(runner, &request).await;
+            seen.run().non_vacuity.declared
+        }
+    };
+    assert_eq!(declared(first.clone(), "one").await, 1);
+
+    // The first turned out to be wrong and was repaired. Publishing it again changes
+    // nothing.
+    let second = s.provider(&first, "CASES = [1, 1]\n").await;
+    s.merge_expand(&second).await;
+    let again = s.expand_record(&a, &first).to_tuple(DEFAULT_SPACE).unwrap();
+    s.handle(&b).out(again, Default::default()).await.unwrap();
+    assert_eq!(declared(second, "two").await, 2);
 }
 
 #[tokio::test]

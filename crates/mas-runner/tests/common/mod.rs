@@ -11,7 +11,7 @@ use mas_demo::{names, repo_fixtures_dir, DemoOptions, DemoWorld, CONTRACT, PROVI
 use mas_kernel::{Clock, Handle, Kernel, Location, SystemClock};
 use mas_runner::{Outcome, Processed, Runner, RunnerConfig};
 use mas_trust::{
-    sign_statement, Digest, DsseEnvelope, FixtureRun, OnOff, Phase, Statement, TaskRole,
+    sign_statement, Digest, DsseEnvelope, FixtureRun, Lineage, OnOff, Phase, Statement, TaskRole,
     TestExecution, TestResult, TrustPolicy, VerifiedStatement,
 };
 use mas_vocab::kinds::{Evidence, MergeRecord, TestKit, VerifyRequest};
@@ -148,16 +148,28 @@ impl Setup {
 
     /// Records that the provider's merge actor merged its expand patch.
     pub async fn merge_expand(&self, candidate: &CommitId) {
-        let base = self.head(PROVIDER);
         let name = names::merge_actor(PROVIDER);
+        let record = self.expand_record(&name, candidate);
+        let merge = self.handle(&name);
+        out_kind(&merge, DEFAULT_SPACE, &record).await.unwrap();
+    }
+
+    /// A merge record of the provider's expand patch, signed by `signer`.
+    pub fn expand_record(&self, signer: &str, candidate: &CommitId) -> MergeRecord {
+        let base = self.head(PROVIDER);
         let statement = Statement::new(mas_trust::MergeRecord {
             realm: PROVIDER.into(),
             base: base.to_string(),
             candidate: candidate.to_string(),
             observed_ref: "refs/heads/main".into(),
+            role: TaskRole::Expand,
+            lineage: Lineage {
+                contract: CONTRACT.into(),
+                target: self.world.d1().into(),
+            },
         });
-        let key = self.world.key(&name).unwrap();
-        let record = MergeRecord {
+        let key = self.world.key(signer).unwrap();
+        MergeRecord {
             realm: PROVIDER.into(),
             contract: CONTRACT.into(),
             target: self.world.d1().into(),
@@ -167,9 +179,7 @@ impl Setup {
             envelope: sign_statement(&statement.unwrap(), key).unwrap(),
             patch: 1,
             task: "a/expand".into(),
-        };
-        let merge = self.handle(&name);
-        out_kind(&merge, DEFAULT_SPACE, &record).await.unwrap();
+        }
     }
 
     /// The next version of the trust policy, signed by the root.

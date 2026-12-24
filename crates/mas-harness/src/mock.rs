@@ -7,6 +7,7 @@ use futures_util::stream::BoxStream;
 use futures_util::StreamExt;
 use tokio_util::sync::CancellationToken;
 
+use crate::cli::env::credentials;
 use crate::cli::{unenforced_limits, EventMapper, ExitInfo, PlainTextMapper};
 use crate::process::Job;
 use crate::redact::Secrets;
@@ -36,6 +37,10 @@ enum Action {
 impl MockHarness {
     /// Runs a program in the workspace. Its stdout lines become `Progress`, its exit
     /// status decides between `Done` and `Failed`; a synthetic `Usage` precedes either.
+    ///
+    /// Like the child of a [`CliHarness`](crate::CliHarness), the program does not inherit
+    /// `MAS_*` variables nor those that look like a provider's credentials. What it needs of
+    /// them is given with [`Self::env`].
     pub fn command<A: Into<String>>(
         program: impl Into<PathBuf>,
         args: impl IntoIterator<Item = A>,
@@ -62,7 +67,8 @@ impl MockHarness {
         }
     }
 
-    /// Sets an environment variable for the command. No effect on a closure.
+    /// Sets an environment variable for the command, whatever its name. No effect on a
+    /// closure.
     #[must_use]
     pub fn env(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         if let Action::Command { env, .. } = &mut self.action {
@@ -120,7 +126,7 @@ impl Harness for MockHarness {
                     program: program.clone(),
                     args: args.clone(),
                     env: env.clone(),
-                    env_remove: Vec::new(),
+                    env_remove: credentials(),
                     stdin: None,
                     workspace: workspace.to_owned(),
                     billing_path: BillingPath::Mock,

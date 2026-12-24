@@ -47,16 +47,24 @@ fn repositories_and_settings_found_nearby_are_ignored() {
     let (decoy, decoy_head) = repo("decoy");
 
     // `ssh` that reaches this machine whatever the host, so that ssh URLs work offline.
+    // It and `git` write down what environment they were given.
+    let path = std::env::var("PATH").unwrap();
+    let mut dirs = std::env::split_paths(&path).map(|dir| dir.join("git"));
+    let real_git = dirs.find(|git| git.is_file()).unwrap();
     let bin = root.join("bin");
     fs::create_dir(&bin).unwrap();
-    let ssh = bin.join("ssh");
-    fs::write(
-        &ssh,
-        "#!/bin/sh\nfor last; do :; done\nexec sh -c \"$last\"\n",
-    )
-    .unwrap();
-    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o755)).unwrap();
-    let path = std::env::var("PATH").unwrap();
+    let program = |name: &str, body: String| {
+        let (file, log) = (bin.join(name), root.join(format!("{name}-env")));
+        fs::write(
+            &file,
+            format!("#!/bin/sh\nenv >>'{}'\n{body}\n", log.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+        log
+    };
+    let ssh_log = program("ssh", "for last; do :; done\nexec sh -c \"$last\"".into());
+    let git_log = program("git", format!("exec '{}' \"$@\"", real_git.display()));
     std::env::set_var("PATH", format!("{}:{path}", bin.display()));
 
     // The trap: a repository around the temporary and the current directory.
@@ -69,6 +77,22 @@ fn repositories_and_settings_found_nearby_are_ignored() {
     let alias = format!("url.{decoy}.insteadOf");
     git(&trap, &["config", &alias, real.as_str()]);
     git(&trap, &["config", "core.sshCommand", &evil]);
+    // What the hosting process knows is none of git's business, nor of ssh's.
+    fs::remove_file(&git_log).unwrap();
+    for name in [
+        "MAS_TOKEN",
+        "ANTHROPIC_API_KEY",
+        "AWS_SECRET_ACCESS_KEY",
+        "SOMETHING",
+        "HOME",
+        "GIT_ASKPASS",
+        "GIT_SSH_COMMAND",
+    ] {
+        std::env::set_var(name, &evil);
+    }
+    std::env::set_var("SSH_AUTH_SOCK", "/agent");
+    std::env::set_var("HTTPS_PROXY", "http://proxy.invalid");
+
     let ssh_url = RepoUrl::new(format!("ssh://git@realm.invalid{real}")).unwrap();
     let absent = CommitId::new("0123456789012345678901234567890123456789").unwrap();
 
@@ -107,5 +131,32 @@ fn repositories_and_settings_found_nearby_are_ignored() {
         assert_eq!(head.as_ref(), Some(&c.commit));
     });
     assert!(!ran.exists(), "ran a planted command");
+
+    let by_ssh = fs::read_to_string(&ssh_log).unwrap();
+    assert!(by_ssh.contains("SSH_AUTH_SOCK=/agent\n"), "{by_ssh}");
+    let by_git = fs::read_to_string(&git_log).unwrap();
+    assert!(by_git.contains("HTTPS_PROXY=http://proxy.invalid\n"));
+    for line in by_ssh.lines().chain(by_git.lines()) {
+        assert!(!line.contains(&evil), "{line}");
+        let (name, _) = line.split_once('=').unwrap();
+        // The last three come from the shell that runs the scripts above.
+        let known = [
+            "PATH",
+            "LC_ALL",
+            "SSH_AUTH_SOCK",
+            "HTTPS_PROXY",
+            "PWD",
+            "SHLVL",
+            "_",
+        ];
+        // The suite itself may run behind a proxy or with certificates of its own.
+        let transport = ["proxy", "PROXY", "SSL_CERT_"];
+        assert!(
+            known.contains(&name)
+                || name.starts_with("GIT_")
+                || transport.iter().any(|t| name.contains(t)),
+            "{line}"
+        );
+    }
     std::env::set_current_dir("/").unwrap();
 }

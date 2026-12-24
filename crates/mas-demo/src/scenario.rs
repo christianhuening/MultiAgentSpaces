@@ -9,7 +9,7 @@ use mas_vocab::kinds::{
     Change, ContextDoc, Delegation, Dependency, IssueState, Lineage, OpenTo, Question, Task,
     TaskBrief,
 };
-use mas_vocab::{out_kind, rd_kind, transition, Kind, StepExt, DEFAULT_SPACE};
+use mas_vocab::{out_kind, rd_kind, transition, Kind, StepExt, DEFAULT_SPACE, FIRST_ROUND};
 
 use crate::world::CONTRACT_FILE;
 use crate::{names, policies, DemoError, DemoWorld, CONSUMERS, CONTRACT, PERSONS};
@@ -85,7 +85,7 @@ impl DemoWorld {
             contract: CONTRACT.into(),
             target: self.d1().into(),
             role: TaskRole::Expand,
-            round: 1,
+            round: FIRST_ROUND,
             open_to: OpenTo::Owner,
             obligation: None,
             brief: TaskBrief {

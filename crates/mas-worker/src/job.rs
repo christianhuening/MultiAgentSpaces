@@ -33,6 +33,8 @@ enum End {
     /// The worker is cancelled or the lease lost.
     Stopped,
     Failed(String),
+    /// The model did nothing, which is not the task's fault.
+    Unavailable(String),
     Limit(Option<chrono::DateTime<chrono::Utc>>),
     Refused(String),
 }
@@ -84,7 +86,8 @@ impl<'a> Job<'a> {
         }
     }
 
-    /// Works on the task to the end. Also tells whether the agent ran.
+    /// Works on the task to the end. Also tells whether the agent ran, as far as the
+    /// harness could tell.
     pub(crate) async fn run(self) -> (Outcome, bool) {
         tracing::debug!(task = %self.key, "claimed");
         let mut usage = None;
@@ -131,6 +134,17 @@ impl<'a> Job<'a> {
             End::Stopped => Outcome::Cancelled { task: Some(task) },
             End::Failed(reason) => {
                 let reason = self.secrets.reason(&reason);
+                if usage.is_some() {
+                    self.fail(&reason).await;
+                } else {
+                    self.release(&reason).await;
+                }
+                Outcome::Failed { task, reason }
+            }
+            End::Unavailable(reason) => {
+                // Nothing was used, so there is nothing to record or to count.
+                usage = None;
+                let reason = self.secrets.reason(&reason);
                 self.release(&reason).await;
                 Outcome::Failed { task, reason }
             }
@@ -154,6 +168,15 @@ impl<'a> Job<'a> {
         (outcome, usage.is_some())
     }
 
+    /// Gives the task back after a run that cost something: the space counts the attempt.
+    async fn fail(&self, reason: &str) {
+        let (id, fence) = (self.claim.task.id(), self.claim.fence);
+        // Harmless to repeat: the fence is good for one failure.
+        let fail = || self.worker.space.fail(id, fence, reason);
+        self.insist("report the failure", fail).await;
+    }
+
+    /// Gives the task back as if it had not been claimed.
     async fn release(&self, reason: &str) {
         let (id, fence) = (self.claim.task.id(), self.claim.fence);
         // Harmless to repeat: the fence is good for one release.
@@ -507,6 +530,9 @@ impl<'a> Job<'a> {
             Some(HarnessEvent::Done { summary }) => Ok(summary),
             Some(HarnessEvent::LimitHit { resets_at, .. }) => Err(End::Limit(resets_at)),
             Some(HarnessEvent::Refused { reason }) => Err(End::Refused(reason)),
+            Some(HarnessEvent::Unavailable { error }) => Err(End::Unavailable(format!(
+                "the agent could not work: {error}"
+            ))),
             _ if timed_out => Err(End::Failed("the wall-clock limit was reached".into())),
             Some(HarnessEvent::Failed { error }) => Err(End::failed("the agent failed", error)),
             _ => Err(End::Failed("the harness ended without a result".into())),

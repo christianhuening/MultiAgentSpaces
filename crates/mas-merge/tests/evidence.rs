@@ -8,13 +8,19 @@ use std::time::Duration;
 use common::*;
 use mas_core::{Space, Step, Template};
 use mas_demo::{names, CONSUMERS, CONTRACT};
+use mas_kernel::SystemClock;
 use mas_merge::{reason, MergeConfig, MergeError, Outcome};
-use mas_trust::{OnOff, OracleClass, Phase, Policy, RequireLine, TaskRole, TestResult};
-use mas_vocab::kinds::{
-    Evidence, IssueState, MergeIntent, ObligationState, Patch, Problem, Rejection, Verdict,
-    VerifyRequest,
+use mas_trust::{
+    sign_statement, Lineage, OnOff, OracleClass, Phase, Policy, RequireLine, Statement,
+    SubjectSelector, TaskRole, TestResult,
 };
-use mas_vocab::{out_kind, BlobStore, Git, Kind, KitSelector, StepExt, DEFAULT_SPACE as DEV};
+use mas_vocab::kinds::{
+    Evidence, IssueState, MergeIntent, MergeRecord, Obligation, ObligationState, Patch, Problem,
+    Rejection, Verdict, VerifyRequest,
+};
+use mas_vocab::{
+    out_kind, BlobStore, CommitId, Git, Kind, KitSelector, StepExt, DEFAULT_SPACE as DEV,
+};
 use tokio_util::sync::CancellationToken;
 
 type Answers = Box<dyn Fn(&VerifyRequest) -> Answer + Send>;
@@ -363,7 +369,7 @@ async fn an_additional_line_leads_to_an_additional_request() {
 #[tokio::test]
 async fn a_line_that_cannot_be_answered_defers() {
     type Edit = fn(&mut Policy);
-    let cases: [(Edit, &str); 6] = [
+    let cases: [(Edit, &str); 7] = [
         (|p| p.signers.threshold = 2, "2 signers"),
         (
             |p| p.signers.roles = vec![mas_trust::Role::Owner],
@@ -393,6 +399,14 @@ async fn a_line_that_cannot_be_answered_defers() {
             },
             "no line for Adapt patches",
         ),
+        // The green line does not say, and then the old path is off (section 11.4).
+        (
+            |p| {
+                p.require[0].fixture_old_path = Some(OnOff::On);
+                p.require[1].fixture_old_path = None;
+            },
+            "line [0] (Control)",
+        ),
     ];
     for (edit, want) in cases {
         let b = Bench::expanded().await;
@@ -411,11 +425,62 @@ async fn a_line_that_cannot_be_answered_defers() {
     b.repolicy("b", |p| {
         p.require[0].kit = Some(v2);
         p.require[0].oracle = vec![OracleClass::Provider];
+        p.require[1].oracle.push(OracleClass::Provider);
     })
     .await;
     b.offer("bob", "b", "stock_report/x.py").await;
     let why = deferred(one(&hasty(&b, "b")).await);
     assert!(why.contains("line [0] (Control)"), "{why}");
+}
+
+/// The same in what a change asks for, which no policy has been checked against.
+#[tokio::test]
+async fn a_control_line_without_any_green_line_defers() {
+    type Answer = fn(&RequireLine) -> Vec<RequireLine>;
+    let cases: [(Answer, &str); 3] = [
+        (|_| vec![], "there is no green line"),
+        (
+            |green| {
+                vec![RequireLine {
+                    subject: SubjectSelector::Base,
+                    ..green.clone()
+                }]
+            },
+            "there is no green line",
+        ),
+        (
+            |green| {
+                vec![RequireLine {
+                    fixture_old_path: Some(OnOff::Off),
+                    ..green.clone()
+                }]
+            },
+            "same setting of the old path",
+        ),
+    ];
+    for (answer, want) in cases {
+        let b = Bench::bare(Arc::new(SystemClock::new())).await;
+        let mut change = b.world.change();
+        let green = change.require.expand[0].clone();
+        assert_ne!(green.fixture_old_path, Some(OnOff::Off));
+        change.require.expand = answer(&green);
+        let control = RequireLine {
+            phase: Phase::Control,
+            subject: SubjectSelector::Base,
+            expect: TestResult::Failed,
+            ..green
+        };
+        change.require.expand.push(control);
+        let alice = b.handle(&names::owner("alice"));
+        out_kind(&alice, DEV, &change).await.unwrap();
+        out_kind(&alice, DEV, &b.world.expand_task()).await.unwrap();
+        let _runner = b.runner(truth);
+        b.offer("alice", "a", "inventory_api/x.py").await;
+        let why = deferred(one(&hasty(&b, "a")).await);
+        assert!(why.contains("] (Control)"), "{why}");
+        assert!(why.contains(want), "{want}: {why}");
+        assert!(b.all::<VerifyRequest>().await.is_empty());
+    }
 }
 
 // --- the provider's own patches ------------------------------------------------------------
@@ -534,6 +599,80 @@ async fn contract_needs_the_removal_kit_and_every_consumer() {
     assert_eq!((&r.kit, &r.subject), (&removal, &candidate));
 }
 
+/// The hub lets every merge actor write records about every realm, and the newest valid one
+/// says which commit of a consumer the removal is tried with.
+#[tokio::test]
+async fn only_what_a_consumers_merge_actor_signed_says_where_the_consumer_is() {
+    let b = all_adapted().await;
+    let old = b.records("c").await.remove(0).item;
+    let commit = |c: char| CommitId::new(c.to_string().repeat(40)).unwrap();
+    let signed = |key: &str, candidate: CommitId| {
+        let statement = Statement::new(mas_trust::MergeRecord {
+            realm: "c".into(),
+            base: old.base.to_string(),
+            candidate: candidate.to_string(),
+            observed_ref: "refs/heads/main".into(),
+            role: old.role,
+            lineage: Lineage {
+                contract: old.contract.clone(),
+                target: old.target.clone(),
+            },
+        });
+        let key = b.world.key(key).unwrap();
+        MergeRecord {
+            candidate,
+            envelope: sign_statement(&statement.unwrap(), key).unwrap(),
+            ..old.clone()
+        }
+    };
+    let publish = |who: &str, record: MergeRecord| {
+        let actor = b.handle(who);
+        let tuple = record.to_tuple(DEV).unwrap();
+        async move { actor.out(tuple, Default::default()).await.unwrap() }
+    };
+    publish("merge-c", signed("merge-c", commit('1'))).await;
+    publish("merge-b", signed("merge-b", commit('2'))).await;
+    let renamed = MergeRecord {
+        candidate: commit('3'),
+        ..signed("merge-c", commit('1'))
+    };
+    publish("merge-b", renamed).await;
+    publish("merge-b", old.clone()).await;
+
+    let _runner = b.runner(truth);
+    b.offer("alice", "a", "inventory_api/x.py").await;
+    b.expect_merge("a").await;
+    let evidence = b.all::<Evidence>().await;
+    let tried: Vec<_> = evidence
+        .iter()
+        .map(|e| &e.request)
+        .filter(|r| r.realm == "c" && r.phase == Phase::ProviderVerify)
+        .map(|r| r.subject.clone())
+        .collect();
+    assert_eq!(tried, [commit('1')]);
+}
+
+/// Nor can another realm's merge actor stop this one by writing more than fits in one scan.
+#[tokio::test]
+async fn a_flood_of_records_stops_nobody() {
+    let b = Bench::expanded().await;
+    let genuine = b.records("a").await.remove(0).item;
+    let mut junk = genuine.to_tuple(DEV).unwrap();
+    junk.payload = serde_json::Value::Null;
+    let other = b.handle("merge-c");
+    for _ in 0..101 {
+        let mut step = Step::new();
+        for _ in 0..100 {
+            step = step.out(junk.clone());
+        }
+        other.step(&step, NOW).await.unwrap().unwrap();
+    }
+    let _runner = b.runner(truth);
+    let first = b.offer("bob", "b", "stock_report/x.py").await;
+    assert!(first > 10_000);
+    b.expect_merge("b").await;
+}
+
 /// An agent can offer a contract patch without having been given the task.
 #[tokio::test]
 async fn contract_waits_for_unproven_consumers() {
@@ -543,6 +682,67 @@ async fn contract_waits_for_unproven_consumers() {
     b.offer("alice", "a", "inventory_api/x.py").await;
     let why = deferred(one(&b.actor("a")).await);
     assert!(why.contains("obligation is open"), "{why}");
+}
+
+/// Any merge actor may write any obligation, and nothing an owner has signed says that this
+/// one was waived.
+#[tokio::test]
+async fn a_waiver_frees_no_consumer_and_stops_none() {
+    let b = Bench::expanded().await;
+    let _runner = b.runner(truth);
+    for (person, realm) in [("bob", "b"), ("carol", "c")] {
+        b.offer(person, realm, "stock_report/x.py").await;
+        b.expect_merge(realm).await;
+    }
+    let all = b.all::<Obligation>().await;
+    let d = all.iter().find(|o| o.realm == "d").unwrap();
+    let waived = Obligation {
+        state: ObligationState::Waived,
+        ..d.item.clone()
+    };
+    let step = Step::new().replace(d, &waived).unwrap();
+    let done = b.handle("merge-b").step(&step, NOW).await.unwrap();
+    assert!(done.is_some());
+
+    let before = b.head("a").await;
+    b.task("a", TaskRole::Contract, None).await;
+    b.offer("alice", "a", "inventory_api/x.py").await;
+    let why = deferred(one(&hasty(&b, "a")).await);
+    assert!(why.contains("realm d"), "{why}");
+    assert!(why.contains("waived"), "{why}");
+    assert_eq!(b.head("a").await, before);
+
+    b.offer("dave", "d", "stock_report/x.py").await;
+    b.expect_merge("d").await;
+    assert_eq!(b.obligation("d").await.0, ObligationState::Proven);
+    b.expect_merge("a").await;
+}
+
+/// An expand that turns out to be wrong is repaired by another one.
+#[tokio::test]
+async fn consumers_are_tested_against_the_newest_expand_merge() {
+    let b = Bench::expanded().await;
+    let _runner = b.runner(truth);
+    let first = b.records("a").await.remove(0);
+    b.task("a", TaskRole::Expand, None).await;
+    b.offer("alice", "a", "inventory_api/again.py").await;
+    let second = b.expect_merge("a").await;
+    assert_ne!(first.candidate, second);
+    // Publishing the first one again does not make it the newest.
+    let tuple = first.item.to_tuple(DEV).unwrap();
+    let again = b.handle("merge-b").out(tuple, Default::default()).await;
+    assert!(again.unwrap().created);
+
+    b.offer("bob", "b", "stock_report/x.py").await;
+    b.expect_merge("b").await;
+    let evidence = b.all::<Evidence>().await;
+    let fixtures: Vec<_> = evidence
+        .iter()
+        .filter(|e| e.request.realm == "b")
+        .map(|e| e.request.fixture.clone().unwrap().commit)
+        .collect();
+    assert_eq!(fixtures.len(), 3);
+    assert!(fixtures.iter().all(|c| *c == second.as_str()));
 }
 
 /// Section 6 step 6. The flow rule issues no task while a question is open, but a patch can

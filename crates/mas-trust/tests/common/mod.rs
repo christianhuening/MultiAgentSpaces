@@ -89,7 +89,7 @@ pub fn green() -> TestExecution {
         },
         tests: TestsRef {
             tree_digest: Digest::of_bytes("tests"),
-            source_commit: "base".into(),
+            source_commit: Some("base".into()),
         },
         fixture: Some(FixtureRun {
             realm: "A".into(),

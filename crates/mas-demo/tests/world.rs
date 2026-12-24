@@ -5,7 +5,7 @@ use std::process::Command;
 
 use mas_demo::{names, repo_fixtures_dir, DemoError, DemoOptions, DemoWorld};
 use mas_trust::{Digest, KeyPair, KitManifest, Observed, Policy, TaskRole};
-use mas_vocab::{tree_digest, unpack_archive, BlobStore, Git};
+use mas_vocab::{tree_digest, unpack_archive, BlobStore, Git, VocabError};
 use serde_json::json;
 use tempfile::TempDir;
 
@@ -205,6 +205,140 @@ async fn kits_are_complete_and_declare_what_python_discovers() {
         found.sort();
         assert_eq!(manifest.declared_tests, found);
     }
+}
+
+fn assert_same(one: &DemoWorld, two: &DemoWorld) {
+    assert_eq!(one.work_dir(), two.work_dir());
+    assert_eq!(one.realms(), two.realms());
+    assert_eq!(one.provider(), two.provider());
+    assert_eq!(one.realm("c").unwrap(), two.realm("c").unwrap());
+    assert_eq!(one.root_public(), two.root_public());
+    assert_eq!(one.trust_policy(), two.trust_policy());
+    assert_eq!(one.verifier().trust_policy(), two.verifier().trust_policy());
+    assert_eq!(one.kits(), two.kits());
+    assert_eq!(one.agents(), two.agents());
+    assert_eq!((one.d0(), one.d1()), (two.d0(), two.d1()));
+    assert_eq!(one.space_id(), two.space_id());
+    assert_eq!(one.kernel_config(), two.kernel_config());
+    assert_eq!(one.change(), two.change());
+    assert_eq!(one.expand_task(), two.expand_task());
+}
+
+#[tokio::test]
+async fn a_world_can_be_opened_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let work_dir = dir.path().join("w");
+    let options = DemoOptions {
+        space_id: "another-space".into(),
+        omit_dependencies: vec!["c".into()],
+    };
+    let made = DemoWorld::create(&repo_fixtures_dir(), &work_dir, options)
+        .await
+        .unwrap();
+    // However the directory is called.
+    let opened = DemoWorld::open(&work_dir.join("keys/..")).unwrap();
+    assert_same(&made, &opened);
+    assert_eq!(opened.space_id(), "another-space");
+    let ids = |w: &DemoWorld| -> Vec<_> {
+        let keys = w.keys().iter();
+        keys.map(|(name, key)| (name.clone(), key.key_id(), w.key_path(name).unwrap()))
+            .collect()
+    };
+    assert_eq!(ids(&made), ids(&opened));
+    assert_eq!(
+        made.delegation("d", "alice").unwrap(),
+        opened.delegation("d", "alice").unwrap()
+    );
+    // One blob store.
+    for kit in opened.kits().all() {
+        assert!(opened.blobs().contains(&kit.archive).await.unwrap());
+    }
+    let blob = made.blobs().put(b"new").await.unwrap();
+    assert_eq!(opened.blobs().get(&blob).await.unwrap(), b"new");
+}
+
+#[tokio::test]
+async fn a_participant_needs_no_key_but_its_own() {
+    let (dir, made) = world().await;
+    for name in made.keys().keys() {
+        if *name != names::agent("bob") {
+            std::fs::remove_file(made.key_path(name).unwrap()).unwrap();
+        }
+    }
+    let opened = DemoWorld::open(dir.path()).unwrap();
+    assert_same(&made, &opened);
+    assert_eq!(opened.keys().len(), 1);
+    assert!(opened.key(&names::agent("bob")).is_ok());
+    let root = opened.key(names::ROOT);
+    assert!(matches!(root, Err(DemoError::Unknown { .. })), "{root:?}");
+    assert!(opened.key_path(names::ROOT).is_err());
+
+    // What is left tells no secrets.
+    for file in ["world.json", "keys/root.pub.json"] {
+        let bytes = std::fs::read(dir.path().join(file)).unwrap();
+        for (name, key) in made.keys() {
+            assert!(!key.is_secret_in(&bytes), "{file} has the key {name}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn only_a_complete_world_can_be_opened() {
+    let (dir, made) = world().await;
+    let open = || DemoWorld::open(dir.path());
+    let nothing = tempfile::tempdir().unwrap();
+    for missing in [nothing.path(), &nothing.path().join("w")] {
+        let world = DemoWorld::open(missing);
+        assert!(matches!(world, Err(DemoError::Io { .. })), "{world:?}");
+    }
+
+    let path = dir.path().join("world.json");
+    let good = std::fs::read_to_string(&path).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&good).unwrap();
+    let changed = |change: &dyn Fn(&mut serde_json::Value)| {
+        let mut json = json.clone();
+        change(&mut json);
+        std::fs::write(&path, json.to_string()).unwrap();
+        open().unwrap_err()
+    };
+    let other_format = changed(&|w| w["format"] = json!(0));
+    assert!(
+        other_format.to_string().contains("format 0"),
+        "{other_format}"
+    );
+    let elsewhere = changed(&|w| w["work_dir"] = json!("/elsewhere"));
+    assert!(elsewhere.to_string().contains("/elsewhere"), "{elsewhere}");
+    let no_realms = changed(&|w| w["realms"] = json!([]));
+    assert!(matches!(no_realms, DemoError::World { .. }), "{no_realms}");
+    let other_kit = changed(&|w| {
+        w["kits"]["v1"]["fields"]["digest"] = json!(made.kits().v2.digest);
+    });
+    let mismatch = matches!(
+        other_kit,
+        DemoError::Vocab(VocabError::Mismatch {
+            field: "digest",
+            ..
+        })
+    );
+    assert!(mismatch, "{other_kit}");
+    std::fs::write(&path, &good[..good.len() / 2]).unwrap();
+    assert!(matches!(open(), Err(DemoError::World { .. })));
+    std::fs::write(&path, &good).unwrap();
+    open().unwrap();
+
+    // Signatures count from the root key that is pinned.
+    let root = dir.path().join("keys/root.pub.json");
+    let runner = made.key(names::RUNNER).unwrap().public();
+    let other = json!({"key_id": runner.key_id(), "public": runner});
+    std::fs::write(&root, other.to_string()).unwrap();
+    assert!(matches!(open(), Err(DemoError::Trust(_))));
+    let mixed = json!({"key_id": runner.key_id(), "public": made.root_public()});
+    std::fs::write(&root, mixed.to_string()).unwrap();
+    assert!(matches!(open(), Err(DemoError::World { .. })));
+
+    // As after a creation that was interrupted.
+    std::fs::remove_file(&path).unwrap();
+    assert!(matches!(open(), Err(DemoError::Io { .. })));
 }
 
 #[tokio::test]

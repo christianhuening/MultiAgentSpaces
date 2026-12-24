@@ -177,6 +177,38 @@ async fn a_change_is_proposed_once() {
     assert_eq!(tasks[0].base_hint.as_ref(), Some(&s.world.provider().head));
 }
 
+/// One process sets the space up, another one plays.
+#[tokio::test]
+async fn an_opened_world_takes_part_in_the_scenario() {
+    let dir = tempfile::tempdir().unwrap();
+    let options = DemoOptions::default();
+    let made = DemoWorld::create(&repo_fixtures_dir(), dir.path(), options)
+        .await
+        .unwrap();
+    let kernel = Kernel::in_memory(made.kernel_config()).unwrap();
+    made.seed(|p| kernel.handle(p)).await.unwrap();
+    let rev = kernel.rev().await.unwrap();
+
+    let s = Setup {
+        world: DemoWorld::open(dir.path()).unwrap(),
+        _dir: dir,
+        kernel,
+    };
+    // It would have seeded the same.
+    s.world.seed(|p| s.kernel.handle(p)).await.unwrap();
+    assert_eq!(s.kernel.rev().await.unwrap(), rev);
+
+    let alice = s.owner("alice");
+    assert!(s.world.propose_change(&alice).await.unwrap().is_some());
+    assert!(made.propose_change(&alice).await.unwrap().is_none());
+    let dave = s.owner("dave");
+    let out = s.world.delegate(&dave, "d", "alice").await.unwrap();
+    assert!(out.created);
+    let delegation = &s.all::<Delegation>().await[0];
+    delegation.verify(made.verifier()).unwrap();
+    s.verify_all::<TestKit>(3).await;
+}
+
 #[tokio::test]
 async fn alice_may_patch_realm_d_outside_its_tests() {
     let s = Setup::new(DemoOptions::default()).await;

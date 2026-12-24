@@ -400,6 +400,37 @@ async fn advancing_is_a_compare_and_swap() {
 }
 
 #[tokio::test]
+async fn the_history_of_a_commit_is_searched_at_the_remote() {
+    let r = Repo::new().await;
+    let g = Git::new();
+    let ws = r.path("ws");
+    g.clone_at(&r.url, &r.base, &ws).await.unwrap();
+    let mut commits = Vec::new();
+    for content in ["one", "two"] {
+        fs::write(ws.join("app/main.py"), content).unwrap();
+        let diff = g.diff_workspace(&ws, &r.base).await.unwrap().diff;
+        let c = g.build_candidate(&r.url, "B", &r.base, &diff, AT).await;
+        let c = c.unwrap();
+        g.publish(&c).await.unwrap();
+        commits.push(c.commit);
+    }
+    let absent = CommitId::new("0123456789012345678901234567890123456789").unwrap();
+    for (head, commit, want) in [
+        (&commits[0], &commits[0], true),
+        (&commits[0], &r.base, true),
+        (&r.base, &commits[0], false),
+        // The remote has it, but on another line of history.
+        (&commits[0], &commits[1], false),
+        (&commits[0], &absent, false),
+    ] {
+        let found = g.contains(&r.url, head, commit).await.unwrap();
+        assert_eq!(found, want, "{commit} in {head}");
+    }
+    let unknown = g.contains(&r.url, &absent, &r.base).await;
+    assert!(matches!(unknown, Err(GitError::CommitNotFound(_))));
+}
+
+#[tokio::test]
 async fn export_and_overlay_give_the_committed_trees() {
     let r = Repo::new().await;
     let edit = |ws: &Path| {

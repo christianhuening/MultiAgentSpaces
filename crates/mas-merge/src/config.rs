@@ -29,8 +29,8 @@ pub struct MergeConfig {
     pub poll: Duration,
     /// Time between two reconciler passes of [`crate::MergeActor::run`].
     pub reconcile_every: Duration,
-    /// Rounds of a task. A patch rejected in this round exhausts the work instead of
-    /// reopening it.
+    /// Rounds of a task, which count from [`mas_vocab::FIRST_ROUND`]: so many patches may be
+    /// rejected. The last rejection exhausts the work instead of reopening it.
     pub max_rounds: u32,
 }
 
@@ -57,8 +57,8 @@ pub mod reason {
     pub use mas_vocab::kinds::reason::*;
     /// An expand or contract patch for a contract another realm provides.
     pub const NOT_PROVIDER: &str = "not-provider";
-    /// The obligation the patch would discharge is no longer open: it is proven, waived or
-    /// exhausted, or is about another version. The work is not reopened.
+    /// The obligation the patch would discharge is no longer open: it is proven or exhausted,
+    /// or is about another version. The work is not reopened.
     pub const OBLIGATION_SETTLED: &str = "obligation-settled";
     /// Leases on the patch kept running out, so the space gave it up before there was a
     /// decision.

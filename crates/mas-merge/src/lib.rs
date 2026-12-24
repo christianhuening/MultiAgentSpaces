@@ -24,11 +24,19 @@
 //! without a dedup key, since any merge actor could occupy that; guards on this actor's own
 //! tuples keep them unique instead.
 //!
+//! The policy in force is the newest one that an owner of the realm signed. If this actor
+//! cannot follow it, because it has a rule that is unknown here or that nothing could ever
+//! satisfy, the actor decides nothing and says which one it is. It does not go back to an
+//! older one, which may be laxer.
+//!
 //! What the space says without a signature is trusted as far as the hub's stamp goes: the
 //! `realm` and `change` tuples must have been written by an owner of the realm they speak
-//! for, and a merge record or intent by the principal the signature belongs to. **A merge
-//! actor's principal must therefore be named like its key's subject in the trust
-//! policy.**
+//! for, and a merge intent by the principal that is to carry it out. **A merge actor's
+//! principal must therefore be named like its key's subject in the trust policy.** A merge
+//! record is signed in all that matters, so it counts whoever wrote the tuple, and of several
+//! the newest does. An obligation frees nobody from anything: a removal waits for every
+//! consumer whose obligation is not proven, and a waiver, which no owner can sign as yet, is
+//! no proof.
 //!
 //! ```no_run
 //! # async fn demo<S: mas_core::Space>(space: S, blobs: mas_vocab::FsBlobStore,
@@ -40,7 +48,6 @@
 //! ```
 
 mod actor;
-mod ancestry;
 mod config;
 mod evidence;
 mod plan;

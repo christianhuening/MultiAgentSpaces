@@ -1,6 +1,7 @@
 mod tools;
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -19,6 +20,10 @@ use crate::{BillingPath, Brief, Caps, Harness, HarnessError, HarnessEvent, Limit
 use tools::Toolbox;
 
 const API_VERSION: &str = "2026-10-21";
+
+/// Time limit for reaching the API at all, so that a connection that goes nowhere is told
+/// from an answer that takes long.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 const SYSTEM_PROMPT: &str = "You are a software engineer working unattended in a source \
 repository; nobody can answer questions. Use the tools to inspect and edit the files of the \
@@ -179,6 +184,7 @@ impl ApiHarness {
         }
         let mut builder = reqwest::Client::builder()
             .timeout(config.request_timeout)
+            .connect_timeout(CONNECT_TIMEOUT)
             // A redirect would carry the key to another host.
             .redirect(reqwest::redirect::Policy::none());
         if matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")) {
@@ -203,13 +209,15 @@ impl ApiHarness {
             })
     }
 
-    /// Runs the loop and returns the terminal event.
+    /// Runs the loop and returns the terminal event. Sets `worked` while the model may be
+    /// working on a request and for good once it has answered one.
     async fn work(
         &self,
         brief: &Brief,
         key: &str,
         toolbox: &Toolbox,
         emitter: &Emitter,
+        worked: &AtomicBool,
     ) -> HarnessEvent {
         let secrets = Secrets::new(key);
         let max_turns = brief
@@ -221,7 +229,7 @@ impl ApiHarness {
         let mut messages = vec![json!({"role": "user", "content": brief.render_prompt()})];
 
         for turn in 1..=max_turns {
-            let reply = match self.request(&messages, key, emitter).await {
+            let reply = match self.request(&messages, key, emitter, worked).await {
                 Ok(reply) => reply,
                 Err(end) => return end,
             };
@@ -330,8 +338,10 @@ impl ApiHarness {
         messages: &[Value],
         key: &str,
         emitter: &Emitter,
+        worked: &AtomicBool,
     ) -> Result<Reply, HarnessEvent> {
         let config = &self.config;
+        let before = worked.load(Ordering::Relaxed);
         let mut body = Map::new();
         // Each turn resends the whole history, so caching it pays off from turn two.
         body.insert("cache_control".into(), json!({"type": "ephemeral"}));
@@ -351,6 +361,7 @@ impl ApiHarness {
                 ))
             })?;
             header.set_sensitive(true);
+            worked.store(true, Ordering::Relaxed);
             let sent = self
                 .client
                 .post(self.url.clone())
@@ -359,6 +370,14 @@ impl ApiHarness {
                 .json(&body)
                 .send()
                 .await;
+            // An answer that was not awaited to the end may have been paid for.
+            let unanswered = match &sent {
+                Ok(response) => !response.status().is_success(),
+                Err(error) => error.is_connect() || !error.is_timeout(),
+            };
+            if unanswered {
+                worked.store(before, Ordering::Relaxed);
+            }
             let (reason, wait, limit) = match sent {
                 Ok(response) if response.status().is_success() => {
                     return response.json().await.map_err(|error| {
@@ -388,7 +407,7 @@ impl ApiHarness {
                         _ => return Err(HarnessEvent::failed(reason)),
                     }
                 }
-                // Nothing was sent yet. Later failures may already have cost tokens.
+                // Nothing was sent yet. Repeating what fails later may cost tokens twice.
                 Err(error) if error.is_connect() => (
                     format!("cannot connect: {}", error.without_url()),
                     None,
@@ -457,12 +476,16 @@ impl Harness for ApiHarness {
         hide_own_process();
         let harness = self.clone();
         tokio::spawn(async move {
-            let last = tokio::select! {
+            let worked = AtomicBool::new(false);
+            let mut last = tokio::select! {
                 biased;
                 stop = emitter.stopped() => stop.event(),
                 // Dropping this future kills a running command.
-                last = harness.work(&brief, &key, &toolbox, &emitter) => last,
+                last = harness.work(&brief, &key, &toolbox, &emitter, &worked) => last,
             };
+            if !worked.load(Ordering::Relaxed) {
+                last = last.without_work();
+            }
             toolbox.settle().await;
             emitter.emit(last).await;
         });

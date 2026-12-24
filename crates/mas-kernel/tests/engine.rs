@@ -210,6 +210,97 @@ fn renew_and_release() {
     assert!(f.claim("a", 50).is_some(), "at once, without backoff");
 }
 
+/// The holder says so at once what the reaper would find out later; nothing else differs.
+#[test]
+fn a_failure_is_an_expiry_caused_by_the_holder() {
+    let mut f = fixture();
+    let bob = f.bob.clone();
+    for kind in ["failed", "expired"] {
+        f.out_with(tuple(kind), OutOpts::new().max_attempts(2));
+    }
+    let after = |f: &Fixture, kind| {
+        let e = f.rd(&t(kind).meta(MetaKey::Dead, Constraint::Exists));
+        let e = e.unwrap().envelope;
+        (e.attempt, e.not_before, e.lease, e.dead)
+    };
+    for attempt in 1..=2 {
+        f.claim("expired", 10).unwrap();
+        let c = f.claim("failed", 1_000).unwrap();
+        f.wait(10);
+        f.e.fail(&bob, c.id(), c.fence, "no diff").unwrap();
+        assert_eq!(after(&f, "failed"), after(&f, "expired"));
+        assert_eq!(after(&f, "failed").0, attempt);
+        // The fence is spent, and nothing that carries it commits.
+        let (rev, lost) = (
+            f.e.rev(),
+            SpaceError::LeaseLost {
+                id: c.id(),
+                fence: c.fence,
+            },
+        );
+        assert_eq!(f.e.fail(&bob, c.id(), c.fence, "again"), Err(lost.clone()));
+        assert_eq!(
+            f.e.release(&bob, c.id(), c.fence, "again"),
+            Err(lost.clone())
+        );
+        for guard in [c.consume(), c.holds()] {
+            let late = f.e.step(&bob, &Step::new().guard(guard).out(tuple("late")));
+            assert_eq!(late.map(drop), Err(lost.clone()));
+        }
+        assert_eq!(f.e.rev(), rev);
+        assert!(f.claim("failed", 10).is_none(), "backing off or dead");
+        f.wait(100);
+    }
+    assert!(after(&f, "failed").3, "dead-lettered");
+
+    let events = f.e.events(&bob, &t("failed"), 0, 100).unwrap().events;
+    use EventKind::*;
+    let kinds: Vec<EventKind> = events.iter().map(|e| e.kind).collect();
+    assert_eq!(kinds, [Out, Claimed, Failed, Claimed, Failed, Dead]);
+    assert_eq!(
+        events[4].rev, events[5].rev,
+        "failed and dead are one commit"
+    );
+    let failed = &events[2];
+    assert_eq!(failed.reason.as_deref(), Some("no diff"));
+    assert_eq!(failed.principal.as_deref(), Some("bob"));
+    assert_eq!(failed.lease.as_ref().unwrap().holder, "bob");
+    assert_eq!(failed.tuple.envelope.lease, None);
+    assert!(f.e.verify_replay().unwrap().is_ok());
+}
+
+/// Holding a lease from better times is not enough.
+#[test]
+fn failing_takes_the_right_to_claim() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = Location::File(dir.path().join("space.db"));
+    let clock = Arc::new(ManualClock::new(0));
+    let mut e = Engine::open(&at, Config::open("test"), clock.clone()).unwrap();
+    let bob = e.principal("bob").unwrap();
+    e.out(&bob, tuple("a"), &OutOpts::new()).unwrap();
+    let c = e.claim(&bob, &t("a"), ms(1_000)).unwrap().unwrap();
+    drop(e);
+    let config = Config {
+        space_id: "test".into(),
+        principals: vec![bob.clone()],
+        rules: vec![Rule::principal("bob", "s", "a", [Verb::Read])],
+        ..Config::default()
+    };
+    let mut e = Engine::open(&at, config, clock).unwrap();
+    let denied = e.fail(&bob, c.id(), c.fence, "").unwrap_err();
+    assert!(
+        matches!(
+            denied,
+            SpaceError::Denied {
+                verb: Verb::Claim,
+                ..
+            }
+        ),
+        "{denied}"
+    );
+    assert_eq!(e.rd(&bob, &t("a")).unwrap().unwrap().envelope.attempt, 0);
+}
+
 #[test]
 fn ttl_removes_even_a_leased_tuple() {
     let mut f = fixture();
@@ -672,8 +763,12 @@ fn restart_keeps_remaining_times() {
     e.out(&bob, tuple("late"), &OutOpts::new()).unwrap();
     let c = e.claim(&bob, &t("leased"), ms(10_000)).unwrap().unwrap();
     e.claim(&bob, &t("late"), ms(2_990)).unwrap().unwrap();
+    e.out(&bob, tuple("failed"), &OutOpts::new()).unwrap();
+    let failed = e.claim(&bob, &t("failed"), ms(10_000)).unwrap().unwrap();
     clock.advance(ms(2_990)); // "late" expires and backs off for 100 ms
     e.tick().unwrap();
+    // So does "failed", given back at the same moment.
+    e.fail(&bob, failed.id(), failed.fence, "no").unwrap();
     clock.advance(ms(10));
     e.tick().unwrap();
     drop(e);
@@ -688,6 +783,8 @@ fn restart_keeps_remaining_times() {
         assert_eq!(left(get("leased").lease.map(|l| l.expires_at)), 7_010);
         assert_eq!(left(get("ttl").expires_at), 2_010);
         assert_eq!(left(get("late").not_before), 100);
+        assert_eq!(left(get("failed").not_before), 100);
+        assert_eq!(get("failed").attempt, 1);
         assert!(e.verify_replay().unwrap().is_ok());
         assert!(e.claim(&bob, &t("late"), ms(1)).unwrap().is_none());
     }
@@ -698,7 +795,7 @@ fn restart_keeps_remaining_times() {
     assert!(e.rd(&bob, &t("ttl")).unwrap().is_none());
     let step = Step::new().guard(c.consume()).out(tuple("done"));
     let commit = e.step(&bob, &step).unwrap().unwrap();
-    assert_eq!(commit.outs[0].tuple.id(), 4, "ids go on");
+    assert_eq!(commit.outs[0].tuple.id(), 5, "ids go on");
     assert!(e.verify_replay().unwrap().is_ok());
 }
 

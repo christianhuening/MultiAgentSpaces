@@ -52,7 +52,8 @@ impl<S: BlobStore + ?Sized> BlobStore for Arc<S> {
     }
 }
 
-/// Blobs as files `<root>/sha256/<first two digits>/<hex>`.
+/// Blobs as files `<root>/sha256/<first two digits>/<hex>`. What [`BlobStore::put`] has
+/// returned for survives a power failure.
 #[derive(Debug, Clone)]
 pub struct FsBlobStore {
     root: PathBuf,
@@ -62,7 +63,7 @@ impl FsBlobStore {
     /// Opens a store, creating the directory if need be.
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, BlobError> {
         let root = root.into();
-        std::fs::create_dir_all(&root)?;
+        create_dirs(&root, sync_dir)?;
         Ok(FsBlobStore { root })
     }
 
@@ -80,19 +81,48 @@ async fn blocking<T: Send + 'static>(
         .map_err(io::Error::other)?
 }
 
+/// Makes the names in a directory survive a power failure.
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    // The parent of a relative name without a slash is the empty path.
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    std::fs::File::open(dir)?.sync_all()
+}
+
+/// Like [`std::fs::create_dir_all`], but passes every directory that got a new one in it to
+/// `sync`.
+fn create_dirs(dir: &Path, sync: impl FnMut(&Path) -> io::Result<()>) -> io::Result<()> {
+    let is_missing = |d: &&Path| !d.as_os_str().is_empty() && !d.exists();
+    let missing: Vec<&Path> = dir.ancestors().take_while(is_missing).collect();
+    std::fs::create_dir_all(dir)?;
+    missing.iter().filter_map(|d| d.parent()).try_for_each(sync)
+}
+
 /// Writes to a temporary file in the same directory and renames it into place, so that a
-/// blob is there completely or not at all.
-fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
+/// blob is there completely or not at all. Then passes all directories up to the store's
+/// root to `sync`.
+fn write_atomically(
+    path: &Path,
+    bytes: &[u8],
+    sync: impl FnMut(&Path) -> io::Result<()>,
+) -> io::Result<()> {
     let dir = path
         .parent()
         .ok_or_else(|| io::Error::other("blob path has no parent"))?;
-    std::fs::create_dir_all(dir)?;
-    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-    tmp.write_all(bytes)?;
-    tmp.as_file().sync_all()?;
-    tmp.persist(path).map_err(|e| e.error)?;
-    // The rename itself must survive a crash too.
-    std::fs::File::open(dir)?.sync_all()
+    // Comparing, rather than looking only for the file, repairs a corrupt blob.
+    if !std::fs::read(path).is_ok_and(|old| old == bytes) {
+        std::fs::create_dir_all(dir)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+        tmp.write_all(bytes)?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(path).map_err(|e| e.error)?;
+    }
+    // Always: whoever has just made one of the directories, or put the same blob, may not
+    // have got round to syncing it yet.
+    dir.ancestors().take(3).try_for_each(sync)
 }
 
 #[async_trait]
@@ -100,14 +130,7 @@ impl BlobStore for FsBlobStore {
     async fn put(&self, bytes: &[u8]) -> Result<Digest, BlobError> {
         let digest = Digest::of_bytes(bytes);
         let (path, bytes) = (self.path(&digest), bytes.to_vec());
-        blocking(move || {
-            // Comparing, rather than looking only for the file, repairs a corrupt blob.
-            if std::fs::read(&path).is_ok_and(|old| old == bytes) {
-                return Ok(());
-            }
-            write_atomically(&path, &bytes)
-        })
-        .await?;
+        blocking(move || write_atomically(&path, &bytes, sync_dir)).await?;
         Ok(digest)
     }
 
@@ -208,6 +231,35 @@ mod tests {
         // No temporary files are left behind.
         let files = std::fs::read_dir(store.path(&digest).parent().unwrap()).unwrap();
         assert_eq!(files.count(), 1);
+    }
+
+    /// A file whose directory is gone after a power failure is gone too.
+    #[test]
+    fn every_directory_with_a_new_entry_is_synced() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("a/blobs");
+        let mut synced = Vec::new();
+        let mut note = |d: &Path| {
+            synced.push(d.to_owned());
+            sync_dir(d)
+        };
+        create_dirs(&root, &mut note).unwrap();
+        create_dirs(&root, &mut note).unwrap();
+        assert_eq!(synced, [dir.path().join("a"), dir.path().to_owned()]);
+
+        let store = FsBlobStore { root: root.clone() };
+        let path = store.path(&Digest::of_bytes("hello"));
+        let shard = path.parent().unwrap().to_owned();
+        for _ in 0..2 {
+            let mut synced = Vec::new();
+            write_atomically(&path, b"hello", |d| {
+                assert_eq!(std::fs::read(&path).unwrap(), b"hello");
+                synced.push(d.to_owned());
+                sync_dir(d)
+            })
+            .unwrap();
+            assert_eq!(synced, [shard.clone(), root.join("sha256"), root.clone()]);
+        }
     }
 
     #[test]

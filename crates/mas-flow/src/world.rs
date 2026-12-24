@@ -2,16 +2,24 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
 
-use mas_core::{Constraint, Guard, MetaKey, Range, Space, Step, Stored, Template};
-use mas_trust::TaskRole;
+use mas_core::{Constraint, Envelope, Guard, MetaKey, Range, Space, Step, Stored, Template};
+use mas_trust::{TaskRole, Verifier};
 use mas_vocab::kinds::{
     Change, Dependency, IssueState, MergeRecord, Obligation, ObligationState, Problem, Question,
-    Realm, Task,
+    Realm, Task, TrustPolicy,
 };
-use mas_vocab::{scan_kind, Kind, TemplateOf, Typed, VocabError};
+use mas_vocab::{
+    check_change, roles, scan_kind, written_by_merge_actor, written_by_owner, Kind, Merges,
+    TemplateOf, Typed, VocabError,
+};
 use serde::Serialize;
-use std::time::Duration;
+use tracing::debug;
+
+/// Events read at a time when looking for one that counts.
+const EVENTS: usize = 100;
 
 /// A tuple of a kind the rules depend on that does not follow the vocabulary. It is
 /// ignored, except that it can hold back the removal: see [`Blocker::Unreadable`].
@@ -27,6 +35,49 @@ pub struct Unreadable {
     pub error: String,
 }
 
+/// A tuple that counts for nothing because nobody entitled to it vouches for what it says:
+///
+/// - a merge record or evidence that no key trusted to speak for the realm has signed as it
+///   stands, or whose key was revoked since;
+/// - a change that was not proposed by an owner of a realm that provides the contract;
+/// - an obligation marked as waived: there is no statement by which its owner could sign that.
+///
+/// The hub's permissions know roles, not realms, so an owner or merge actor of any realm may
+/// have written it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Unverified {
+    /// The tuple's kind.
+    pub kind: String,
+    /// The tuple's id.
+    pub id: u64,
+    /// Name of the principal that wrote it.
+    pub author: String,
+    /// The realm it claims to be about.
+    pub realm: String,
+    /// The contract it claims to be about.
+    pub contract: String,
+    /// Why it was not believed.
+    pub error: String,
+}
+
+impl Unverified {
+    pub(crate) fn new<T: Kind>(
+        t: &Typed<T>,
+        realm: &str,
+        contract: &str,
+        error: impl ToString,
+    ) -> Self {
+        Unverified {
+            kind: T::KIND.into(),
+            id: t.id(),
+            author: t.envelope.author.clone(),
+            realm: realm.into(),
+            contract: contract.into(),
+            error: error.to_string(),
+        }
+    }
+}
+
 /// Something that keeps the removal gate shut: a guard of the gate's step that does not
 /// hold, or a condition under which that step is not issued at all.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -37,7 +88,8 @@ pub enum Blocker {
     /// The removal belonging to the earlier change to this version has not merged. The
     /// changes of a contract are rolled out one after the other.
     EarlierRemoval(String),
-    /// `read(merge-record{provider, expand})`: the provider's expand patch has not merged.
+    /// `read(merge-record{provider, expand})`: no valid merge record says that the provider's
+    /// expand patch has merged.
     ExpandNotMerged,
     /// These realms declared a dependency and have no obligation for this change yet: the
     /// fan-out has not got to them, or they still work on an earlier change.
@@ -51,9 +103,10 @@ pub enum Blocker {
         /// Their ids.
         ids: Vec<u64>,
     },
-    /// `absent(obligation{open, stalled, exhausted})`: these realms are not settled.
+    /// `absent(obligation{open, stalled, waived, exhausted})`: nothing proves that these
+    /// realms have adapted.
     Obligations(Vec<(String, ObligationState)>),
-    /// These realms are proven, but the merge records that say by which commit have not
+    /// These realms are proven, but no valid merge records that say by which commit have
     /// been seen. The removal is verified against those commits.
     MergeNotRecorded(Vec<String>),
     /// `absent(question{contract, open})`: the loci of the open questions.
@@ -114,14 +167,23 @@ pub(crate) struct World {
     /// Revision of the first scan; nothing that happens later is missed by watching from
     /// here.
     pub rev: u64,
+    /// Under the newest trust policy there was.
+    verifier: Verifier,
+    /// As their owners declared them.
     pub realms: Vec<Typed<Realm>>,
-    /// In the order they were proposed.
+    /// Those that count, in the order they were proposed.
     pub changes: Vec<Typed<Change>>,
-    pub merges: Vec<Typed<MergeRecord>>,
+    pub merges: Merges,
+    /// Id of the last merge record seen, valid or not.
+    last_merge: u64,
+    /// Changes and merge records that do not count, and waivers.
+    pub unverified: Vec<Unverified>,
     pub dependencies: Vec<Typed<Dependency>>,
     pub obligations: Vec<Typed<Obligation>>,
     /// Includes dead-lettered ones.
     pub tasks: Vec<Typed<Task>>,
+    /// Id of the last task seen, readable or not.
+    last_task: u64,
     /// Open ones.
     pub questions: Vec<Typed<Question>>,
     /// Open ones, about any contract.
@@ -153,13 +215,39 @@ impl<S: Space + ?Sized> Scanner<'_, S> {
         }
         Ok(found.items)
     }
+
+    /// The highest id among these tuples and the unreadable ones of their kind.
+    fn last<T: Kind>(&self, items: &[Typed<T>]) -> u64 {
+        let malformed = self.malformed.iter().filter(|m| m.tuple.kind == T::KIND);
+        let ids = items.iter().map(Typed::id).chain(malformed.map(Stored::id));
+        ids.max().unwrap_or(0)
+    }
+
+    /// Drops the unreadable tuples of a kind unless `keep` holds for the contract they name.
+    fn forget<T: Kind>(&mut self, keep: impl Fn(Option<&str>) -> bool) {
+        self.unreadable
+            .retain(|u| u.kind != T::KIND || keep(u.contract.as_deref()));
+        self.malformed
+            .retain(|m| m.tuple.kind != T::KIND || keep(m.tuple.get_str("contract")));
+    }
+}
+
+/// Matches tuples created after the one with this id.
+fn after(id: u64) -> Constraint {
+    Constraint::Range(Range {
+        min: Some(i64::try_from(id).unwrap_or(i64::MAX).saturating_add(1)),
+        max: None,
+    })
 }
 
 impl World {
+    /// Reads the space, after teaching `verifier` the newest trust policy in it that the
+    /// root signed.
     pub async fn read(
         space: &(impl Space + ?Sized),
         name: &str,
         contract: Option<&str>,
+        verifier: &Mutex<Verifier>,
     ) -> Result<World, VocabError> {
         let which = || contract.map_or(Constraint::Exists, Constraint::from);
         let mut scan = Scanner {
@@ -168,23 +256,64 @@ impl World {
             unreadable: Vec::new(),
             malformed: Vec::new(),
         };
-        let realms = scan.all(Realm::template_in(name)).await?;
-        let changes = scan
+        // First, so that a policy published later is an event after `rev`.
+        let mut policies = scan.all(TrustPolicy::template_in(name)).await?;
+        policies.sort_by_key(|p| p.version);
+        let verifier = {
+            // An update takes effect completely or not at all.
+            let mut verifier = verifier.lock().unwrap_or_else(PoisonError::into_inner);
+            for p in &policies {
+                if let Err(error) = verifier.update(&p.item.envelope) {
+                    debug!(id = p.id(), %error, "ignored a trust policy");
+                }
+            }
+            verifier.clone()
+        };
+        let mut realms = scan.all(Realm::template_in(name)).await?;
+        realms.retain(|r| written_by_owner(&verifier, &r.envelope, &r.realm));
+        let mut unverified = Vec::new();
+        let mut changes = scan
             .all(Change::template_in(name).contract(which()))
             .await?;
-        let merges = scan
-            .all(MergeRecord::template_in(name).contract(which()))
-            .await?;
+        changes.retain(|c| match check_change(&verifier, c, &realms) {
+            Ok(()) => true,
+            Err(why) => {
+                unverified.push(Unverified::new(c, &c.realm, &c.contract, why));
+                false
+            }
+        });
+        // One that names no contract would go unnoticed if only this one's were asked for.
+        let mut merges = scan.all(MergeRecord::template_in(name)).await?;
+        let last_merge = scan.last(&merges);
+        merges.retain(|m| contract.map_or(true, |c| m.contract == c));
+        scan.forget::<MergeRecord>(|of| of.is_none() || contract.is_none() || of == contract);
+        let merges = Merges::sift(&verifier, merges);
+        unverified.extend(
+            merges
+                .rejected
+                .iter()
+                .map(|(m, e)| Unverified::new(m, &m.realm, &m.contract, e)),
+        );
         let dependencies = scan
             .all(Dependency::template_in(name).contract(which()))
             .await?;
         let obligations = scan
             .all(Obligation::template_in(name).contract(which()))
             .await?;
+        unverified.extend(
+            obligations
+                .iter()
+                .filter(|o| o.state == ObligationState::Waived)
+                .map(|o| {
+                    let why = "nothing signed by the realm's owner says that it was waived";
+                    Unverified::new(o, &o.realm, &o.contract, why)
+                }),
+        );
         let tasks = Task::template_in(name)
             .contract(which())
             .meta(MetaKey::Dead, Constraint::Exists);
         let tasks = scan.all(tasks).await?;
+        let last_task = scan.last(&tasks);
         let questions = Question::template_in(name)
             .contract(which())
             .state(IssueState::Open);
@@ -195,12 +324,16 @@ impl World {
         Ok(World {
             space: name.to_owned(),
             rev: scan.rev.unwrap_or(0),
+            verifier,
             realms,
             changes,
             merges,
+            last_merge,
+            unverified,
             dependencies,
             obligations,
             tasks,
+            last_task,
             questions,
             problems,
             unreadable: scan.unreadable,
@@ -215,7 +348,7 @@ impl World {
             .map(|r| &r.item)
     }
 
-    /// The newest merge of this kind of work into the realm.
+    /// The newest merge of this kind of work into the realm that counts.
     pub fn merged(
         &self,
         realm: &str,
@@ -223,9 +356,12 @@ impl World {
         contract: &str,
         target: &str,
     ) -> Option<&Typed<MergeRecord>> {
-        self.merges.iter().rev().find(|m| {
-            m.realm == realm && m.role == role && m.contract == contract && m.target == target
-        })
+        self.merges.newest(realm, role, contract, target)
+    }
+
+    /// The last merge into the realm, whatever it was for.
+    pub fn last_merge_into(&self, realm: &str) -> Option<&Typed<MergeRecord>> {
+        self.merges.valid.iter().rev().find(|m| m.realm == realm)
     }
 
     pub fn provider_merge(&self, change: &Change, role: TaskRole) -> Option<&Typed<MergeRecord>> {
@@ -308,10 +444,10 @@ impl World {
             found.push(Blocker::FanOutIncomplete(uncovered));
         }
         // A guard matches fields and does not care whether the rest can be read.
-        let gate = self.gate(change);
+        let absent = self.nothing_open(change);
         let shuts = |m: &&Stored| {
             !m.envelope.dead
-                && gate
+                && absent
                     .guards
                     .iter()
                     .any(|g| matches!(g, Guard::Absent(t) if t.matches(m)))
@@ -376,28 +512,21 @@ impl World {
     /// The guards of the removal gate: section 6 step 6, plus "no dependency was added
     /// since these scans" (see the crate documentation), plus "not issued already". Only
     /// to be issued if [`Self::blockers`] is empty.
-    pub fn gate(&self, change: &Change) -> Step {
-        let Change {
-            realm,
-            contract,
-            to,
-            ..
-        } = change;
+    pub fn gate(&self, change: &Change, expand: &Typed<MergeRecord>) -> Step {
+        self.nothing_open(change).read(expand.this())
+    }
+
+    /// The gate's guards on what must not be there.
+    ///
+    /// Nobody can withdraw a merge record, and guards cannot check signatures. So a record
+    /// of the removal shuts the gate only if it is newer than those seen: the next pass will
+    /// have found out whether it is valid. The same goes for tasks to remove something,
+    /// which the merge actor of any realm can write: see [`Self::removal_issued`].
+    fn nothing_open(&self, change: &Change) -> Step {
+        let (contract, to) = (&change.contract, &change.to);
         let space = self.space.as_str();
-        let provider = |role| {
-            MergeRecord::template_in(space)
-                .realm(realm)
-                .role(role)
-                .contract(contract)
-                .target(to)
-        };
         let newest = self.consumers(contract).map(|d| d.id()).max().unwrap_or(0);
-        let newer = Constraint::Range(Range {
-            min: Some(i64::try_from(newest).unwrap_or(i64::MAX).saturating_add(1)),
-            max: None,
-        });
         Step::new()
-            .read(provider(TaskRole::Expand).into())
             .absent(
                 Obligation::template_in(space)
                     .contract(contract)
@@ -415,41 +544,123 @@ impl World {
             .absent(
                 Dependency::template_in(space)
                     .contract(contract)
-                    .meta(MetaKey::Id, newer)
+                    .meta(MetaKey::Id, after(newest))
                     .into(),
             )
-            .absent(self.removal_task(change))
-            .absent(provider(TaskRole::Contract).into())
+            .absent(self.newer_task(change, TaskRole::Contract, self.last_task))
+            .absent(self.newer_merge(change, TaskRole::Contract))
     }
 
-    fn removal_task(&self, change: &Change) -> Template {
-        Task::template_in(&self.space)
+    /// Guards against news about the provider's work for a change that these scans missed.
+    pub fn no_news(&self, change: &Change, role: TaskRole) -> Step {
+        Step::new()
+            .absent(self.newer_task(change, role, self.last_task))
+            .absent(self.newer_merge(change, role))
+    }
+
+    fn newer_merge(&self, change: &Change, role: TaskRole) -> Template {
+        MergeRecord::template_in(&self.space)
             .realm(&change.realm)
-            .role(TaskRole::Contract)
+            .role(role)
             .contract(&change.contract)
             .target(&change.to)
+            .meta(MetaKey::Id, after(self.last_merge))
             .into()
     }
 
-    /// Whether the removal task was ever created. The task disappears when it is worked
-    /// on, so if neither it nor the merge is there, the space's history decides.
+    /// Matches tasks for the provider's work on a change created after the one with this id.
+    fn newer_task(&self, change: &Change, role: TaskRole, id: u64) -> Template {
+        Task::template_in(&self.space)
+            .realm(&change.realm)
+            .role(role)
+            .contract(&change.contract)
+            .target(&change.to)
+            .meta(MetaKey::Id, after(id))
+            .into()
+    }
+
+    /// Whether the rules ever created the removal task. It disappears when it is worked on,
+    /// so if neither it nor the merge is there, the space's history decides.
+    ///
+    /// Only a task written under the role of the rules counts. The merge actors of other
+    /// realms may write one too, and it must not take the place of the genuine one.
     pub async fn removal_issued(
         &self,
         space: &(impl Space + ?Sized),
         change: &Typed<Change>,
     ) -> Result<bool, VocabError> {
-        let live = self.tasks.iter().any(|t| {
-            t.realm == change.realm
-                && t.role == TaskRole::Contract
-                && t.contract == change.contract
-                && t.target == change.to
-        });
+        let live = self
+            .provider_tasks(change, TaskRole::Contract)
+            .any(|t| t.envelope.role == roles::FLOW);
         if live || self.provider_merge(change, TaskRole::Contract).is_some() {
             return Ok(true);
         }
         let since = change.envelope.rev.saturating_sub(1);
-        let task = self.removal_task(change);
+        let task = self.newer_task(change, TaskRole::Contract, 0);
+        let task = task.meta(MetaKey::Role, roles::FLOW);
         let batch = space.events(&task, since, 1, Duration::ZERO).await?;
         Ok(!batch.events.is_empty())
+    }
+
+    fn provider_tasks<'a>(
+        &'a self,
+        change: &'a Change,
+        role: TaskRole,
+    ) -> impl Iterator<Item = &'a Typed<Task>> {
+        self.tasks.iter().filter(move |t| {
+            t.realm == change.realm
+                && t.role == role
+                && t.contract == change.contract
+                && t.target == change.to
+        })
+    }
+
+    /// Whether a task for the realm was written by somebody whose business it is: the rules,
+    /// the owner, or the realm's merge actor, which puts turned-down work out again.
+    fn in_charge(&self, envelope: &Envelope, realm: &str) -> bool {
+        envelope.role == roles::FLOW
+            || written_by_owner(&self.verifier, envelope, realm)
+            || written_by_merge_actor(&self.verifier, envelope, realm)
+    }
+
+    /// The provider's task for this kind of work, if it was given up after too many failed
+    /// attempts and that was the end of it: the work has not merged, and nobody in charge has
+    /// put the task out again, in whichever round. While a patch is being judged there is no
+    /// task, so the history decides.
+    pub async fn given_up<'a>(
+        &'a self,
+        space: &(impl Space + ?Sized),
+        change: &'a Typed<Change>,
+        role: TaskRole,
+    ) -> Result<Option<&'a Typed<Task>>, VocabError> {
+        if self.provider_merge(change, role).is_some() {
+            return Ok(None);
+        }
+        let tasks = self.provider_tasks(change, role);
+        let last = tasks
+            .filter(|t| self.in_charge(&t.envelope, &t.realm))
+            .max_by_key(|t| t.id());
+        let Some(dead) = last.filter(|t| t.envelope.dead) else {
+            return Ok(None);
+        };
+        // Written by hand before the rules had anything to remove.
+        if role == TaskRole::Contract && !self.removal_issued(space, change).await? {
+            return Ok(None);
+        }
+        let newer = self.newer_task(change, role, dead.id());
+        let mut since = dead.envelope.rev;
+        loop {
+            let batch = space.events(&newer, since, EVENTS, Duration::ZERO).await?;
+            if batch.events.is_empty() {
+                return Ok(Some(dead));
+            }
+            let again = |t: &Stored| {
+                self.in_charge(&t.envelope, &dead.realm) && Task::from_tuple(&t.tuple).is_ok()
+            };
+            if batch.events.iter().any(|e| again(&e.tuple)) {
+                return Ok(None);
+            }
+            since = batch.next_rev;
+        }
     }
 }

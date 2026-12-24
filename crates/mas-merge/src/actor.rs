@@ -293,8 +293,8 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
     /// Decides on a claimed patch and carries the decision out.
     async fn handle(&self, claimed: &Claimed) -> Result<Outcome, MergeError> {
         let rules = self.rules().await?;
-        // Intents and records count only if their author is the one the key belongs to.
-        // Under another name the actor could not repair, or prove, any of its own merges.
+        // Intents, verdicts and records are its own only if their author is the one the key
+        // belongs to. Under another name the actor could not repair any of its merges.
         let lease = claimed.tuple.envelope.lease.as_ref();
         if let Some(lease) = lease.filter(|l| l.holder != rules.identity) {
             return Err(MergeError::NotReady(format!(

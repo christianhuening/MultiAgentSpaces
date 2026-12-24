@@ -38,6 +38,37 @@ async fn command_runs_in_the_workspace() {
     assert_eq!(made, "two\n");
 }
 
+/// Like a real CLI, and unless the test or demo says so.
+#[tokio::test]
+async fn the_command_inherits_no_credentials() {
+    let dir = tempfile::tempdir().unwrap();
+    let hidden = [
+        "MAS_TOKEN",
+        "ANTHROPIC_API_KEY",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "SOME_AUTH_TOKEN",
+        "OTHER_API_KEY",
+    ];
+    for name in hidden {
+        std::env::set_var(name, "from-the-parent");
+    }
+    std::env::set_var("MOCK_TEST_PLAIN", "plain");
+    let mock = MockHarness::command("sh", ["-c", "env >env.txt"])
+        .env("MAS_FIXTURE_DIR", "given")
+        .env("OTHER_API_KEY", "given as well");
+    run(&mock, Brief::new("x"), dir.path()).await;
+    let env = std::fs::read_to_string(dir.path().join("env.txt")).unwrap();
+    let leaked = env.lines().find(|l| l.contains("from-the-parent"));
+    assert_eq!(leaked, None);
+    for line in [
+        "MAS_FIXTURE_DIR=given",
+        "OTHER_API_KEY=given as well",
+        "MOCK_TEST_PLAIN=plain",
+    ] {
+        assert!(env.lines().any(|l| l == line), "{line}");
+    }
+}
+
 #[tokio::test]
 async fn failure_carries_status_and_stderr() {
     let dir = tempfile::tempdir().unwrap();

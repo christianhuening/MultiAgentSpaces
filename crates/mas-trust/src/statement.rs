@@ -208,6 +208,15 @@ pub trait Predicate: Serialize + DeserializeOwned + Clone {
     fn from_any(any: &AnyPredicate) -> Option<&Self>;
 }
 
+/// What a statement asks of the keys that sign it.
+#[derive(Default)]
+pub(crate) struct Needs {
+    pub roles: &'static [Role],
+    pub realm: Option<String>,
+    pub rev: Option<u64>,
+    pub time: Option<DateTime<Utc>>,
+}
+
 macro_rules! any_predicate {
     ($($name:ident),*) => {
         /// The predicate of a verified statement.
@@ -218,12 +227,9 @@ macro_rules! any_predicate {
         /// The facts about a statement the verifier needs, independent of its type.
         pub(crate) struct Facts {
             pub any: AnyPredicate,
-            pub roles: &'static [Role],
-            pub realm: Option<String>,
+            pub needs: Needs,
             pub identity: Option<String>,
             pub trust_domain: Option<String>,
-            pub rev: Option<u64>,
-            pub time: Option<DateTime<Utc>>,
         }
 
         /// Decodes and checks a raw statement by its predicate type.
@@ -237,12 +243,14 @@ macro_rules! any_predicate {
                 check(&st)?;
                 let p = st.predicate;
                 return Ok((st.subject, Facts {
-                    roles: p.signer_roles(),
-                    realm: p.realm().map(str::to_owned),
+                    needs: Needs {
+                        roles: p.signer_roles(),
+                        realm: p.realm().map(str::to_owned),
+                        rev: p.stated_rev(),
+                        time: p.stated_time(),
+                    },
                     identity: p.claimed_identity().map(str::to_owned),
                     trust_domain: p.trust_domain().map(str::to_owned),
-                    rev: p.stated_rev(),
-                    time: p.stated_time(),
                     any: AnyPredicate::$name(Box::new(p)),
                 }));
             })*
@@ -696,9 +704,12 @@ pub struct KitRef {
 pub struct TestsRef {
     /// Digest of the test tree.
     pub tree_digest: Digest,
-    /// Commit the tests were taken from. For a `pre-existing` kit this is the base commit
-    /// or, in `provider-verify`, the consumer's merged commit, i.e. the subject itself.
-    pub source_commit: String,
+    /// Commit the tests of a `pre-existing` kit were taken from: the base commit or, in
+    /// `provider-verify`, the consumer's merged commit, i.e. the subject itself. Mandatory
+    /// for this class and not allowed for the others, whose tests come from a published
+    /// archive that `tree_digest` identifies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_commit: Option<String>,
 }
 
 /// A commit of a provider realm.
@@ -805,7 +816,7 @@ impl Predicate for TestExecution {
             ("audience.space_id", Some(&self.audience.space_id)),
             ("runner.identity", Some(&self.runner.identity)),
             ("kit.author", Some(&self.kit.author)),
-            ("tests.source_commit", Some(&self.tests.source_commit)),
+            ("tests.source_commit", self.tests.source_commit.as_ref()),
             ("fixture.realm", fixture.map(|f| &f.realm)),
             ("fixture.commit", fixture.map(|f| &f.commit)),
             (
@@ -814,12 +825,22 @@ impl Predicate for TestExecution {
             ),
             ("base.commit", Some(&self.base.commit)),
         ];
-        match facts
+        if let Some((name, _)) = facts
             .iter()
             .find(|(_, value)| value.is_some_and(|v| v.trim().is_empty()))
         {
-            Some((name, _)) => Err(invalid("test execution", format!("{name} is empty"))),
-            None => Ok(()),
+            return Err(invalid("test execution", format!("{name} is empty")));
+        }
+        match (self.kit.oracle, &self.tests.source_commit) {
+            (OracleClass::PreExisting, None) => Err(invalid(
+                "test execution",
+                "tests.source_commit is missing for a pre-existing kit",
+            )),
+            (OracleClass::PreExisting, Some(_)) | (_, None) => Ok(()),
+            (_, Some(_)) => Err(invalid(
+                "test execution",
+                "tests.source_commit applies only to pre-existing kits",
+            )),
         }
     }
     fn claimed_identity(&self) -> Option<&str> {
@@ -875,7 +896,8 @@ impl Predicate for Verdict {
     from_any!(Verdict);
 }
 
-/// The merge actor's account of a completed merge.
+/// The merge actor's account of a completed merge. It says what the merge was for, so that
+/// nobody has to take the word of whoever wrote the tuple for it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MergeRecord {
@@ -887,6 +909,10 @@ pub struct MergeRecord {
     pub candidate: String,
     /// Name of the ref whose tip was observed to be `candidate`.
     pub observed_ref: String,
+    /// What kind of work was merged.
+    pub role: TaskRole,
+    /// Contract and version the work was for.
+    pub lineage: Lineage,
 }
 
 impl Predicate for MergeRecord {

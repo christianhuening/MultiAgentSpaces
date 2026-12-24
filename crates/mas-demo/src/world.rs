@@ -5,18 +5,21 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 
-use mas_core::Principal;
+use mas_core::{Principal, Tuple};
 use mas_kernel::Config;
 use mas_trust::{
-    sign_statement, Digest, KeyPair, PublicKey, Role, Statement, TrustPolicy, TrustedKey, Verifier,
+    sign_statement, Digest, KeyPair, Observed, PublicKey, Role, Statement, TrustError, TrustPolicy,
+    TrustedKey, Verifier,
 };
 use mas_vocab::{
-    kinds, roles, standard_rules, BranchName, CommitId, FsBlobStore, Git, RelPath, RepoUrl,
-    DEFAULT_SPACE,
+    kinds, roles, standard_rules, BranchName, CommitId, FsBlobStore, Git, Kind, RelPath, RepoUrl,
+    SignedKind, VocabError, DEFAULT_SPACE,
 };
+use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
 use tokio::process::Command;
 
+use crate::file::{self, KitFiles, RealmFile, WorldFile};
 use crate::{
     names, policies, DemoError, DemoKits, CONSUMERS, CONTRACT, FRAMEWORK, PERSONS, PROVIDER,
     TEST_DIR, TRUST_DOMAIN,
@@ -26,7 +29,8 @@ use crate::{
 pub(crate) const CONTRACT_FILE: &str = "contract/inventory.json";
 
 /// What may vary between worlds.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DemoOptions {
     /// Identifier of the kernel's space, which evidence names as its audience.
     pub space_id: String,
@@ -84,6 +88,7 @@ pub struct DemoWorld {
     work_dir: PathBuf,
     realms: Vec<DemoRealm>,
     keys: BTreeMap<String, KeyPair>,
+    root: PublicKey,
     trust_policy: kinds::TrustPolicy,
     verifier: Verifier,
     kits: DemoKits,
@@ -110,7 +115,8 @@ const REALMS: [(&str, &str, &[&str]); 4] = [
 
 impl DemoWorld {
     /// Builds the world below `work_dir`, which is created if necessary and must not
-    /// already hold a world: `repos/<realm>.git`, `keys/<name>.json` and `blobs/`.
+    /// already hold a world. The crate documentation says what is where. Other processes
+    /// get the same world from [`Self::open`].
     ///
     /// Everything but the paths depends on the fixtures alone: equal fixtures give equal
     /// commits, keys, signatures and digests.
@@ -127,7 +133,8 @@ impl DemoWorld {
             return Err(DemoError::unknown("consumer", name));
         }
         let fixtures = fs::canonicalize(fixtures_dir).map_err(DemoError::io(fixtures_dir))?;
-        let agents = AgentPrograms::find(&fixtures.join("agents"))?;
+        let agents_dir = fixtures.join("agents");
+        let agents = AgentPrograms::find(&agents_dir)?;
         fs::create_dir_all(work_dir).map_err(DemoError::io(work_dir))?;
         let work_dir = fs::canonicalize(work_dir).map_err(DemoError::io(work_dir))?;
 
@@ -137,9 +144,10 @@ impl DemoWorld {
         for (name, key) in &keys {
             key.save(key_file(&keys_dir, name))?;
         }
-        let root = &keys[names::ROOT];
-        let envelope = sign_statement(&Statement::new(trust_policy(&keys))?, root)?;
-        let verifier = Verifier::new(root.public(), &envelope)?;
+        let root = keys[names::ROOT].public();
+        file::write_public_key(&work_dir, &root)?;
+        let envelope = sign_statement(&Statement::new(trust_policy(&keys))?, &keys[names::ROOT])?;
+        let verifier = Verifier::new(root.clone(), &envelope)?;
 
         let mut realms = Vec::new();
         for (realm, owner, source_paths) in REALMS {
@@ -163,9 +171,10 @@ impl DemoWorld {
             ));
         }
 
-        Ok(DemoWorld {
+        let world = DemoWorld {
             options,
             work_dir,
+            root,
             trust_policy: kinds::TrustPolicy {
                 version: verifier.trust_policy().version,
                 envelope,
@@ -179,6 +188,92 @@ impl DemoWorld {
             d0: Digest::of_bytes(&old).to_string(),
             d1: Digest::of_bytes(&new).to_string(),
             new_contract: new,
+        };
+        world.to_file(agents_dir)?.write(&world.work_dir)?;
+        Ok(world)
+    }
+
+    /// The world that [`Self::create`] has built below `work_dir`, perhaps in another
+    /// process. Both agree on everything, except that [`Self::keys`] has only those keys
+    /// whose files are there and may be read. Fails if there is no complete world.
+    pub fn open(work_dir: &Path) -> Result<Self, DemoError> {
+        let work_dir = fs::canonicalize(work_dir).map_err(DemoError::io(work_dir))?;
+        let file = WorldFile::read(&work_dir)?;
+        if file.work_dir != work_dir {
+            let reason = format!("it was created at {}", file.work_dir.display());
+            return Err(DemoError::world(&work_dir, reason));
+        }
+
+        let root = file::read_public_key(&work_dir)?;
+        let trust_policy = kinds::TrustPolicy::from_tuple(&file.trust_policy)?;
+        let verifier = Verifier::new(root.clone(), &trust_policy.envelope)?;
+        let mut keys = BTreeMap::new();
+        for name in key_names() {
+            if let Some(key) = load_key(&key_file(&work_dir.join("keys"), &name))? {
+                keys.insert(name, key);
+            }
+        }
+
+        let realms = file
+            .realms
+            .into_iter()
+            .map(|realm| DemoRealm::from_file(realm, &verifier))
+            .collect::<Result<Vec<_>, _>>()?;
+        // The provider must be the first, and all must be there.
+        let names = realms.iter().map(|r| r.tuple.realm.as_str());
+        if !names.eq(REALMS.iter().map(|(realm, ..)| *realm)) {
+            return Err(DemoError::world(
+                &work_dir,
+                "not the realms of the scenario",
+            ));
+        }
+        let kit = |tuple| signed::<kinds::TestKit>(tuple, &verifier).map(|(kit, _)| kit);
+        let kits = DemoKits {
+            v1: kit(&file.kits.v1)?,
+            v2: kit(&file.kits.v2)?,
+            qty_removed: kit(&file.kits.qty_removed)?,
+        };
+
+        Ok(DemoWorld {
+            options: file.options,
+            realms,
+            keys,
+            root,
+            trust_policy,
+            verifier,
+            kits,
+            blobs: Arc::new(FsBlobStore::open(work_dir.join("blobs"))?),
+            agents: AgentPrograms::find(&file.agents)?,
+            d0: file.d0,
+            d1: Digest::of_bytes(&file.new_contract).to_string(),
+            new_contract: file.new_contract,
+            work_dir,
+        })
+    }
+
+    fn to_file(&self, agents: PathBuf) -> Result<WorldFile, DemoError> {
+        let realms = self.realms.iter().map(|r| {
+            Ok(RealmFile {
+                realm: r.tuple.to_tuple(DEFAULT_SPACE)?,
+                head: r.head.clone(),
+                policy: r.signed_policy.to_tuple(DEFAULT_SPACE)?,
+                source_paths: r.source_paths.clone(),
+            })
+        });
+        Ok(WorldFile {
+            format: file::FORMAT,
+            work_dir: self.work_dir.clone(),
+            options: self.options.clone(),
+            agents,
+            trust_policy: self.trust_policy.to_tuple(DEFAULT_SPACE)?,
+            realms: realms.collect::<Result<_, DemoError>>()?,
+            kits: KitFiles {
+                v1: self.kits.v1.to_tuple(DEFAULT_SPACE)?,
+                v2: self.kits.v2.to_tuple(DEFAULT_SPACE)?,
+                qty_removed: self.kits.qty_removed.to_tuple(DEFAULT_SPACE)?,
+            },
+            d0: self.d0.clone(),
+            new_contract: self.new_contract.clone(),
         })
     }
 
@@ -206,7 +301,8 @@ impl DemoWorld {
     }
 
     /// The key called `name`: [`names::ROOT`], [`names::RUNNER`], or as given by
-    /// [`names::owner`], [`names::agent`] and [`names::merge_actor`].
+    /// [`names::owner`], [`names::agent`] and [`names::merge_actor`]. In a world that was
+    /// opened, only if its file could be read.
     pub fn key(&self, name: &str) -> Result<&KeyPair, DemoError> {
         self.keys
             .get(name)
@@ -219,14 +315,14 @@ impl DemoWorld {
         Ok(key_file(&self.work_dir.join("keys"), name))
     }
 
-    /// All keys by name.
+    /// All keys by name; in a world that was opened, those whose files could be read.
     pub fn keys(&self) -> &BTreeMap<String, KeyPair> {
         &self.keys
     }
 
     /// The root public key that verifiers pin.
     pub fn root_public(&self) -> PublicKey {
-        self.keys[names::ROOT].public()
+        self.root.clone()
     }
 
     /// The root-signed trust policy.
@@ -343,6 +439,19 @@ impl DemoRealm {
     }
 }
 
+impl DemoRealm {
+    fn from_file(file: RealmFile, verifier: &Verifier) -> Result<Self, DemoError> {
+        let (signed_policy, policy) = signed(&file.policy, verifier)?;
+        Ok(DemoRealm {
+            tuple: kinds::Realm::from_tuple(&file.realm)?,
+            head: file.head,
+            policy,
+            signed_policy,
+            source_paths: file.source_paths,
+        })
+    }
+}
+
 impl AgentPrograms {
     fn find(dir: &Path) -> Result<Self, DemoError> {
         let program = |name: &str| {
@@ -368,7 +477,39 @@ fn key_file(dir: &Path, name: &str) -> PathBuf {
     dir.join(format!("{name}.json"))
 }
 
-fn make_keys() -> BTreeMap<String, KeyPair> {
+/// Reads a key file; `None` if this process has none or must not read it.
+fn load_key(path: &Path) -> Result<Option<KeyPair>, DemoError> {
+    use std::io::ErrorKind::{NotFound, PermissionDenied};
+    match KeyPair::load(path) {
+        Ok(key) => Ok(Some(key)),
+        Err(TrustError::Io { source, .. })
+            if matches!(source.kind(), NotFound | PermissionDenied) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// An item with the statement in it, if that is genuine and says the same.
+fn signed<T: SignedKind>(
+    tuple: &Tuple,
+    verifier: &Verifier,
+) -> Result<(T, T::Statement), DemoError> {
+    let item = T::from_tuple(tuple)?;
+    let verified = verifier.verify(item.envelope(), Observed::default())?;
+    let statement = verified
+        .get::<T::Statement>()
+        .ok_or_else(|| TrustError::PredicateType(verified.predicate().predicate_type().into()))?;
+    if let Some(field) = item.mismatch(&verified, statement) {
+        let kind = T::KIND;
+        return Err(VocabError::Mismatch { kind, field }.into());
+    }
+    let statement = statement.clone();
+    Ok((item, statement))
+}
+
+fn key_names() -> Vec<String> {
     let mut names = vec![names::ROOT.to_owned(), names::RUNNER.to_owned()];
     for (realm, person, _) in REALMS {
         names.push(names::merge_actor(realm));
@@ -376,6 +517,10 @@ fn make_keys() -> BTreeMap<String, KeyPair> {
         names.push(names::agent(person));
     }
     names
+}
+
+fn make_keys() -> BTreeMap<String, KeyPair> {
+    key_names()
         .into_iter()
         .map(|name| {
             let seed = sha2::Sha256::digest(format!("mas-demo key {name}"));

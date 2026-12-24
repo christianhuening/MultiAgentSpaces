@@ -469,7 +469,8 @@ pub fn evidence(world: &DemoWorld, r: &VerifyRequest, answer: &Answer) -> Eviden
             kit: kit.clone(),
             tests: TestsRef {
                 tree_digest: tree,
-                source_commit: r.tests_from.to_string(),
+                source_commit: (r.kit == KitSelector::PreExisting)
+                    .then(|| r.tests_from.to_string()),
             },
             fixture: r.fixture.clone(),
             lineage: Lineage {

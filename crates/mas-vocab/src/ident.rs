@@ -260,6 +260,10 @@ pub fn obligation_key(contract: &str, realm: &str) -> String {
     format!("{contract}/{realm}")
 }
 
+/// The round of the first attempt at a piece of work. A limit of `n` rounds hence allows
+/// exactly `n` attempts.
+pub const FIRST_ROUND: u32 = 1;
+
 /// `<realm>/<role>/<contract>/<target>/<round>`: names a task.
 pub fn task_key(realm: &str, role: TaskRole, contract: &str, target: &str, round: u32) -> String {
     let role = crate::field::enum_str(&role);

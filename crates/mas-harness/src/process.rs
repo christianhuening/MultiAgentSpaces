@@ -202,7 +202,9 @@ impl Job {
         if !last.iter().any(HarnessEvent::is_terminal) {
             last.push(HarnessEvent::failed("the run ended without a result"));
         }
+        let worked = mapper.model_worked();
         for event in last {
+            let event = if worked { event } else { event.without_work() };
             let end = event.is_terminal();
             emitter.emit(stamp(event, billing_path)).await;
             if end {

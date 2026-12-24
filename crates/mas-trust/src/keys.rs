@@ -1,4 +1,6 @@
 use crate::error::TrustError;
+use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
+use base64::Engine as _;
 use ed25519_dalek::{Signer as _, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -142,6 +144,32 @@ impl KeyPair {
         self.0.sign(message).to_bytes()
     }
 
+    /// Whether `bytes` contain the secret: as it is, as hexadecimal digits in upper or lower
+    /// case, or in base64 with the standard or the URL-safe alphabet, also if it was encoded
+    /// together with what stood before and after it. For keeping the secret out of what is
+    /// published without revealing it to whoever checks.
+    ///
+    /// Only an unbroken piece is found, not one with line breaks or anything else in between.
+    pub fn is_secret_in(&self, bytes: &[u8]) -> bool {
+        let secret = self.0.to_bytes();
+        let hex = hex::encode(secret);
+        let find = |needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
+        find(&secret)
+            || bytes
+                .windows(hex.len())
+                .any(|w| w.eq_ignore_ascii_case(hex.as_bytes()))
+            || (0..3).any(|before| {
+                // The secret after `before` other bytes. A character stands for six bits.
+                // Those that also depend on the neighbours cannot be known.
+                let mut whole = vec![0; before];
+                whole.extend_from_slice(&secret);
+                let known = (before * 8).div_ceil(6)..whole.len() * 8 / 6;
+                [STANDARD_NO_PAD, URL_SAFE_NO_PAD]
+                    .iter()
+                    .any(|alphabet| find(&alphabet.encode(&whole).as_bytes()[known.clone()]))
+            })
+    }
+
     /// Writes the key file `{key_id, public, secret}` (hex). The file is created with
     /// mode 0600 on unix. An existing file is never overwritten.
     pub fn save(&self, path: impl AsRef<Path>) -> Result<(), TrustError> {
@@ -234,6 +262,59 @@ mod tests {
             KeyPair::load(&path),
             Err(TrustError::InvalidKey(_))
         ));
+    }
+
+    #[test]
+    fn the_secret_is_recognised_in_every_usual_form() {
+        use base64::engine::general_purpose::{STANDARD, URL_SAFE};
+        let mut seed = [0; 32];
+        for (i, b) in seed.iter_mut().enumerate() {
+            *b = 0xfb ^ (i * 29) as u8;
+        }
+        let key = KeyPair::from_seed(seed);
+        let has = |text: &[u8]| key.is_secret_in(text);
+        // Both alphabets are needed for this one.
+        assert_ne!(STANDARD.encode(seed), URL_SAFE.encode(seed));
+
+        assert!(has(&seed));
+        assert!(has(&[b"\0\xff".as_slice(), &seed, b"\xff"].concat()));
+        let digits = hex::encode(seed);
+        let mixed = digits[..20].to_uppercase() + &digits[20..];
+        for form in [&digits, &digits.to_uppercase(), &mixed] {
+            assert!(has(form.as_bytes()));
+            // In a longer row of digits, at an odd place too.
+            assert!(has(format!("key=0{form}f\n").as_bytes()));
+        }
+        for before in 0..7 {
+            for after in 0..4 {
+                let all = [&vec![0xab; before][..], &seed, &vec![0xcd; after]].concat();
+                for alphabet in [STANDARD, URL_SAFE] {
+                    let text = format!("k = \"{}\"", alphabet.encode(&all));
+                    assert!(has(text.as_bytes()), "{before} {after} {text}");
+                }
+                let bare = URL_SAFE_NO_PAD.encode(&all);
+                assert!(has(bare.as_bytes()), "{before} {after} {bare}");
+            }
+        }
+    }
+
+    #[test]
+    fn other_values_are_not_the_secret() {
+        let key = KeyPair::from_seed([0x5a; 32]);
+        let mut near = [0x5a; 32];
+        near[15] ^= 1;
+        let public = hex::decode(key.public().to_hex()).unwrap();
+        for value in [&near[..], &[7; 32], &public, &[0x5a; 31], &[], &[0; 500]] {
+            let forms = [
+                value.to_vec(),
+                hex::encode(value).into_bytes(),
+                STANDARD_NO_PAD.encode(value).into_bytes(),
+            ];
+            for form in &forms {
+                assert!(!key.is_secret_in(form), "{value:?}");
+            }
+        }
+        assert!(!key.is_secret_in(key.key_id().as_str().as_bytes()));
     }
 
     #[test]

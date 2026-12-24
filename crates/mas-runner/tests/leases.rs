@@ -283,6 +283,9 @@ impl Space for Faulty {
     async fn release(&self, id: u64, fence: u64, reason: &str) -> Result<()> {
         self.inner.release(id, fence, reason).await
     }
+    async fn fail(&self, id: u64, fence: u64, reason: &str) -> Result<()> {
+        self.inner.fail(id, fence, reason).await
+    }
     async fn step(&self, step: &Step, timeout: Duration) -> Result<Option<Commit>> {
         let answer = self.inner.step(step, timeout).await;
         let less = |n: usize| n.checked_sub(1);

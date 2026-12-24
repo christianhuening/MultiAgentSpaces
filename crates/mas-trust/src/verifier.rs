@@ -2,8 +2,10 @@ use crate::digest::{canonical_json, Digest};
 use crate::dsse::{pae, DsseEnvelope, DsseSignature, IN_TOTO_PAYLOAD_TYPE};
 use crate::error::{SignatureRejection, TrustError};
 use crate::keys::{KeyId, PublicKey};
+use crate::policy::Policy;
 use crate::statement::{
-    decode, AnyPredicate, Facts, Predicate, RawStatement, Role, Subject, TrustPolicy, TrustedKey,
+    decode, AnyPredicate, Facts, Needs, Predicate, RawStatement, Role, Subject, TrustPolicy,
+    TrustedKey,
 };
 use chrono::{DateTime, Utc};
 
@@ -137,7 +139,7 @@ impl Verifier {
         let mut signers: Vec<Signer> = Vec::new();
         let mut rejected = Vec::new();
         for signature in &envelope.signatures {
-            match self.accept(signature, &message, &facts, observed) {
+            match self.accept(signature, &message, &facts.needs, observed) {
                 Ok(key) if signers.iter().any(|s| s.key_id == key.key_id) => {}
                 Ok(key) => signers.push(Signer {
                     key_id: key.key_id.clone(),
@@ -168,11 +170,46 @@ impl Verifier {
         })
     }
 
+    /// The version of the policy for `realm` that an owner of the realm has signed with this
+    /// envelope, whether or not [`Self::verify`] accepts what else the policy says. `None`
+    /// if it is no such policy or no owner of the realm signed it.
+    ///
+    /// For telling a policy that is to be ignored from one that cannot be followed. The
+    /// owner has replaced all older versions by the latter, so going back to one of them
+    /// would apply rules that are no longer the owner's.
+    pub fn policy_version(
+        &self,
+        envelope: &DsseEnvelope,
+        realm: &str,
+        observed: Observed,
+    ) -> Option<u64> {
+        if envelope.payload_type != IN_TOTO_PAYLOAD_TYPE {
+            return None;
+        }
+        let payload = envelope.payload_bytes().ok()?;
+        let statement: serde_json::Value = serde_json::from_slice(&payload).ok()?;
+        let policy = &statement["predicate"];
+        if statement["predicateType"] != Policy::TYPE || policy["realm"] != realm {
+            return None;
+        }
+        let version = policy["version"].as_u64()?;
+        let needs = Needs {
+            roles: &[Role::Owner],
+            realm: Some(realm.to_owned()),
+            ..Needs::default()
+        };
+        let message = pae(&envelope.payload_type, &payload);
+        let mut signatures = envelope.signatures.iter();
+        signatures
+            .any(|s| self.accept(s, &message, &needs, observed).is_ok())
+            .then_some(version)
+    }
+
     fn accept(
         &self,
         signature: &DsseSignature,
         message: &[u8],
-        facts: &Facts,
+        needs: &Needs,
         observed: Observed,
     ) -> Result<&TrustedKey, SignatureRejection> {
         let key = self
@@ -184,16 +221,16 @@ impl Verifier {
         if !signature.verifies(&key.public, message) {
             return Err(SignatureRejection::BadSignature);
         }
-        if !facts.roles.contains(&key.role) {
+        if !needs.roles.contains(&key.role) {
             return Err(SignatureRejection::RoleNotAllowed(key.role));
         }
-        if let (Role::Owner | Role::MergeActor, Some(realm)) = (key.role, &facts.realm) {
+        if let (Role::Owner | Role::MergeActor, Some(realm)) = (key.role, &needs.realm) {
             if !key.realms.contains(realm) {
                 return Err(SignatureRejection::RealmNotAuthorized(realm.clone()));
             }
         }
         if let Some(not_after) = key.not_after {
-            if facts.time.max(observed.time).is_some_and(|t| t > not_after) {
+            if needs.time.max(observed.time).is_some_and(|t| t > not_after) {
                 return Err(SignatureRejection::Expired);
             }
             if observed.time.is_none() {
@@ -208,7 +245,7 @@ impl Verifier {
             .map(|r| r.distrust_from_rev)
             .min();
         if let Some(distrust_from_rev) = distrust_from {
-            if let Some(rev) = facts
+            if let Some(rev) = needs
                 .rev
                 .max(observed.rev)
                 .filter(|r| *r >= distrust_from_rev)

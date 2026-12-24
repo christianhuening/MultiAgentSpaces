@@ -316,10 +316,58 @@ async fn a_spend_cap_and_a_bad_request_are_not_retried() {
     let events = setup.run(Brief::new("x")).await;
     assert_eq!(
         events,
-        [HarnessEvent::Failed {
+        [HarnessEvent::Unavailable {
             error: "HTTP 400 invalid_request_error: no, [redacted]".into()
         }]
     );
+}
+
+/// A run in which the model did nothing says so; one it has worked on failed.
+#[tokio::test]
+async fn an_outage_is_told_from_a_failure() {
+    let unavailable = |events: &[HarnessEvent], why: &str| {
+        assert!(
+            matches!(events, [HarnessEvent::Unavailable { error }] if error.contains(why)),
+            "{events:?}"
+        );
+    };
+    let mut setup = Setup::new(vec![error(401, "authentication_error")]).await;
+    unavailable(&setup.run(Brief::new("x")).await, "HTTP 401");
+    setup.config.retry.max_retries = 0;
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    setup.config.base_url = format!("http://{}", closed.local_addr().unwrap());
+    drop(closed);
+    unavailable(&setup.run(Brief::new("x")).await, "cannot connect");
+    let mut setup = Setup::new(vec![error(500, "api_error")]).await;
+    setup.config.retry.max_retries = 0;
+    unavailable(&setup.run(Brief::new("x")).await, "HTTP 500");
+
+    // Still waiting for the provider to recover when the time is up.
+    let mut setup = Setup::new(vec![error(500, "api_error"), error(500, "api_error")]).await;
+    setup.config.retry.base_delay = Duration::from_secs(2);
+    let mut brief = Brief::new("x");
+    brief.limits.max_wall_clock = Some(Duration::from_millis(300));
+    let events = setup.run(brief.clone()).await;
+    unavailable(&events[events.len() - 1..], "wall-clock");
+
+    let failed = |events: &[HarnessEvent], why: &str| {
+        assert!(
+            matches!(events.last(), Some(HarnessEvent::Failed { error }) if error.contains(why)),
+            "{events:?}"
+        );
+    };
+    let list = tool("t", "list_dir", json!({"path": "."}));
+    let answers = vec![
+        reply("tool_use", json!([list])),
+        error(401, "authentication_error"),
+    ];
+    failed(&Setup::new(answers).await.run(Brief::new("x")).await, "401");
+    // The provider has the request and may be working on it: that may cost something.
+    let slow = || vec![reply("end_turn", json!([])).set_delay(Duration::from_secs(5))];
+    failed(&Setup::new(slow()).await.run(brief).await, "wall-clock");
+    let mut setup = Setup::new(slow()).await;
+    setup.config.request_timeout = Duration::from_millis(300);
+    failed(&setup.run(Brief::new("x")).await, "request failed");
 }
 
 #[tokio::test]

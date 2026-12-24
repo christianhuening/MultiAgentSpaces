@@ -1,5 +1,5 @@
 //! The flow rules of `docs/ARCHITECTURE.md` section 6: they decide what work exists. No
-//! model takes part and nothing is signed.
+//! model takes part and nothing is signed here.
 //!
 //! [`Rules`] applies them to a space:
 //!
@@ -7,8 +7,10 @@
 //!    contract gets an obligation and an adapt task, in one step.
 //! 2. **Stall detection.** An adapt task that is free when its time is up is opened to
 //!    delegates and its obligation marked stalled, in one step. The same happens at once to
-//!    a task that was given up after too many expired leases. If delegates wear it out as
-//!    well, a problem is raised.
+//!    a task that the space gave up after too many attempts that failed or whose lease
+//!    expired. If delegates wear it out as well, a problem is raised. So it is at once if the
+//!    provider's expand or removal task is given up: nobody else could do that work, and the
+//!    change would end there without a word.
 //! 3. **Removal gate.** Once every consumer is settled and nothing is in question, the
 //!    provider gets the task to remove the old behaviour.
 //!
@@ -18,6 +20,22 @@
 //! one obligation per contract.
 //!
 //! [`status`] says where a contract change stands and what holds the removal back.
+//!
+//! The hub's permissions know roles, not realms, so any owner or merge actor can write tuples
+//! about any realm. The rules go by those that count, as [`mas_vocab::Merges`] and
+//! [`mas_vocab::check_change`] define it for all actors:
+//!
+//! - A merge record counts if a merge actor of that realm signed exactly what it says, and
+//!   the newest one decides.
+//! - A change counts if an owner of the realm it names wrote it and that realm provides the
+//!   contract.
+//! - An obligation marked as waived settles nothing, since there is no statement by which its
+//!   owner could sign that. Its realm can still prove it.
+//! - The removal is issued once the rules have written the task. One by somebody else does
+//!   not take its place.
+//!
+//! What does not count triggers nothing and blocks nothing beyond that, and is listed in
+//! [`Tick::unverified`] and [`Status::unverified`].
 //!
 //! The rules keep no state of their own. Each pass reads the space and issues steps that
 //! check atomically whatever may have changed since, so a pass can be repeated, cut short
@@ -46,9 +64,9 @@ mod rules;
 mod status;
 mod world;
 
-pub use rules::{FlowConfig, Rules, Tick, FIRST_ROUND};
+pub use rules::{FlowConfig, Rules, Tick};
 pub use status::{
     status, status_in, ChangeStatus, EvidenceStatus, ObligationStatus, RealmStatus, Removal,
     RequestStatus, Status, TaskStatus,
 };
-pub use world::{Blocker, Unreadable};
+pub use world::{Blocker, Unreadable, Unverified};

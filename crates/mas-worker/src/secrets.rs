@@ -6,7 +6,7 @@ use std::io;
 use std::ops::Range;
 use std::path::Path;
 
-use mas_trust::{KeyId, KeyPair};
+use mas_trust::KeyPair;
 
 use crate::workspace::Contents;
 
@@ -23,16 +23,11 @@ const KEY_FILE: &str = "a private key file";
 /// Hexadecimal digits of a secret key.
 const KEY_DIGITS: usize = 64;
 
-/// In a longer row of digits, only the ends are tried as a key: each try is a
-/// multiplication on the curve, and a row of this length is data.
-const MAX_ROW: usize = 1024;
-
 /// Credential values and what to call them. Deliberately without `Debug`.
 pub(crate) struct Secrets {
     values: Vec<(String, Vec<u8>)>,
-    /// The worker's signing key. `KeyPair` does not reveal its secret, so what could be
-    /// one is recognised by the public key it leads to.
-    own: KeyId,
+    /// The worker's signing key.
+    own: KeyPair,
 }
 
 impl Secrets {
@@ -64,7 +59,7 @@ impl Secrets {
                 .map(|(what, value)| (what, value.trim_ascii().to_vec()))
                 .filter(|(_, value)| value.len() >= MIN_LEN)
                 .collect(),
-            own: own.key_id(),
+            own: own.clone(),
         }
     }
 
@@ -76,7 +71,7 @@ impl Secrets {
             .filter(|(_, value)| contains(bytes, value))
             .map(|(what, _)| what.as_str())
             .collect();
-        if !self.own_key(bytes).is_empty() {
+        if self.own.is_secret_in(bytes) {
             found.push(OWN_KEY);
         }
         if has_key_file(bytes) {
@@ -85,23 +80,24 @@ impl Secrets {
         found
     }
 
-    /// Where the worker's secret key is in `bytes`.
-    fn own_key(&self, bytes: &[u8]) -> Vec<Range<usize>> {
-        let is_own = |at: &usize| {
-            seed(&bytes[*at..*at + KEY_DIGITS])
-                .is_some_and(|seed| KeyPair::from_seed(seed).key_id() == self.own)
-        };
-        rows(bytes)
-            .filter_map(|row| {
-                let last = row.end - KEY_DIGITS;
-                let at = if row.len() <= MAX_ROW {
-                    (row.start..=last).find(is_own)
-                } else {
-                    [row.start, last].into_iter().find(is_own)
-                };
-                at.map(|at| at..at + KEY_DIGITS)
-            })
-            .collect()
+    /// Where the worker's secret key is in `text` for the first time.
+    fn own_key(&self, text: &str) -> Option<Range<usize>> {
+        let bytes = text.as_bytes();
+        if !self.own.is_secret_in(bytes) {
+            return None;
+        }
+        // The key pair only says whether the secret is there. If it is in a piece, it is in
+        // every larger one, so its ends can be found by halving.
+        let mut end = first(0..bytes.len(), |end| self.own.is_secret_in(&bytes[..end]));
+        let beyond = first(0..end, |at| !self.own.is_secret_in(&bytes[at..end]));
+        let mut start = beyond.saturating_sub(1);
+        while !text.is_char_boundary(start) {
+            start -= 1;
+        }
+        while !text.is_char_boundary(end) {
+            end += 1;
+        }
+        Some(start..end)
     }
 
     /// Names a secret that a diff of the workspace adds. What its old side shows as well
@@ -150,7 +146,7 @@ impl Secrets {
             .iter()
             .filter_map(|(_, value)| std::str::from_utf8(value).ok())
             .fold(text.to_owned(), |t, value| t.replace(value, MASK));
-        for at in self.own_key(text.as_bytes()).into_iter().rev() {
+        while let Some(at) = self.own_key(&text) {
             text.replace_range(at, MASK);
         }
         text
@@ -228,6 +224,21 @@ fn hunk_size(line: &[u8]) -> Option<(usize, usize)> {
     Some((count(b'-')?, count(b'+')?))
 }
 
+/// The first number in `range` for which `holds`, or its end. `holds` must hold for all
+/// larger ones then.
+fn first(range: Range<usize>, holds: impl Fn(usize) -> bool) -> usize {
+    let (mut low, mut high) = (range.start, range.end);
+    while low < high {
+        let middle = low + (high - low) / 2;
+        if holds(middle) {
+            high = middle;
+        } else {
+            low = middle + 1;
+        }
+    }
+    low
+}
+
 fn contains(bytes: &[u8], value: &[u8]) -> bool {
     bytes.windows(value.len()).any(|w| w == value)
 }
@@ -243,15 +254,6 @@ fn rows(bytes: &[u8]) -> impl Iterator<Item = Range<usize>> + '_ {
             return Some(start..at);
         }
     })
-}
-
-/// The secret key written as 64 hexadecimal digits.
-fn seed(digits: &[u8]) -> Option<[u8; 32]> {
-    let mut seed = [0; 32];
-    for (byte, pair) in seed.iter_mut().zip(digits.chunks_exact(2)) {
-        *byte = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
-    }
-    Some(seed)
 }
 
 /// Whether there is something like `"secret": "<64 digits>"` beside a key id, as in the
@@ -385,11 +387,27 @@ mod tests {
     fn finds_keys() {
         let s = secrets(&[]);
         let own = "a7".repeat(32);
-        for text in [own.clone(), own.to_uppercase(), format!("ff{own}0")] {
+        // In base64: the key as such, and after one and two other bytes.
+        let base64 = "p6en".repeat(10) + "p6c=";
+        let after_one = "AKen".to_owned() + &"p6en".repeat(10);
+        let after_two = "AAGn".to_owned() + &"p6en".repeat(10) + "pw==";
+        let zeros = "0".repeat(5000);
+        for text in [
+            own.clone(),
+            own.to_uppercase(),
+            format!("ff{own}0"),
+            format!("{zeros}{own}{zeros}"),
+            base64.clone(),
+            after_one,
+            after_two,
+        ] {
             assert_eq!(find(&s, &adding(&text)).as_deref(), Some(OWN_KEY), "{text}");
         }
-        assert!(find(&s, &adding(&format!("{own}{}", "0".repeat(5000)))).is_some());
         assert_eq!(s.mask(&format!("é {own}.")), "é [redacted].");
+        let twice = format!("é{own} {base64}é");
+        // The rest of the base64 stands for four bits of the key.
+        assert_eq!(s.mask(&twice), "é[redacted] [redacted]c=é");
+        assert_eq!(s.mask(&own), "[redacted]");
         let public = KeyPair::from_seed([0xa7; 32]).public().to_hex();
         assert_eq!(find(&s, &adding(&public)), None);
 

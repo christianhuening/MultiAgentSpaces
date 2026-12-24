@@ -130,7 +130,7 @@ fn each_line_fails_for_each_reason() {
         ),
         (
             "tests from the candidate",
-            |e| e.tests.source_commit = "cand".into(),
+            |e| e.tests.source_commit = Some("cand".into()),
             Reason::TestsNotFromBase {
                 expected: "base".into(),
                 actual: "cand".into(),
@@ -153,7 +153,10 @@ fn each_line_fails_for_each_reason() {
         ),
         (
             "oracle class",
-            |e| e.kit.oracle = OracleClass::Provider,
+            |e| {
+                e.kit.oracle = OracleClass::Provider;
+                e.tests.source_commit = None;
+            },
             Reason::OracleNotAccepted {
                 actual: OracleClass::Provider,
             },
@@ -339,6 +342,7 @@ fn self_authored_oracle_is_excluded_even_if_a_line_lists_it() {
     p.independence.kit_author_ne_patch_author = false;
     let mut e = green();
     e.kit.oracle = OracleClass::SelfAuthored;
+    e.tests.source_commit = None;
     e.kit.author = "bob".into();
     let mut evidence = complete();
     evidence[1] = verified("B", "cand", e);
@@ -391,6 +395,14 @@ fn relaxed_non_vacuity_still_needs_one_executed_test() {
 fn signer_roles_and_threshold() {
     let mut p = policy();
     p.require.truncate(1);
+    // On its own, so without expecting a failure that a green line would have to answer.
+    p.require[0].phase = Phase::Regression;
+    p.require[0].expect = TestResult::Passed;
+    let control = || {
+        let mut e = regression();
+        e.fixture.as_mut().unwrap().old_path = OnOff::Off;
+        e
+    };
     p.signers.roles = vec![Role::Owner];
     let one = [verified("B", "base", control())];
     let eval = evaluate(&p, &context(), &one);
@@ -484,7 +496,7 @@ fn provider_verify_needs_every_consumer_against_the_candidate() {
         let mut e = green();
         e.phase = Phase::ProviderVerify;
         e.base.commit = "consumer-base".into();
-        e.tests.source_commit = format!("{realm}-merged");
+        e.tests.source_commit = Some(format!("{realm}-merged"));
         e.discharges = None;
         e.fixture = Some(FixtureRun {
             realm: "A".into(),
@@ -710,6 +722,7 @@ fn every_control_line_needs_its_own_answer() {
     }
     let provider = |mut e: TestExecution| {
         e.kit.oracle = OracleClass::Provider;
+        e.tests.source_commit = None;
         e.kit.author = "alice".into();
         e.kit.manifest_digest = Digest::of_bytes("provider kit");
         e.tests.tree_digest = Digest::of_bytes("provider tests");
@@ -802,7 +815,7 @@ fn provider_verify_binds_consumer_commit_tests_and_fixture() {
         e.phase = Phase::ProviderVerify;
         e.discharges = None;
         e.base.commit = "older".into();
-        e.tests.source_commit = "merged".into();
+        e.tests.source_commit = Some("merged".into());
         e.fixture = Some(FixtureRun {
             realm: "A".into(),
             commit: "cand".into(),
@@ -839,7 +852,7 @@ fn provider_verify_binds_consumer_commit_tests_and_fixture() {
     );
     assert_eq!(
         reasons(
-            &judge("merged", |e| e.tests.source_commit = "junk".into()),
+            &judge("merged", |e| e.tests.source_commit = Some("junk".into())),
             0
         ),
         [Reason::TestsNotFromConsumer {
@@ -852,6 +865,7 @@ fn provider_verify_binds_consumer_commit_tests_and_fixture() {
 /// A run of the provider kit called `name`, written by the provider's owner.
 fn of_kit(name: &str, mut e: TestExecution) -> TestExecution {
     e.kit.oracle = OracleClass::Provider;
+    e.tests.source_commit = None;
     e.kit.author = "alice".into();
     e.kit.manifest_digest = Digest::of_bytes(name);
     e.tests.tree_digest = Digest::of_bytes(format!("{name} tests"));
@@ -959,20 +973,145 @@ fn extra_lines_only_ever_add_demands() {
     assert!(eval.blocked.unwrap().contains("applies"));
 }
 
-/// The policy's control run fails a provider kit that its own green line does not accept;
-/// an extra green line for that kit must not supply the missing answer.
+/// The policy's control run fails a provider kit that its own green line wants to see pass
+/// more often; an extra green line for that kit must not supply the missing answer.
 #[test]
 fn an_extra_green_line_does_not_answer_a_policy_control_line() {
     let mut p = policy();
     p.require[0].oracle = vec![OracleClass::Provider];
+    p.require[1].oracle.push(OracleClass::Provider);
+    p.require[1].min_runs = 3;
     let mut evidence = complete();
     evidence[0] = verified("B", "base", of_kit("k", control()));
+    let mut thrice = green();
+    thrice.runs = RunCounts { n: 3, passed: 3 };
+    evidence[1] = verified("B", "cand", thrice);
     evidence.push(verified("B", "cand", of_kit("k", green())));
     assert!(!evaluate(&p, &context(), &evidence).satisfied);
     let eval = evaluate_with(&p, &[pinned(1, "k")], &context(), &evidence);
-    assert!(is_satisfied(&eval.extra_lines[0]));
+    assert!(is_satisfied(&eval.extra_lines[0]) && is_satisfied(&eval.lines[1]));
     assert!(!is_satisfied(&eval.lines[0]));
     assert!(!eval.satisfied);
+}
+
+/// A control run alone shows that some test can fail, not that the patch made a difference.
+#[test]
+fn a_control_line_without_a_green_line_cannot_be_satisfied() {
+    use TaskRole::{Adapt, Contract, Expand};
+    let refused = |p: &Policy| {
+        let eval = evaluate(p, &context(), &complete());
+        assert!(!eval.satisfied);
+        assert!(p.validate().is_err());
+        assert!(eval.blocked.unwrap().contains("control line"));
+    };
+    let mut p = policy();
+    p.require.remove(1);
+    refused(&p);
+    // A green line that is to fail is no answer.
+    let mut p = policy();
+    p.require[1].expect = TestResult::Failed;
+    refused(&p);
+    // Nor is one for other work, whatever is being judged.
+    let mut p = policy();
+    p.require[1].applies_to = Some(vec![Adapt, Expand]);
+    refused(&p);
+    p.require[0].applies_to = Some(vec![Contract]);
+    refused(&p);
+    for roles in [vec![Adapt], vec![Expand, Adapt], vec![]] {
+        p.require[0].applies_to = Some(roles);
+        p.validate().unwrap();
+    }
+    p.require[0].applies_to = None;
+    p.require[0].expect = TestResult::Passed;
+    p.validate().unwrap();
+
+    // Extra lines are known only when they are judged.
+    let mut p = policy();
+    p.require.drain(..2);
+    let mut evidence = complete();
+    let judge = |extra: &[RequireLine], evidence: &[VerifiedStatement]| {
+        let eval = evaluate_with(&p, extra, &context(), evidence);
+        (eval.satisfied, eval.extra_lines[0].outcome.clone())
+    };
+    let nothing_there = LineFailure::NoEvidence { consumer: None };
+    let failures = vec![nothing_there, LineFailure::NoGreenLine];
+    let unsatisfied = |failures| (false, LineOutcome::Unsatisfied { failures });
+    evidence.remove(0);
+    assert_eq!(judge(&[pinned(0, "k")], &evidence), unsatisfied(failures));
+    evidence.push(verified("B", "base", of_kit("k", control())));
+    evidence.push(verified("B", "cand", of_kit("k", green())));
+    let failures = vec![LineFailure::NoGreenLine];
+    assert_eq!(judge(&[pinned(0, "k")], &evidence), unsatisfied(failures));
+    assert!(judge(&[pinned(0, "k"), pinned(1, "k")], &evidence).0);
+}
+
+/// The two runs must differ in the patch alone. A green line about the unpatched commit, or
+/// one that turns the old behaviour back on, passes the failing tests without any patch.
+#[test]
+fn control_and_green_differ_in_the_patch_alone() {
+    let refused = |edit: fn(&mut Policy)| {
+        let mut p = policy();
+        edit(&mut p);
+        let why = p.validate().unwrap_err().to_string();
+        assert!(why.contains("control line"), "{why}");
+        assert!(!evaluate(&p, &context(), &complete()).satisfied);
+    };
+    refused(|p| p.require[1].subject = SubjectSelector::Base);
+    refused(|p| p.require[1].fixture_old_path = Some(OnOff::On));
+    refused(|p| {
+        p.require[0].fixture_old_path = Some(OnOff::On);
+    });
+    refused(|p| {
+        p.require[0].kit = Some(Digest::of_bytes("k"));
+        p.require[1].kit = Some(Digest::of_bytes("other"));
+    });
+    refused(|p| p.require[0].oracle = vec![OracleClass::Provider]);
+    // Another green line beside it makes up for each of these.
+    let mut p = policy();
+    let mut on = p.require[1].clone();
+    on.fixture_old_path = Some(OnOff::On);
+    p.require.push(on);
+    p.validate().unwrap();
+
+    // Lines that leave the setting open are held to what the runs had.
+    for line in 0..2 {
+        let mut p = policy();
+        p.require[line].fixture_old_path = None;
+        p.validate().unwrap();
+        assert!(evaluate(&p, &context(), &complete()).satisfied);
+        let mut evidence = complete();
+        let (commit, mut run) = [("base", control()), ("cand", green())][line].clone();
+        run.fixture.as_mut().unwrap().old_path = OnOff::On;
+        evidence[line] = verified("B", commit, run);
+        let green = evidence[1].digest().clone();
+        let eval = evaluate(&p, &context(), &evidence);
+        assert!(!eval.satisfied);
+        assert_eq!(reasons(&eval, 0), [Reason::GreenOldPath { green }]);
+        assert!(is_satisfied(&eval.lines[1]));
+    }
+
+    // The same for extra lines, which no policy has been checked against.
+    let mut evidence = complete();
+    let mut on_base = of_kit("k", green());
+    on_base.fixture.as_mut().unwrap().old_path = OnOff::On;
+    evidence.push(verified("B", "base", of_kit("k", control())));
+    evidence.push(verified("B", "base", of_kit("k", green())));
+    evidence.push(verified("B", "cand", on_base));
+    let mut base = pinned(1, "k");
+    base.subject = SubjectSelector::Base;
+    let mut old_path = pinned(1, "k");
+    old_path.fixture_old_path = Some(OnOff::On);
+    for answer in [base, old_path] {
+        let extra = [pinned(0, "k"), answer];
+        let eval = evaluate_with(&policy(), &extra, &context(), &evidence);
+        assert!(!eval.satisfied);
+        assert!(is_satisfied(&eval.extra_lines[1]), "{}", eval.explain());
+        let failures = vec![LineFailure::NoGreenLine];
+        assert_eq!(
+            eval.extra_lines[0].outcome,
+            LineOutcome::Unsatisfied { failures }
+        );
+    }
 }
 
 #[test]

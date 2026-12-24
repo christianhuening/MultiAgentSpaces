@@ -15,7 +15,9 @@ use mas_core::{
 use mas_demo::{names, CONTRACT};
 use mas_kernel::Handle;
 use mas_merge::{reason, Checkpoint, MergeActor, MergeConfig, MergeError, Outcome};
-use mas_trust::{sign_statement, KeyPair, Role, Statement, TaskRole, TrustedKey};
+use mas_trust::{
+    sign_statement, DsseEnvelope, KeyPair, Lineage, Role, Statement, TaskRole, TrustedKey,
+};
 use mas_vocab::kinds::{
     MergeIntent, MergeRecord, ObligationState, Patch, Realm, Rejection, Verdict, VerifyRequest,
 };
@@ -159,6 +161,11 @@ async fn squat(kind: &str) {
         base: base.to_string(),
         candidate: candidate.to_string(),
         observed_ref: "refs/heads/main".into(),
+        role: TaskRole::Adapt,
+        lineage: Lineage {
+            contract: CONTRACT.into(),
+            target: b.world.d1().into(),
+        },
     });
     let envelope = sign_statement(&statement.unwrap(), key).unwrap();
     let (realm, contract, target): (String, String, String) =
@@ -310,6 +317,83 @@ async fn the_rules_are_those_at_the_time_of_the_decision() {
     assert_eq!(statement.policy_digest, policy);
 }
 
+/// The owner of realm b publishes this as its next policy, whether or not it is one.
+async fn publish_policy(b: &Bench, signer: &str, version: u64, predicate: serde_json::Value) {
+    let statement = serde_json::json!({
+        "_type": mas_trust::STATEMENT_TYPE,
+        "subject": [],
+        "predicateType": <mas_trust::Policy as mas_trust::Predicate>::TYPE,
+        "predicate": predicate,
+    });
+    let payload = mas_trust::canonical_json(&statement).unwrap();
+    let mut envelope = DsseEnvelope::unsigned(mas_trust::IN_TOTO_PAYLOAD_TYPE, &payload);
+    envelope
+        .add_signature(b.world.key(signer).unwrap())
+        .unwrap();
+    let policy = mas_vocab::kinds::Policy {
+        realm: "b".into(),
+        version,
+        digest: mas_trust::Digest::of_bytes(&payload),
+        envelope,
+    };
+    out_kind(&b.handle(signer), DEV, &policy).await.unwrap();
+}
+
+/// Rules get stricter from one release of this software to the next. A policy its owner
+/// could sign and this actor refuses must not bring the one before it back into force.
+#[tokio::test]
+async fn a_refused_policy_does_not_bring_an_older_one_back() {
+    let b = Bench::expanded().await;
+    let _runner = b.runner(truth);
+    let base = b.head("b").await;
+    b.repolicy("b", |p| p.require = vec![p.require[2].clone()])
+        .await;
+    let mut third = b.world.realm("b").unwrap().policy.clone();
+    third.version = 3;
+    third.patch_from.clear();
+    third.require.remove(1);
+    let third = serde_json::to_value(third).unwrap();
+    // Not by the owner of this realm, so of no consequence.
+    let (mut other, carol) = (third.clone(), names::owner("carol"));
+    other["version"] = 9.into();
+    publish_policy(&b, &carol, 9, other).await;
+    let actor = b.actor("b");
+    let cancel = CancellationToken::new();
+    assert_eq!(actor.process_one(NOW, &cancel).await.unwrap(), None);
+
+    let refused = |version: u64, why: &'static str| {
+        let (actor, cancel, b) = (&actor, &cancel, &b);
+        async move {
+            let e = actor.process_one(NOW, cancel).await.unwrap_err();
+            assert!(matches!(e, MergeError::NotReady(_)), "{e:?}");
+            let e = e.to_string();
+            assert!(e.contains(&format!("version {version}")), "{e}");
+            assert!(e.contains(why), "{e}");
+            assert_eq!(b.all::<Patch>().await.len(), 1);
+        }
+    };
+    let bob = names::owner("bob");
+    publish_policy(&b, &bob, 3, third.clone()).await;
+    b.offer("bob", "b", "stock_report/x.py").await;
+    refused(3, "control line").await;
+    // Nor one with a rule this release does not know.
+    let mut fourth = third.clone();
+    fourth["version"] = 4.into();
+    fourth["quorum"] = 2.into();
+    publish_policy(&b, &bob, 4, fourth).await;
+    refused(4, "quorum").await;
+    assert_eq!(b.head("b").await, base);
+
+    // Until there is a newer one that can be used.
+    let mut fifth = b.world.realm("b").unwrap().policy.clone();
+    fifth.version = 5;
+    let key = b.world.key(&bob).unwrap();
+    let fifth = mas_vocab::kinds::Policy::sign(&fifth, key).unwrap();
+    out_kind(&b.handle(&bob), DEV, &fifth).await.unwrap();
+    let outcome = one(&actor).await;
+    assert!(matches!(outcome, Outcome::Merged { .. }), "{outcome:?}");
+}
+
 /// Publishes a policy at the last moment: right before the step with the verdict.
 struct Meddler {
     actor: Handle,
@@ -350,6 +434,9 @@ impl Space for Meddler {
     }
     async fn release(&self, id: u64, fence: u64, reason: &str) -> Result<()> {
         self.actor.release(id, fence, reason).await
+    }
+    async fn fail(&self, id: u64, fence: u64, reason: &str) -> Result<()> {
+        self.actor.fail(id, fence, reason).await
     }
     async fn step(&self, step: &Step, timeout: Duration) -> Result<Option<Commit>> {
         let decides = |op: &Op| matches!(op, Op::Out { tuple, .. } if tuple.kind == Verdict::KIND);

@@ -107,8 +107,16 @@ pub enum HarnessEvent {
         /// The agent's own summary. A claim, not evidence.
         summary: String,
     },
-    /// Terminal: the run failed, was cancelled, or hit a limit of the [`crate::Brief`].
+    /// Terminal: the run failed, was cancelled, or hit a limit of the [`crate::Brief`]
+    /// after the model had, or may have, worked on it.
     Failed {
+        /// What went wrong.
+        error: String,
+    },
+    /// Terminal: the run ended before the model did anything, so it cost nothing and says
+    /// nothing about the task: the provider is out of reach, the credentials were turned
+    /// down, the CLI does not start.
+    Unavailable {
         /// What went wrong.
         error: String,
     },
@@ -127,6 +135,14 @@ impl HarnessEvent {
     pub(crate) fn failed(error: impl Into<String>) -> Self {
         Self::Failed {
             error: error.into(),
+        }
+    }
+
+    /// The same event at the end of a run in which the model did nothing.
+    pub(crate) fn without_work(self) -> Self {
+        match self {
+            Self::Failed { error } => Self::Unavailable { error },
+            other => other,
         }
     }
 }

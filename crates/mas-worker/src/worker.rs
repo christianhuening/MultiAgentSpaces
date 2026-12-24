@@ -16,10 +16,10 @@ use crate::WorkerConfig;
 
 /// Tuples looked at in one scan.
 const SCAN: usize = 1000;
-/// Longest pause between two tries of a failing task.
+/// Longest pause between two tries of a task the model declines.
 const MAX_BACKOFF: Duration = Duration::from_secs(60 * 60);
-/// The same if the agent never ran, which costs nothing and is nobody's fault but that of
-/// a service that will be back.
+/// The same if the agent never got to work, which costs nothing and is nobody's fault but
+/// that of a service that will be back.
 const MAX_IDLE_BACKOFF: Duration = Duration::from_secs(5 * 60);
 /// How long a cancelled worker waits for the answer to a claim, in order to give it back.
 const CLAIM_GRACE: Duration = Duration::from_secs(5);
@@ -88,11 +88,13 @@ pub enum Outcome {
         /// Revision of the commit that consumed the task.
         rev: u64,
     },
-    /// The attempt failed and the task was released.
+    /// The attempt failed. If the agent worked, the space counted it, and may have given up
+    /// the task; if it could not even start, or its model was out of reach, the task was
+    /// released.
     Failed {
         /// The task.
         task: String,
-        /// What went wrong, as given on release. If the space did not confirm the patch
+        /// What went wrong, as told to the space. If the space did not confirm the patch
         /// in time, it says that the result is unknown: the patch may be on offer.
         reason: String,
     },
@@ -131,19 +133,19 @@ pub struct Worker {
 #[derive(Default)]
 struct State {
     /// By task id.
-    failures: HashMap<u64, Failures>,
+    returned: HashMap<u64, Returned>,
     limited: Option<(Instant, DateTime<Utc>)>,
     /// When the capacity was last published.
     published: Option<Instant>,
 }
 
-/// Failed attempts at one task.
+/// How often this worker released a task. The space neither counts that nor makes anybody
+/// wait after it, unlike failed runs of the agent, which are therefore not in here.
 #[derive(Clone, Copy)]
-struct Failures {
-    /// Those in which the agent ran. Only these cost anything and count towards
-    /// `max_failures`.
-    runs: u32,
-    /// Those since the last of them that ended before the agent could start.
+struct Returned {
+    /// Because the model declined it.
+    refusals: u32,
+    /// Because something failed before the agent could work, since it last did.
     starts: u32,
     retry_at: Instant,
 }
@@ -311,11 +313,14 @@ impl Worker {
         let id = claim.task.id();
         let (outcome, ran) = Job::new(self, claim, cancel).run().await;
         let mut state = self.state();
+        let before = state.returned.get(&id).copied();
+        let after = |refused| Returned::after(before, refused, self.config.failure_backoff);
         match &outcome {
-            Outcome::Failed { .. } | Outcome::Refused { .. } => {
-                let before = state.failures.get(&id).copied();
-                let failures = Failures::after(before, ran, self.config.failure_backoff);
-                state.failures.insert(id, failures);
+            Outcome::Refused { .. } => {
+                state.returned.insert(id, after(true));
+            }
+            Outcome::Failed { .. } if !ran => {
+                state.returned.insert(id, after(false));
             }
             _ => {}
         }
@@ -369,7 +374,7 @@ impl Worker {
             }
         }
         if complete {
-            self.state().failures.retain(|id, _| seen.contains(id));
+            self.state().returned.retain(|id, _| seen.contains(id));
         }
         let rev = match rev {
             Some(rev) => rev,
@@ -412,9 +417,9 @@ impl Worker {
 
     fn is_left_alone(&self, id: u64) -> bool {
         self.state()
-            .failures
+            .returned
             .get(&id)
-            .is_some_and(|f| f.runs >= self.config.max_failures || Instant::now() < f.retry_at)
+            .is_some_and(|r| r.refusals >= self.config.max_refusals || Instant::now() < r.retry_at)
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -586,23 +591,23 @@ impl Worker {
     }
 }
 
-impl Failures {
-    fn after(before: Option<Self>, ran: bool, backoff: Duration) -> Self {
-        let (runs, starts) = before.map_or((0, 0), |f| (f.runs, f.starts));
-        let (runs, starts) = if ran {
-            (runs.saturating_add(1), 0)
+impl Returned {
+    fn after(before: Option<Self>, refused: bool, backoff: Duration) -> Self {
+        let (refusals, starts) = before.map_or((0, 0), |r| (r.refusals, r.starts));
+        let (refusals, starts) = if refused {
+            (refusals.saturating_add(1), 0)
         } else {
-            (runs, starts.saturating_add(1))
+            (refusals, starts.saturating_add(1))
         };
-        let (count, max) = if ran {
-            (runs, MAX_BACKOFF)
+        let (count, max) = if refused {
+            (refusals, MAX_BACKOFF)
         } else {
             (starts, MAX_IDLE_BACKOFF)
         };
         let factor = 1u32.checked_shl(count - 1).unwrap_or(u32::MAX);
         let pause = backoff.saturating_mul(factor).min(max);
-        Failures {
-            runs,
+        Returned {
+            refusals,
             starts,
             retry_at: Instant::now() + pause,
         }
@@ -665,17 +670,17 @@ mod tests {
     }
 
     #[test]
-    fn only_runs_count_as_failures() {
+    fn failing_to_start_is_no_refusal() {
         let backoff = Duration::from_secs(5);
-        let mut f = None;
+        let mut r = None;
         for _ in 0..100 {
-            f = Some(Failures::after(f, false, backoff));
+            r = Some(Returned::after(r, false, backoff));
         }
-        let g = f.unwrap();
-        assert_eq!((g.runs, g.starts), (0, 100));
+        let g = r.unwrap();
+        assert_eq!((g.refusals, g.starts), (0, 100));
         assert!(g.retry_at <= Instant::now() + MAX_IDLE_BACKOFF);
-        let g = Failures::after(f, true, backoff);
-        assert_eq!((g.runs, g.starts), (1, 0));
+        let g = Returned::after(r, true, backoff);
+        assert_eq!((g.refusals, g.starts), (1, 0));
         assert!(g.retry_at <= Instant::now() + backoff);
     }
 

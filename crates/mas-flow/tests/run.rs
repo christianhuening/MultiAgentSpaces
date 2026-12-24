@@ -8,9 +8,9 @@ use std::time::{Duration, Instant};
 use common::{commit, Setup};
 use mas_core::{MetaKey, Space, SpaceError};
 use mas_demo::names;
-use mas_flow::{FlowConfig, Rules};
+use mas_flow::FlowConfig;
 use mas_kernel::Kernel;
-use mas_trust::TaskRole;
+use mas_trust::{KeyPair, Role, TaskRole, TrustedKey};
 use mas_vocab::kinds::{IssueState, Obligation, ObligationState, OpenTo, Problem, Task};
 use mas_vocab::{rd_kind, Kind, TemplateOf, VocabError};
 use tokio::task::JoinHandle;
@@ -19,12 +19,14 @@ use tokio_util::sync::CancellationToken;
 const SOON: Duration = Duration::from_secs(5);
 
 fn start(
+    s: &Setup,
     space: Arc<dyn Space>,
     config: FlowConfig,
 ) -> (CancellationToken, JoinHandle<Result<(), VocabError>>) {
     let cancel = CancellationToken::new();
     let token = cancel.clone();
-    let run = tokio::spawn(async move { Rules::new(space, config).run(token).await });
+    let rules = s.rules_on(space, config);
+    let run = tokio::spawn(async move { rules.run(token).await });
     (cancel, run)
 }
 
@@ -41,7 +43,7 @@ async fn events_drive_two_copies_from_the_proposal_to_the_removal() {
         resync: Duration::from_secs(600),
         ..Setup::config()
     };
-    let copies = [(); 2].map(|()| start(Arc::new(s.flow()), config.clone()));
+    let copies = [(); 2].map(|()| start(&s, Arc::new(s.flow()), config.clone()));
     s.expand().await;
     for realm in ["b", "c", "d"] {
         expect(&s, Obligation::template().realm(realm)).await;
@@ -114,6 +116,9 @@ async fn resync_alone_is_enough() {
         async fn release(&self, id: u64, fence: u64, why: &str) -> Result<()> {
             self.0.release(id, fence, why).await
         }
+        async fn fail(&self, id: u64, fence: u64, why: &str) -> Result<()> {
+            self.0.fail(id, fence, why).await
+        }
         async fn step(&self, step: &Step, d: Duration) -> Result<Option<Commit>> {
             self.0.step(step, d).await
         }
@@ -124,13 +129,34 @@ async fn resync_alone_is_enough() {
         resync: Duration::from_millis(20),
         ..Setup::config()
     };
-    let (cancel, run) = start(Arc::new(Deaf(s.flow())), config);
+    let (cancel, run) = start(&s, Arc::new(Deaf(s.flow())), config);
     s.expand().await;
     for realm in ["b", "c", "d"] {
         expect(&s, Obligation::template().realm(realm)).await;
     }
     s.prove_all().await;
     expect(&s, Task::template().role(TaskRole::Contract)).await;
+    cancel.cancel();
+    run.await.unwrap().unwrap();
+}
+
+/// A merge actor whose key is new may be faster than the policy that says so.
+#[tokio::test]
+async fn a_new_trust_policy_wakes_the_loop() {
+    let s = Setup::new().await;
+    let config = FlowConfig {
+        resync: Duration::from_secs(600),
+        ..Setup::config()
+    };
+    let (cancel, run) = start(&s, Arc::new(s.flow()), config);
+    let new = KeyPair::from_seed([7; 32]);
+    let record = s.merge_record("a", TaskRole::Expand, s.world.d1(), commit(1));
+    s.plant("a", &s.signed_by(&new, record)).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(s.all::<Obligation>().await.is_empty());
+    let entry = TrustedKey::new(new.public(), Role::MergeActor, "merge-a", &["a"]);
+    s.trust(names::ROOT, 2, |t| t.keys.push(entry)).await;
+    expect(&s, Obligation::template().realm("b")).await;
     cancel.cancel();
     run.await.unwrap().unwrap();
 }
@@ -152,7 +178,7 @@ async fn the_loop_wakes_up_when_a_task_is_due_to_stall() {
         stall_after: Duration::from_millis(100),
         ..FlowConfig::default()
     };
-    let (cancel, run) = start(Arc::new(s.flow()), config);
+    let (cancel, run) = start(&s, Arc::new(s.flow()), config);
     s.expand().await;
     for realm in ["b", "c", "d"] {
         let stalled = Obligation::template()
@@ -173,7 +199,7 @@ async fn the_loop_outlives_an_outage_but_not_a_refusal() {
         retry_pause: Duration::from_millis(5),
         ..Setup::config()
     };
-    let (cancel, run) = start(Arc::new(s.flow()), config.clone());
+    let (cancel, run) = start(&s, Arc::new(s.flow()), config.clone());
     s.kernel.shutdown().await.unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(!run.is_finished());
@@ -184,7 +210,7 @@ async fn the_loop_outlives_an_outage_but_not_a_refusal() {
     let s = Setup::new().await;
     s.expand().await;
     s.merge("b", TaskRole::Adapt, s.world.d1(), commit(1)).await;
-    let (_cancel, run) = start(Arc::new(s.owner("alice")), config);
+    let (_cancel, run) = start(&s, Arc::new(s.owner("alice")), config);
     let refused = tokio::time::timeout(SOON, run).await.unwrap().unwrap();
     assert!(
         matches!(refused, Err(VocabError::Space(SpaceError::Denied { .. }))),
@@ -220,7 +246,7 @@ async fn over_http_abandoned_polls_do_not_pile_up() {
         ..Setup::config()
     };
     let client = Client::new(&server.url(), "token-of-flow").unwrap();
-    let (cancel, run) = start(Arc::new(client), config);
+    let (cancel, run) = start(&s, Arc::new(client), config);
     for n in 0..60 {
         let problem = Problem {
             key: format!("elsewhere/{n}"),

@@ -14,8 +14,15 @@
 //! # Stream contract
 //!
 //! Every stream ends with exactly one terminal event ([`HarnessEvent::is_terminal`]):
-//! `Done`, `Failed`, `Refused` or `LimitHit`. `Usage` events are increments: add them up
-//! for the total. Cancelling the token or dropping the stream ends the run.
+//! `Done`, `Failed`, `Unavailable`, `Refused` or `LimitHit`. `Usage` events are increments:
+//! add them up for the total. Cancelling the token or dropping the stream ends the run.
+//!
+//! `Unavailable` tells a run that never got as far as the model from one that `Failed`. Who
+//! counts attempts at a task must not count it, or an outage of the provider or an expired
+//! login uses up the task. In doubt it is `Failed`, so that a run that costs something is
+//! always counted: an [`ApiHarness`] says `Unavailable` as long as no request has been
+//! answered, except for a request that was sent and not answered in time; a [`CliHarness`]
+//! as long as its [`EventMapper::model_worked`] denies it.
 //!
 //! When the terminal event arrives, the harness no longer changes files and the processes
 //! of the run have been killed: the process group, and on Linux also descendants that left

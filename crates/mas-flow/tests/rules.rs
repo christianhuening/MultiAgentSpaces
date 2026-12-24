@@ -10,11 +10,14 @@ use async_trait::async_trait;
 use common::{commit, Setup, NOW, STALL};
 use mas_core::*;
 use mas_demo::{names, CONTRACT};
-use mas_flow::{FlowConfig, Rules, FIRST_ROUND};
+use mas_flow::FlowConfig;
 use mas_kernel::Handle;
 use mas_trust::TaskRole::{Adapt, Contract, Expand};
+use mas_trust::{KeyPair, Revocation, Role, TrustedKey};
 use mas_vocab::kinds::{Change, *};
-use mas_vocab::{out_kind, scan_kind, transition, Kind, StepExt, DEFAULT_SPACE};
+use mas_vocab::{
+    out_kind, scan_kind, transition, Kind, StepExt, Typed, DEFAULT_SPACE, FIRST_ROUND,
+};
 
 #[tokio::test]
 async fn fan_out_waits_for_the_expand_merge_and_covers_every_consumer() {
@@ -35,7 +38,7 @@ async fn fan_out_waits_for_the_expand_merge_and_covers_every_consumer() {
     let obligations = s.all::<Obligation>().await;
     assert_eq!(obligations.len(), 3);
     for o in &obligations {
-        assert_eq!((o.state, o.round), (ObligationState::Open, 0));
+        assert_eq!((o.state, o.round), (ObligationState::Open, FIRST_ROUND));
         assert_eq!(o.target, s.world.d1());
         assert_eq!(o.envelope.author, names::FLOW);
     }
@@ -59,6 +62,151 @@ async fn fan_out_waits_for_the_expand_merge_and_covers_every_consumer() {
         assert!(brief.constraints[2].contains("removes it"));
         assert!(brief.expected_output.contains(commit(0xa).as_str()));
     }
+}
+
+fn ids(unverified: &[mas_flow::Unverified]) -> Vec<u64> {
+    unverified.iter().map(|u| u.id).collect()
+}
+
+/// Every merge actor may write records about every realm. Only what the realm's own signed
+/// makes work.
+#[tokio::test]
+async fn merge_records_that_do_not_count_start_nothing() {
+    let s = Setup::new().await;
+    let d1 = s.world.d1();
+    let key_b = s.world.key(&names::merge_actor("b")).unwrap();
+    let genuine = s.merge_record("a", Expand, s.world.d0(), commit(1));
+    let bad = [
+        // Signed by the wrong merge actor.
+        s.signed_by(key_b, s.merge_record("a", Expand, d1, commit(2))),
+        // Genuine, but about something else.
+        MergeRecord {
+            target: d1.into(),
+            ..genuine.clone()
+        },
+        MergeRecord {
+            role: Expand,
+            ..s.merge_record("a", Adapt, d1, commit(3))
+        },
+        MergeRecord {
+            candidate: commit(4),
+            ..s.merge_record("a", Expand, d1, commit(5))
+        },
+    ];
+    let mut planted = Vec::new();
+    for record in &bad {
+        planted.push(s.plant("b", record).await);
+    }
+    let malformed = Tuple::new(DEFAULT_SPACE, MergeRecord::KIND)
+        .field("contract", CONTRACT)
+        .field("realm", "a")
+        .field("role", "expand")
+        .field("target", d1);
+    let actor = s.handle(&names::merge_actor("b"));
+    let malformed = actor.out(malformed, OutOpts::new()).await.unwrap().tuple;
+    let tick = s.tick().await;
+    assert!(tick.is_idle());
+    assert_eq!(ids(&tick.unverified), planted);
+    assert_eq!(tick.unreadable[0].id, malformed.id());
+    let first = &tick.unverified[0];
+    assert_eq!(
+        (first.author.as_str(), first.realm.as_str()),
+        ("merge-b", "a")
+    );
+    for (u, why) in tick.unverified[1..]
+        .iter()
+        .zip(["target", "role", "candidate"])
+    {
+        assert!(u.error.contains(why), "{why}: {}", u.error);
+    }
+    assert!(s.all::<Obligation>().await.is_empty());
+
+    // Nor do they get between a valid record and what follows from it, although they are
+    // newer: neither those above nor an old statement published again.
+    s.plant("a", &s.merge_record("a", Expand, d1, commit(6)))
+        .await;
+    s.expand().await;
+    s.plant("b", &s.merge_record("a", Expand, d1, commit(6)))
+        .await;
+    s.plant("b", &bad[0]).await;
+    let head = s.signed_by(key_b, s.merge_record("c", Adapt, "elsewhere", commit(7)));
+    s.plant("b", &head).await;
+    assert_eq!(s.tick().await.fanned_out.len(), 3);
+    for task in s.tasks(Adapt).await {
+        assert_eq!(task.fixture.as_ref().unwrap().commit, commit(0xa).as_str());
+        assert_eq!(task.base_hint, None);
+    }
+}
+
+#[tokio::test]
+async fn merge_records_that_do_not_count_block_nothing() {
+    let s = Setup::fanned_out().await;
+    let d1 = s.world.d1();
+    let change = next_change(&s, d1, "d2");
+    s.propose(CONTRACT, Some(d1), "d2", change).await;
+    s.merge("a", Expand, "d2", commit(0xa2)).await;
+    s.prove_all().await;
+    let key_b = s.world.key(&names::merge_actor("b")).unwrap();
+    let removed = s.signed_by(key_b, s.merge_record("a", Contract, d1, commit(1)));
+    let moved = s.signed_by(key_b, s.merge_record("c", Adapt, d1, commit(2)));
+    s.plant("b", &moved).await;
+
+    // Whoever is quick can hold a pass up, but not the next one.
+    let mut meddler = Meddler::new(s.flow());
+    let tuple = removed.to_tuple(DEFAULT_SPACE).unwrap();
+    meddler.before_removal = Some((s.handle(&names::merge_actor("b")), tuple));
+    let rules = s.rules_on(meddler, Setup::config());
+    let tick = rules.tick().await.unwrap();
+    assert!(tick.is_idle());
+    assert_eq!(tick.unverified.len(), 1);
+    let tick = rules.tick().await.unwrap();
+    assert_eq!(tick.unverified.len(), 2);
+    assert_eq!(tick.removals.len(), 1);
+    let task = s.tasks(Contract).await.remove(0);
+    let list = &task.brief.context.last().unwrap().content;
+    assert!(list.contains(commit(0xb1).as_str()), "{list}");
+    assert!(!list.contains(commit(2).as_str()), "{list}");
+
+    // To the rules the removal has not merged, so the next change still waits.
+    assert!(rules.tick().await.unwrap().is_idle());
+    s.merge("a", Contract, d1, commit(3)).await;
+    assert_eq!(rules.tick().await.unwrap().fanned_out.len(), 3);
+}
+
+#[tokio::test]
+async fn the_newest_trust_policy_decides_which_merge_records_count() {
+    let s = Setup::new().await;
+    let rules = s.rules();
+    let new = KeyPair::from_seed([7; 32]);
+    let entry = TrustedKey::new(new.public(), Role::MergeActor, "merge-a", &["a"]);
+    let record = s.merge_record("a", Expand, s.world.d1(), commit(1));
+    s.plant("a", &s.signed_by(&new, record)).await;
+    // Only the root can say who counts.
+    let admit = |t: &mut mas_trust::TrustPolicy| t.keys.push(entry.clone());
+    s.trust("merge-a", 9, admit).await;
+    let tick = rules.tick().await.unwrap();
+    assert!(tick.is_idle());
+    assert_eq!(tick.unverified.len(), 1);
+
+    s.trust(names::ROOT, 2, admit).await;
+    let tick = rules.tick().await.unwrap();
+    assert_eq!((tick.fanned_out.len(), tick.unverified.len()), (3, 0));
+
+    // Nothing the key has signed counts any more, so nobody knows what to remove.
+    s.prove_all().await;
+    s.trust(names::ROOT, 3, |t| {
+        admit(t);
+        t.revoked.push(Revocation {
+            key_id: new.key_id(),
+            distrust_from_rev: 0,
+        });
+    })
+    .await;
+    let tick = rules.tick().await.unwrap();
+    assert!(tick.is_idle());
+    assert_eq!(tick.unverified.len(), 1);
+    s.expand().await;
+    assert_eq!(rules.tick().await.unwrap().removals.len(), 1);
 }
 
 #[tokio::test]
@@ -225,7 +373,7 @@ async fn a_task_backing_off_after_an_expired_lease_is_not_overdue_yet() {
     s.clock.advance(Duration::from_secs(60));
     let mut config = Setup::config();
     config.stall_after = Duration::from_millis(1);
-    let rules = Rules::new(s.flow(), config);
+    let rules = s.rules_on(s.flow(), config);
     let tick = rules.tick().await.unwrap();
     assert_eq!(tick.stalled.len(), 2);
     let backoff = Duration::from_millis(s.kernel.config().backoff_base_ms);
@@ -240,11 +388,12 @@ async fn the_removal_waits_for_every_guard_and_fires_once() {
     let s = Setup::fanned_out().await;
     let alice = s.owner("alice");
     s.prove("b", commit(0xb)).await;
-    s.set("c", ObligationState::Waived).await;
+    s.prove("c", commit(0xc)).await;
     for state in [
         ObligationState::Open,
         ObligationState::Stalled,
         ObligationState::Exhausted,
+        ObligationState::Waived,
     ] {
         s.set("d", state).await;
         assert!(s.tick().await.is_idle(), "{state}");
@@ -283,8 +432,9 @@ async fn the_removal_waits_for_every_guard_and_fires_once() {
     assert_eq!(task.base_hint, Some(commit(0xa)));
     let list = &task.brief.context.last().unwrap().content;
     let want = format!(
-        "b: proven, merged as {}\nc: waived by its owner, not proven\nd: proven, merged as {}\n",
+        "b: proven, merged as {}\nc: proven, merged as {}\nd: proven, merged as {}\n",
         commit(0xb),
+        commit(0xc),
         commit(0xd)
     );
     assert_eq!(*list, want);
@@ -366,6 +516,9 @@ impl Space for Meddler {
     async fn release(&self, id: u64, fence: u64, reason: &str) -> Result<()> {
         self.inner.release(id, fence, reason).await
     }
+    async fn fail(&self, id: u64, fence: u64, reason: &str) -> Result<()> {
+        self.inner.fail(id, fence, reason).await
+    }
     async fn step(&self, step: &Step, timeout: Duration) -> Result<Option<Commit>> {
         if (self.refuse)(step) {
             return Ok(None);
@@ -387,7 +540,7 @@ async fn the_removal_does_not_overtake_the_fan_out() {
     // The merge record is there, no obligation is, and the fan-out does not get through.
     let mut meddler = Meddler::new(s.flow());
     meddler.refuse = Box::new(outs::<Obligation>);
-    let rules = Rules::new(meddler, Setup::config());
+    let rules = s.rules_on(meddler, Setup::config());
     for _ in 0..3 {
         assert!(rules.tick().await.unwrap().is_idle());
     }
@@ -421,7 +574,7 @@ async fn the_gate_notices_whatever_happens_between_looking_and_committing() {
         let mut meddler = Meddler::new(s.flow());
         let kind = tuple.kind.clone();
         meddler.before_removal = Some((s.owner("dave"), tuple));
-        let rules = Rules::new(meddler, Setup::config());
+        let rules = s.rules_on(meddler, Setup::config());
         assert!(rules.tick().await.unwrap().is_idle(), "{kind}");
         assert!(s.tasks(Contract).await.is_empty(), "{kind}");
 
@@ -483,7 +636,7 @@ async fn a_second_change_waits_until_the_removal_of_the_first_has_merged() {
     s.prove("c", commit(0xc)).await;
     s.prove("d", commit(0xd)).await;
     let tick = s.tick().await;
-    assert_eq!(tick.removals, [format!("a/contract/inventory/{d1}/0")]);
+    assert_eq!(tick.removals, [format!("a/contract/inventory/{d1}/1")]);
     assert!(tick.fanned_out.is_empty());
 
     // The merge actor verifies the removal against the consumers it finds like this. They
@@ -507,7 +660,7 @@ async fn a_second_change_waits_until_the_removal_of_the_first_has_merged() {
     for (n, realm) in ["b", "c", "d"].into_iter().enumerate() {
         s.prove(realm, commit(0xe0 + n as u32)).await;
     }
-    assert_eq!(s.tick().await.removals, ["a/contract/inventory/d2/0"]);
+    assert_eq!(s.tick().await.removals, ["a/contract/inventory/d2/1"]);
     assert!(s.tick().await.is_idle());
 }
 
@@ -543,10 +696,7 @@ async fn an_earlier_change_that_breaks_nothing_is_not_waited_for() {
     out_kind(&s.owner("bob"), DEFAULT_SPACE, &dependency)
         .await
         .unwrap();
-    let record = MergeRecord {
-        contract: "other".into(),
-        ..s.merge_record("a", Expand, "v2", commit(1))
-    };
+    let record = s.record_of("other", "a", Expand, "v2", commit(1));
     let merger = s.handle(&names::merge_actor("a"));
     out_kind(&merger, DEFAULT_SPACE, &record).await.unwrap();
     assert_eq!(s.tick().await.fanned_out, ["other/b"]);
@@ -563,7 +713,7 @@ fn change_of(contract: &str, change: Change) -> Change {
 async fn an_owner_who_keeps_giving_the_task_back_stalls() {
     let s = Setup::fanned_out().await;
     // The default times of the rules and of a worker that ran into a limit.
-    let rules = Rules::new(s.flow(), FlowConfig::default());
+    let rules = s.rules_on(s.flow(), FlowConfig::default());
     for _ in 0..2 {
         assert!(!rules
             .tick()
@@ -584,12 +734,33 @@ async fn an_owner_who_keeps_giving_the_task_back_stalls() {
 
 /// Claims the task of b and lets the lease expire until it is given up.
 async fn wear_out(s: &Setup) {
-    let agent = s.handle(&names::agent("bob"));
-    let live = Task::template().realm("b").role(Adapt);
+    use_up(s, false).await;
+}
+
+/// Claims the task of b until it is given up. Reports each attempt as failed or lets the
+/// lease expire.
+async fn use_up(s: &Setup, report: bool) {
+    use_up_task(s, "bob", "b", Adapt, report).await;
+}
+
+async fn use_up_task(
+    s: &Setup,
+    person: &str,
+    realm: &str,
+    role: mas_trust::TaskRole,
+    report: bool,
+) {
+    let agent = s.handle(&names::agent(person));
+    let live = Task::template().realm(realm).role(role);
     while agent.rd(&live, NOW).await.unwrap().is_some() {
         let ttl = Duration::from_secs(120);
-        if agent.claim(&live, ttl, NOW).await.unwrap().is_some() {
-            s.clock.advance(ttl);
+        if let Some(claimed) = agent.claim(&live, ttl, NOW).await.unwrap() {
+            if report {
+                let failed = agent.fail(claimed.id(), claimed.fence, "changed nothing");
+                failed.await.unwrap();
+            } else {
+                s.clock.advance(ttl);
+            }
         } else {
             s.clock.advance(Duration::from_secs(1));
         }
@@ -603,7 +774,7 @@ async fn a_task_given_up_goes_to_delegates_and_then_to_an_operator() {
         stall_after: Duration::from_secs(24 * 3600),
         ..FlowConfig::default()
     };
-    let rules = Rules::new(s.flow(), config);
+    let rules = s.rules_on(s.flow(), config);
     let old = s.tasks(Adapt).await.remove(0);
     wear_out(&s).await;
 
@@ -628,31 +799,148 @@ async fn a_task_the_delegates_wear_out_too_is_a_problem_once() {
         stall_after: Duration::from_secs(24 * 3600),
         ..FlowConfig::default()
     };
-    let rules = Rules::new(s.flow(), config);
+    let rules = s.rules_on(s.flow(), config);
     let key = s.tasks(Adapt).await[0].key();
     wear_out(&s).await;
     assert_eq!(rules.tick().await.unwrap().stalled.len(), 1);
-    wear_out(&s).await;
-    let tick = rules.tick().await.unwrap();
-    assert_eq!(tick.problems, [format!("{CONTRACT}/given-up:{key}")]);
-    assert!(tick.stalled.is_empty());
-    assert!(rules.tick().await.unwrap().is_idle());
-
-    let problem = s.all::<Problem>().await.remove(0);
-    let closed = Problem {
-        state: IssueState::Closed,
-        ..problem.item.clone()
-    };
-    let alice = s.owner("alice");
-    transition(&alice, &problem, &closed, NOW)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(rules.tick().await.unwrap().is_idle());
+    // The second time somebody has followed the advice and put the task out again.
+    for _ in 0..2 {
+        let task = task_of(&s, "b", Adapt).await;
+        assert_eq!((task.key(), task.open_to), (key.clone(), OpenTo::Delegates));
+        wear_out(&s).await;
+        let tick = rules.tick().await.unwrap();
+        assert_eq!(tick.problems, [given_up(&task)]);
+        assert!(tick.stalled.is_empty());
+        assert!(rules.tick().await.unwrap().is_idle());
+        close_problem(&s).await;
+        assert!(rules.tick().await.unwrap().is_idle());
+        out_kind(&s.owner("bob"), DEFAULT_SPACE, &task.item)
+            .await
+            .unwrap();
+        assert!(rules.tick().await.unwrap().is_idle());
+    }
 
     // Settled in the meantime: a task given up is of no interest.
     s.prove_all().await;
     assert_eq!(rules.tick().await.unwrap().removals.len(), 1);
+}
+
+async fn task_of(s: &Setup, realm: &str, role: mas_trust::TaskRole) -> Typed<Task> {
+    let mut tasks = s.tasks(role).await;
+    tasks.retain(|t| t.realm == realm);
+    assert_eq!(tasks.len(), 1);
+    tasks.remove(0)
+}
+
+/// Key of the problem that this task was given up.
+fn given_up(task: &Typed<Task>) -> String {
+    format!("{CONTRACT}/given-up:{}#{}", task.key(), task.id())
+}
+
+/// Closes the only open problem.
+async fn close_problem(s: &Setup) {
+    let mut open = s.all::<Problem>().await;
+    open.retain(|p| p.state == IssueState::Open);
+    assert_eq!(open.len(), 1);
+    let closed = Problem {
+        state: IssueState::Closed,
+        ..open[0].item.clone()
+    };
+    transition(&s.owner("alice"), &open[0], &closed, NOW)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+/// Nobody but the provider can do its work, so there are no delegates to turn to.
+#[tokio::test]
+async fn a_task_of_the_provider_that_is_worn_out_is_a_problem() {
+    for role in [Expand, Contract] {
+        let s = Setup::new().await;
+        if role == Contract {
+            s.expand().await;
+            s.tick().await;
+            s.prove_all().await;
+            assert_eq!(s.tick().await.removals.len(), 1);
+        }
+        // Again after somebody has followed the advice and put the task out again.
+        for round in 0..2 {
+            let task = task_of(&s, "a", role).await;
+            use_up_task(&s, "alice", "a", role, round == 0).await;
+            let tick = s.tick().await;
+            assert_eq!(tick.problems, [given_up(&task)], "{role:?}");
+            let mut problems = s.all::<Problem>().await;
+            problems.retain(|p| p.state == IssueState::Open);
+            assert!(problems[0].text.contains("5 attempts"));
+            assert!(s.tick().await.is_idle());
+            close_problem(&s).await;
+            assert!(s.tick().await.is_idle());
+            out_kind(&s.owner("alice"), DEFAULT_SPACE, &task.item)
+                .await
+                .unwrap();
+            assert!(s.tick().await.is_idle());
+        }
+        // Taken up at last, and its patch is being judged.
+        let task = task_of(&s, "a", role).await;
+        s.work_off("alice", "a", role).await;
+        assert!(s.tick().await.is_idle());
+        // Turned down: the next round is a task like any other, and is worn out too.
+        let next = Task {
+            round: 2,
+            ..task.item
+        };
+        let actor = s.handle(&names::merge_actor("a"));
+        out_kind(&actor, DEFAULT_SPACE, &next).await.unwrap();
+        let next = task_of(&s, "a", role).await;
+        use_up_task(&s, "alice", "a", role, true).await;
+        // The work arrived all the same.
+        if role == Expand {
+            s.expand().await;
+            assert_eq!(s.tick().await.fanned_out.len(), 3);
+            assert!(s
+                .all::<Problem>()
+                .await
+                .iter()
+                .all(|p| p.key != given_up(&next)));
+        } else {
+            assert_eq!(s.tick().await.problems, [given_up(&next)]);
+        }
+    }
+}
+
+/// To the rules it is the same whether agents say that they failed or just vanish.
+#[tokio::test]
+async fn attempts_reported_as_failed_wear_a_task_out_too() {
+    let s = Setup::fanned_out().await;
+    let config = FlowConfig {
+        stall_after: Duration::from_secs(24 * 3600),
+        ..FlowConfig::default()
+    };
+    let rules = s.rules_on(s.flow(), config);
+    let old = s.tasks(Adapt).await.remove(0);
+    use_up(&s, true).await;
+    assert_eq!(rules.tick().await.unwrap().stalled, [old.key()]);
+    assert_eq!(s.obligation("b").await.state, ObligationState::Stalled);
+    let mut tasks = s.tasks(Adapt).await;
+    tasks.retain(|t| t.realm == "b");
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].item, old.opened_to_delegates());
+    assert_eq!(tasks[0].envelope.attempt, 0, "delegates start afresh");
+
+    use_up(&s, true).await;
+    let tick = rules.tick().await.unwrap();
+    assert_eq!(tick.problems, [given_up(&tasks[0])]);
+    let problem = s.all::<Problem>().await.remove(0);
+    assert!(problem.text.contains("5 attempts"), "{}", problem.text);
+    assert!(rules.tick().await.unwrap().is_idle());
+    let expired = Task::template().realm("b").into();
+    let events = s
+        .flow()
+        .events(&expired, 0, 1000, NOW)
+        .await
+        .unwrap()
+        .events;
+    assert!(events.iter().all(|e| e.kind != EventKind::Expired));
 }
 
 #[tokio::test]
@@ -681,7 +969,7 @@ async fn several_copies_replace_a_task_given_up_once() {
         .out_kind(DEFAULT_SPACE, &task.opened_to_delegates())
         .unwrap();
     meddler.before_scan = Some((Task::KIND, s.flow(), other));
-    let rules = Rules::new(meddler, config);
+    let rules = s.rules_on(meddler, config);
     assert!(rules.tick().await.unwrap().is_idle());
     assert!(rules.tick().await.unwrap().is_idle());
 }
@@ -701,7 +989,7 @@ async fn the_brief_is_complete_if_the_last_consumer_merges_during_the_pass() {
     let mut meddler = Meddler::new(s.flow());
     let actor = s.handle(&names::merge_actor("b"));
     meddler.before_scan = Some((Obligation::KIND, actor, merge));
-    let rules = Rules::new(meddler, Setup::config());
+    let rules = s.rules_on(meddler, Setup::config());
     let first = rules.tick().await.unwrap();
     assert!(
         first.rev < s.kernel.rev().await.unwrap(),
@@ -751,15 +1039,7 @@ async fn one_impossible_task_does_not_hold_up_the_others() {
         .await
         .unwrap();
     s.expand().await;
-    let record = scan_kind(&s.flow(), &MergeRecord::template(), 1)
-        .await
-        .unwrap();
-    let record = MergeRecord {
-        contract: "big".into(),
-        target: "v1".into(),
-        candidate: commit(9),
-        ..record.items[0].item.clone()
-    };
+    let record = s.record_of("big", "a", Expand, "v1", commit(9));
     let merger = s.handle(&names::merge_actor("a"));
     out_kind(&merger, DEFAULT_SPACE, &record).await.unwrap();
 
@@ -767,4 +1047,167 @@ async fn one_impossible_task_does_not_hold_up_the_others() {
     assert_eq!(tick.fanned_out.len(), 3);
     assert_eq!(tick.failures.len(), 1, "{tick}");
     assert!(tick.failures[0].contains("limit"), "{tick}");
+}
+
+/// The merge actors of all realms may write obligations. Nothing the owner has signed says
+/// that a realm was let off.
+#[tokio::test]
+async fn a_waiver_nobody_signed_settles_nothing() {
+    let s = Setup::fanned_out().await;
+    s.prove("b", commit(1)).await;
+    s.prove("c", commit(2)).await;
+    let old = s.obligation("d").await;
+    let stranger = s.handle(&names::merge_actor("b"));
+    transition(
+        &stranger,
+        &old,
+        &old.with_state(ObligationState::Waived),
+        NOW,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let waived = s.obligation("d").await;
+    let tick = s.tick().await;
+    assert!(tick.is_idle(), "{tick}");
+    assert_eq!(ids(&tick.unverified), [waived.id()]);
+    let u = &tick.unverified[0];
+    assert_eq!((u.kind.as_str(), u.realm.as_str()), ("obligation", "d"));
+    assert_eq!(u.author, "merge-b");
+
+    // The task goes the way of any other, and the obligation can be proven.
+    s.clock.advance(STALL);
+    assert_eq!(s.tick().await.stalled.len(), 1);
+    assert_eq!(s.obligation("d").await.state, ObligationState::Stalled);
+    s.prove("d", commit(3)).await;
+    assert_eq!(s.tick().await.removals.len(), 1);
+}
+
+/// The hub lets every owner write changes about any contract.
+#[tokio::test]
+async fn a_change_by_somebody_else_counts_for_nothing() {
+    let s = Setup::fanned_out().await;
+    let d1 = s.world.d1();
+    let bob = s.owner("bob");
+    let mut forged = Vec::new();
+    for (realm, to) in [("a", "d8"), ("b", "d9")] {
+        let change = Change {
+            realm: realm.into(),
+            ..next_change(&s, d1, to)
+        };
+        let out = out_kind(&bob, DEFAULT_SPACE, &change).await.unwrap();
+        forged.push(out.tuple.id());
+        // Genuine as far as the merge actor is concerned.
+        s.merge(realm, Expand, to, commit(9)).await;
+    }
+    s.propose(CONTRACT, Some(d1), "d2", next_change(&s, d1, "d2"))
+        .await;
+    s.merge("a", Expand, "d2", commit(0xa2)).await;
+    s.prove_all().await;
+    let tick = s.tick().await;
+    assert_eq!(ids(&tick.unverified), forged);
+    for u in &tick.unverified {
+        assert_eq!(
+            (u.kind.as_str(), u.author.as_str()),
+            ("change", "owner-bob")
+        );
+    }
+    assert_eq!(tick.removals.len(), 1);
+    s.merge("a", Contract, d1, commit(0xa3)).await;
+    // Neither rolled out nor waited for.
+    assert_eq!(s.tick().await.fanned_out.len(), 3);
+    assert_eq!(s.obligation("b").await.target, "d2");
+}
+
+/// The removal task as another realm's merge actor would write it.
+fn forged_removal(s: &Setup) -> Task {
+    Task {
+        realm: "a".into(),
+        contract: CONTRACT.into(),
+        target: s.world.d1().into(),
+        role: Contract,
+        round: FIRST_ROUND,
+        open_to: OpenTo::Owner,
+        obligation: None,
+        brief: TaskBrief::default(),
+        base_hint: None,
+        fixture: None,
+    }
+}
+
+#[tokio::test]
+async fn a_removal_task_by_somebody_else_does_not_replace_the_genuine_one() {
+    // It is waiting, held by an agent, worked off, or given up.
+    for state in ["waiting", "held", "gone", "dead"] {
+        let s = Setup::new().await;
+        let stranger = s.handle(&names::merge_actor("b"));
+        let forged = forged_removal(&s);
+        out_kind(&stranger, DEFAULT_SPACE, &forged).await.unwrap();
+        match state {
+            "held" => drop(s.claim("bob", "a", Contract).await),
+            "gone" => s.work_off("bob", "a", Contract).await,
+            "dead" => use_up_task(&s, "bob", "a", Contract, true).await,
+            _ => {}
+        }
+        s.expand().await;
+        let tick = s.tick().await;
+        assert_eq!(tick.fanned_out.len(), 3, "{state}");
+        assert!(tick.problems.is_empty(), "{state}: nobody was late");
+        s.prove_all().await;
+        let tick = s.tick().await;
+        assert_eq!(tick.removals, [forged.key()], "{state}");
+        let mut tasks = s.tasks(Contract).await;
+        tasks.retain(|t| t.envelope.author == names::FLOW);
+        assert_eq!(tasks.len(), 1, "{state}");
+        assert!(!tasks[0].brief.objective.is_empty());
+        assert!(s.tick().await.is_idle(), "{state}");
+        s.depend("dave", "e").await;
+        assert_eq!(s.tick().await.problems.len(), 1, "{state}: now it is late");
+    }
+}
+
+/// The key of the removal step is good for one commit, so it must not be wasted.
+#[tokio::test]
+async fn a_removal_task_by_somebody_else_at_the_last_moment_costs_one_pass() {
+    let s = Setup::fanned_out().await;
+    s.prove_all().await;
+    let mut meddler = Meddler::new(s.flow());
+    let forged = forged_removal(&s);
+    meddler.before_scan = Some((
+        Problem::KIND,
+        s.handle(&names::merge_actor("b")),
+        Step::new().out_kind(DEFAULT_SPACE, &forged).unwrap(),
+    ));
+    let rules = s.rules_on(meddler, Setup::config());
+    assert!(rules.tick().await.unwrap().is_idle());
+    assert_eq!(rules.tick().await.unwrap().removals.len(), 1);
+    let task = s.tasks(Contract).await.remove(0);
+    assert_eq!(task.envelope.author, names::FLOW);
+}
+
+/// Everybody goes by the newest merge: rules, merge actors and runner.
+#[tokio::test]
+async fn consumers_adapt_to_the_newest_expand_merge() {
+    let s = Setup::new().await;
+    s.expand().await;
+    s.merge("a", Expand, s.world.d1(), commit(0xab)).await;
+    s.tick().await;
+    for task in s.tasks(Adapt).await {
+        assert_eq!(task.fixture.as_ref().unwrap().commit, commit(0xab).as_str());
+    }
+}
+
+/// Nobody could tell whose it is, but nobody should have to guess that it is there.
+#[tokio::test]
+async fn a_merge_record_without_a_contract_is_reported() {
+    let s = Setup::new().await;
+    let actor = s.handle(&names::merge_actor("b"));
+    let bare = Tuple::new(DEFAULT_SPACE, MergeRecord::KIND).field("realm", "a");
+    let id = actor.out(bare, OutOpts::new()).await.unwrap().tuple.id();
+    let tick = s.tick().await;
+    assert_eq!(tick.unreadable.len(), 1);
+    assert_eq!(
+        (tick.unreadable[0].id, &tick.unreadable[0].contract),
+        (id, &None)
+    );
 }

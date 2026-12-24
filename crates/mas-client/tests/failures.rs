@@ -229,6 +229,7 @@ async fn an_unresponsive_server_costs_one_grace_beyond_the_timeout() {
         failing(client.info()),
         failing(client.out(Tuple::new("s", "k"), OutOpts::new())),
         failing(client.release(1, 1, "")),
+        failing(client.fail(1, 1, "")),
         failing(client.renew(1, 1, none)),
         failing(client.renew(1, 1, Duration::from_secs(60))),
         failing(client.claim(&t, none, some)),
@@ -238,7 +239,7 @@ async fn an_unresponsive_server_costs_one_grace_beyond_the_timeout() {
     // Seven attempts of one grace each would take 3.5 s.
     let limit = Duration::from_millis(2000);
     for d in [
-        took.0, took.1, took.2, took.3, took.4, took.5, took.6, took.7, took.8, took.9,
+        took.0, took.1, took.2, took.3, took.4, took.5, took.6, took.7, took.8, took.9, took.10,
     ] {
         assert!(d >= grace && d < limit, "{took:?}");
     }

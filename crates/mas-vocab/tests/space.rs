@@ -2,11 +2,12 @@
 
 use std::time::Duration;
 
-use mas_core::{Principal, Space, Step, Tuple};
+use mas_core::{Constraint, MetaKey, Principal, Space, Step, Tuple, Value};
 use mas_kernel::{Config, Kernel};
 use mas_vocab::kinds::*;
 use mas_vocab::{
-    out_kind, rd_kind, roles, scan_kind, standard_rules, transition, Kind, StepExt, DEFAULT_SPACE,
+    out_kind, rd_kind, roles, scan_kind, scan_pages, standard_rules, transition, Kind, StepExt,
+    DEFAULT_SPACE,
 };
 
 const NOW: Duration = Duration::ZERO;
@@ -69,6 +70,49 @@ async fn out_read_scan_and_transition() {
         .await
         .unwrap()
         .is_none());
+}
+
+#[tokio::test]
+async fn pages_add_up_to_everything() {
+    let kernel = Kernel::in_memory(Config::open("hub")).unwrap();
+    let space = kernel.handle("flow").unwrap();
+    let mut ids = Vec::new();
+    for i in 0..23 {
+        let item = obligation(&format!("r{i}")).to_tuple(DEFAULT_SPACE);
+        // Bad ones on both sides of the page breaks.
+        let tuple = match i % 7 {
+            3 | 4 => Tuple::new(DEFAULT_SPACE, "obligation"),
+            _ => item.unwrap(),
+        };
+        let out = space.out(tuple, Default::default()).await.unwrap();
+        ids.push(out.tuple.id());
+    }
+    let all = Obligation::template();
+    for page in [0, 1, 4, 5, 22, 23, 24, 100] {
+        let found = scan_pages(&space, &all, page).await.unwrap();
+        assert!(!found.truncated);
+        let mut seen: Vec<_> = found.items.iter().map(|o| o.id()).collect();
+        assert!(seen.is_sorted());
+        assert_eq!(seen.len(), 17);
+        seen.extend(found.malformed.iter().map(|m| m.stored.id()));
+        seen.sort();
+        assert_eq!(seen, ids, "page of {page}");
+    }
+    let found = scan_pages(&space, &all.clone().realm("r9"), 1).await;
+    assert_eq!(found.unwrap().items.len(), 1);
+    let none = scan_pages(&space, &all.clone().realm("x"), 1).await;
+    assert!(none.unwrap().items.is_empty());
+    // A template about ids keeps its meaning.
+    let some = all.meta(
+        MetaKey::Id,
+        Constraint::In(vec![i64_of(ids[0]), i64_of(ids[1])]),
+    );
+    let found = scan_pages(&space, &some, 1).await.unwrap();
+    assert_eq!(found.items.len(), 2);
+}
+
+fn i64_of(id: u64) -> Value {
+    Value::Int(i64::try_from(id).unwrap())
 }
 
 /// Section 6 step 1, under the standard permissions, by the owner of the provider.

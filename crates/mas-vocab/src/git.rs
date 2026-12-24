@@ -1,8 +1,8 @@
 //! Git operations over the system git binary (section 11.3).
 //!
-//! Every call runs git without a shell, without the user's and the system's
-//! configuration and without inherited `GIT_*` variables. The repository is always named, so
-//! git never searches the surroundings for one whose settings it would obey. What reaches a command line is a
+//! Every call runs git without a shell, without the user's and the system's configuration
+//! and with an environment of its own. The repository is always named, so git never searches
+//! the surroundings for one whose settings it would obey. What reaches a command line is a
 //! validated type ([`RepoUrl`], [`CommitId`], [`BranchName`], [`RelPath`]), never a raw
 //! string, so nothing from a tuple can be taken for an option.
 //!
@@ -14,7 +14,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Output, Stdio};
 
 use mas_core::Timestamp;
 use mas_trust::Digest;
@@ -137,7 +137,37 @@ pub enum Advance {
     AlreadyThere,
 }
 
+/// Subcommands that talk to a remote.
+const REMOTE: [&str; 3] = ["fetch", "ls-remote", "push"];
+
+/// What the transports need from the environment; see [`Git`].
+const TRANSPORT_ENV: [&str; 9] = [
+    "SSH_AUTH_SOCK",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+    "NO_PROXY",
+    "no_proxy",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+];
+
 /// Runs git. Dropping a future returned by one of the methods kills the git process.
+///
+/// # Environment
+///
+/// git inherits nothing but `PATH`: not the tokens the hosting process may hold, no `GIT_*`
+/// variable and no `HOME`. Commands that talk to a remote also get, if set,
+///
+/// * for ssh URLs `SSH_AUTH_SOCK`, the socket of the user's agent;
+/// * for https URLs the proxy variables `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY`, in upper
+///   or lower case, and `SSL_CERT_FILE` and `SSL_CERT_DIR`.
+///
+/// Without `HOME`, ssh and git's HTTP client still find the home directory of the user the
+/// process runs as in the password database. So keys, `known_hosts` and `config` in
+/// `~/.ssh` work, and so does `~/.netrc`. These are the ways to give git access to a remote;
+/// credential helpers, being configuration, are not, and git never asks for a password.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Git;
 
@@ -232,9 +262,12 @@ impl Call {
 
     fn command(&self) -> Command {
         let mut c = Command::new("git");
-        for (key, _) in std::env::vars_os() {
-            if key.to_string_lossy().starts_with("GIT_") {
-                c.env_remove(key);
+        c.env_clear();
+        let transport = TRANSPORT_ENV.iter();
+        let transport = transport.filter(|_| REMOTE.contains(&self.subcommand));
+        for name in transport.chain(&["PATH"]) {
+            if let Some(value) = std::env::var_os(name) {
+                c.env(name, value);
             }
         }
         c.env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -256,8 +289,8 @@ impl Call {
         c
     }
 
-    /// Runs git to the end. The inner error is git's own failure.
-    async fn try_run(self) -> Result<Result<Vec<u8>, String>, GitError> {
+    /// Runs git to the end, whatever its exit status.
+    async fn output(self) -> Result<Output, GitError> {
         let what = format!("running git {}", self.subcommand);
         let mut child = self.command().spawn().map_err(io_error(&what))?;
         let stdin = child.stdin.take();
@@ -269,7 +302,12 @@ impl Call {
             }
         };
         let (output, ()) = tokio::join!(child.wait_with_output(), feed);
-        let output = output.map_err(io_error(&what))?;
+        output.map_err(io_error(&what))
+    }
+
+    /// Runs git to the end. The inner error is git's own failure.
+    async fn try_run(self) -> Result<Result<Vec<u8>, String>, GitError> {
+        let output = self.output().await?;
         if output.status.success() {
             return Ok(Ok(output.stdout));
         }
@@ -474,6 +512,33 @@ impl Git {
             Ok(_) => Ok(true),
             Err(GitError::CommitNotFound(_)) => Ok(false),
             Err(e) => Err(e),
+        }
+    }
+
+    /// Whether `commit` is `head`, a commit of the remote, or an ancestor of it.
+    pub async fn contains(
+        &self,
+        url: &RepoUrl,
+        head: &CommitId,
+        commit: &CommitId,
+    ) -> Result<bool, GitError> {
+        if head == commit {
+            return Ok(true);
+        }
+        let scratch = self.fetch(url, head, false).await?;
+        let output = scratch
+            .command("merge-base")
+            .args(["--is-ancestor", commit.as_str(), head.as_str()])
+            .output()
+            .await?;
+        match output.status.code() {
+            Some(0) => Ok(true),
+            // 1: not an ancestor. 128: the complete history of `head` lacks the commit.
+            Some(1 | 128) => Ok(false),
+            _ => Err(GitError::Command {
+                command: "merge-base".into(),
+                stderr: output.status.to_string(),
+            }),
         }
     }
 

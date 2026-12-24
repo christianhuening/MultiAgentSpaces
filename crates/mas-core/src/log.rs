@@ -19,6 +19,13 @@ pub enum Change {
         lease: Lease,
         reason: String,
     },
+    /// The holder gave the lease back and the attempt counts. `tuple` is the state
+    /// afterwards, `lease` the one ended.
+    Failed {
+        tuple: Stored,
+        lease: Lease,
+        reason: String,
+    },
     /// The lease ran out. `tuple` is the state afterwards, `lease` the one ended.
     Expired { tuple: Stored, lease: Lease },
     /// The tuple was dead-lettered.
@@ -38,8 +45,8 @@ pub struct LogRecord {
     /// Consecutive, starting at 1.
     pub rev: u64,
     pub at: Timestamp,
-    /// `out`, `claim`, `renew`, `release`, `step`, or `expire` and `restart` for the
-    /// kernel's own commits.
+    /// `out`, `claim`, `renew`, `release`, `fail`, `step`, or `expire` and `restart` for
+    /// the kernel's own commits.
     pub op: String,
     /// Who caused the commit; `None` for the kernel itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -72,6 +79,11 @@ impl LogRecord {
                     lease,
                     reason,
                 } => (EventKind::Released, tuple, Some(lease), Some(reason)),
+                Change::Failed {
+                    tuple,
+                    lease,
+                    reason,
+                } => (EventKind::Failed, tuple, Some(lease), Some(reason)),
                 Change::Expired { tuple, lease } => (EventKind::Expired, tuple, Some(lease), None),
                 Change::Dead { tuple } => (EventKind::Dead, tuple, None, None),
                 Change::Ttl { tuple } => (EventKind::Ttl, tuple, None, None),
@@ -99,6 +111,9 @@ pub enum EventKind {
     Taken,
     Claimed,
     Released,
+    /// Given back by the holder with the attempt counted; followed by `Dead` in the same
+    /// revision if it was the last.
+    Failed,
     /// The lease ran out; followed by `Dead` in the same revision if it was the last.
     Expired,
     Dead,
@@ -114,10 +129,10 @@ pub struct Event {
     /// Who caused it; `None` for the kernel's own timers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub principal: Option<String>,
-    /// The lease that began (`Claimed`) or ended (`Released`, `Expired`).
+    /// The lease that began (`Claimed`) or ended (`Released`, `Failed`, `Expired`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease: Option<Lease>,
-    /// Reason given on release.
+    /// Reason given on release or failure.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// State after the event; for `Taken` and `Ttl` the last state before removal.

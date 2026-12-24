@@ -11,7 +11,8 @@ use common::*;
 use mas_core::{EventKind, Space, Template};
 use mas_demo::{names, CONTRACT};
 use mas_harness::{
-    CliBilling, CliHarness, CommandTemplate, HarnessEvent, LimitKind, MockHarness, PlainTextMapper,
+    ApiConfig, ApiHarness, CliBilling, CliHarness, CommandTemplate, Harness, HarnessEvent,
+    LimitKind, MockHarness, PlainTextMapper,
 };
 use mas_trust::{Role, Verifier};
 use mas_vocab::kinds::{CapacityState, Delegation, OpenTo, Patch, Task, Usage};
@@ -134,40 +135,40 @@ async fn an_adapt_task_becomes_a_signed_patch() {
     assert!(capacity.envelope.expires_at.is_some());
 }
 
+/// The space counts failed runs, whichever worker made them, so neither a restart nor a
+/// second worker begins at zero.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_agent_that_changes_nothing_has_failed() {
+async fn runs_that_deliver_nothing_use_up_the_task() {
     let s = Setup::new().await;
     let task = s.out_task("b", OpenTo::Owner).await;
-    let mut config = s.config("bob", command(&s.world.agents().noop));
-    config.max_failures = 2;
-    config.failure_backoff = Duration::from_millis(30);
-    let worker = s.worker_with("bob", config);
+    let reason = "the agent changed nothing";
+    let runs = s.kernel.config().default_max_attempts;
+    for run in 1..=runs {
+        let worker = s.worker("bob", command(&s.world.agents().noop));
+        let outcome = worker.work_one(Duration::from_secs(10), &token()).await;
+        let failed = Outcome::Failed {
+            task: task.key(),
+            reason: reason.into(),
+        };
+        assert_eq!(outcome.unwrap(), failed);
+        assert!(s.all::<Patch>().await.is_empty());
+        assert!(s.runs("bob").is_empty());
+        let attempts: Vec<_> = s
+            .all::<Task>()
+            .await
+            .iter()
+            .map(|t| t.envelope.attempt)
+            .collect();
+        let left = if run < runs { vec![run] } else { Vec::new() };
+        assert_eq!(attempts, left);
+    }
+    assert_eq!(s.fail_reasons().await, vec![reason; runs as usize]);
+    assert_eq!(s.events_of(EventKind::Dead, "task").await.len(), 1);
+    assert!(s.release_reasons().await.is_empty());
+    assert_eq!(s.all::<Usage>().await.len(), runs as usize);
 
-    let reason = "the agent changed nothing".to_owned();
-    let failed = Outcome::Failed {
-        task: task.key(),
-        reason: reason.clone(),
-    };
-    assert_eq!(worker.work_one(NOW, &token()).await.unwrap(), failed);
-    assert!(s.all::<Patch>().await.is_empty());
-    assert!(s.runs("bob").is_empty());
-    assert_eq!(s.release_reasons().await, [reason]);
-    assert_eq!(s.all::<Usage>().await.len(), 1);
-
-    // It pauses, tries again and then leaves the task to others.
+    let worker = s.worker("bob", command(&s.world.agents().noop));
     assert_eq!(worker.work_one(NOW, &token()).await.unwrap(), Outcome::Idle);
-    let again = worker.work_one(Duration::from_secs(10), &token()).await;
-    assert_eq!(again.unwrap(), failed);
-    let after = worker.work_one(Duration::from_millis(200), &token()).await;
-    assert_eq!(after.unwrap(), Outcome::Idle);
-
-    let claimed = s
-        .handle(&names::agent("bob"))
-        .claim(&Task::template(), Duration::from_secs(1), NOW)
-        .await
-        .unwrap()
-        .expect("claimable by somebody else");
-    assert_eq!(claimed.tuple.envelope.attempt, 0);
 }
 
 #[cfg(target_os = "linux")]
@@ -306,6 +307,34 @@ async fn a_refusal_releases_the_task_and_pauses() {
     assert!(matches!(outcome, Outcome::Limited { .. }));
 }
 
+/// No attempt is counted for a refusal, so the worker has to know when to stop.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_that_is_refused_again_and_again_is_left_to_others() {
+    let s = Setup::new().await;
+    s.out_task("b", OpenTo::Owner).await;
+    let refuse = MockHarness::from_fn(|_, _| {
+        vec![HarnessEvent::Refused {
+            reason: "no".into(),
+        }]
+    });
+    let mut config = s.config("bob", refuse);
+    config.limit_default = Duration::from_millis(50);
+    config.failure_backoff = Duration::from_millis(1);
+    config.max_refusals = 2;
+    let worker = s.worker_with("bob", config);
+    for _ in 0..2 {
+        let outcome = worker.work_one(Duration::from_secs(10), &token()).await;
+        assert!(matches!(outcome.unwrap(), Outcome::Refused { .. }));
+    }
+    let after = worker.work_one(Duration::from_millis(400), &token()).await;
+    assert_eq!(after.unwrap(), Outcome::Idle);
+    assert_eq!(s.all::<Task>().await[0].envelope.attempt, 0);
+
+    let other = s.worker("bob", command(&s.world.agents().adapt));
+    let outcome = other.work_one(Duration::from_secs(10), &token()).await;
+    assert!(matches!(outcome.unwrap(), Outcome::Patched { .. }));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn delegates_need_an_open_task_and_a_valid_delegation() {
     let s = Setup::new().await;
@@ -411,7 +440,9 @@ async fn a_diff_with_a_credential_is_not_published() {
     let s = Setup::new().await;
     let task = s.out_task("b", OpenTo::Owner).await;
     std::env::set_var("WORKER_TEST_API_KEY", "planted-value-4711");
-    let worker = s.worker("bob", shell("echo \"$WORKER_TEST_API_KEY\" > notes.txt"));
+    // Agents do not inherit it. This one has found it all the same.
+    let agent = shell("echo \"$FOUND\" > notes.txt").env("FOUND", "planted-value-4711");
+    let worker = s.worker("bob", agent);
     let outcome = worker.work_one(NOW, &token()).await.unwrap();
     let Outcome::Failed { task: key, reason } = outcome else {
         panic!("{outcome:?}")
@@ -419,6 +450,7 @@ async fn a_diff_with_a_credential_is_not_published() {
     assert_eq!(key, task.key());
     assert!(reason.contains("WORKER_TEST_API_KEY"), "{reason}");
     assert!(!reason.contains("planted"), "{reason}");
+    assert_eq!(s.fail_reasons().await, [reason]);
     assert!(s.all::<Patch>().await.is_empty());
     // Not in the log and not in a blob either.
     let log = format!("{:?}", s.kernel.log(0, 10_000).await.unwrap());
@@ -441,6 +473,7 @@ async fn the_wall_clock_limit_ends_a_run() {
     assert!(matches!(outcome, Outcome::Failed { .. }), "{outcome:?}");
     assert!(start.elapsed() < Duration::from_secs(8));
     assert!(s.runs("bob").is_empty());
+    assert_eq!(s.all::<Task>().await[0].envelope.attempt, 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -501,7 +534,6 @@ async fn an_outage_before_the_run_does_not_use_up_the_task() {
     let s = Setup::new().await;
     s.out_task("b", OpenTo::Owner).await;
     let mut config = s.config("bob", command(&s.world.agents().adapt));
-    config.max_failures = 2;
     config.failure_backoff = Duration::from_millis(1);
     let worker = s.worker_with("bob", config);
 
@@ -509,7 +541,7 @@ async fn an_outage_before_the_run_does_not_use_up_the_task() {
     let repo = Path::new(url.strip_prefix("file://").unwrap_or(&url)).to_owned();
     let away = repo.with_extension("away");
     std::fs::rename(&repo, &away).unwrap();
-    for _ in 0..5 {
+    for _ in 0..=s.kernel.config().default_max_attempts {
         let outcome = worker.work_one(Duration::from_secs(5), &token()).await;
         let outcome = outcome.unwrap();
         assert!(
@@ -518,9 +550,93 @@ async fn an_outage_before_the_run_does_not_use_up_the_task() {
         );
     }
     assert!(s.all::<Usage>().await.is_empty());
+    assert!(s.fail_reasons().await.is_empty());
     std::fs::rename(&away, &repo).unwrap();
     let outcome = worker.work_one(Duration::from_secs(5), &token()).await;
     assert!(matches!(outcome.unwrap(), Outcome::Patched { .. }));
+}
+
+/// Claude Code as far as its messages go, played by a shell script.
+fn claude_saying(messages: &str) -> CliHarness {
+    let mut cli = CliHarness::claude("/bin/sh", CliBilling::Seat);
+    let script = format!("cat <<'EOF'\n{messages}\nEOF\nexit 1");
+    let args = &mut cli.command.args;
+    args.splice(0..0, ["-c".into(), script, "claude".into()]);
+    cli
+}
+
+const INIT: &str =
+    r#"{"type":"system","subtype":"init","apiKeySource":"none","model":"m","session_id":"s"}"#;
+
+/// The provider is out of reach, or turns the credentials down: the model never saw the task.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_provider_outage_does_not_use_up_the_task() {
+    std::env::set_var("WORKER_TEST_PROVIDER_KEY", "planted-value-0816");
+    // Bound and dropped again, so nobody listens there.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", closed.local_addr().unwrap());
+    drop(closed);
+    let mut api = ApiConfig::new("m", url, 1000, "WORKER_TEST_PROVIDER_KEY");
+    api.retry.max_retries = 0;
+    let api: Arc<dyn Harness> = Arc::new(ApiHarness::new(api).unwrap());
+    let expired = r#"{"type":"assistant","error":"authentication_failed","parent_tool_use_id":null,"message":{"id":"m1","content":[{"type":"text","text":"Invalid API key · Please run /login"}],"usage":{"input_tokens":0,"output_tokens":0}}}
+{"type":"result","subtype":"success","is_error":true,"api_error_status":401,"result":"Invalid API key · Please run /login","total_cost_usd":0,"usage":{"input_tokens":0,"output_tokens":0}}"#;
+    let cli: Arc<dyn Harness> = Arc::new(claude_saying(&format!("{INIT}\n{expired}")));
+
+    for (harness, why) in [(api, "cannot connect"), (cli, "Invalid API key")] {
+        let s = Setup::new().await;
+        s.out_task("b", OpenTo::Owner).await;
+        let mut config = s.config("bob", command(&s.world.agents().noop));
+        config.harness = harness;
+        config.failure_backoff = Duration::from_millis(1);
+        let worker = s.worker_with("bob", config);
+        // More often than the space would tolerate if it counted.
+        for _ in 0..=s.kernel.config().default_max_attempts {
+            let outcome = worker.work_one(Duration::from_secs(10), &token()).await;
+            let outcome = outcome.unwrap();
+            assert!(
+                matches!(&outcome, Outcome::Failed { reason, .. } if reason.contains(why)),
+                "{outcome:?}"
+            );
+            let task = &s.all::<Task>().await[0];
+            assert_eq!(task.envelope.attempt, 0);
+        }
+        assert!(s.fail_reasons().await.is_empty(), "{why}");
+        assert!(s.all::<Usage>().await.is_empty(), "{why}");
+    }
+}
+
+/// While the provider is away, the worker does not ask again at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_waits_after_a_provider_outage() {
+    let s = Setup::new().await;
+    s.out_task("b", OpenTo::Owner).await;
+    let mut config = s.config("bob", command(&s.world.agents().noop));
+    config.harness = Arc::new(claude_saying(INIT));
+    config.failure_backoff = Duration::from_secs(60);
+    let worker = s.worker_with("bob", config);
+    let outcome = worker.work_one(NOW, &token()).await.unwrap();
+    assert!(matches!(outcome, Outcome::Failed { .. }), "{outcome:?}");
+    assert_eq!(s.release_reasons().await.len(), 1);
+    assert_eq!(worker.work_one(NOW, &token()).await.unwrap(), Outcome::Idle);
+}
+
+/// Once the model has worked on it, the attempt counts, whatever ended the run.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_outage_after_the_model_has_worked_counts() {
+    let s = Setup::new().await;
+    s.out_task("b", OpenTo::Owner).await;
+    let broken = r#"{"type":"assistant","parent_tool_use_id":null,"message":{"id":"m1","content":[{"type":"text","text":"Looking."}],"usage":{"input_tokens":9,"output_tokens":2}}}
+{"type":"result","subtype":"success","is_error":true,"api_error_status":500,"result":"API Error: 500","total_cost_usd":0.01,"usage":{"input_tokens":9,"output_tokens":2}}"#;
+    let mut config = s.config("bob", command(&s.world.agents().noop));
+    config.harness = Arc::new(claude_saying(&format!("{INIT}\n{broken}")));
+    let outcome = s.worker_with("bob", config).work_one(NOW, &token()).await;
+    let outcome = outcome.unwrap();
+    assert!(matches!(outcome, Outcome::Failed { .. }), "{outcome:?}");
+    assert_eq!(s.all::<Task>().await[0].envelope.attempt, 1);
+    let usage = s.all::<Usage>().await;
+    assert_eq!(usage.len(), 1);
+    assert_eq!((usage[0].input_tokens, usage[0].output_tokens), (9, 2));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -560,7 +676,10 @@ async fn the_signing_key_is_not_published() {
         "'{}'; echo 'the key is {secret}'",
         s.world.agents().adapt.display()
     ));
-    let outcome = s.worker("bob", tell).work_one(NOW, &token()).await.unwrap();
+    let teller = s.worker("bob", tell);
+    // The first run counted, so the space makes everybody wait for a moment.
+    let outcome = teller.work_one(Duration::from_secs(10), &token()).await;
+    let outcome = outcome.unwrap();
     assert!(matches!(outcome, Outcome::Patched { .. }), "{outcome:?}");
     assert_eq!(s.all::<Patch>().await[0].summary, "the key is [redacted]");
     let log = format!("{:?}", s.kernel.log(0, 10_000).await.unwrap());
@@ -604,10 +723,10 @@ async fn a_run_survives_a_kernel_outage_longer_than_the_lease() {
     assert!(s.events_of(EventKind::Expired, "task").await.is_empty());
 }
 
-/// A failure during an outage is reported when the outage is over, so that no attempt is
-/// burned.
+/// A failure during an outage is reported when the outage is over, so that the task need not
+/// wait for the lease to run out and the reason is known.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_task_is_released_once_the_space_answers_again() {
+async fn a_failure_is_reported_once_the_space_answers_again() {
     let s = Setup::new().await;
     s.out_task("b", OpenTo::Owner).await;
     let space = Faulty::new(s.handle(&names::agent("bob")), Renewals::Work);
@@ -625,7 +744,7 @@ async fn a_task_is_released_once_the_space_answers_again() {
     space.down.store(false, Ordering::SeqCst);
     let outcome = run.await.unwrap().unwrap();
     assert!(matches!(outcome, Outcome::Failed { .. }), "{outcome:?}");
-    assert_eq!(s.release_reasons().await, ["the agent changed nothing"]);
+    assert_eq!(s.fail_reasons().await, ["the agent changed nothing"]);
     assert_eq!(s.all::<Usage>().await.len(), 1);
 }
 
@@ -770,8 +889,8 @@ async fn usage_is_complete_when_a_run_is_stopped() {
 
     let cancel = token();
     let worker = s.worker_with("bob", endless());
-    let (outcome, ()) = tokio::join!(worker.work_one(NOW, &cancel), async {
-        tokio::time::sleep(Duration::from_millis(700)).await;
+    let (outcome, ()) = tokio::join!(worker.work_one(Duration::from_secs(10), &cancel), async {
+        tokio::time::sleep(Duration::from_millis(1000)).await;
         cancel.cancel();
     });
     assert!(matches!(

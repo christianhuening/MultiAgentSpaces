@@ -143,22 +143,8 @@ impl Engine {
             if e.expires_at.is_some_and(|t| t <= now) {
                 changes.push(Change::Ttl { tuple: s.clone() });
             } else if let Some(lease) = e.lease.as_ref().filter(|l| l.expires_at <= now) {
-                let mut after = s.clone();
-                let e = &mut after.envelope;
-                e.lease = None;
-                e.attempt = e.attempt.saturating_add(1);
-                let exhausted = e.attempt >= e.max_attempts;
-                if !exhausted {
-                    e.not_before = Some(now.after(self.config.backoff(e.attempt)));
-                }
-                changes.push(Change::Expired {
-                    tuple: after.clone(),
-                    lease: lease.clone(),
-                });
-                if exhausted {
-                    after.envelope.dead = true;
-                    changes.push(Change::Dead { tuple: after });
-                }
+                let lease = lease.clone();
+                changes.extend(self.end_attempt(s, |tuple| Change::Expired { tuple, lease }));
             } else {
                 backoff_over.push(key_of(s));
                 continue;
@@ -184,6 +170,22 @@ impl Engine {
         }
         self.state.drop_due(now);
         Ok(())
+    }
+
+    /// Ends the lease on `s` and counts the attempt: backoff, or death if it was the last.
+    /// `ended` makes the change that says why.
+    fn end_attempt(&self, s: &Stored, ended: impl FnOnce(Stored) -> Change) -> Vec<Change> {
+        let mut after = s.clone();
+        let e = &mut after.envelope;
+        e.lease = None;
+        e.attempt = e.attempt.saturating_add(1);
+        if e.attempt < e.max_attempts {
+            e.not_before = Some(self.now.after(self.config.backoff(e.attempt)));
+            return vec![ended(after)];
+        }
+        let mut dead = after.clone();
+        dead.envelope.dead = true;
+        vec![ended(after), Change::Dead { tuple: dead }]
     }
 
     /// The next instant at which [`Engine::tick`] will have something to do.
@@ -306,11 +308,7 @@ impl Engine {
 
     /// Gives a held lease back; the attempt does not count.
     pub fn release(&mut self, who: &Principal, id: u64, fence: u64, reason: &str) -> Result<()> {
-        if reason.len() > MAX_KEY_BYTES {
-            return Err(SpaceError::limit(format!(
-                "the reason is longer than {MAX_KEY_BYTES} bytes"
-            )));
-        }
+        check_key("reason", Some(reason))?;
         let mut tuple = self.held(who, id, fence)?.clone();
         let Some(lease) = tuple.envelope.lease.take() else {
             return Err(SpaceError::LeaseLost { id, fence });
@@ -321,6 +319,23 @@ impl Engine {
             reason: reason.to_owned(),
         };
         self.commit(Some(who), "release", None, vec![change], None)?;
+        Ok(())
+    }
+
+    /// Ends a held lease as if it had run out: the attempt counts.
+    pub fn fail(&mut self, who: &Principal, id: u64, fence: u64, reason: &str) -> Result<()> {
+        check_key("reason", Some(reason))?;
+        let held = self.held(who, id, fence)?;
+        let Some(lease) = held.envelope.lease.clone() else {
+            return Err(SpaceError::LeaseLost { id, fence });
+        };
+        let reason = reason.to_owned();
+        let changes = self.end_attempt(held, |tuple| Change::Failed {
+            tuple,
+            lease,
+            reason,
+        });
+        self.commit(Some(who), "fail", None, changes, None)?;
         Ok(())
     }
 
@@ -1047,6 +1062,7 @@ mod tests {
         });
         assert_eq!(e.renew(&bob, c.id(), c.fence, ttl).map(drop), lost);
         assert_eq!(e.release(&bob, c.id(), c.fence, ""), lost);
+        assert_eq!(e.fail(&bob, c.id(), c.fence, ""), lost);
         for guard in [c.consume(), c.holds()] {
             let step = Step::new().guard(guard).out(Tuple::new("s", "done"));
             assert_eq!(e.step(&bob, &step).map(drop), lost);
