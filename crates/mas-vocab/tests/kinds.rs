@@ -122,8 +122,9 @@ fn keys() -> Keys {
     }
 }
 
-fn trust_policy(k: &Keys) -> kinds::TrustPolicy {
+fn trust_policy(k: &Keys, space_id: &str) -> kinds::TrustPolicy {
     let policy = mas_trust::TrustPolicy {
+        audience: Audience::new(space_id),
         version: 3,
         trust_domain: "test".into(),
         keys: vec![
@@ -145,7 +146,12 @@ fn trust_policy(k: &Keys) -> kinds::TrustPolicy {
 }
 
 fn verifier(k: &Keys, space_id: &str) -> Verifier {
-    Verifier::new(k.root.public(), space_id, &trust_policy(k).envelope).unwrap()
+    Verifier::new(
+        k.root.public(),
+        space_id,
+        &trust_policy(k, space_id).envelope,
+    )
+    .unwrap()
 }
 
 fn policy(k: &Keys) -> kinds::Policy {
@@ -388,7 +394,7 @@ fn realm_kinds() {
         Realm::template().realm("B").owner("bea"),
     );
     check(
-        trust_policy(&k),
+        trust_policy(&k, SPACE_ID),
         "trust-policy",
         &["version"],
         Some("3"),
@@ -883,7 +889,7 @@ fn malformed_values_name_the_field() {
     assert!(bad.to_tuple("dev").is_err());
     let huge = kinds::TrustPolicy {
         version: u64::MAX,
-        ..trust_policy(&keys())
+        ..trust_policy(&keys(), SPACE_ID)
     };
     assert!(huge.to_tuple("dev").is_err());
 

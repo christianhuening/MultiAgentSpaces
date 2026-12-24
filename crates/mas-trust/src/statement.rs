@@ -323,6 +323,8 @@ fn invalid(what: &'static str, why: impl Into<String>) -> TrustError {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TrustPolicy {
+    /// The space the keys are trusted in. Revisions in `revoked` are those of its log.
+    pub audience: Audience,
     /// Increases with every change; a verifier never goes back.
     pub version: u64,
     /// Name of the development system.
@@ -418,6 +420,7 @@ impl Predicate for TrustPolicy {
         }
         Ok(())
     }
+    audience!();
     from_any!(TrustPolicy);
 }
 

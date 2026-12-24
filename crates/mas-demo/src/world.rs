@@ -8,8 +8,8 @@ use std::sync::Arc;
 use mas_core::{Principal, Tuple};
 use mas_kernel::Config;
 use mas_trust::{
-    sign_statement, Digest, KeyPair, Observed, PublicKey, Role, Statement, TrustError, TrustPolicy,
-    TrustedKey, Verifier,
+    sign_statement, Audience, Digest, KeyPair, Observed, PublicKey, Role, Statement, TrustError,
+    TrustPolicy, TrustedKey, Verifier,
 };
 use mas_vocab::{
     kinds, roles, standard_rules, BranchName, CommitId, FsBlobStore, Git, Kind, RelPath, RepoUrl,
@@ -147,7 +147,8 @@ impl DemoWorld {
         }
         let root = keys[names::ROOT].public();
         file::write_public_key(&work_dir, &root)?;
-        let envelope = sign_statement(&Statement::new(trust_policy(&keys))?, &keys[names::ROOT])?;
+        let trust = Statement::new(trust_policy(&keys, &options.space_id))?;
+        let envelope = sign_statement(&trust, &keys[names::ROOT])?;
         let verifier = Verifier::new(root.clone(), &options.space_id, &envelope)?;
 
         let mut realms = Vec::new();
@@ -537,7 +538,7 @@ fn make_keys() -> BTreeMap<String, KeyPair> {
         .collect()
 }
 
-fn trust_policy(keys: &BTreeMap<String, KeyPair>) -> TrustPolicy {
+fn trust_policy(keys: &BTreeMap<String, KeyPair>, space_id: &str) -> TrustPolicy {
     let trusted = |name: &str, role, subject: &str, realms: &[&str]| {
         TrustedKey::new(keys[name].public(), role, subject, realms)
     };
@@ -551,6 +552,7 @@ fn trust_policy(keys: &BTreeMap<String, KeyPair>) -> TrustPolicy {
         ]);
     }
     TrustPolicy {
+        audience: Audience::new(space_id),
         version: 1,
         trust_domain: TRUST_DOMAIN.into(),
         keys: trusted_keys,

@@ -85,9 +85,6 @@ pub async fn apply(manifest: &Manifest, from: Source<'_>, withdraw: bool) -> Res
                         .await?
                         .publish(withdraw, &mut applied)
                         .await?;
-                    let verifier = caller.require_verifier().await?;
-                    let old = caller.check_policies(&verifier).await?;
-                    applied.warnings.extend(old);
                 }
                 role => {
                     return Err(Error::new(format!(
@@ -144,11 +141,6 @@ async fn apply_all(
     for owner in &owners {
         let owner = Owner::enter(owner, manifest).await?;
         owner.publish(withdraw, applied).await?;
-    }
-    if let Some(owner) = owners.last() {
-        let verifier = owner.require_verifier().await?;
-        let old = owner.check_policies(&verifier).await?;
-        applied.warnings.extend(old);
     }
     Ok(())
 }
@@ -238,7 +230,7 @@ async fn publish_trust(
     if !out.created {
         return Err(Error::new(format!(
             "tuple {} takes the place of version {version} of the trust policy, but the root key \
-             of the profile did not sign it. Issue a further version",
+             of the profile did not sign it for this space. Issue a further version",
             out.tuple.id()
         )));
     }
@@ -268,7 +260,6 @@ impl<'a> Owner<'a> {
             )));
         }
         let verifier = p.require_verifier().await?;
-        p.check_policies(&verifier).await?;
         let this = Owner {
             p,
             person,

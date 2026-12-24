@@ -409,6 +409,7 @@ fn a_statement_holds_only_in_the_space_it_was_made_for() {
     let here = verifier();
     let mut there = verifier_in("space-2");
     let mut newer = trust_policy();
+    newer.audience = Audience::new("space-2");
     newer.version = 2;
     for _ in 0..2 {
         for envelope in &bound {
@@ -623,6 +624,41 @@ fn trust_policy_updates_only_go_forward() {
         Err(TrustError::NotSignedByRoot)
     ));
     assert_eq!(v.trust_policy().version, 2);
+}
+
+/// Whoever may put up trust policies in one space cannot bring those of another into force
+/// there, with whose keys everything could be signed. Nor can its own be taken for that.
+#[test]
+fn a_trust_policy_holds_only_in_the_space_it_was_made_for() {
+    let mut other = trust_policy();
+    other.audience = Audience::new("space-2");
+    other.version = 9;
+    other.keys.remove(0);
+    let other = sign(other, &root());
+    let mut v = verifier();
+    for refused in [
+        Verifier::new(root().public(), SPACE, &other).map(drop),
+        v.update(&other),
+        v.read_trust_policy(&other).map(drop),
+    ] {
+        let why = refused.unwrap_err().to_string();
+        let expected = "statement was made for space \"space-2\", this is space \"space-1\"";
+        assert_eq!(why, expected);
+    }
+    assert_eq!(v.trust_policy(), &trust_policy());
+    let ours = run_envelope("B", "cand", green(), &runner());
+    v.verify(&ours, Observed::default()).unwrap();
+
+    // One that names none, as they all did once.
+    let payload = Statement::new(trust_policy()).unwrap().payload().unwrap();
+    let mut statement: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+    let predicate = statement["predicate"].as_object_mut().unwrap();
+    predicate.remove("audience").unwrap();
+    let payload = canonical_json(&statement).unwrap();
+    let mut nowhere = DsseEnvelope::unsigned(IN_TOTO_PAYLOAD_TYPE, &payload);
+    nowhere.add_signature(&root()).unwrap();
+    let why = v.update(&nowhere).unwrap_err().to_string();
+    assert!(why.contains("missing field `audience`"), "{why}");
 }
 
 #[test]

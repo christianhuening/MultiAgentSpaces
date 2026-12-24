@@ -8,7 +8,7 @@ use mas_core::Principal;
 use mas_kernel::Config;
 use mas_server::{ServerConfig, TokenEntry};
 use mas_trust::{
-    sign_statement, DsseEnvelope, KeyId, KeyPair, PublicKey, Revocation, Role, Statement,
+    sign_statement, Audience, DsseEnvelope, KeyId, KeyPair, PublicKey, Revocation, Role, Statement,
     TrustPolicy, TrustedKey, Verifier,
 };
 use mas_vocab::{standard_rules, DEFAULT_SPACE};
@@ -93,6 +93,7 @@ pub fn init(manifest: &Manifest, dir: &Path, root_key: Option<&Path>) -> Result<
     };
     write_public_key(&place.join(ROOT_PUBLIC), &root.public())?;
     let trust = TrustPolicy {
+        audience: Audience::new(&manifest.space_id),
         version: 0,
         trust_domain: manifest.trust_domain.clone(),
         keys: Vec::new(),
@@ -160,11 +161,6 @@ pub fn reissue(
         )));
     }
 
-    let policy_file = dir.join("operator").join(TRUST_POLICY_FILE);
-    let trust = Verifier::new(public, &manifest.space_id, &read_envelope(&policy_file)?)
-        .map_err(|e| Error::new(format!("{}: {e}", policy_file.display())))?
-        .trust_policy()
-        .clone();
     let server_file = dir.join(SERVER_CONFIG);
     check_private(&server_file)?;
     // Not with `ServerConfig::load`, which resolves the paths in it.
@@ -173,6 +169,12 @@ pub fn reissue(
         let why = without_values(e.message());
         Error::new(format!("{}: {why}", server_file.display()))
     })?;
+    let policy_file = dir.join("operator").join(TRUST_POLICY_FILE);
+    let space_id = &server.kernel.space_id;
+    let trust = Verifier::new(public, space_id, &read_envelope(&policy_file)?)
+        .map_err(|e| Error::new(format!("{}: {e}", policy_file.display())))?
+        .trust_policy()
+        .clone();
     for (what, before, now) in [
         ("trust_domain", &trust.trust_domain, &manifest.trust_domain),
         ("space_id", &server.kernel.space_id, &manifest.space_id),

@@ -15,8 +15,8 @@ use group::{code, own_files, said, Group, A_MINUTE};
 use mas_cli::setup::Manifest;
 use mas_cli::{Participant, Profile};
 use mas_core::{OutOpts, Step, Template, Tuple};
-use mas_trust::{canonical_json, DsseEnvelope, KeyPair, TaskRole};
-use mas_vocab::kinds::{IssueState, OpenTo, Policy, Problem, Task, TaskBrief};
+use mas_trust::{sign_statement, Audience, DsseEnvelope, KeyPair, Statement, TaskRole, Verifier};
+use mas_vocab::kinds::{IssueState, OpenTo, Problem, Task, TaskBrief, TrustPolicy};
 use mas_vocab::{Dependencies, Kind};
 
 const PROPOSE: [&str; 9] = [
@@ -827,89 +827,57 @@ fn whoever_takes_a_realm_over_can_withdraw_its_dependencies() {
     assert!(!nothing.to_string().contains("withdrawn"), "{nothing}");
 }
 
-/// The policy of a realm as an earlier version of mas signed it.
-fn policy_of_before(g: &Group, realm: &str, key: &str, version: u64) -> Tuple {
-    let key = KeyPair::load(g.path(key)).unwrap();
-    let manifest = Manifest::load(&g.path("space.toml")).unwrap();
-    let policy = manifest.policy(manifest.realm(realm).unwrap(), version);
-    let now = Policy::sign(&policy, &key).unwrap();
-    let mut tuple = serde_json::to_value(now.to_tuple("dev").unwrap()).unwrap();
-    let payload = now.envelope.payload_bytes().unwrap();
-    let mut statement: serde_json::Value = serde_json::from_slice(&payload).unwrap();
-    let policy = statement["predicate"].as_object_mut().unwrap();
-    policy.remove("audience").unwrap();
-    let payload = canonical_json(&statement).unwrap();
-    let mut old = DsseEnvelope::unsigned(now.envelope.payload_type, &payload);
-    old.add_signature(&key).unwrap();
-    tuple["payload"]["envelope"] = serde_json::to_value(old).unwrap();
-    serde_json::from_value(tuple).unwrap()
-}
-
-/// Ben has not installed the new version yet. That concerns his realm only.
+/// Nobody waits for something without being told what is wrong with what is there.
 #[test]
-fn a_policy_of_an_earlier_version_stops_its_own_realm_only() {
+fn a_trust_policy_of_another_space_is_told_apart() {
     let mut g = Group::new();
     let ben = g.own_keys("ben");
     g.write_manifest(&ben);
     g.ok(&["init", "space.toml", "--out", "setup"]);
+    // The same people and the same root key in a second space, which is ahead of this one.
+    let manifest = std::fs::read_to_string(g.path("space.toml")).unwrap();
+    let root = KeyPair::load(g.path("setup/root/root.json")).unwrap();
+    let file = g.path("setup/operator/trust-policy.json");
+    let ours: DsseEnvelope = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let space_id = Manifest::load(&g.path("space.toml")).unwrap().space_id;
+    let verifier = Verifier::new(root.public(), &space_id, &ours).unwrap();
+    let mut theirs = verifier.trust_policy().clone();
+    theirs.audience = Audience::new("elsewhere");
+    theirs.version = 9;
+    let envelope = sign_statement(&Statement::new(theirs).unwrap(), &root).unwrap();
+    let theirs = TrustPolicy {
+        version: 9,
+        envelope,
+    };
     g.serve();
-    let apply = ["apply", "space.toml", "--dir", "setup"];
-    g.ok(&apply);
-    let tells = "version 2 of the policy of shop was signed with an earlier version of mas";
-    let doctor = |g: &Group| g.ok_json(&["--profile", &g.profile("owner-ann"), "doctor"]);
+    g.step("admin", &Step::new().out(theirs.to_tuple("dev").unwrap()));
 
-    // Not his realm.
-    let not_his = policy_of_before(&g, "invoice", "ben/owner.json", 2);
-    g.step("owner-ben", &Step::new().out(not_his));
-    assert!(!doctor(&g).to_string().contains("earlier version"));
-    let old = policy_of_before(&g, "shop", "ben/owner.json", 2);
-    let merged = Tuple::new("dev", "merge-record").field("realm", "catalog");
-    g.step("owner-ben", &Step::new().out(old));
-    g.step("merge-catalog", &Step::new().out(merged));
-    let found = doctor(&g).to_string();
-    assert!(found.contains(tells), "{found}");
-    let of_ann = g.run("owner-ann", &["apply", "space.toml"]);
-    assert_eq!(code(&of_ann), 0, "{}", said(&of_ann));
-    assert!(said(&of_ann).contains(tells), "{}", said(&of_ann));
-    let flow = g.run("flow", &["run", "flow", "--once", "--wait", "10s"]);
-    assert_eq!(code(&flow), 3, "nothing to do: {}", said(&flow));
-    assert!(said(&flow).contains(tells), "{}", said(&flow));
-
-    let mended = g.ok_json(&apply).to_string();
-    let anew = "policy of shop, version 3, signed and published";
-    assert!(mended.contains(anew), "{mended}");
-    assert!(!mended.contains("earlier version"), "{mended}");
-    assert!(!doctor(&g).to_string().contains("earlier version"));
-}
-
-/// Its statements do not count any more. To go on would mean to pay for all work again, and
-/// to get stuck then.
-#[test]
-fn a_space_of_an_earlier_version_is_not_continued() {
-    let mut g = Group::new();
-    let ben = g.own_keys("ben");
-    g.write_manifest(&ben);
-    g.ok(&["init", "space.toml", "--out", "setup"]);
-    g.serve();
-    g.json("admin", &["apply", "space.toml"]);
-    let old = policy_of_before(&g, "shop", "ben/owner.json", 1);
-    g.step("owner-ben", &Step::new().out(old));
-    // Nothing has been paid for yet.
-    let doctor = ["doctor", "--harness", "command"];
-    let output = g.run("owner-ben", &doctor);
-    assert!(!said(&output).contains("mas init"), "{}", said(&output));
-    let merged = Tuple::new("dev", "merge-record").field("realm", "shop");
-    g.step("merge-shop", &Step::new().out(merged));
-    for (who, args) in [
-        ("owner-ben", &doctor[..]),
-        ("owner-ben", &["apply", "space.toml"]),
-        ("flow", &["run", "flow", "--once", "--wait", "10s"]),
+    let why = "statement was made for space \"elsewhere\", this is space";
+    for (who, args, ends) in [
+        ("owner-ben", &["apply", "space.toml"][..], 1),
+        ("owner-ben", &["doctor", "--harness", "command"], 1),
+        ("flow", &["run", "flow", "--once", "--wait", "3s"], 3),
     ] {
         let output = g.run(who, args);
-        assert_eq!(code(&output), 1, "{args:?}: {}", said(&output));
-        let why = "the space cannot be continued: make a new one with mas init";
+        assert_eq!(code(&output), ends, "{args:?}: {}", said(&output));
         assert!(said(&output).contains(why), "{args:?}: {}", said(&output));
     }
+    // It keeps nobody from publishing the one for this space, and does not replace it.
+    g.ok(&["apply", "space.toml", "--dir", "setup"]);
+    let doctor = g.ok_json(&["--profile", &g.profile("owner-ann"), "doctor"]);
+    assert!(!doctor.to_string().contains("elsewhere"), "{doctor}");
+
+    // Nor can a space be given another name afterwards.
+    let renamed = manifest.replace(&format!("\"{space_id}\""), "\"elsewhere\"");
+    assert_ne!(renamed, manifest);
+    std::fs::write(g.path("space.toml"), renamed).unwrap();
+    let reissue = g.mas(&["reissue", "space.toml", "--dir", "setup"]);
+    assert_eq!(code(&reissue), 1);
+    assert!(
+        said(&reissue).contains("space_id was"),
+        "{}",
+        said(&reissue)
+    );
 }
 
 /// What would only be noticed when work on a change is under way.

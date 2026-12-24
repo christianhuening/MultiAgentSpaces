@@ -157,15 +157,16 @@ pub async fn export(p: &Participant, contract: &str) -> Result<(Bundle, Vec<Stri
 
     let trust = c.all(TrustPolicy::template_in(name)).await?;
     let (root, space_id) = (&p.profile.root, &p.profile.space_id);
-    let (good, bad): (Vec<_>, Vec<_>) = trust
-        .into_iter()
-        .partition(|t| Verifier::new(root.clone(), space_id, &t.item.envelope).is_ok());
-    c.keep(&good)?;
-    for t in bad {
-        let why = "is not signed by the root key";
-        c.left_out
-            .push(format!("trust-policy tuple {} {why}", t.id()));
+    let mut good = Vec::new();
+    for t in trust {
+        match Verifier::new(root.clone(), space_id, &t.item.envelope) {
+            Ok(_) => good.push(t),
+            Err(why) => c
+                .left_out
+                .push(format!("trust-policy tuple {}: {why}", t.id())),
+        }
     }
+    c.keep(&good)?;
 
     c.plain(Realm::template_in(name)).await?;
     c.plain(Change::template_in(name).contract(contract))

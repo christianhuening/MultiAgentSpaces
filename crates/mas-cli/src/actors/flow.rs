@@ -22,9 +22,6 @@ pub async fn flow(p: &Participant, extent: Extent, cancel: &CancellationToken) -
         Ok(verifier) => verifier,
         Err(ended) => return Ok(ended),
     };
-    for warning in p.check_policies(&verifier).await? {
-        tracing::warn!("{warning}");
-    }
     let rules = Rules::new(p.space().clone(), verifier, config);
     match extent {
         Extent::Forever => {

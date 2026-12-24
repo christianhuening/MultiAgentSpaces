@@ -4,8 +4,8 @@ use crate::error::{SignatureRejection, TrustError};
 use crate::keys::{KeyId, PublicKey};
 use crate::policy::Policy;
 use crate::statement::{
-    decode, AnyPredicate, Facts, Needs, Predicate, RawStatement, Role, Subject, TrustPolicy,
-    TrustedKey,
+    decode, AnyPredicate, Audience, Facts, Needs, Predicate, RawStatement, Role, Subject,
+    TrustPolicy, TrustedKey,
 };
 use chrono::{DateTime, Utc};
 
@@ -88,14 +88,14 @@ pub struct Verifier {
 }
 
 impl Verifier {
-    /// Accepts a trust policy if the pinned root signed it. `space_id` identifies the space
-    /// the statements come from; those made for another one will be refused.
+    /// Accepts a trust policy if the pinned root signed it for the space `space_id`.
+    /// Statements made for another space will be refused.
     pub fn new(
         root: PublicKey,
         space_id: &str,
         trust_policy: &DsseEnvelope,
     ) -> Result<Self, TrustError> {
-        let (trust, trust_digest) = open_trust_policy(&root, trust_policy)?;
+        let (trust, trust_digest) = open_trust_policy(&root, space_id, trust_policy)?;
         Ok(Verifier {
             root,
             space_id: space_id.into(),
@@ -104,11 +104,11 @@ impl Verifier {
         })
     }
 
-    /// Replaces the trust policy by a newer one. The version in force is accepted again
+    /// Replaces the trust policy by a newer one for the same space. The version in force is accepted again
     /// unchanged; an older version, or a different document under the same version, is
     /// refused, so the hub cannot undo a revocation.
     pub fn update(&mut self, trust_policy: &DsseEnvelope) -> Result<(), TrustError> {
-        let (trust, digest) = open_trust_policy(&self.root, trust_policy)?;
+        let (trust, digest) = open_trust_policy(&self.root, &self.space_id, trust_policy)?;
         if trust.version < self.trust.version
             || (trust.version == self.trust.version && digest != self.trust_digest)
         {
@@ -127,10 +127,10 @@ impl Verifier {
         &self.trust
     }
 
-    /// What a trust policy says that the root signed, whether it is in force, was replaced or
-    /// is yet to be adopted.
+    /// What a trust policy says that the root signed for this space, whether it is in force,
+    /// was replaced or is yet to be adopted.
     pub fn read_trust_policy(&self, envelope: &DsseEnvelope) -> Result<TrustPolicy, TrustError> {
-        open_trust_policy(&self.root, envelope).map(|(policy, _)| policy)
+        open_trust_policy(&self.root, &self.space_id, envelope).map(|(policy, _)| policy)
     }
 
     /// The same verifier as if no key had ever been revoked. Nothing it accepts may be
@@ -180,14 +180,7 @@ impl Verifier {
                 return Err(TrustError::TrustDomain(domain));
             }
         }
-        if let Some(audience) = facts.audience {
-            if audience.space_id != self.space_id {
-                return Err(TrustError::Audience {
-                    actual: audience.space_id,
-                    expected: self.space_id.clone(),
-                });
-            }
-        }
+        check_audience(facts.audience, &self.space_id)?;
         if let Some(claimed) = facts.identity {
             if !signers.iter().any(|s| s.subject == claimed) {
                 return Err(TrustError::IdentityMismatch { claimed });
@@ -214,44 +207,21 @@ impl Verifier {
         realm: &str,
         observed: Observed,
     ) -> Option<u64> {
-        let policy = self.owners_policy(envelope, realm, observed)?;
+        if envelope.payload_type != IN_TOTO_PAYLOAD_TYPE {
+            return None;
+        }
+        let payload = envelope.payload_bytes().ok()?;
+        let statement: serde_json::Value = serde_json::from_slice(&payload).ok()?;
+        let policy = &statement["predicate"];
+        if statement["predicateType"] != Policy::TYPE || policy["realm"] != realm {
+            return None;
+        }
         // One that names no space at all may be meant for this one.
         let audience = policy["audience"]["space_id"].as_str();
         if audience.is_some_and(|space| space != self.space_id) {
             return None;
         }
-        policy["version"].as_u64()
-    }
-
-    /// Whether an owner of the realm has signed this policy in the form without an audience,
-    /// which statements had before they named the space they are for. In a space with such a
-    /// policy, nothing of what was signed then counts.
-    pub fn is_policy_without_audience(
-        &self,
-        envelope: &DsseEnvelope,
-        realm: &str,
-        observed: Observed,
-    ) -> bool {
-        let policy = self.owners_policy(envelope, realm, observed);
-        policy.is_some_and(|p| p.get("audience").is_none())
-    }
-
-    /// The predicate of a policy for `realm` that an owner of it has signed, whatever it says.
-    fn owners_policy(
-        &self,
-        envelope: &DsseEnvelope,
-        realm: &str,
-        observed: Observed,
-    ) -> Option<serde_json::Value> {
-        if envelope.payload_type != IN_TOTO_PAYLOAD_TYPE {
-            return None;
-        }
-        let payload = envelope.payload_bytes().ok()?;
-        let mut statement: serde_json::Value = serde_json::from_slice(&payload).ok()?;
-        let policy = statement["predicate"].take();
-        if statement["predicateType"] != Policy::TYPE || policy["realm"] != realm {
-            return None;
-        }
+        let version = policy["version"].as_u64()?;
         let needs = Needs {
             roles: &[Role::Owner],
             realm: Some(realm.to_owned()),
@@ -261,7 +231,7 @@ impl Verifier {
         let mut signatures = envelope.signatures.iter();
         signatures
             .any(|s| self.accept(s, &message, &needs, observed).is_ok())
-            .then_some(policy)
+            .then_some(version)
     }
 
     fn accept(
@@ -339,14 +309,28 @@ fn open(envelope: &DsseEnvelope) -> Result<(Vec<u8>, Vec<Subject>, Facts), Trust
     Ok((payload, subject, facts))
 }
 
+/// Refuses what was made for another space. To be asked once the signature is known to be
+/// good, so that nobody else can bring this reason about.
+fn check_audience(audience: Option<Audience>, space_id: &str) -> Result<(), TrustError> {
+    match audience {
+        Some(audience) if audience.space_id != space_id => Err(TrustError::Audience {
+            actual: audience.space_id,
+            expected: space_id.into(),
+        }),
+        _ => Ok(()),
+    }
+}
+
 fn open_trust_policy(
     root: &PublicKey,
+    space_id: &str,
     envelope: &DsseEnvelope,
 ) -> Result<(TrustPolicy, Digest), TrustError> {
     if !envelope.is_signed_by(root) {
         return Err(TrustError::NotSignedByRoot);
     }
     let (payload, _, facts) = open(envelope)?;
+    check_audience(facts.audience, space_id)?;
     match facts.any {
         AnyPredicate::TrustPolicy(policy) => Ok((*policy, Digest::of_bytes(payload))),
         other => Err(TrustError::PredicateType(other.predicate_type().into())),

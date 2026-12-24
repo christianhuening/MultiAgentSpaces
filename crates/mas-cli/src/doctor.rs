@@ -127,14 +127,6 @@ pub async fn examine(p: &Participant, agent: &Agent) -> Report {
         look_for_agent(p, agent, &mut report).await;
     }
     if let Some(verifier) = verifier {
-        match p.check_policies(&verifier).await {
-            Ok(warnings) => {
-                for warning in warnings {
-                    report.warn("signatures", warning);
-                }
-            }
-            Err(e) => report.fail("signatures", e.to_string()),
-        }
         if let Err(e) = repositories(p, &role, &verifier, &mut report).await {
             report.fail("repositories", e.to_string());
         }
@@ -214,22 +206,14 @@ fn key_file(p: &Participant, role: &str, report: &mut Report) -> Option<(Role, K
 
 /// The trust policy in force, if there is one.
 async fn trust(p: &Participant, report: &mut Report) -> Option<Verifier> {
-    match p.verifier().await {
-        Ok(Some(verifier)) => {
+    match p.require_verifier().await {
+        Ok(verifier) => {
             let version = verifier.trust_policy().version;
             report.ok(
                 "trust policy",
                 format!("version {version}, signed by the root key in your profile"),
             );
             Some(verifier)
-        }
-        Ok(None) => {
-            report.fail(
-                "trust policy",
-                "there is none in the space that the root key in your profile signed. The admin \
-                 publishes it with mas apply",
-            );
-            None
         }
         Err(e) => {
             report.fail("trust policy", e.to_string());

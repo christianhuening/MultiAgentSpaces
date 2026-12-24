@@ -45,6 +45,7 @@ pub fn trust_policy() -> TrustPolicy {
         TrustedKey::new(key.public(), role, subject, realms)
     };
     TrustPolicy {
+        audience: Audience::new(SPACE),
         version: 1,
         trust_domain: "dev.example".into(),
         keys: vec![
@@ -68,9 +69,11 @@ pub fn verifier_for(policy: TrustPolicy) -> Verifier {
     Verifier::new(root().public(), SPACE, &sign(policy, &root())).unwrap()
 }
 
-/// The verifier of a space with the same root and trust policy as all others.
+/// The verifier of a space with the same root and trusted keys as all others.
 pub fn verifier_in(space: &str) -> Verifier {
-    Verifier::new(root().public(), space, &sign(trust_policy(), &root())).unwrap()
+    let mut policy = trust_policy();
+    policy.audience = Audience::new(space);
+    Verifier::new(root().public(), space, &sign(policy, &root())).unwrap()
 }
 
 pub fn verifier() -> Verifier {

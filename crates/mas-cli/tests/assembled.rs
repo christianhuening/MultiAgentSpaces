@@ -450,6 +450,7 @@ fn moved_elsewhere(tuple: &mut Value) {
         Statement::<P>::new(predicate).unwrap().payload().unwrap()
     }
     let payload = match tuple["tuple"]["kind"].as_str().unwrap() {
+        "trust-policy" => renamed::<mas_trust::TrustPolicy>(statement),
         "policy" => renamed::<mas_trust::Policy>(statement),
         "delegation" => renamed::<mas_trust::Delegation>(statement),
         _ => canonical_json(&statement).unwrap(),
@@ -469,6 +470,7 @@ fn moved_elsewhere(tuple: &mut Value) {
 fn a_bundle_that_mixes_spaces_is_not_verified() {
     let genuine = serde_json::to_value(&finished().0).unwrap();
     for kind in [
+        "trust-policy",
         "policy",
         "delegation",
         "evidence",
