@@ -57,7 +57,7 @@ cargo run -- demo --harness claude
 ## Use it with your own repositories
 
 ```sh
-cargo install --path crates/mas-cli
+cargo install --locked --path crates/mas-cli
 mas init --help        # shows an example of space.toml
 ```
 
@@ -81,6 +81,8 @@ mas init --help        # shows an example of space.toml
    ```
 
    Owners whose files are not in `setup` run `mas --profile owner.toml apply space.toml`.
+   The hub and the actors of step 4 run until you stop them; give each a terminal or a
+   service.
 4. Start the actors, each where it belongs. `doctor` checks a worker's setup before any
    tokens are spent.
 
@@ -92,7 +94,11 @@ mas init --help        # shows an example of space.toml
    mas --profile setup/people/NAME/agent.toml run worker --harness claude
    ```
 
-5. As the provider, publish test kits and propose the change.
+5. As the provider, publish test kits and propose the change. A kit is a directory with
+   `test*.py` files that import your code from `MAS_FIXTURE_DIR`; `demo/fixtures/kits` has
+   examples. `new`: the new behaviour is there, and with `MAS_OLD_PATH=off` the old one is
+   not. `old`: the old behaviour is there. `gone`: it is gone even with `MAS_OLD_PATH=on`.
+   `new.json` describes the contract while both are served.
 
    ```sh
    export MAS_PROFILE=setup/people/NAME/owner.toml
@@ -104,7 +110,13 @@ mas init --help        # shows an example of space.toml
    mas status CONTRACT
    ```
 
-6. Show others what was verified.
+   If your own tests expect the old behaviour, take that out by hand after the first patch
+   has merged. If `mas status` names an open problem, `mas problem list` says what to do;
+   closing a problem does not put its task out again, `mas problem retry` does.
+   `mas delegate` lets a colleague's agent do an absent owner's work.
+
+6. Show others what was verified. They compare the name of the space in the report with the
+   one they expect.
 
    ```sh
    mas evidence export CONTRACT -o bundle.json
@@ -117,12 +129,12 @@ What a repository must do to take part is listed in
 | Who | Files | Also needs |
 |---|---|---|
 | Nobody online | `root/root.json` | only for `mas reissue` |
-| Whoever checks evidence | `root.pub.json` | nothing else |
+| Whoever checks evidence | `root.pub.json` | the `mas` program, nothing else |
 | The hub's machine | `hub/` | holds only hashes of tokens |
 | Whoever runs the space | `operator/` | |
 | A machine all owners trust | `runner/` | git, python3, read access to all repositories |
 | Whoever may push to a repository | `merge/REALM/` | push access; for a provider also read access to its consumers |
-| Each person, as owner | `people/NAME/owner.*` | |
+| Each person, as owner | `people/NAME/owner.*` | git, read access to their own repositories; python3 to publish kits |
 | Each person's own machine | `people/NAME/agent.*` | git, python3, read access, a logged-in agent CLI or an API key |
 
 ## Limits
@@ -131,10 +143,21 @@ What a repository must do to take part is listed in
   reach the runner's key, and code under test can cheat the test framework it runs in. The
   evidence protects against mistakes, not against an attacker. Give the runner a container
   or a machine of its own, and work only with people you trust.
+- **The same goes for each person's worker.** The agent runs your repository's tests against
+  the provider's code, and may run any Python program without asking, as you: beside your ssh
+  keys, your logins and your signing key. Use a user account or a container of its own for it.
+  `mas kit publish` runs the kit's code on the owner's machine, too.
+- **`--harness api` is limited.** The agent reads your repository and the provider's and edits
+  yours, but it cannot run tests unless you add `--allow-commands`, which lets it run anything
+  as you.
+- **Cost.** `max_turns` is 100 with `--harness api` unless set; with `claude` there is no limit
+  unless you set `max_turns` or `max_budget_usd` in the `[worker]` table of `agent.toml`.
 - **Only Python `unittest`** repositories can take part so far.
 - **Never tried:** a real model, macOS, repositories over ssh or https, a hub on the internet.
 - **No TLS.** Put the hub behind a proxy that terminates it, or use a tunnel.
-- A consumer that does not declare its dependency is not noticed.
+- A consumer that does not declare its dependency is not noticed. One whose tests pass with the
+  new version as they are cannot be proven: it costs one agent run, and then a person has to
+  decide. A breaking change without any consumer cannot be finished.
 - One hub on one SQLite file; no replication.
 - Whether a subscription may be used for unattended work is up to each provider's terms.
   API keys are the safe choice for that.

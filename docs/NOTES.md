@@ -102,12 +102,22 @@ Honest limits recorded by the red team:
 | D30 | Offline check | Evaluates the policies again instead of believing verdicts, and lists what it does not prove | A verdict is a claim of the merge actor | Keep |
 | D31 | Stopped worker | Releases its task; a killed one costs an attempt | A clean stop is no failure | Keep |
 | D32 | Change without a removal kit | `mas propose` refuses it unless told otherwise | Such a change can neither be finished nor amended | Keep |
+| D33 | Audience | Everything signed that decides something names its space; `Verifier` is bound to one space and is the only place that checks it | Statements and trust policies could be replayed between spaces with the same root key; found by review | Keep |
+| D34 | Decision not carried out | Judged again; the merge intent alone is no licence to push | Keys, consumers and questions may have changed since; found by review | Keep |
+| D35 | Repeated answers | The first complete one stands; only an owner concerned can dismiss it | Otherwise a flaky test passes in the end, and anybody could dismiss a failure | Keep |
+| D36 | Revoked owner key | Dependencies outlive it if made before the revocation was published; nothing done later counts | A consumer does not vanish with a key. Going by `distrust_from_rev = 0` would drop genuine consumers, and a removal would not wait for them | Keep |
+| D37 | Work recorded with a revoked merge key | Done again unless a merge intent is left to be decided | A record without an intent may be forged; waiting for ever told nobody | Keep |
+| D38 | Who can silence a problem | Only the role that raises it | Any participant could take a key beforehand | Keep |
+| D39 | Several contracts of one provider | One at a time per consumer | A correct adaptation to one was turned down because another was not adapted yet | Keep |
+| D40 | Consumer with nothing to adapt | One agent run, then a problem | Control and green cannot prove it, and it cost ten runs | Until question 7 is decided |
+| D41 | Breaking change without consumers | Problem instead of a removal | The removal could never be proven | Until question 8 is decided |
 
 ## How the code was built, and what that says about it
 
 Written by coding agents in layers (foundations, services, cross-crate hardening), each
 track by one implementer, then an independent adversarial reviewer, then a fix pass that
-had to reproduce every finding with a failing test first. Reviews found real defects in
+had to reproduce every finding with a failing test first. Fixes were reviewed in turn, and
+some had introduced new defects. Reviews found real defects in
 every layer, including ones that defeated the trust argument (see D16, D18). Treat an
 unreviewed change to `mas-kernel`, `mas-trust`, `mas-runner` or `mas-merge` as suspect.
 
@@ -155,6 +165,21 @@ From the scenario design's final section; defaults were assumed for v0.1.
    contract)?
 6. Which tuples need the owner's own key versus the agent's (assumed: policy and
    delegation need the owner key)?
+
+From the reviews of the prototype:
+
+7. How is a consumer settled whose tests pass with the new version as they are? Today it
+   blocks the removal until its owner adds a test that uses the changed part, or withdraws
+   the dependency. Alternatives: a signed passing run of the base without the old behaviour
+   counts as proof (cheap, but shows nothing if the tests never reach the provider); or
+   that run together with a waiver signed by the realm's owner (recommended).
+8. How does a breaking change end that nobody consumes? Today it stays open and holds up
+   later ones. Alternatives: the removal kit alone proves it (an undeclared consumer goes
+   unnoticed); or the provider's owner signs it off, with the same waiver.
+9. Is the hub's word enough for withdrawing a delegation or a dependency, or should that be
+   signed? Today whoever runs the hub could hide a withdrawal.
+10. May the merge actor re-base a patch that still applies cleanly? Today the task is put out
+    again, which costs another agent run.
 
 ## Environment notes
 
