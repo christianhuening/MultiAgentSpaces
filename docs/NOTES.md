@@ -116,6 +116,18 @@ Honest limits recorded by the red team:
 | D44 | Stolen merge intent | History decides; only the realm's merge actor calls a merge off | Any merge actor may take any intent; found by review | Until permissions are per realm |
 | D45 | Worker that is not admitted | Claims nothing and says why | It paid for 63 runs whose patches were all turned down; found by review | Keep |
 | D46 | Revoking by key id | Acts on that key only and can lower its revision | It revoked the current key instead; found by review | Keep |
+| D47 | Second framework | `go test`, asked for by the author, whose repositories are mostly in Go | A framework is an adapter plus the answer to "which files are tests"; signatures, merging and removal did not change | Keep |
+| D48 | Tests in Go | Recognised by name (`*_test.go`, `testdata`), not by directory | That is where Go has them; helpers in ordinary files are code, and a patch may change them unless the policy forbids it | Per realm, by `forbid_paths` |
+| D49 | A compile failure | Counts as failed tests; that everything compiles is a declared test of its own | It is how a Go consumer notices a removed field. Broken builds prove nothing, because listing refuses them with the old behaviour on | Keep |
+| D50 | Leaving out the old in Go | Build tag `mas_old_path_off` beside `MAS_OLD_PATH` | A struct field can only vanish at compile time | Convention; could be a setting |
+| D51 | Provider in a Go consumer's tests | Replaced in a copy of `go.mod` | A workspace or a changed `go.mod` in the checkout would be part of what is judged | Keep |
+| D52 | The consumer's own `go.mod` | Must build alone after the patch if it did before | With only the replaced provider, a consumer could merge what does not build in its own branch | Keep |
+| D53 | Results from `go test -json` | Accepted although a hostile test can write such events | The same holds for Python, where a test can change the framework; only a sandbox helps against intent | With the sandbox |
+| D54 | A build that failed, the reason in doubt | Counts as trouble of the machine: no result | A red control for a reason of the machine would be a false proof. Some real failures are asked for three times | Keep |
+| D55 | No Go on a worker's machine | The task is released, not failed | The task is not at fault; the same person on another machine can take it | Keep |
+| D56 | What Go leaves in a workspace | Removed only if new and recognised by content | A `go.work` that leads out of the repository breaks everybody's build while the tests, which ignore it, pass | Keep |
+| D57 | Trying kits and `doctor` | Use the runner's own code (`mas_runner::Trial`) | A second copy of the protocol could disagree about which tests there are | Keep |
+| D58 | Kits in Go that do not compile yet | New shape: counts as failing. Removal: warning. Old shape: refused | A typed kit cannot name a field that is not there; the merge actor has no control run for removal kits | Keep |
 
 ## How the code was built, and what that says about it
 

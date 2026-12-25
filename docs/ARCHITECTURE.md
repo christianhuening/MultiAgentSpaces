@@ -25,6 +25,7 @@ crates/
   mas-trust     keys, DSSE envelopes, in-toto statements, trust policy, realm policy, evaluation
   mas-harness   Harness trait; mock, CLI-subprocess (subscription) and API-key harnesses
   mas-vocab     typed tuple kinds <-> tuples, content-addressed blob store, git helpers
+    mas-go        runs the tests of Go modules for runner, worker and CLI
   mas-server    HTTP/JSON front end over a kernel; mas-client implements Space over HTTP
   mas-client
   mas-runner    trusted runner: executes kits, signs test-execution evidence
@@ -40,7 +41,7 @@ crates/
 ```
 
 Dependency direction: `mas-core` ← `mas-kernel`, `mas-client`, `mas-vocab`;
-`mas-trust` and `mas-harness` depend on neither kernel nor each other;
+`mas-trust`, `mas-harness` and `mas-go` depend on neither kernel nor each other;
 `mas-vocab` ← `mas-runner`, `mas-flow`, `mas-merge`, `mas-worker`; `mas-cli` depends on all.
 Everything above the kernel is written against the `Space` trait, so it runs
 in-process or over HTTP unchanged.
@@ -293,9 +294,9 @@ What it proves: the named runner identity executed those tests (by digest), agai
 that commit and that provider fixture, and observed that result. What it does not
 prove: that the tests are adequate (premise 1), or that the runner was not compromised.
 The runner's adapter keeps the code under test from faking results by accident, not on
-purpose: that code shares the test process and can change the framework. If parts of
-`unittest` are found replaced at the end, the run fails. A passing run is evidence
-against mistakes, not against a dishonest author.
+purpose: in Python that code shares the test process and can change the framework, in Go it
+can write what the framework writes. If parts of `unittest` are found replaced at the end,
+the run fails. A passing run is evidence against mistakes, not against a dishonest author.
 
 Oracle classes: `provider` (written by the contract owner), `pre-existing` (the
 consumer's own tests as they were at the base commit, taken by the runner, not by the
@@ -570,7 +571,7 @@ harness never talks to the space.
 ## 9. Runner (`mas-runner`)
 
 Claims `verify-request` tuples. For each: fetch the subject commit into a fresh
-directory; for `pre-existing` kits overlay the test directory from the base commit;
+directory; for `pre-existing` kits put the tests of the base commit in place of its own;
 materialise the provider fixture commit and set the old-path switch; run the kit
 through a **runner-owned** framework adapter (so output of the code under test is never
 read as a result; for the limits see §4.3); compute declared/executed/skipped; sign the statement; out `evidence`.
@@ -681,15 +682,25 @@ line pinning a published provider kit by manifest digest.
 
 ### 11.5 Runner contract
 
-- Runs each request in a fresh directory: export the subject commit; overlay the test
-  directory from `tests_from`; export the fixture commit beside it.
+- Runs each request in a fresh directory: export the subject commit; replace its test files
+  by those of `tests_from` or of the kit; export the fixture commit beside it. Which files are
+  tests depends on the framework (§11.9). Test files that the patch added are gone, too.
 - Environment given to tests: `MAS_FIXTURE_DIR` (provider checkout, or the subject
-  itself for provider kits), `MAS_OLD_PATH` (`on`/`off`), `PYTHONDONTWRITEBYTECODE=1`,
-  a minimal `PATH`; nothing else from the runner's environment, in particular no
-  `MAS_*` credentials.
-- Framework adapters are owned by the runner. `python-unittest`: the runner's own
-  script discovers the tests (declared), runs them and reports per-test outcomes;
-  output from the code under test is never parsed for results.
+  itself for provider kits), `MAS_OLD_PATH` (`on`/`off`), a minimal `PATH`, what the
+  framework needs (§11.9), and the variables that the runner's operator lists as `test_env`;
+  nothing else from the runner's environment, in particular no `MAS_*` credentials.
+- The table `[runner]` of the profile has `python`, `go`, `go_env` and `test_env`. `go_env` is for
+  downloading modules, such as `GOPRIVATE`; `test_env` is for tests, such as
+  `KUBEBUILDER_ASSETS`, and the code of every patch can read it. Neither is a place for a
+  password or a token, not even within a proxy's address: those belong into `~/.netrc` or the
+  ssh agent.
+- `prepare_timeout` covers fetching repositories and modules, the first build and the listing;
+  `run_timeout` covers one run, compiling included.
+- `mas_runner::Trial` runs tests once in the same way, without a space or a signature. `mas kit
+  publish` and `mas doctor` use it.
+- Framework adapters are owned by the runner and report the declared tests and the outcome of
+  each. What the code under test prints is not taken for a result unless it is made to look
+  like one on purpose (§4.3).
 - The statement follows §4.3; `discharges` is set whenever `obligation != none`;
   for `provider-verify` with a `pre-existing` kit `tests.source_commit` is the subject.
 - In `provider-verify` the declared tests are listed against the provider's **merged
@@ -779,9 +790,17 @@ same step. Usage events are summed into one `usage` tuple per run.
 - It waits up to 5 minutes for the decision on its own undecided patch before it starts
   another task in that realm, and it follows newer trust policies.
 - The environment for tests depends on the role: an adapting agent gets the provider's
-  checkout, a provider's agent its own. `../check.py` in the run directory runs the tests
-  with the old behaviour on and off, if the harness can run programs. It ends with 0 if all
-  passed, 5 if no test ran (none found, or all skipped) and 1 otherwise.
+  checkout, a provider's agent its own. A program in the run directory runs the tests with the
+  old behaviour on and off, if the harness can run programs: `../check.py` for Python,
+  `../check/run` for Go. It ends with 0 if all passed, 5 if no test ran (none found, or all
+  skipped) and 1 otherwise. For Go it is built for each run with the person's own go command. If
+  there is none, the task is released with a reason that says so, and no attempt is counted.
+- An agent in a Go repository is told about both switches for the old behaviour. If its `go.mod`
+  requires the provider's module, it is told to raise the version with `go get <module>@<commit
+  of the fixture>`, and to leave `go.mod` alone and say so if that version cannot be had.
+- A patch leaves out bytecode, swap files and what Go leaves behind: new programs built by Go,
+  new coverage profiles, and a new `go.work` that leads out of the repository. These are
+  recognised by content. Files of the base commit are never removed.
 - Workers of one person take turns in a realm: none starts anything there while another
   holds a task, even one whose delegation was taken back. If two claim at the same time,
   the earlier claim goes on and the other task is given back.
@@ -802,6 +821,61 @@ leases run out. A repeat within 200 ms counts as the first. With `--once --wait`
 that has claimed nothing gives up after that time, also if the hub never answers; what it
 has claimed it finishes. The demo works in such a directory as well; one that is kept on
 purpose has a file `keep` in it.
+
+### 11.9 Test frameworks
+
+`framework` in the `realm` tuple and in kit manifests names the adapter; `test_dir` says where
+it works.
+
+| | `python-unittest` | `go-test` |
+|---|---|---|
+| `test_dir` | a directory that has nothing but tests (default `tests`) | the directory of `go.mod` (default `.`, the root) |
+| The test files | everything below `test_dir` | below `test_dir`, every `*_test.go` and everything in a `testdata` directory |
+| `forbid_paths` unless set | `<test_dir>/**` | `**/*_test.go`, `**/testdata/**`, below `test_dir` |
+| Test ids | `module.Class.test` | `<import path>.<TestName>`, `go build ./...`, `go build -mod=readonly ./...` |
+| How the consumer gets at the provider | imports from `MAS_FIXTURE_DIR` | the provider's modules replace those in `go.mod`; other files from `MAS_FIXTURE_DIR` |
+| Old behaviour off | `MAS_OLD_PATH=off` | the same, and the build tag `mas_old_path_off` |
+
+Everything that is said about "the tests" (tree digest, archive of a kit, `tests from base`)
+is about the test files, with paths relative to `test_dir`.
+
+For Go:
+
+- The adapter is a program of the runner's (its source is in `mas-go`), built with the machine's
+  Go, 1.24 or newer, when the first request needs it, and again if a test has changed it. None
+  of the repository's code runs in its process. It calls `go test -json ./...` and reads the
+  results from the events; the output of tests goes to the log.
+- **Declared tests** are read from the source by the rules of `go test`: tests, fuzz tests
+  (with their seeds) and examples with an output, in the files that the platform builds. Hence
+  a package that does not compile still has its tests. A subtest counts for its test: one that
+  fails or is skipped makes the test failed or skipped. Of two tests with one name, in a package
+  and its external test package, the second gets the id `X#2`. A package whose `TestMain` ends
+  without running the tests has failed.
+- **The provider.** If the module requires one that is in the fixture (nested modules
+  included), the adapter works with a copy of `go.mod` in which `replace` directives point to
+  the fixture. The checkout itself is not changed. The requirements that the provider's new
+  version adds are taken in. If nothing is required from it, `go.mod` and `vendor/` are used as
+  they are. `go.work` is ignored, and no other toolchain is downloaded.
+- **Compile errors count.** `go build ./...` is a declared test of its own: all packages
+  compile, tests included, and pass vet. Tests in a package that does not compile have failed.
+  So a consumer that uses a field which is only there without the build tag has a red `control`.
+  To keep builds that are broken anyway from proving anything, listing the tests fails if
+  something does not compile with the old behaviour on; the request is given back with the
+  reason. A build that fails for another reason than the code (a module that was not
+  downloaded, no space left, a signal) ends the run without a result, as a timeout does. In
+  doubt it was the machine: a red `control` for such a reason would prove something false.
+- **The consumer's own `go.mod`.** `go build -mod=readonly ./...` is a declared test if the
+  consumer passes it before the change, and never in `provider-verify`. It builds without the
+  fixture, with the versions that `go.mod` names or with `vendor/`, but no test files. A patch
+  that uses a new field without raising the requirement would break the consumer's branch, and
+  fails here. A `replace` that leads out of the repository does not help.
+- **Network.** Before the tests are listed and run, the adapter fetches modules with the
+  runner's own environment (without its `MAS_*` variables) and `go_env`, for access to private
+  modules. No code of a repository runs then. What the go command says while it fetches is only
+  in the runner's local log, as it could have credentials in it.
+- **Environment of the tests**: `PATH` with the go command, an empty `HOME`, `GOTMPDIR`, Go's
+  caches, which all tests share, and `GOPROXY=off`, `GOSUMDB=off`, `GOWORK=off`,
+  `GOTOOLCHAIN=local`. They do not get `go_env`.
 
 ## 12. Evidence bundles
 
@@ -852,19 +926,39 @@ out of the manifest.
 
 What a repository must do to take part:
 
-1. Its tests are found by `unittest` below `test_dir`. It has no symbolic links or
-   submodules. (`python-unittest` is the only framework adapter in v0.1.)
+1. Its tests are found by `unittest` below `test_dir`, or run by `go test ./...` in `test_dir`,
+   where `go.mod` is (§11.9). It has no symbolic links or submodules. A Go repository takes part
+   with one module; nested ones are not tested.
 2. The provider's first patch keeps the old behaviour and leaves it out with
-   `MAS_OLD_PATH=off`.
-3. Consumers' tests and kits import the provider from `MAS_FIXTURE_DIR`.
+   `MAS_OLD_PATH=off`. In Go, what only the compiler can leave out, such as a field of a struct,
+   is left out with the build tag `mas_old_path_off`: a file that begins with
+   `//go:build !mas_old_path_off` declares the old and the new, another with
+   `//go:build mas_old_path_off` only the new.
+3. Consumers' tests and kits in Python import the provider from `MAS_FIXTURE_DIR`. In Go nothing
+   has to be done: the provider's module is replaced by its checkout.
 4. A consumer's tests fail against the new version with the old behaviour off; otherwise
-   its adaptation cannot be proven.
-5. A removal kit sets `MAS_OLD_PATH=on` before importing the provider and fails while the
-   old behaviour can still be had. A change without a removal kit is never finished and
-   holds up later changes of the contract.
+   its adaptation cannot be proven. In Go it is enough that something does not compile. The
+   tests themselves must not use what is to go, such as the old field: agents may not change
+   them, so the owner does that by hand once the provider's first patch has merged.
+5. A removal kit fails while the old behaviour can still be had. In Python it sets
+   `MAS_OLD_PATH=on` before importing the provider. In Go it should compile while the old
+   behaviour is there, for example by looking for a field with `reflect`, and also check
+   something that no build tag changes, such as the resource's definition. A change without a
+   removal kit is never finished and holds up later changes of the contract.
 6. After the first patch has merged and before the removal, the provider's own assertions
    about the old behaviour are taken out of its tests, by hand, on the main branch.
 7. No test is skipped, or the policy of the realm and that of every provider it consumes
    from allow it (`max_skipped`, 0 unless set): the provider's policy also judges the
    consumers' tests when the old behaviour is removed. `mas doctor` on the runner's machine
    checks this.
+
+`mas kit publish` tries a kit once. One in Go for behaviour that does not exist yet does not
+compile, which counts as failing. A removal kit in that state is published with a warning, as
+its failing proves nothing; an old-shape kit is refused. With `--against` every kit has to
+compile. In Go a field that is declared but never set is 0 and nothing complains, so a
+new-shape kit should compare the old and the new field.
+
+The reference scenario exists twice, with the same names: `demo/fixtures` in Python, and
+`demo/fixtures-go` with a Kubernetes operator that owns a custom resource, whose definition is
+the contract, and controllers that read it, reduced to what the change touches.
+

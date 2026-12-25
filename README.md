@@ -11,14 +11,18 @@ Read [Limits](#limits) before you point it at anything that matters.
 
 ## See it work
 
-You need Rust, git and python3.
+You need Rust and git, and python3 or, for the second form, Go 1.24 or newer.
 
 ```sh
 cargo run -- demo
+cargo run -- demo --language go
 ```
 
-After the build this takes about 20 seconds. Service A renames a field in its API;
-services B, C and D consume it; four people own the four repositories. The demo shows:
+
+After the build this takes about 20 seconds, in Go up to a minute or two. Service A renames a
+field in its API; services B, C and D consume it; four people own the four repositories. In Go,
+A is a Kubernetes operator that owns a custom resource, and the others are controllers that read
+it, reduced to what the change touches; no cluster is needed. The demo shows:
 
 - the change fanning out to the consumers, and the old field being removed only when all of
   them are proven, without anybody scheduling it;
@@ -64,7 +68,9 @@ mas init --help        # shows an example of space.toml
 1. Write `space.toml`: who takes part, which repositories they own, who provides and who
    consumes which contract. People who want to make their own keys run
    `mas key new owner.json` and `mas key new agent.json`, and give you the public halves
-   that `mas key show` prints.
+      that `mas key show` prints. A repository says with `framework` how its tests run:
+   `python-unittest`, the default, or `go-test`. For Go, `test_dir` is the directory of
+   `go.mod`, the root unless set.
 2. Make the setup and take the root key offline. `setup/HANDOUT.txt` says who gets which file.
 
    ```sh
@@ -80,6 +86,8 @@ mas init --help        # shows an example of space.toml
    mas --profile setup/runner/runner.toml doctor
    ```
 
+   `doctor` on the runner's machine runs the tests of all repositories once; building Go
+   repositories for the first time can take minutes.
    Owners whose files are not in `setup` run `mas --profile owner.toml apply space.toml`.
    The hub and the actors of step 4 run until you stop them; give each a terminal or a
    service.
@@ -100,6 +108,12 @@ mas init --help        # shows an example of space.toml
    examples. `new`: the new behaviour is there, and with `MAS_OLD_PATH=off` the old one is
    not. `old`: the old behaviour is there. `gone`: it is gone even with `MAS_OLD_PATH=on`.
    `new.json` describes the contract while both are served.
+
+   For Go a kit has `*_test.go` files and `testdata` directories only and is laid out like the
+   module: `kits/new/prices/price_test.go` becomes `prices/price_test.go`. The build tag
+   `mas_old_path_off` stands beside `MAS_OLD_PATH=off` for what only the compiler can leave out.
+   `mas kit publish --help` has the details, `demo/fixtures-go/kits` has examples.
+
 
    ```sh
    export MAS_PROFILE=setup/people/NAME/owner.toml
@@ -133,10 +147,10 @@ What a repository must do to take part is listed in
 | Whoever checks evidence | `root.pub.json` | the `mas` program, nothing else |
 | The hub's machine | `hub/` | holds only hashes of tokens |
 | Whoever runs the space | `operator/` | |
-| A machine all owners trust | `runner/` | git, python3, read access to all repositories |
+| A machine all owners trust | `runner/` | git, python3 or Go, read access to all repositories and to private Go modules |
 | Whoever may push to a repository | `merge/REALM/` | push access; for a provider also read access to its consumers |
-| Each person, as owner | `people/NAME/owner.*` | git, read access to their own repositories; python3 to publish kits |
-| Each person's own machine | `people/NAME/agent.*` | git, python3, read access, a logged-in agent CLI or an API key |
+| Each person, as owner | `people/NAME/owner.*` | git, read access to their own repositories; python3 or Go to publish kits |
+| Each person's own machine | `people/NAME/agent.*` | git, python3 or Go, read access, a logged-in agent CLI or an API key |
 
 ## Limits
 
@@ -145,16 +159,19 @@ What a repository must do to take part is listed in
   evidence protects against mistakes, not against an attacker. Give the runner a container
   or a machine of its own, and work only with people you trust.
 - **The same goes for each person's worker.** The agent runs your repository's tests against
-  the provider's code, and may run any Python program without asking, as you: beside your ssh
-  keys, your logins and your signing key. Use a user account or a container of its own for it.
+  the provider's code, and may run python3, go and gofmt without asking, and with them any
+  program, as you: beside your ssh keys, your logins and your signing key. Use a user account
+  or a container of its own for it.
   `mas kit publish` runs the kit's code on the owner's machine, too.
 - **`--harness api` is limited.** The agent reads your repository and the provider's and edits
   yours, but it cannot run tests unless you add `--allow-commands`, which lets it run anything
   as you.
 - **Cost.** `max_turns` is 100 with `--harness api` unless set; with `claude` there is no limit
   unless you set `max_turns` or `max_budget_usd` in the `[worker]` table of `agent.toml`.
-- **Only Python `unittest`** repositories can take part so far.
-- **Never tried:** a real model, macOS, repositories over ssh or https, a hub on the internet.
+- **Only Python's `unittest` and `go test`.** A Go repository takes part with one module, without
+  build tags of its own, and with Go 1.24 or newer.
+- **Never tried:** a real model, macOS, repositories over ssh or https, private Go modules, a hub
+  on the internet.
 - **No TLS.** Put the hub behind a proxy that terminates it, or use a tunnel.
 - A consumer that does not declare its dependency is not noticed. One whose tests pass with the
   new version as they are cannot be proven: it costs one agent run, and then a person has to
@@ -171,4 +188,5 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-The tests need no network and no model. [CLAUDE.md](CLAUDE.md) has the conventions.
+The tests need python3 and Go, but no network and no model; `MAS_TEST_WITHOUT_GO=1` leaves
+out those that need Go. [CLAUDE.md](CLAUDE.md) has the conventions.
