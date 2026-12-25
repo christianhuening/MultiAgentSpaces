@@ -62,6 +62,40 @@ pub fn write(root: &Path, files: &str) {
     }
 }
 
+/// A test that listens on a socket in its own directory, and says which that is in a file. The
+/// system allows a path of 107 characters.
+pub const SERVES: &str = r#"
+-- serves/a_test.go --
+package serves
+
+import (
+	"net"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestServesOnASocket(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "server.sock")
+	os.WriteFile(os.Getenv("SEEN_IN"), []byte(path), 0o600)
+	l, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.Close()
+}
+"#;
+
+/// Holds the path that the test in [`SERVES`] had for its socket against that of `go test` alone,
+/// and sees that nothing is left of it.
+pub fn served_in(file: &Path) {
+    let path = std::fs::read_to_string(file).unwrap();
+    let (dir, _) = path.split_once("/TestServesOnASocket").unwrap();
+    let usual = std::env::temp_dir().as_os_str().len();
+    assert!(dir.len() <= usual + 40, "{path}");
+    assert!(!Path::new(dir).exists(), "{path}");
+}
+
 /// Evidence as a merge actor sees it: read from the space and verified.
 pub struct Seen {
     pub tuple: Typed<Evidence>,
@@ -129,6 +163,38 @@ impl Setup {
         let new = Realm { go, ..new };
         self.declare(owner, &new).await;
         self.moved.insert(realm.into(), (new, head));
+    }
+
+    /// Adds to the repository of a realm that has moved what no patch can: symbolic links, each
+    /// with what it leads to, and submodules.
+    pub fn add_links(&mut self, realm: &str, links: &[(&str, &str)], submodules: &[&str]) {
+        let (new, head) = self.moved.get_mut(realm).unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let who = ["-c", "user.name=t", "-c", "user.email=t@localhost"];
+            let out = Command::new("git")
+                .current_dir(work.path())
+                .args(who)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        git(&["clone", "-q", new.repo_url.as_str(), "."]);
+        for (link, target) in links {
+            let link = work.path().join(link);
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(target, link).unwrap();
+        }
+        git(&["add", "-A"]);
+        for dir in submodules {
+            let entry = format!("160000,{},{dir}", "1".repeat(40));
+            git(&["update-index", "--add", "--cacheinfo", &entry]);
+        }
+        git(&["commit", "-qm", "links"]);
+        git(&["push", "-q", "origin", "HEAD"]);
+        *head = CommitId::new(git(&["rev-parse", "HEAD"])).unwrap();
     }
 
     async fn declare(&self, owner: &str, new: &Realm) {

@@ -8,8 +8,8 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use common::{adapter, files, launcher, write, World};
-use mas_go::{Check, Go, Settings, CHECK, OWN_GO_MOD};
+use common::{adapter, files, launcher, served_in, write, World, SERVES};
+use mas_go::{Check, Go, Settings, CHECK, NOT_ALONE, OWN_GO_MOD, TESTS_NOT_ALONE, USES_GONE};
 
 const CONSUMER: &str = r#"
 -- go.mod --
@@ -144,7 +144,9 @@ fn run(world: &World, args: &[&str]) -> (i32, String) {
     let output = program(world, args).output().unwrap();
     let after = (files(&world.consumer()), files(&world.provider()));
     assert_eq!(before, after, "a checkout was changed");
-    let left: Vec<_> = files(&world.path("check")).into_keys().collect();
+    let mut left: Vec<_> = files(&world.path("check")).into_keys().collect();
+    let gone = Path::new(USES_GONE).file_name().map(Path::new);
+    left.retain(|file| Some(file.as_path()) != gone);
     assert_eq!(left, [Path::new("run"), Path::new("settings.json")]);
     let mut said = String::from_utf8(output.stdout).unwrap();
     said.push_str(std::str::from_utf8(&output.stderr).unwrap());
@@ -257,14 +259,18 @@ async fn an_agent_has_to_name_a_newer_version() {
         return;
     };
     let world = World::new(adapter, CONSUMER, PROVIDER).with_proxy();
-    let version = |fields: &str| {
+    let version = |fields: &str, values: &str| {
         format!(
             "-- go.mod --\nmodule example.com/prov\n\ngo 1.24\n-- item.go --\npackage prov\n\n\
-             type Item struct{{ {fields} int }}\n\nfunc Get() (i Item) {{ return }}\n"
+             type Item struct{{ {fields} int }}\n\nfunc Get() Item {{ return Item{{{values}}} }}\n"
         )
     };
-    world.publish("example.com/prov", "v1.0.0", &version("Qty"));
-    world.publish("example.com/prov", "v1.1.0", &version("Qty, Quantity"));
+    world.publish("example.com/prov", "v1.0.0", &version("Qty", "5"));
+    world.publish(
+        "example.com/prov",
+        "v1.1.0",
+        &version("Qty, Quantity", "5, 5"),
+    );
     world.go(&["mod", "tidy"]);
     // Conversions of the person's own must not change what the base is.
     write(&world.consumer(), "-- .gitattributes --\n*.go ident\n");
@@ -308,6 +314,230 @@ async fn an_agent_has_to_name_a_newer_version() {
         &said,
         &["FAILED go.mod takes from the provider: example.com/prov\n"],
     );
+}
+
+/// What does not show when it is built: a field of something that comes as JSON, for example.
+#[tokio::test]
+async fn an_agent_has_to_pass_the_tests_with_the_version_it_names() {
+    let Some(adapter) = adapter().await else {
+        return;
+    };
+    let consumer = r#"
+-- go.mod --
+module example.com/cons
+
+go 1.24
+
+require example.com/prov v1.0.0
+-- a.go --
+package cons
+
+import (
+	"strings"
+
+	"example.com/prov"
+)
+
+func Has(field string) bool { return strings.Contains(prov.Get(), field) }
+
+const Field = "cents"
+-- a_test.go --
+package cons
+
+import "testing"
+
+func TestAmount(t *testing.T) {
+	if !Has(Field) {
+		t.Errorf("there is no %s in it", Field)
+	}
+}
+"#;
+    let provider = |answer: &str| {
+        format!(
+            "-- go.mod --\nmodule example.com/prov\n\ngo 1.24\n-- get.go --\npackage prov\n\n\
+             func Get() string {{ return \"{answer}\" }}\n"
+        )
+    };
+    let world = World::new(adapter, consumer, &provider("amount cents")).with_proxy();
+    world.publish("example.com/prov", "v1.0.0", &provider("cents"));
+    world.publish("example.com/prov", "v1.1.0", &provider("cents amount"));
+    world.go(&["mod", "tidy"]);
+    run_dir(&world, &adapter.go, &settings(&world)).await;
+    let (status, said) = run(&world, &[]);
+    assert_eq!(status, 0, "{said}");
+
+    let adapted = consumer.replace("Field = \"cents\"", "Field = \"amount\"");
+    let adapted = &adapted[adapted.find("-- a.go").unwrap()..];
+    write(&world.consumer(), adapted);
+    let (status, said) = run(&world, &[]);
+    assert_eq!(status, 1, "{said}");
+    says(
+        &said,
+        &[
+            "== tests with MAS_OLD_PATH=on\n",
+            "1 passed, 0 failed, 0 skipped\n",
+            "== tests with MAS_OLD_PATH=off\n",
+            TESTS_NOT_ALONE,
+            "with example.com/prov v1.0.0, which go.mod names:\nexample.com/cons.TestAmount\n",
+            "go.mod has to require a version of the provider that has what they need",
+            "there is no amount in it",
+            &format!("FAILED {OWN_GO_MOD}\n"),
+            "1 passed, 1 failed, 0 skipped\n",
+            "== some tests failed\n",
+        ],
+    );
+    assert!(!said.contains(NOTE) && !said.contains(NOT_ALONE), "{said}");
+    assert_eq!(said.matches(TESTS_NOT_ALONE).count(), 1, "{said}");
+    // Whoever only asks for one half gets that.
+    let (status, said) = run(&world, &["off"]);
+    assert_eq!(status, 0, "{said}");
+
+    world.go(&["get", "example.com/prov@v1.1.0"]);
+    let (status, said) = run(&world, &[]);
+    assert_eq!(status, 0, "{said}");
+
+    // A runner does not look either if the branch did not build alone before.
+    let go_mod = "-- go.mod --\nmodule example.com/cons\n\ngo 1.24\n\n\
+                  require example.com/prov v1.0.0\n";
+    write(&world.consumer(), consumer);
+    std::fs::remove_file(world.consumer().join("go.sum")).unwrap();
+    run_dir(&world, &adapter.go, &settings(&world)).await;
+    write(&world.consumer(), &format!("{adapted}{go_mod}"));
+    world.go(&["mod", "tidy"]);
+    let (status, said) = run(&world, &[]);
+    assert_eq!(status, 0, "{said}");
+}
+
+/// Then the agent has done all it can, and the worker can tell whose turn it is.
+#[tokio::test]
+async fn an_agent_is_told_if_it_is_the_tests_that_use_what_is_gone() {
+    let Some(adapter) = adapter().await else {
+        return;
+    };
+    let test = "-- old_test.go --\npackage cons\n\nimport (\n\t\"testing\"\n\n\
+                \t\"example.com/prov\"\n)\n\n\
+                func TestOld(t *testing.T) { _ = prov.Item{Qty: 1} }\n";
+    let world = World::new(adapter, &format!("{CONSUMER}{test}"), PROVIDER).with_proxy();
+    run_dir(&world, &adapter.go, &settings(&world)).await;
+    let gone = world.path(USES_GONE);
+    // First the code has to compile.
+    let (status, said) = run(&world, &[]);
+    assert_eq!(status, 1, "{said}");
+    assert!(!gone.exists() && !said.contains("Not for you"), "{said}");
+
+    write(&world.consumer(), ADAPTED);
+    let (status, said) = run(&world, &[]);
+    assert_eq!(status, 1, "{said}");
+    let complaint = "old_test.go:9:44: unknown field Qty in struct literal of type prov.Item";
+    says(
+        &said,
+        &[
+            "== tests with MAS_OLD_PATH=off\n",
+            "FAILED go vet ./...\n",
+            "0 passed, 4 failed, 0 skipped\n",
+            "Not for you to mend: these tests use what the provider no longer has",
+            complaint,
+            "== some tests failed\n",
+        ],
+    );
+    assert!(!said.contains("FAILED go build ./..."), "{said}");
+    let told = std::fs::read_to_string(&gone).unwrap();
+    assert!(
+        told.contains(complaint) && !told.contains("Not for"),
+        "{told}"
+    );
+
+    // It is about the last time.
+    let (status, said) = run(&world, &["on"]);
+    assert_eq!(status, 0, "{said}");
+    assert!(!gone.exists());
+}
+
+/// Whoever runs the worker can give it more time, and has to know where.
+#[tokio::test]
+async fn it_is_told_where_the_time_limit_comes_from() {
+    let Some(adapter) = adapter().await else {
+        return;
+    };
+    let files = "-- a_test.go --\npackage cons\n\nimport (\n\t\"testing\"\n\t\"time\"\n)\n\n\
+                 func TestSleeps(t *testing.T) { time.Sleep(time.Hour) }\n";
+    let world = World::new(adapter, files, PROVIDER).with_proxy();
+    let check = Check {
+        seconds: 10,
+        ..settings(&world)
+    };
+    run_dir(&world, &adapter.go, &check).await;
+    let (status, said) = run(&world, &["on"]);
+    assert_eq!(status, 1, "{said}");
+    says(
+        &said,
+        &[
+            "There is no time left after 10s.\n",
+            "the tests could not be run to the end: the tests took too long\n",
+            "The limit of 10 s for each step is run_timeout in the table [worker] of the profile",
+            "== some tests failed\n",
+        ],
+    );
+}
+
+/// The same that a runner turns down, as it knows the state before the change as well.
+#[tokio::test]
+async fn an_agent_has_to_go_on_using_the_provider() {
+    let Some(adapter) = adapter().await else {
+        return;
+    };
+    let uses = "go.mod takes from the provider: example.com/prov";
+    let world = World::new(adapter, CONSUMER, PROVIDER).with_proxy();
+    let whole = "-- go.mod --\nmodule example.com/prov\n\ngo 1.24\n-- item.go --\npackage prov\n\n\
+                 type Item struct{ Qty, Quantity int }\n\n\
+                 func Get() (i Item) { return Item{5, 5} }\n";
+    world.publish("example.com/prov", "v1.0.0", whole);
+    world.go(&["mod", "tidy"]);
+    run_dir(&world, &adapter.go, &settings(&world)).await;
+    write(&world.consumer(), ADAPTED);
+    let (status, said) = run(&world, &[]);
+    assert_eq!(status, 0, "{said}");
+
+    // Its old code is copied, and what tests import does not count for the code.
+    let copied = "-- a.go --\npackage cons\n\nvar X = 5\n";
+    let test = "-- b/b_test.go --\npackage b\n\nimport _ \"example.com/prov\"\n";
+    for (test, why) in [("", "Nothing of the provider's"), (test, "Only tests use")] {
+        write(&world.consumer(), &format!("{copied}{test}"));
+        let (status, said) = run(&world, &[]);
+        assert_eq!(status, 1, "{said}");
+        says(
+            &said,
+            &[why, &format!("FAILED {uses}\n"), "some tests failed"],
+        );
+        assert!(!said.contains(NOTE), "{said}");
+    }
+
+    // Or all of it, under its own name.
+    std::fs::remove_dir_all(world.consumer().join("b")).unwrap();
+    let go_mod = std::fs::read_to_string(world.consumer().join("go.mod")).unwrap();
+    write(
+        &world.consumer(),
+        &format!(
+            "{ADAPTED}-- go.mod --\n{go_mod}\nreplace example.com/prov => ./copy\n\
+             -- copy/a.go --\npackage prov\n\ntype Item struct{{ Quantity int }}\n\n\
+             func Get() Item {{ return Item{{5}} }}\n-- copy/go.mod --\nmodule example.com/prov\n"
+        ),
+    );
+    let (status, said) = run(&world, &[]);
+    assert_eq!(status, 1, "{said}");
+    let why = "go.mod has a replace for a module of the provider's: example.com/prov => ./copy";
+    says(&said, &[NOTE, why, &format!("FAILED {OWN_GO_MOD}\n")]);
+
+    // Nobody has to do more than before.
+    let world = World::new(adapter, CONSUMER, PROVIDER).with_proxy();
+    write(&world.consumer(), &format!("{copied}{test}"));
+    run_dir(&world, &adapter.go, &settings(&world)).await;
+    write(
+        &world.consumer(),
+        "-- a.go --\npackage cons\n\nvar X = 2 + 3\n",
+    );
+    let (status, said) = run(&world, &[]);
+    assert_eq!(status, 0, "{said}");
 }
 
 /// The person's environment is the way to their clusters and accounts. What an agent has written
@@ -419,6 +649,29 @@ func TestCluster(t *testing.T) { t.Fail() }
     let bin = adapter.go.program().parent().unwrap().display().to_string();
     assert!(said.contains("PATH is ") && said.contains(&bin), "{said}");
     assert!(said.contains("/usr/local/bin:/usr/bin:/bin"), "{said}");
+}
+
+/// The directory of a test may be 40 characters longer than with `go test`. The worker needs up to
+/// 26 of them for that of the run: `/tmp/`, a name with something random, and another one.
+#[tokio::test]
+async fn tests_of_an_agent_can_listen_on_a_socket_too() {
+    let Some(adapter) = adapter().await else {
+        return;
+    };
+    let files = SERVES.replace("l.Close()", "l.Close()\n\tt.Fail()");
+    let world = World::new(adapter, &files, PROVIDER).with_proxy();
+    run_dir(&world, &adapter.go, &settings(&world)).await;
+    let (_, said) = run(&world, &["on"]);
+    says(
+        &said,
+        &[
+            "listens on ",
+            "FAILED example.com/cons/serves.TestServesOnASocket\n",
+        ],
+    );
+    let dirs = served_in(&said);
+    let above = world.path(".").as_os_str().len() - "/.".len();
+    assert!(dirs[0].len() - above <= "/tmp".len() + 40 - 26, "{dirs:?}");
 }
 
 /// The worker stops its agent, with everything that it has started, by signals.

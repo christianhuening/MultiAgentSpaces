@@ -5,9 +5,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::PoisonError;
 use std::time::Duration;
 
-use mas_go::{Alone, Answer, Go, GoError, Mode, Options, OwnGoMod, OWN_GO_MOD};
+use mas_go::{
+    Absence, Alone, Answer, Go, GoError, Missing, Mode, Options, OwnGoMod, COMPILES, OWN_GO_MOD,
+    TESTS_COMPILE,
+};
 use mas_trust::{Digest, OnOff, TestExecution};
 use mas_vocab::{Framework, TestFiles};
 use serde::Deserialize;
@@ -19,6 +23,9 @@ use crate::process::{self, Captured};
 const REPORT_LIMIT: usize = 16 * 1024 * 1024;
 /// Most characters of what was printed that a reason ends with.
 const TAIL: usize = 600;
+/// Most modules that a reason names, and most characters of each.
+const NAMED: usize = 3;
+const NAME: usize = 150;
 
 /// The program that lists and runs `unittest` tests. How to talk to it is said at its
 /// beginning.
@@ -42,6 +49,14 @@ pub(crate) struct Sandbox {
     pub(crate) timeout: Duration,
     pub(crate) log_limit: usize,
     pub(crate) go_adapter: Mutex<Option<GoAdapter>>,
+    pub(crate) notes: std::sync::Mutex<Notes>,
+}
+
+/// What the adapter tells about the settings of this machine. It does so again in every run.
+#[derive(Debug, Default)]
+pub(crate) struct Notes {
+    known: BTreeSet<String>,
+    new: Vec<String>,
 }
 
 /// The program that runs Go's tests, built with the Go that was found.
@@ -72,11 +87,102 @@ pub(crate) struct Target<'a> {
 pub(crate) struct Listing {
     /// The ids of its tests, sorted.
     pub(crate) tests: Vec<String>,
-    /// The compiler's messages, if it does not compile. Only for Go.
-    pub(crate) broken: Option<String>,
+    /// If it does not compile. Only for Go.
+    pub(crate) broken: Option<Broken>,
     /// How it builds without the provider's checkout, if [`OwnGoMod::Ask`] asked for that.
     pub(crate) alone: Option<Alone>,
     pub(crate) seen: Seen,
+}
+
+/// What is wrong with a checkout that does not compile.
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct Broken {
+    /// What the compiler says, or vet.
+    pub(crate) text: String,
+    /// Whether it is only about tests: [`COMPILES`] would pass.
+    pub(crate) compiles: bool,
+    /// Whether nobody got as far as looking for tests, as `go.mod` cannot be read, for example.
+    pub(crate) tests_unknown: bool,
+    /// Whether everything is in order without the provider's checkout, if [`OwnGoMod::Ask`] asked for
+    /// that and there is something of the provider's.
+    pub(crate) alone: Option<Answer>,
+}
+
+/// What fetching could not get, each with the reason. It need not matter.
+#[derive(Debug, Default)]
+pub(crate) struct Fetched {
+    pub(crate) missing: Vec<Missing>,
+    /// What was printed about it. Not for everybody, see [`AdapterError::Fetching`].
+    pub(crate) said: String,
+}
+
+/// Modules without which something cannot be told, as they are not on this machine. That says
+/// nothing about the code under test, unless they are nowhere else either.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Lack {
+    /// The test that needs them: one of [`COMPILES`], [`TESTS_COMPILE`] and [`OWN_GO_MOD`].
+    pub(crate) test: String,
+    /// Empty if nobody knows which they are.
+    pub(crate) modules: Vec<Missing>,
+}
+
+impl Lack {
+    /// With the reasons that fetching has found.
+    pub(crate) fn explained_by(self, fetched: &[Missing]) -> Self {
+        let modules = self.modules.into_iter();
+        Lack {
+            modules: modules.map(|m| m.explained_by(fetched)).collect(),
+            ..self
+        }
+    }
+
+    /// Whether it is known of all that they do not exist.
+    pub(crate) fn is_nowhere(&self) -> bool {
+        let is_nowhere = |m: &Missing| m.reason == Some(Absence::NoSuchVersion);
+        !self.modules.is_empty() && self.modules.iter().all(is_nowhere)
+    }
+
+    /// The first modules, with the reasons. Fit to be shown to anybody.
+    pub(crate) fn named(&self) -> String {
+        let cut = |m: &Missing| {
+            let short = |text: &str| text.chars().take(NAME).collect::<String>();
+            let (module, version) = (short(&m.module), short(&m.version));
+            let reason = m.reason;
+            mas_vocab::one_line(
+                &Missing {
+                    module,
+                    version,
+                    reason,
+                }
+                .to_string(),
+            )
+        };
+        let named: Vec<String> = self.modules.iter().take(NAMED).map(cut).collect();
+        match self.modules.len() {
+            0 => "nobody can tell here which".into(),
+            n if n > NAMED => format!("{} and {} more", named.join("; "), n - NAMED),
+            _ => named.join("; "),
+        }
+    }
+}
+
+impl std::fmt::Display for Lack {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let what = match self.test.as_str() {
+            TESTS_COMPILE => "the tests need",
+            OWN_GO_MOD => "to see whether it builds with its own go.mod takes",
+            _ => "the code needs",
+        };
+        let named = self.named();
+        write!(f, "{what} modules that this runner does not have: {named}.")?;
+        if !self.is_nowhere() {
+            f.write_str(
+                " Whoever runs it has to give it access: for private ones GOPRIVATE, in its \
+                 environment or in go_env, and what git or the proxy asks for. Its log says more.",
+            )?;
+        }
+        Ok(())
+    }
 }
 
 /// What listing notices about tests in Go, for people.
@@ -86,6 +192,8 @@ pub(crate) struct Seen {
     pub(crate) ignored: Vec<String>,
     /// Those in packages whose tests the realm leaves out.
     pub(crate) left_out: Vec<String>,
+    /// Directories of other modules in the repository that have tests, seen from its root.
+    pub(crate) nested: Vec<String>,
     /// Mistakes in the others that no change of other files can mend.
     pub(crate) hopeless: Vec<String>,
     /// Whether a package with tests uses the provider, itself or through others.
@@ -116,6 +224,10 @@ pub(crate) enum AdapterError {
         late: bool,
         output: String,
     },
+    /// Nobody can tell what the tests are, or whether they compile. What was printed is about the
+    /// same, and shown to those who may see it.
+    #[error("no test can be run: {lack}")]
+    Lacking { lack: Lack, output: String },
     #[error("the tests cannot be listed ({why}): {}", end_of(.output, TAIL))]
     Listing {
         why: String,
@@ -142,7 +254,7 @@ struct Line {
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "event", rename_all = "lowercase")]
+#[serde(tag = "event", rename_all = "snake_case")]
 enum Event {
     /// The adapter is up. From here on code under test may have run.
     Ready,
@@ -162,10 +274,21 @@ enum Event {
         tests: Vec<String>,
         text: String,
     },
-    /// A listing found that the subject does not compile.
-    Broken {
+    /// Something about the settings of this machine, for people.
+    Note {
         text: String,
     },
+    /// Modules that are not on this machine. If nobody can tell a test without them, it says which.
+    Missing {
+        test: Option<String>,
+        modules: Vec<Missing>,
+    },
+    /// What the compiler says of tests that use what the provider has no longer.
+    UsesGone {
+        text: String,
+    },
+    /// A listing found that the subject does not compile.
+    Broken(Broken),
     /// How it builds without the provider's checkout, also for a listing.
     Alone(Alone),
     /// What else a listing has noticed.
@@ -187,7 +310,12 @@ pub(crate) struct Report {
     outcomes: BTreeMap<String, Outcome>,
     started: BTreeSet<String>,
     why: Vec<(Vec<String>, String)>,
-    broken: Option<String>,
+    notes: Vec<String>,
+    /// Without a test that needs them.
+    missing: Vec<Missing>,
+    lack: Option<Lack>,
+    uses_gone: Option<String>,
+    broken: Option<Broken>,
     alone: Option<Alone>,
     seen: Seen,
     timeout: bool,
@@ -216,7 +344,9 @@ impl Report {
         if line.token != token {
             return Err("a line has the wrong token".into());
         }
-        if self.done || self.timeout {
+        // Without a module there is no more to tell, unless it is only for the module's own go.mod.
+        let gave_up = matches!(&self.lack, Some(lack) if lack.test != OWN_GO_MOD);
+        if self.done || self.timeout || gave_up {
             return Err("there are lines after the end".into());
         }
         let known = |test: &String| match &self.discovered {
@@ -241,6 +371,9 @@ impl Report {
             }
             Event::Result { test, outcome } => {
                 known(&test)?;
+                if self.lack.as_ref().is_some_and(|lack| lack.test == test) {
+                    return Err(format!("{test:?} has a result, but needs modules"));
+                }
                 self.outcomes
                     .entry(test)
                     .and_modify(|o| *o = outcome.max(*o))
@@ -250,7 +383,34 @@ impl Report {
                 tests.iter().try_for_each(known)?;
                 self.why.push((tests, text));
             }
-            Event::Broken { text } if self.discovered.is_some() => self.broken = Some(text),
+            Event::Note { text } if self.ready => self.notes.push(text),
+            Event::Missing {
+                test: None,
+                modules,
+            } if self.ready && self.discovered.is_none() => self.missing.extend(modules),
+            Event::Missing {
+                test: Some(test),
+                modules,
+            } if self.ready && self.lack.is_none() => {
+                match test.as_str() {
+                    // Perhaps there are no tests yet.
+                    COMPILES | TESTS_COMPILE => {}
+                    OWN_GO_MOD => known(&test)?,
+                    _ => return Err(format!("{test:?} needs no modules")),
+                }
+                if self.outcomes.contains_key(&test) {
+                    return Err(format!("{test:?} has a result, but needs modules"));
+                }
+                self.lack = Some(Lack { test, modules });
+            }
+            // Otherwise it is the code, and nobody can tell yet.
+            Event::UsesGone { text }
+                if self.outcomes.get(COMPILES) == Some(&Outcome::Passed)
+                    && self.outcomes.get(TESTS_COMPILE) == Some(&Outcome::Failed) =>
+            {
+                self.uses_gone = Some(text);
+            }
+            Event::Broken(broken) if self.discovered.is_some() => self.broken = Some(broken),
             Event::Alone(alone) if self.discovered.is_some() => self.alone = Some(alone),
             Event::Seen(seen) if self.discovered.is_some() => self.seen = seen,
             Event::Replaced { what } => return Err(format!("the tested code replaced {what}")),
@@ -259,6 +419,15 @@ impl Report {
             _ => return Err("the events are out of order".into()),
         }
         Ok(())
+    }
+
+    /// Whether it says something that only the adapter for Go has to say. That for Python shares
+    /// its process with the code under test, which could have a request given back for ever.
+    fn is_about_go(&self) -> bool {
+        self.lack.is_some()
+            || !self.missing.is_empty()
+            || !self.notes.is_empty()
+            || self.uses_gone.is_some()
     }
 }
 
@@ -271,16 +440,27 @@ pub(crate) struct Run {
     /// Whether it also had to see that the subject builds with its own go.mod, which is not
     /// among the declared tests.
     pub(crate) own_go_mod: bool,
+    /// What the compiler says if only tests keep it from compiling, as they use what the provider
+    /// has no longer. No patch can mend that.
+    pub(crate) uses_gone: Option<String>,
+    /// If this machine lacks something. Then the run shows nothing, until it is decided what
+    /// that means: [`Self::lacks`] or [`Self::does_not_tell`].
+    pub(crate) lack: Option<Lack>,
     /// What went wrong apart from failing tests.
     pub(crate) problem: Option<Problem>,
     pub(crate) output: Captured,
+    /// What this crate has to add to the output, for people.
+    pub(crate) remarks: Vec<String>,
 }
 
 /// Why a run does not count as passed whatever its tests say.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Problem {
     /// The subject did not even compile before the change.
-    Broken,
+    Broken {
+        /// It is only tests that do not, or that vet objects to.
+        only_tests: bool,
+    },
     /// It was killed at the timeout.
     Timeout,
     /// The process ended before the adapter was finished.
@@ -296,7 +476,12 @@ pub(crate) enum Problem {
 impl std::fmt::Display for Problem {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Problem::Broken => f.write_str("it does not compile without the change either"),
+            Problem::Broken { only_tests: false } => {
+                f.write_str("it does not compile without the change either")
+            }
+            Problem::Broken { only_tests: true } => {
+                f.write_str("go vet objects to it without the change too, as go test does")
+            }
             Problem::Timeout => f.write_str("killed at the timeout"),
             Problem::Exited(status) => write!(f, "the process ended early ({status})"),
             Problem::Report(why) => write!(f, "the report cannot be trusted: {why}"),
@@ -310,7 +495,7 @@ impl Problem {
     /// The failed pseudo-test that stands for it. No run can pass it.
     fn test_id(&self) -> &'static str {
         match self {
-            Problem::Broken => TestExecution::BROKEN,
+            Problem::Broken { .. } => TestExecution::BROKEN,
             Problem::Timeout => TestExecution::TIMED_OUT,
             Problem::Exited(_) => TestExecution::EXITED,
             Problem::Report(_) => "mas-runner:report",
@@ -364,20 +549,39 @@ impl Report {
 }
 
 impl Run {
-    /// The verdict on a subject that did not compile before the change, `why` being what the
-    /// compiler says. There is no use in running its tests: that they fail shows nothing.
-    pub(crate) fn of_broken(why: &str) -> Self {
+    /// The verdict on a subject that did not compile before the change. There is no use in running
+    /// its tests: that they fail shows nothing.
+    pub(crate) fn of_broken(broken: &Broken) -> Self {
         let mut run = Run {
             outcomes: BTreeMap::new(),
             why: Vec::new(),
             own_go_mod: false,
+            uses_gone: None,
+            lack: None,
             problem: None,
             output: Captured {
-                bytes: why.into(),
+                bytes: broken.text.as_str().into(),
                 truncated: false,
             },
+            remarks: Vec::new(),
         };
-        run.fail(Problem::Broken);
+        run.fail(Problem::Broken {
+            only_tests: broken.compiles,
+        });
+        // So that people can be told where to look.
+        if broken.compiles {
+            run.outcomes.insert(COMPILES.into(), Outcome::Passed);
+        }
+        let (outcome, says) = match broken.alone {
+            Some(Answer::Yes) => (Outcome::Passed, "everything is in order"),
+            Some(Answer::No) => (Outcome::Failed, "it is no better"),
+            Some(Answer::Unknown) | None => return run,
+        };
+        let id = TestExecution::BUILDS_ALONE;
+        run.outcomes.insert(id.into(), outcome);
+        run.remarks.push(format!(
+            "With its own go.mod, without the provider's checkout, {says}."
+        ));
         run
     }
 
@@ -399,9 +603,14 @@ impl Run {
         };
         let is_expected = |t: &String| declared.contains(t) || own_go_mod && t == OWN_GO_MOD;
         let mut outcomes = report.outcomes;
+        let is_sound = report.violation.is_none();
+        let lack = report.lack.filter(|_| is_sound);
+        let gave_up = lack.is_some() && !report.done && !report.timeout;
         let problem = if let Some(why) = report.violation {
             outcomes.clear();
             Some(Problem::Report(why))
+        } else if gave_up {
+            None
         } else if !report.done {
             // The test it was in the middle of did not pass, but did not fail either.
             for test in report.started {
@@ -411,7 +620,10 @@ impl Run {
             }
             let exit = exit.filter(|_| !report.timeout);
             Some(exit.map_or(Problem::Timeout, Problem::Exited))
-        } else if discovered.iter().any(|t| !outcomes.contains_key(t)) {
+        } else if discovered
+            .iter()
+            .any(|t| !outcomes.contains_key(t) && lack.as_ref().map_or(true, |l| l.test != *t))
+        {
             Some(Problem::Report("a test has no result".into()))
         } else if !discovered.iter().all(is_expected)
             || discovered.len() != declared.len() + usize::from(own_go_mod)
@@ -424,9 +636,17 @@ impl Run {
             outcomes,
             why: report.why,
             own_go_mod,
+            uses_gone: report.uses_gone.filter(|_| is_sound),
+            lack,
             problem: None,
             output: Captured::default(),
+            remarks: Vec::new(),
         };
+        if run.uses_gone.is_some() {
+            run.remarks.push(
+                "No patch can mend this: only tests use what the provider no longer has.".into(),
+            );
+        }
         if let Some(problem) = problem {
             run.fail(problem);
         }
@@ -446,9 +666,28 @@ impl Run {
         self.problem.get_or_insert(problem);
     }
 
+    /// Has the subject answer for a module that nobody has: the test that needs it has failed.
+    pub(crate) fn lacks(&mut self, lack: &Lack, more: &str) {
+        self.lack = None;
+        self.outcomes.insert(lack.test.clone(), Outcome::Failed);
+        self.remarks
+            .push(format!("FAILED {}\n{}. {more}", lack.test, lack.named()));
+    }
+
+    /// Leaves open whether the subject builds with its own go.mod. The rest is as good as ever.
+    pub(crate) fn does_not_tell(&mut self) {
+        self.lack = None;
+        self.own_go_mod = false;
+    }
+
     /// Whether it ended before its tests did.
     pub(crate) fn was_cut_short(&self) -> bool {
         matches!(self.problem, Some(Problem::Timeout | Problem::Exited(_)))
+    }
+
+    /// Whether a test has failed, or something else is wrong with it.
+    pub(crate) fn has_failed(&self) -> bool {
+        self.count(Outcome::Failed) > 0
     }
 
     pub(crate) fn count(&self, outcome: Outcome) -> usize {
@@ -458,7 +697,8 @@ impl Run {
     /// At least one test was executed and every executed one passed.
     pub(crate) fn passed(&self) -> bool {
         self.problem.is_none()
-            && self.count(Outcome::Failed) == 0
+            && self.lack.is_none()
+            && !self.has_failed()
             && self.count(Outcome::Passed) > 0
     }
 }
@@ -467,17 +707,15 @@ impl Sandbox {
     /// Downloads what the target's tests need, for frameworks whose tests need something. None
     /// of the target's code is run. What cannot be had shows when the tests are run.
     ///
-    /// Returns what was said about it, which is not for everybody; see
-    /// [`AdapterError::Fetching`].
     pub(crate) async fn fetch(
         &self,
         target: Target<'_>,
         limit: Duration,
-    ) -> Result<String, AdapterError> {
+    ) -> Result<Fetched, AdapterError> {
         if target.tests.framework() == Framework::PythonUnittest {
-            return Ok(String::new());
+            return Ok(Fetched::default());
         }
-        let (_, exit, output) = self.start(Mode::Fetch, target, limit).await?;
+        let (report, exit, output) = self.start(Mode::Fetch, target, limit).await?;
         let output = String::from_utf8_lossy(&output.bytes);
         let lines = output.lines().filter(|l| {
             // What went well.
@@ -485,7 +723,10 @@ impl Sandbox {
         });
         let output = end_of(&lines.collect::<Vec<_>>().join("\n"), 4_000);
         match exit {
-            Some(_) => Ok(output),
+            Some(_) => Ok(Fetched {
+                missing: report.missing,
+                said: output,
+            }),
             None => Err(AdapterError::Fetching { limit, output }),
         }
     }
@@ -500,15 +741,20 @@ impl Sandbox {
     }
 
     /// Tells which tests the target has. `limit` is what there is for frameworks that build them
-    /// for that, see [`Self::listing_limit`].
+    /// for that, see [`Self::listing_limit`]. `fetched` is what is known of modules that it may lack.
     pub(crate) async fn list(
         &self,
         target: Target<'_>,
         limit: Duration,
+        fetched: &[Missing],
     ) -> Result<Listing, AdapterError> {
         let limit = self.listing_limit(target.tests.framework(), limit);
-        let (report, exit, output) = self.start(Mode::List, target, limit).await?;
+        let (mut report, exit, output) = self.start(Mode::List, target, limit).await?;
         let output = text(&output);
+        if let Some(lack) = report.lack.take().filter(|_| report.violation.is_none()) {
+            let lack = lack.explained_by(fetched);
+            return Err(AdapterError::Lacking { lack, output });
+        }
         let late = report.violation.is_none() && (report.timeout || exit.is_none());
         let why = match (report.violation, report.done, exit) {
             (None, true, _) => {
@@ -533,7 +779,11 @@ impl Sandbox {
         target: Target<'_>,
         declared: &BTreeSet<String>,
     ) -> Result<Run, AdapterError> {
-        let (report, exit, output) = self.start(Mode::Run, target, self.timeout).await?;
+        let (mut report, exit, output) = self.start(Mode::Run, target, self.timeout).await?;
+        // With the old behaviour on, nothing is gone.
+        if report.uses_gone.is_some() && target.old_path == OnOff::On {
+            report.violation = Some("nothing of the provider's is gone".into());
+        }
         Ok(Run {
             output,
             ..Run::judge(report, exit, declared, target.options.own_go_mod)
@@ -547,9 +797,9 @@ impl Sandbox {
         target: Target<'_>,
         limit: Duration,
     ) -> Result<(Report, Option<String>, Captured), AdapterError> {
-        let private = tempfile::Builder::new()
-            .prefix("mas-adapter-")
-            .tempdir_in(&self.work_dir)?;
+        // A short name, as the paths of sockets that tests in Go make in there have to be short, see
+        // [`Go::environment`].
+        let private = short_name("a").tempdir_in(&self.work_dir)?;
         let mut command = match target.tests.framework() {
             Framework::PythonUnittest => self.python_command(mode, target, private.path())?,
             Framework::GoTest => self.go_command(mode, target, private.path(), limit).await?,
@@ -573,6 +823,11 @@ impl Sandbox {
         if finished.stdout.truncated {
             report.violation = Some("the report is too long".into());
         }
+        if target.tests.framework() == Framework::GoTest {
+            self.note(std::mem::take(&mut report.notes));
+        } else if report.is_about_go() {
+            report.violation = Some("it has events that this adapter does not know".into());
+        }
         let exit = finished.status.map(|s| s.to_string());
         if !report.ready {
             return Err(AdapterError::NotStarted {
@@ -582,6 +837,21 @@ impl Sandbox {
             });
         }
         Ok((report, exit, finished.stderr))
+    }
+
+    fn note(&self, notes: Vec<String>) {
+        let mut all = self.notes.lock().unwrap_or_else(PoisonError::into_inner);
+        for note in notes {
+            if all.known.insert(note.clone()) {
+                all.new.push(note);
+            }
+        }
+    }
+
+    /// What there is to tell whoever runs this about their settings, each once.
+    pub(crate) fn new_notes(&self) -> Vec<String> {
+        let mut all = self.notes.lock().unwrap_or_else(PoisonError::into_inner);
+        std::mem::take(&mut all.new)
     }
 
     fn python_command(
@@ -595,6 +865,8 @@ impl Sandbox {
         // Written afresh each time, as earlier tests may have changed an old copy.
         let script = private.join("python_unittest.py");
         std::fs::write(&script, PYTHON_UNITTEST)?;
+        // Without one, Python looks up that of the user.
+        std::fs::create_dir(private.join("home"))?;
         let mut command = Command::new(python);
         command
             .args(["-I", "-B"])
@@ -659,6 +931,14 @@ impl Sandbox {
         command.envs(adapter.go.environment(mode, &self.path, private)?);
         Ok(command)
     }
+}
+
+/// For directories whose paths should be hardly longer than those of their parents. Another name is
+/// tried if one is taken.
+pub(crate) fn short_name(prefix: &str) -> tempfile::Builder<'_, '_> {
+    let mut dir = tempfile::Builder::new();
+    dir.prefix(prefix).rand_bytes(3);
+    dir
 }
 
 /// Settings of MultiAgentSpaces, which may be secret.
@@ -817,34 +1097,267 @@ mod tests {
         let run = judge(&[READY, FOUND, A_BAD, &other, B_OK, DONE]);
         assert!(matches!(run.problem, Some(Problem::Report(_))));
 
-        let broken = r#""event":"broken","text":"a.go:1:2: no""#;
+        let broken =
+            r#""event":"broken","text":"a.go:1:2: no","compiles":false,"tests_unknown":false,
+            "alone":"yes""#
+                .replace('\n', "");
         let alone = r#""event":"alone","answer":"no","text":"x","outside":[],
             "vendor_differs":false"#
             .replace('\n', "");
-        let seen = r#""event":"seen","ignored":["x_test.go"],"left_out":[],"hopeless":["y_test.go:1:1: no"],
-            "reaches_provider":false"#
+        let seen = r#""event":"seen","ignored":["x_test.go"],"left_out":[],"nested":["e2e"],
+            "hopeless":["y_test.go:1:1: no"],"reaches_provider":false"#
             .replace('\n', "");
-        let listed = report(&[READY, FOUND, broken, &alone, &seen, DONE]);
+        let listed = report(&[READY, FOUND, &broken, &alone, &seen, DONE]);
         assert!(listed.done && listed.violation.is_none());
-        assert_eq!(listed.broken.as_deref(), Some("a.go:1:2: no"));
+        let is_broken = listed.broken.unwrap();
+        assert_eq!(is_broken.text, "a.go:1:2: no");
+        assert_eq!(is_broken.alone, Some(Answer::Yes));
+        assert!(!is_broken.compiles && !is_broken.tests_unknown);
         assert_eq!(listed.alone.unwrap().answer, Answer::No);
         assert_eq!(listed.seen.ignored, ["x_test.go"]);
         assert_eq!(listed.seen.hopeless, ["y_test.go:1:1: no"]);
+        assert_eq!(listed.seen.nested, ["e2e"]);
         assert_eq!(listed.seen.reaches_provider, Some(false));
-        for early in [broken, &alone, &seen, why] {
+        for early in [&broken, &alone, &seen, why] {
             assert!(report(&[READY, early]).violation.is_some(), "{early}");
         }
+    }
+
+    const NOTE: &str = r#""event":"note","text":"GOFLAGS is not used""#;
+
+    #[test]
+    fn a_note_can_come_at_any_time_and_changes_nothing() {
+        let run = judge(&[READY, NOTE, FOUND, A_OK, NOTE, B_OK, NOTE, DONE]);
+        assert!(run.passed());
+        assert!(report(&[NOTE]).violation.is_some());
+        assert_eq!(report(&[READY, NOTE]).notes, ["GOFLAGS is not used"]);
+    }
+
+    fn missing(test: &str, modules: &str) -> String {
+        format!(r#""event":"missing","test":{test},"modules":[{modules}]"#)
+    }
+    const DEP: &str = r#"{"module":"example.com/dep","version":"v1.0.0","reason":null}"#;
+
+    #[test]
+    fn what_fetching_cannot_get_is_only_told() {
+        let gone = DEP.replace("null", "\"no-such-version\"");
+        let hidden = DEP.replace("null", "\"unavailable\"").replace("dep", "own");
+        let none = r#""event":"discovered","tests":[]"#;
+        let all = [missing("null", &gone), missing("null", &hidden)];
+        let fetched = report(&[READY, &all[0], NOTE, &all[1], none, DONE]);
+        assert!(fetched.done && fetched.violation.is_none() && fetched.lack.is_none());
+        let reasons: Vec<_> = fetched.missing.iter().map(|m| m.reason).collect();
+        let (gone, hidden) = (Absence::NoSuchVersion, Absence::Unavailable);
+        assert_eq!(reasons, [Some(gone), Some(hidden)]);
+        // Of a run that would have to say what it matters for.
+        assert!(report(&[READY, none, &all[0]]).violation.is_some());
+
+        // That names what a run lacks, which does not know why.
+        let lack = Lack {
+            test: COMPILES.into(),
+            modules: vec![serde_json::from_str(DEP).unwrap()],
+        };
+        assert!(!lack.is_nowhere());
+        let lack = lack.explained_by(&fetched.missing);
+        assert!(lack.is_nowhere());
+        let says = "example.com/dep v1.0.0: the version does not exist, as far as";
+        assert!(lack.to_string().contains(says), "{lack}");
+        let mut both = lack.clone();
+        both.modules.push(fetched.missing[1].clone());
+        assert!(!both.is_nowhere());
+        assert!(both
+            .to_string()
+            .contains("; example.com/own v1.0.0: it could not be"));
+        // Nor is it if nobody knows which it is.
+        both.modules.clear();
+        assert!(!both.is_nowhere());
+        assert!(both.to_string().contains("nobody can tell here which"));
+    }
+
+    /// Whoever wrote go.mod wrote these names.
+    #[test]
+    fn a_reason_is_never_long_and_stays_on_its_line() {
+        let module = |n: usize| Missing {
+            module: format!("example.com/{n}\n{}", "x".repeat(5_000)),
+            version: format!("v1.0.0-{}", "y".repeat(5_000)),
+            reason: None,
+        };
+        let lack = Lack {
+            test: OWN_GO_MOD.into(),
+            modules: (0..50).map(module).collect(),
+        };
+        let says = lack.to_string();
+        assert!(
+            !says.contains('\n') && says.contains("and 47 more"),
+            "{says}"
+        );
+        assert!(says.len() < 2_000, "{}", says.len());
+    }
+
+    #[test]
+    fn a_run_that_lacks_a_module_has_not_passed_and_not_failed() {
+        let id = |test: &str| format!("{test:?}");
+        // The rest of the report is there.
+        let base = Alone {
+            answer: Answer::Yes,
+            text: String::new(),
+            outside: Vec::new(),
+            vendor_differs: false,
+        };
+        let own = OwnGoMod::Compare(&base);
+        let found = format!(r#""event":"discovered","tests":["a","b","{OWN_GO_MOD}"]"#);
+        let lacks = missing(&id(OWN_GO_MOD), DEP);
+        let run = || judge_with(&[READY, &found, A_OK, B_OK, &lacks, DONE], own);
+        let mut open = run();
+        assert_eq!((&open.problem, open.has_failed()), (&None, false));
+        assert!(!open.passed());
+        let lack = open.lack.clone().unwrap();
+        assert_eq!(lack.test, OWN_GO_MOD);
+        open.does_not_tell();
+        assert!(open.passed() && !open.own_go_mod);
+        let mut failed = run();
+        failed.lacks(&lack, "So.");
+        assert!(!failed.passed() && failed.own_go_mod && !failed.was_cut_short());
+        assert_eq!(failed.outcomes[OWN_GO_MOD], Outcome::Failed);
+        assert_eq!(failed.count(Outcome::Failed), 1);
+
+        // Or it ends there, perhaps before anybody knows which tests there are.
+        for test in [COMPILES, TESTS_COMPILE] {
+            let lacks = missing(&id(test), "");
+            for lines in [&[READY, FOUND, A_OK, &lacks][..], &[READY, &lacks]] {
+                let mut run = judge(lines);
+                assert_eq!((&run.problem, run.has_failed()), (&None, false));
+                assert!(!run.passed());
+                let lack = run.lack.clone().unwrap();
+                run.lacks(&lack, "So.");
+                let failed: Vec<_> = run
+                    .outcomes
+                    .iter()
+                    .filter(|o| *o.1 == Outcome::Failed)
+                    .collect();
+                assert_eq!(failed, [(&test.to_owned(), &Outcome::Failed)]);
+            }
+        }
+
+        // It is not a way around the rest.
+        let result = |test: &str| format!(r#""event":"result","test":"{test}","outcome":"passed""#);
+        let own_ok = result(OWN_GO_MOD);
+        let ends = missing(&id(COMPILES), DEP);
+        let other = missing(&id("a"), DEP);
+        for bad in [
+            vec![READY, FOUND, A_OK, B_OK, &lacks, DONE],
+            vec![READY, &found, A_OK, B_OK, &own_ok, &lacks, DONE],
+            vec![READY, &found, A_OK, B_OK, &lacks, &own_ok, DONE],
+            vec![READY, &found, A_OK, B_OK, &lacks, &lacks, DONE],
+            vec![READY, &found, A_OK, B_OK, &ends, DONE],
+            vec![READY, &found, B_OK, &other, DONE],
+            vec![&lacks],
+        ] {
+            let run = judge_with(&bad, own);
+            assert!(matches!(run.problem, Some(Problem::Report(_))), "{bad:?}");
+            assert!(run.lack.is_none() && run.has_failed());
+        }
+        // Other tests have to have a result, and to be there.
+        let run = judge_with(&[READY, &found, A_OK, &lacks, DONE], own);
+        assert!(matches!(run.problem, Some(Problem::Report(_))));
+        let less = found.replace(r#","b""#, "");
+        let run = judge_with(&[READY, &less, A_OK, &lacks, DONE], own);
+        assert_eq!(run.problem, Some(Problem::DeclaredTests));
+    }
+
+    #[test]
+    fn only_tests_can_be_told_to_use_what_is_gone() {
+        let found = format!(r#""event":"discovered","tests":["{COMPILES}","{TESTS_COMPILE}"]"#);
+        let result =
+            |test, outcome| format!(r#""event":"result","test":"{test}","outcome":"{outcome}""#);
+        let uses = r#""event":"uses_gone","text":"a_test.go:1:2: undefined: prov.Old""#;
+        let declared = [COMPILES, TESTS_COMPILE].map(String::from).into();
+        let judge = |code, tests| {
+            let lines = [
+                READY,
+                &found,
+                &result(COMPILES, code),
+                &result(TESTS_COMPILE, tests),
+                uses,
+                DONE,
+            ];
+            Run::judge(report(&lines), None, &declared, OwnGoMod::Skip)
+        };
+        let run = judge("passed", "failed");
+        assert_eq!(run.problem, None);
+        assert!(run.uses_gone.is_some() && !run.passed());
+        for (code, tests) in [
+            ("failed", "failed"),
+            ("passed", "passed"),
+            ("failed", "passed"),
+        ] {
+            let run = judge(code, tests);
+            assert!(matches!(run.problem, Some(Problem::Report(_))));
+            assert!(run.uses_gone.is_none());
+        }
+    }
+
+    /// The code under test could say so itself, and its request would be given back for ever.
+    #[test]
+    fn an_adapter_for_python_has_nothing_to_say_of_modules() {
+        let found = format!(r#""event":"discovered","tests":["{COMPILES}"]"#);
+        for line in [
+            &missing("null", DEP),
+            &missing(&format!("{COMPILES:?}"), DEP),
+            NOTE,
+        ] {
+            assert!(report(&[READY, line]).is_about_go(), "{line}");
+        }
+        assert!(!report(&[READY, &found, DONE]).is_about_go());
     }
 
     /// The compiler's lines are all that there is to see, so that nobody takes what the change
     /// removes for what was broken before.
     #[test]
     fn what_was_broken_before_has_failed_for_that_reason_alone() {
-        let run = Run::of_broken("a.go:1:2: no");
-        assert!(!run.passed() && !run.was_cut_short());
-        let failed: Vec<_> = run.outcomes.into_iter().collect();
-        assert_eq!(failed, [(TestExecution::BROKEN.into(), Outcome::Failed)]);
-        assert_eq!(run.output.bytes, b"a.go:1:2: no");
+        let broken = |compiles, alone| Broken {
+            text: "a.go:1:2: no".into(),
+            compiles,
+            tests_unknown: false,
+            alone,
+        };
+        let was = TestExecution::BROKEN;
+        let alone = TestExecution::BUILDS_ALONE;
+        for (broken, passed, failed, says) in [
+            (broken(false, None), &[][..], &[was][..], None),
+            (broken(false, Some(Answer::Unknown)), &[], &[was], None),
+            (
+                broken(false, Some(Answer::Yes)),
+                &[alone],
+                &[was],
+                Some("everything is in order"),
+            ),
+            (
+                broken(false, Some(Answer::No)),
+                &[],
+                &[was, alone],
+                Some("it is no better"),
+            ),
+            (broken(true, None), &[COMPILES], &[was], None),
+            (
+                broken(true, Some(Answer::Yes)),
+                &[COMPILES, alone],
+                &[was],
+                Some("everything is in order"),
+            ),
+        ] {
+            let run = Run::of_broken(&broken);
+            assert!(!run.passed() && !run.was_cut_short());
+            let with = |outcome| -> Vec<&str> {
+                let all = run.outcomes.iter().filter(|(_, o)| **o == outcome);
+                all.map(|(id, _)| id.as_str()).collect()
+            };
+            assert_eq!(with(Outcome::Passed), passed);
+            assert_eq!(with(Outcome::Failed), failed);
+            assert_eq!(run.output.bytes, b"a.go:1:2: no");
+            assert_eq!(run.remarks.len(), usize::from(says.is_some()));
+            assert!(says.map_or(true, |says| run.remarks[0].contains(says)));
+        }
     }
 
     #[test]

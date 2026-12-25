@@ -130,14 +130,14 @@ func (s *suite) findModules(root string) (map[string]*goMod, error) {
 			}
 			return nil
 		}
-		if name != "go.mod" || !entry.Type().IsRegular() {
+		if info, err := os.Stat(path); name != "go.mod" || err != nil || !info.Mode().IsRegular() {
 			return nil
 		}
 		where, err := filepath.Rel(root, path)
 		if err != nil {
 			return err
 		}
-		mod, err := s.readGoMod(path)
+		mod, err := s.readGoMod(path, where)
 		var broken *fault
 		if errors.As(err, &broken) && where == "go.mod" {
 			return &fault{"the provider's go.mod cannot be used: " + broken.why}
@@ -187,7 +187,7 @@ func (s *suite) nameModules() error {
 	if err := os.WriteFile(file, s.before, 0o600); err != nil {
 		return err
 	}
-	mod, err := s.readGoMod(file)
+	mod, err := s.readGoMod(file, "go.mod")
 	var broken *fault
 	if errors.As(err, &broken) {
 		return nil // Then nothing was taken.
@@ -225,20 +225,82 @@ func (s *suite) named() []string {
 	if !ok {
 		return nil
 	}
+	// Paths have no spaces.
+	names, _, _ = strings.Cut(names, " (")
 	return strings.Split(names, ", ")
 }
 
-// notFromProvider says why it is not the provider's checkout that is tested with, if so.
-func (s *suite) notFromProvider() string {
+// gone tells which modules the provider no longer has that messages are about.
+func (s *suite) gone(messages []string) (found []string) {
 	for _, path := range s.named() {
-		if s.mod.requires(path) && s.modules[path] == nil {
-			return fmt.Sprintf("go.mod requires %s, which the provider no longer has.", path)
+		about := func(message string) bool { return strings.Contains(message, path) }
+		if s.mod.requires(path) && s.modules[path] == nil && slices.ContainsFunc(messages, about) {
+			found = append(found, "go.mod requires "+path+", which the provider no longer has.")
 		}
 	}
-	if len(s.taken) == 0 {
-		return "go.mod no longer requires a module of the provider's, so nothing of it was used."
+	return found
+}
+
+// usage tells what of the module uses packages of the provider's: nothing to add if the code does,
+// and otherwise forTests or forNothing.
+func (s *suite) usage() (string, error) {
+	flags, err := s.buildFlags(s.off)
+	if err != nil {
+		return "", err
 	}
-	return ""
+	for _, more := range []struct {
+		flags []string
+		what  string
+	}{{nil, ""}, {[]string{"-test"}, forTests}} {
+		args := slices.Concat([]string{"list", "-e", "-deps", "-f={{.ImportPath}}"}, more.flags, flags)
+		out, err := output(s.goCommand(append(args, "./...")...))
+		if err != nil {
+			return "", fmt.Errorf("go list: %w", err)
+		}
+		for line := range strings.Lines(string(out)) {
+			// A package that was built for a test is followed by the test.
+			if path, _, _ := strings.Cut(strings.TrimSpace(line), " "); s.isProviders(path) {
+				return more.what, nil
+			}
+		}
+	}
+	return forNothing, nil
+}
+
+// notFromProvider says why it is not the provider's checkout that is tested with, or why that
+// shows nothing. Whoever copies the provider's old code would not notice what goes.
+func (s *suite) notFromProvider() (string, error) {
+	const withdraw = " A patch cannot end that. If this repository is not to use the provider any " +
+		"more, its owner takes the contract out of \"consumes\" in space.toml and runs " +
+		"\"mas apply --withdraw\"."
+	if len(s.taken) == 0 && !slices.ContainsFunc(s.named(), s.mod.requires) {
+		return "go.mod no longer requires a module of the provider's, so nothing of it was used." +
+			withdraw, nil
+	}
+	now, err := s.usage()
+	if err != nil || now == "" {
+		return "", err
+	}
+	before := ""
+	switch {
+	case s.usedBefore != nil:
+		if before, err = s.usedBefore(); err != nil {
+			return "", err
+		}
+	case strings.HasSuffix(s.FromProvider, forTests):
+		before = forTests
+	case strings.HasSuffix(s.FromProvider, forNothing):
+		before = forNothing
+	}
+	switch {
+	case before == now || before == forNothing:
+		return "", nil
+	case now == forTests:
+		return "Only tests use anything of the provider's any more. Before the change the code did, " +
+			"too." + withdraw, nil
+	}
+	return "Nothing of the provider's is used any more, though go.mod requires it. Before the change " +
+		"it was." + withdraw, nil
 }
 
 // endings are those of files that can have a build constraint.
@@ -250,6 +312,8 @@ var endings = []string{".go", ".s", ".S", ".sx", ".c", ".cc", ".cpp", ".cxx", ".
 // files, which everybody else builds without it.
 func (s *suite) leaveOut() error {
 	replaced := map[string]string{}
+	// links are directories that are somewhere else, by the paths that they have as well.
+	links := map[string]string{}
 	err := filepath.WalkDir(s.provider, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -260,7 +324,14 @@ func (s *suite) leaveOut() error {
 			}
 			return nil
 		}
-		if !entry.Type().IsRegular() || !slices.Contains(endings, filepath.Ext(path)) {
+		info, err := os.Stat(path)
+		switch {
+		case err != nil:
+			return nil // A link that leads nowhere. The go command says so if it matters.
+		case info.IsDir():
+			links[path] = s.inProvider(path)
+			return nil
+		case !info.Mode().IsRegular() || !slices.Contains(endings, filepath.Ext(path)):
 			return nil
 		}
 		text, err := os.ReadFile(path)
@@ -269,10 +340,6 @@ func (s *suite) leaveOut() error {
 		}
 		without, changed := withoutOldPath(text)
 		if !changed {
-			return nil
-		}
-		if without == nil {
-			replaced[path] = ""
 			return nil
 		}
 		dir := filepath.Join(s.temp, "off", strconv.Itoa(len(replaced)))
@@ -291,6 +358,16 @@ func (s *suite) leaveOut() error {
 	if err != nil {
 		return err
 	}
+	// A package can be imported by the path of a link. One can lead to another.
+	for range 3 {
+		for link, dir := range links {
+			for path, to := range maps.Clone(replaced) {
+				if rest, below := strings.CutPrefix(path, dir+string(filepath.Separator)); below && dir != "" {
+					replaced[filepath.Join(link, rest)] = to
+				}
+			}
+		}
+	}
 	text, err := json.Marshal(map[string]any{"Replace": replaced})
 	if err != nil {
 		return err
@@ -303,17 +380,65 @@ func (s *suite) leaveOut() error {
 	return nil
 }
 
-// withoutOldPath returns what a file is while the tag oldPathOffTag is set: nil if it is no part
-// of the build then, or else without the tag in its constraint, and with the same number of
-// lines. The second result says whether that is any different.
+// inProvider is where a link in the provider's checkout leads to in it. It is empty if it leads
+// elsewhere, or to a directory that it is in itself.
+func (s *suite) inProvider(link string) string {
+	root, err := filepath.EvalSymlinks(s.provider)
+	if err != nil {
+		return ""
+	}
+	target, err := filepath.EvalSymlinks(link)
+	if err != nil {
+		return ""
+	}
+	inside, err := filepath.Rel(root, target)
+	if err != nil || !filepath.IsLocal(inside) {
+		return ""
+	}
+	target = filepath.Join(s.provider, inside)
+	if around, err := filepath.Rel(target, link); err == nil && filepath.IsLocal(around) {
+		return ""
+	}
+	return target
+}
+
+// never is a constraint that is not true for anybody.
+const never = "ignore && !ignore"
+
+// withoutOldPath returns what a file is while the tag oldPathOffTag is set: without the tag in its
+// constraint, and with the same number of lines. A file that is no part of the build then says so,
+// but it is still there: another one can embed it. The second result says whether that is any
+// different.
 func withoutOldPath(text []byte) ([]byte, bool) {
 	if !bytes.Contains(text, []byte(oldPathOffTag)) {
 		return text, false
 	}
 	lines := bytes.SplitAfter(text, []byte("\n"))
-	// As in go/build: a //go:build line counts, or else all +build lines together.
-	var expr, old constraint.Expr
-	at, plus := -1, []int{}
+	expr, at, plus := constraintOf(lines)
+	if expr == nil {
+		return text, false
+	}
+	rest, value, changed := withoutTag(expr)
+	if !changed {
+		return text, false
+	}
+	for _, i := range append(plus, at) {
+		lines[i] = lineEnd(lines[i])
+	}
+	switch {
+	case rest != nil:
+		lines[at] = append([]byte("//go:build "+rest.String()), lines[at]...)
+	case !value:
+		lines[at] = append([]byte("//go:build "+never), lines[at]...)
+	}
+	return bytes.Join(lines, nil), true
+}
+
+// constraintOf is the build constraint of a file, with the line that has it, and the +build lines if
+// there are any. As in go/build a //go:build line counts, or else all of those together, of which
+// the first one is the line then.
+func constraintOf(lines [][]byte) (expr constraint.Expr, at int, plus []int) {
+	var old constraint.Expr
 	for i, line := range header(lines) {
 		line := string(line)
 		parsed, err := constraint.Parse(line)
@@ -327,33 +452,20 @@ func withoutOldPath(text []byte) ([]byte, bool) {
 			old, plus = &constraint.AndExpr{X: old, Y: parsed}, append(plus, i)
 		}
 	}
-	if at < 0 {
-		if len(plus) == 0 {
-			return text, false
-		}
+	if expr == nil && old != nil {
 		expr, at = old, plus[0]
 	}
-	rest, value, changed := withoutTag(expr)
-	if !changed {
-		return text, false
-	}
-	if rest == nil && !value {
-		return nil, true
-	}
-	for _, i := range append(plus, at) {
-		lines[i] = lineEnd(lines[i])
-	}
-	if rest != nil {
-		lines[at] = append([]byte("//go:build "+rest.String()), lines[at]...)
-	}
-	return bytes.Join(lines, nil), true
+	return expr, at, plus
 }
 
 // header are the lines before the first that is no comment, trimmed. Those within a longer
-// comment are empty.
+// comment are empty. Like the go command, it does not mind a byte order mark.
 func header(lines [][]byte) (found [][]byte) {
 	inComment := false
-	for _, line := range lines {
+	for i, line := range lines {
+		if i == 0 {
+			line = bytes.TrimPrefix(line, []byte("\ufeff"))
+		}
 		line = bytes.TrimSpace(line)
 		kept := line
 		if inComment {

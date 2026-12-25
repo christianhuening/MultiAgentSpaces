@@ -206,6 +206,34 @@ async fn the_variables_of_a_brief_reach_the_cli() {
     }
 }
 
+/// A worker may run in a pod. Tests of controllers would then work on the cluster that the pod is in.
+#[tokio::test]
+async fn the_cli_does_not_find_the_cluster_that_it_runs_in() {
+    for name in ["KUBERNETES_SERVICE_HOST", "KUBERNETES_SERVICE_PORT"] {
+        std::env::set_var(name, "of-the-pod");
+        for (given, kept, seen) in [
+            (None, false, None),
+            (Some("a brief's"), false, Some("a brief's")),
+            (None, true, Some("of-the-pod")),
+        ] {
+            let mut fake = Fake::seat(NORMAL);
+            if kept {
+                fake.harness = fake.harness.env_keep(name);
+            }
+            let brief = Brief {
+                env: given.map(|v| (name.into(), v.into())).into_iter().collect(),
+                ..Brief::new("x")
+            };
+            fake.run(brief).await;
+            let env = std::fs::read_to_string(fake.workspace().join("env.txt")).unwrap();
+            let found = env
+                .lines()
+                .find_map(|l| l.strip_prefix(name)?.strip_prefix('='));
+            assert_eq!(found, seen, "{name}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_brief_cannot_change_who_pays() {
     let fake = Fake::seat(NORMAL);

@@ -413,7 +413,11 @@ Unsigned tuples count by who wrote them:
   back.
 - A `problem` that the rules raise counts as raised only if the flow wrote it, and an
   `exhausted:` one only if the realm's merge actor did. The same key used by somebody else
-  silences nothing.
+  silences nothing. Most problems wait for a person, who closes them. `runner-cannot-run`
+  is about the runner and passes by itself: the merge actor that raised it closes it, and
+  nothing waits for it. That is why merge actors may take `problem` tuples; permissions are
+  per kind, so any merge actor could take any problem. Closing one dismisses no evidence,
+  but it stops holding up removals.
 - A `delegation` counts only while the tuple that the realm's owner put out is there. A new
   one for the same grantee and contract replaces the old one.
 
@@ -484,8 +488,17 @@ Complications:
   `<contract>/late-dependency/<realm>/<version>`.
 - **A consumer works with the new version as it is.** It cannot be proven, as its control
   does not fail. After the first agent run that changes nothing, the worker runs the tests
-  itself. If they pass, or if none ran, it raises
-  `<contract>/nothing-to-adapt:<task key>` and leaves the task alone while that is open.
+  of the unchanged checkout without the old behaviour, as the `control` would. If they pass,
+  or if none ran, it raises `<contract>/nothing-to-adapt:<task key>`. If the agent did offer
+  a patch, the merge actor finds the same out from the control: it turns the patch down
+  without using a round and raises the same problem. Workers leave the task alone while the
+  problem is open.
+- **Only a consumer's tests use what is to go.** Agents may not change tests. The worker or
+  the merge actor raises `<contract>/tests-use-what-is-gone:<realm>/<target>` at once, and no
+  round is used (§11.6).
+- **A consumer withdraws its dependency while the work is under way.** An undecided patch for
+  it is turned down without a new task. An attempt that failed holds the withdrawal up only
+  until its pause is over.
 - **No consumer is left.** A removal is proven by the consumers' tests, so without any the
   flow issues none but raises the problem `<contract>/no-consumer/<target>`. The change
   stays unfinished and holds up later ones of the same contract until a realm declares the
@@ -652,6 +665,16 @@ until an owner closes it.
   `mas-merge <realm>: <diff digest>` and the patch tuple's `created_at`, cut to whole
   seconds in UTC, so the candidate id is reproducible. Touched paths come from
   `git diff-tree -r -z --raw --no-renames`.
+- **Submodules** are empty directories in every checkout, as `git clone` leaves them.
+  **Symbolic links** are there if they are relative and lead to something in the same commit;
+  others are left out, and `mas doctor` names them. The trees of tests (their digests,
+  archives and exports) have plain files only: where a test is a link, there is what it leads
+  to in that commit, at most 10,000 files and 100 MiB in all. Nothing is written or removed
+  through a link.
+- **A patch** cannot add or change a link or a submodule. It can delete a link, but not take
+  away what a remaining one leads to. If it changes the code of a test through a link, that
+  counts as a change of the test. Whatever tests only read through a link (`testdata/crds`
+  that leads to `config/crds`) it may change; the runs still have the content of the base.
 
 ### 11.4 Verification requests per work role
 
@@ -696,7 +719,7 @@ line pinning a published provider kit by manifest digest.
   framework needs (§11.9), and the variables that the runner's operator lists as `test_env`;
   nothing else from the runner's environment, in particular no `MAS_*` credentials.
 - The table `[runner]` of the profile has `python`, `go`, `go_env`, `test_env`, `test_path`,
-  `prepare_timeout` and `run_timeout`. `go_env` is for downloading modules, such as `GOPRIVATE`;
+  `prepare_timeout`, `run_timeout`, `version_patience` and `work_dir`. `go_env` is for downloading modules, such as `GOPRIVATE`;
   `test_env` is for tests, such as `KUBEBUILDER_ASSETS`, and the code of every patch can read it.
   Neither is a place for a password or a token, not even within a proxy's address: those belong
   into `~/.netrc` or the ssh agent. Go knows modules by their https address only; for a host that
@@ -723,13 +746,28 @@ line pinning a published provider kit by manifest digest.
   that was running or had not run when the run ended is listed as
   `mas-runner:interrupted:<test>` and counts neither as passed nor as failed; a test that
   failed before that has failed.
-- If the base of a consumer in Go does not even compile with the old behaviour on, `control` is
-  signed as `FAILED` with the single pseudo-test `mas-runner:broken-without-change`, and no test
-  is run. The log has what the compiler says. Such a control proves nothing, satisfies no policy
-  and is not asked for again. The other phases run as usual.
-- `declared` counts the tests that the run was to execute: those of the kit, and in Go the check
-  of the realm's own `go.mod` where a run has it (§11.9). A `green` may have that check and its
-  `control` not.
+- If the base of a consumer in Go does not even compile with the old behaviour on, or `go vet`
+  objects to it, `control` is signed as `FAILED` with the pseudo-test
+  `mas-runner:broken-without-change`, and no test is run. The log has what the compiler says. Such
+  a control proves nothing, satisfies no policy and is not asked for again. The other phases run as
+  usual. Two more facts are in the evidence: `go build ./...` has passed if only the tests or vet
+  are the trouble, and `mas-runner:builds-with-its-own-versions` has passed or failed, depending on
+  whether the base is in order without the provider's checkout. If it is, the provider broke it.
+- `mas-runner:tests-use-what-is-gone` is failed if, without the old behaviour, a consumer's code
+  compiles and its tests do not, because they name something of the provider's packages that is no
+  longer there. It is known from what the compiler says about `*_test.go` files. Not recognised:
+  packages imported with a dot, types that a test only has through its own module, and
+  `cannot use ...` complaints; these are ordinary failures.
+- `declared` counts the tests that the run was to execute: those of the kit, the pseudo-tests that
+  the runner knows a result for, and in Go the check of the realm's own `go.mod` where a run has it
+  (§11.9). A `green` may have that check and its `control` not.
+- **Go modules that the runner cannot get** are no verdict: the request is given back, and the reason
+  names module, version and one of two classes. *It could not be downloaded here*: whoever runs
+  the runner has to give it access; this is never held against a patch. *The version does not exist*,
+  as far as the proxy or the repository says: after `version_patience` (30 minutes unless set) the run
+  is signed as failed, by the test that needs the module. The patience is there because proxies
+  remember for a while that a version was not there. It is never signed for a `control`, nor for a
+  version that the base already lacks. What the download says is only in the runner's own log.
 - Evidence and the `test-kit` tuple name every test. With the hub's default limit of 1 MiB for a
   tuple there is room for about 7,600 tests with ids of 100 bytes.
 - The runner re-checks before each claim and before publishing that its own key is
@@ -765,6 +803,14 @@ cannot hide or block the genuine ones.
 - A run that was cut off without a failed test is asked for again until there are three
   such runs; then it counts. Otherwise the first complete answer to a request stands, and
   later ones change nothing.
+- Runs of a realm's own tests are compared only if they are about the same list of tests, that is,
+  the same kit manifest. The newest manifest counts. If the realm's settings, the runner or its
+  version have changed in between, the earlier runs are out of date: they are asked for again, and
+  no round is used. If that happens three times to one request, two runners disagree, and
+  `<contract>/runners-disagree:<realm>#<evidence id>` names the tests that only one of them has.
+- If a request that a merge actor waits for has been given back at least `stuck_tries` times (3) over
+  at least `stuck_after` (5 minutes), it raises `<contract>/runner-cannot-run:<realm>` with the run and
+  the runner's last reason, and closes it when the evidence is there. It holds up nothing.
 - An expand patch for a change whose removal has merged is rejected (`already-removed`).
 - A merge that is in the branch and is recorded again under a new key is judged by what was
   so when it was decided, which is when its first `merge-intent` was written. For a removal
@@ -780,12 +826,22 @@ cannot hide or block the genuine ones.
   problem `<contract>/tests-fail-without-patch:<realm>#<id>` is raised. The tests run again
   when an owner of the realm or of the provider closes it; nobody else's word takes evidence
   back.
-- The same problem is raised, with the lines of the compiler and without using a round, as soon as
-  it is clear that no patch can help a consumer in Go: if its branch did not compile before the
-  change either; or if with the patch its code compiles without the old behaviour and its tests
-  do not, although they do with it. Then the tests name what is to go, and agents may not change
-  them. The owner raises the provider's version in `go.mod` to the commit of the expand patch,
-  where there is the old and the new, changes the tests, pushes, and closes the problem.
+- The same problem is raised, with the lines of the compiler and without using a round, if the
+  branch of a consumer in Go did not compile before the change either. The problem says who probably
+  broke it: the consumer's branch, or the provider's first patch if the branch builds with its
+  own `go.mod`. It also says so if only `go vet` objects.
+- If a consumer's tests in Go use what is to go (`mas-runner:tests-use-what-is-gone`), no patch can
+  help, and none loses a round: `<contract>/tests-use-what-is-gone:<realm>/<target>` is raised for the
+  owner. The owner raises the provider's version in `go.mod` to the commit of the expand patch,
+  where there is the old and the new, changes the tests, pushes, and closes the problem. If only the
+  tests used the old, there is nothing left to adapt then, and the text says to withdraw the
+  dependency until the change is finished.
+- Every rejection and every `exhausted:` problem names the tests that failed. If a second patch fails
+  the same test in the same way, no further round is paid for: the problem then says that the
+  tests or their data (YAML, JSON) may still have the old. Two failures are enough for that, as
+  nobody can tell from runs whether the patch or the test is wrong.
+- A patch for an adaptation whose `control` passes is turned down as `nothing-to-adapt`, one for a
+  dependency that was withdrawn as `dependency-withdrawn`; neither uses a round.
 - While a patch waits for evidence, the merge actor looks at the branch once a minute. If it has
   moved, the patch is turned down for its stale base.
 - If a removal fails only at a consumer, the rejection names that consumer's owner, as the
@@ -831,16 +887,24 @@ same step. Usage events are summed into one `usage` tuple per run.
 - `../check/run` uses the person's environment only to download modules. Building and testing get
   what a runner gives them (§11.9): an empty `HOME`, the runner's `PATH`, no access to modules
   over the network, and the variables in `test_env` of the table `[worker]`, nothing else. The same
-  holds when the worker runs it itself. It also ends with 1 if the module no longer builds without
-  the provider's checkout, although it did before the change.
+  holds when the worker runs it itself. It also ends with 1 if the module no longer builds, or its
+  tests no longer pass, without the provider's checkout (§11.9), and it says so if the tests use
+  what is gone, which the agent is not to mend. A step is cut off after `run_timeout` of the table
+  `[worker]` (300 s unless set), and the brief says so.
+- `../check.py` runs tests in Python with the person's environment, but with an empty `HOME`,
+  without the variables of a cluster, and with the packages the person has installed.
 - Every agent, whatever the language, gets the variables in `test_env`, and
-  `KUBECONFIG=/dev/null` unless `test_env` has another one. That keeps tests from using the
-  person's current cluster by accident. It is no sandbox: the agent keeps the person's home
-  directory, and tests in Python get the rest of the person's environment.
+  `KUBECONFIG=/dev/null` unless `test_env` has another one. `KUBERNETES_SERVICE_HOST` and
+  `KUBERNETES_SERVICE_PORT` are taken away, so an agent in a pod does not find that cluster.
+  That keeps tests from using a cluster by accident. It is no sandbox: the agent keeps the
+  person's home directory and can start tests in its own way.
 - The agent of a provider in Go is told about both switches for the old behaviour. That of a
   consumer is told that neither belongs into its code. If its `go.mod` requires the provider's
-  module, it is told to raise the version with `go get <module>@<commit of the fixture>`, and to
-  leave `go.mod` alone and say so if that version cannot be had.
+  module, it is told to raise the version with `go get <module>@<commit of the fixture>`, then to
+  run `go mod tidy` and, if there is a `vendor` directory, `go mod vendor`, and to leave `go.mod`
+  alone and say so if that version cannot be had.
+- If the repository has submodules or links, the agent is told which directories are empty and what
+  a patch cannot do (§11.3).
 - An agent that works by delegation is told which files the delegation covers. If `go.mod`,
   `go.sum` or `vendor/` are not among them, it leaves them alone and says in its summary which
   `go get` the owner has to run. The worker does not check this; the merge actor does.
@@ -911,43 +975,61 @@ For Go:
   the fixture; so do those for what the provider's modules require of each other. The checkout
   itself is not changed. The requirements that the provider's new version adds are taken in. If
   nothing is required from it, `go.mod` and `vendor/` are used as they are. A nested `go.mod` of the
-  provider that cannot be read is logged and left out. `go.work` is ignored, and no other toolchain
-  is downloaded.
+  provider that cannot be read is logged and left out. `go.work` is ignored; if that is why a module
+  is missing, the message names the `replace` that `go.mod` needs instead. No other toolchain is
+  downloaded.
 - **The old behaviour off.** A module that is tested for itself, as the provider with its own
   tests and kits, gets the build tag. For a consumer, only the provider's files are compiled as if
   the tag were set (`go build -overlay`). The consumer's own are compiled as in everybody's build, so
   code that hides the old behind the same tag has not adapted. `MAS_OLD_PATH` is in the
   environment of both. A test that starts the go command on `MAS_FIXTURE_DIR` itself has to pass the
-  tag.
+  tag. Files that are left out stay in place with a constraint that is never true, so they can still
+  be embedded, and no other module can take the place of a package that is gone.
 - **Compile errors count.** Tests in a package that does not compile have failed. In addition
   two tests about the whole module are always declared: `go build ./...`, that all packages compile
   and all programs link, without their tests; and `go vet ./...`, that all tests compile, too, and
   that vet has no objection, as `go test` runs it. So a consumer that uses a field which goes with
   the old behaviour has a red `control`. One that does not compile with the old behaviour on either
-  proves nothing (§11.5). A build that fails for another reason than the code (a module that was
-  not downloaded, no space left, a damaged cache, a Go that is too old, a signal) ends the run
-  without a result, as a timeout does. In doubt it was the machine: a red `control` for such a
-  reason would prove something false.
+  proves nothing (§11.5). A build that fails for another reason than the code (no space left, a
+  damaged cache, a Go that is too old, a signal, a fault in Go's own files) ends the run without a
+  result, as a timeout does. In doubt it was the machine: a red `control` for such a reason would
+  prove something false. For modules that are not there, see §11.5. A program whose `main` is only
+  in files that build constraints leave out on this system does not count; the log names it.
 - **What comes from the provider.** `go.mod takes from the provider: <modules>` is declared if
-  `go.mod` requires any of the provider's modules. It fails if a removal no longer has a module
-  that a consumer uses, and if an adaptation copies the provider's code instead of using it.
+  `go.mod` requires any of the provider's modules. It passes if `go.mod` still requires one, and if
+  packages of the provider's are still in the build where they were at the base: in the code, or only
+  in the tests, which the name of the test then says. So an adaptation that copies the provider's
+  code instead of using it fails. One remaining import is enough. A required module that is gone
+  fails nothing by itself; if a package of it is used, `go build ./...` fails and says so. A realm
+  that no longer uses the provider at all withdraws its dependency instead.
 - **The consumer's own `go.mod`.** `go build -mod=readonly ./...` builds without the fixture, with
   the versions that `go.mod` names or with `vendor/`, which has to be what `go mod vendor` makes.
   A patch that uses a new field without raising the requirement would break the consumer's branch,
-  and fails here. Only a machine that can download these versions can tell, so this is never
-  declared: a run without network must not have another kit than one with it. `green` and
-  `regression` of an adaptation report it in addition if the base built that way on the same
-  runner; otherwise the log says that it was not checked, and why. A new `replace` that leads out of
-  the repository fails it in any case.
+  and fails here. In `regression` and in the agent's check it is about tests, too: those that use the
+  provider are run once more that way, and one that passed with the checkout and fails now makes this
+  fail. If time runs out meanwhile, the log says that they were not checked; tests that take more
+  than three times as long as before count as hanging, and fail. Only a machine that can download
+  these versions can tell, so this is never declared: a run without network must not have another kit
+  than one with it. `green` and `regression` of an adaptation report it in addition if the base built
+  that way on the same runner; otherwise the log says that it was not checked, and why. A new
+  `replace` of one of the provider's modules fails it in any case, and so does a `vendor/` that
+  cannot be made again for a reason in the repository.
 - **Time.** There is one limit for a whole run. When nine tenths of it are over, the log names the
   tests that are running, what they printed and where they hang.
 - **Network.** Before the tests are listed and run, the adapter fetches modules with the
   runner's own environment (without its `MAS_*` variables) and `go_env`, for access to private
   modules. No code of a repository runs then. What the go command says while it fetches is only
   in the runner's local log, as it could have credentials in it.
-- **Environment of the tests**: `PATH` with the go command, an empty `HOME`, `GOTMPDIR`, Go's
-  caches, which all tests share, and `GOPROXY=off`, `GOSUMDB=off`, `GOWORK=off`,
+- **Environment of the tests**: `PATH` with the go command, an empty `HOME`, `KUBECONFIG=/dev/null`,
+  `GOTMPDIR`, Go's caches, which all tests share, and `GOPROXY=off`, `GOSUMDB=off`, `GOWORK=off`,
   `GOTOOLCHAIN=local`. They do not get `go_env`.
+- **Sockets.** A Unix socket's path may have 107 characters at most, and tests like to put one into
+  `t.TempDir()`. That is at most 40 characters longer than with plain `go test`, provided that an
+  actor's work directory, `<work_dir>/mas-actor-XXXXXX`, has at most 28; it has 21 with `/tmp`.
+  `mas doctor` warns if it is longer.
+
+Tests in Python get an empty `HOME` and `KUBECONFIG=/dev/null` from the runner as well, and still find
+the packages that the runner's user has installed.
 
 ## 12. Evidence bundles
 
@@ -980,7 +1062,10 @@ trust policy; each owner their own realms, policies, dependencies and first cont
 versions) and can be repeated without effect. The hub has to be started again to learn new
 tokens and forget withdrawn ones. The id of a space cannot change, as everything signed
 names it. A space made before 2026-12-24, whose trust policy names no space, cannot be
-continued.
+continued. After an update of MAS, `mas reissue` adds the permissions that the new version needs
+to the hub's configuration and says which; the hub then needs the new `server.toml` and a
+restart. Go kits that an older version published without `go vet ./...` have to be published
+again; `mas propose` refuses them.
 
 `mas reissue --revoke` takes a principal or the id of a key. The id of a key that is revoked
 already, with an earlier `--from-rev`, distrusts it from that revision on and leaves the
@@ -999,9 +1084,12 @@ out of the manifest.
 What a repository must do to take part:
 
 1. Its tests are found by `unittest` below `test_dir`, or run by `go test ./...` in `test_dir`,
-   where `go.mod` is (§11.9). It has no symbolic links or submodules. A Go repository takes part
-   with one module; tests in nested ones, behind build tags that `build_tags` does not name, and in
-   packages under `skip_packages` are not run.
+   where `go.mod` is (§11.9), which is a real directory of the repository. It may have submodules and
+   symbolic links (§11.3), but the tests cannot use what is in a submodule, nor what is outside of
+   the repository; `skip_packages` leaves such packages out. A realm is one Go module. Tests in
+   nested modules are neither run nor protected unless the module is a realm of its own; those
+   behind build tags that `build_tags` does not name, and in packages under `skip_packages`, are not
+   run either.
 2. The provider's first patch keeps the old behaviour and leaves it out with
    `MAS_OLD_PATH=off`. In Go, what only the compiler can leave out, such as a field of a struct,
    is left out with the build tag `mas_old_path_off`: a file that begins with
@@ -1012,10 +1100,11 @@ What a repository must do to take part:
    does not, its tests get nothing of the provider but `MAS_FIXTURE_DIR`.
 4. A consumer's tests fail against the new version with the old behaviour off; otherwise
    its adaptation cannot be proven. In Go it is enough that something does not compile. The
-   tests themselves must not use what is to go, such as the old field: agents may not change
-   them, so the owner does that by hand, best before the change is proposed. Where that is not
-   possible, the problem `tests-fail-without-patch` says what to do after the provider's first patch
-   has merged (§11.6); it costs no round.
+   tests themselves must not use what is to go, such as the old field, and neither must their data
+   (YAML, JSON): agents may not change them, so the owner does that by hand, best before the change
+   is proposed. Where that is not possible, the problem `tests-use-what-is-gone` says what to do
+   after the provider's first patch has merged (§11.6); it costs no round. Old test data is only
+   noticed when two patches have failed.
 5. A removal kit fails while the old behaviour can still be had. In Python it sets
    `MAS_OLD_PATH=on` before importing the provider. In Go it should compile while the old
    behaviour is there, for example by looking for a field with `reflect`, and also check

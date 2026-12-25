@@ -8,6 +8,8 @@
 
 mod go;
 mod group;
+mod links;
+mod stuck;
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -121,6 +123,12 @@ fn from_an_empty_directory_to_the_finished_removal() {
     assert!(worker.go.is_some() && worker.test_env.is_some_and(|env| env.len() == 1));
     let runner = with_examples("setup/runner/runner.toml", "[runner]").runner;
     assert!(runner.go.is_some() && runner.test_path.is_some() && runner.run_timeout.is_some());
+    // A test that has time to pass there has it with the agent, too.
+    assert_eq!(worker.run_timeout, runner.run_timeout);
+    assert!(runner.version_patience.is_some());
+    let merge = with_examples("setup/merge/shop/merge.toml", "[merge]").merge;
+    let set = (merge.max_rounds, merge.stuck_after, merge.stuck_tries);
+    assert!(matches!(set, (Some(_), Some(_), Some(_))), "{set:?}");
     let set = [runner.go_env, runner.test_env].map(|env| env.unwrap().len());
     assert_eq!(set, [1, 1]);
     let owner = std::fs::read_to_string(g.path("setup/people/ann/owner.toml")).unwrap();
@@ -702,8 +710,8 @@ fn a_task_rejected_for_the_last_time_gets_another_round() {
     let key = open(&g)[0]["key"].as_str().unwrap().to_owned();
     assert!(key.starts_with("price/exhausted:catalog/expand/"), "{key}");
     let list = |g: &Group| said(&g.run("owner-ann", &["problem", "list"]));
-    let hint = "that helps only if the patches were wrong, and not the test kit: a change pins";
-    let hint = format!("For #{} {hint}", open(&g)[0]["id"]);
+    let hint = "retrying helps only if the patches were wrong, and not the test kit: a change pins";
+    let hint = format!("#{}: {hint}", open(&g)[0]["id"]);
     assert!(list(&g).contains(&hint), "{}", list(&g));
 
     let put_out = g.json("owner-ann", &["problem", "retry", &key]);
@@ -1034,6 +1042,47 @@ fn a_trust_policy_of_another_space_is_told_apart() {
     );
 }
 
+/// The rules of a hub are written once, by `mas init`. What a later version needs besides, such as
+/// that a merge actor may close its own problems, has to get there without starting anew.
+#[test]
+fn a_hub_set_up_by_an_older_version_gets_the_new_permissions() {
+    let g = Group::new();
+    let ben = g.own_keys("ben");
+    g.write_manifest(&ben);
+    g.ok(&["init", "space.toml", "--out", "setup"]);
+    let config = || -> toml::Table {
+        let text = std::fs::read_to_string(g.path("setup/hub/server.toml")).unwrap();
+        text.parse().unwrap()
+    };
+    let rules = |config: &toml::Table| config["kernel"]["rules"].as_array().unwrap().clone();
+    let is_new = |rule: &toml::Value| {
+        let of = |field: &str| rule.get(field).map(ToString::to_string);
+        let is = |field: &str, value: &str| of(field).as_deref() == Some(value);
+        is("role", "\"merge-actor\"") && is("kind", "\"problem\"") && is("verbs", "[\"take\"]")
+    };
+    let now = rules(&config());
+    let new: Vec<_> = now.iter().filter(|rule| is_new(rule)).collect();
+    assert_eq!(new.len(), 1, "{now:?}");
+    // One of the group's own is kept.
+    let mut old = config();
+    let mut own = new[0].clone();
+    own["kind"] = "notice".into();
+    let kept = old["kernel"]["rules"].as_array_mut().unwrap();
+    kept.retain(|rule| !is_new(rule));
+    kept.push(own.clone());
+    std::fs::write(g.path("setup/hub/server.toml"), old.to_string()).unwrap();
+
+    let reissue = ["reissue", "space.toml", "--dir", "setup"];
+    let issued = g.ok_json(&reissue);
+    let changes = issued["changes"].to_string();
+    assert!(changes.contains("hub: its permissions"), "{issued}");
+    assert!(issued["to_do"].to_string().contains("hub"), "{issued}");
+    let after = rules(&config());
+    assert!(now.iter().chain([&own]).all(|rule| after.contains(rule)));
+    assert_eq!(after.len(), now.len() + 1);
+    assert_eq!(g.ok_json(&reissue)["changes"], serde_json::json!([]));
+}
+
 /// What would only be noticed when work on a change is under way.
 #[test]
 fn repositories_that_cannot_take_part_are_found_out_before() {
@@ -1111,19 +1160,15 @@ fn repositories_that_cannot_take_part_are_found_out_before() {
     g.commit("shop", "tests/test_shop.py", &at_first);
     assert_eq!(doctor(&g).0, 0);
 
-    std::os::unix::fs::symlink("shop", g.path("src/shop/link")).unwrap();
+    // Links are no obstacle, wherever they lead.
+    for (link, target) in [("link", "shop"), ("elsewhere", "/etc")] {
+        std::os::unix::fs::symlink(target, g.path("src/shop").join(link)).unwrap();
+    }
     g.commit_all("shop");
     let (ended, said_so) = doctor(&g);
-    assert_eq!(ended, 1);
-    assert!(said_so.contains("FAILED   realm shop: "), "{said_so}");
-    assert!(said_so.contains("symbolic link"), "{said_so}");
-    let refused = g.run("owner-ben", &["apply", "space.toml"]);
-    assert_eq!(code(&refused), 1);
-    assert!(
-        said(&refused).contains("symbolic link"),
-        "{}",
-        said(&refused)
-    );
+    assert_eq!(ended, 0, "{said_so}");
+    let applied = g.run("owner-ben", &["apply", "space.toml"]);
+    assert_eq!(code(&applied), 0, "{}", said(&applied));
 }
 
 /// What the runner would cut off is cut off here, too. Who does not want to wait leaves nothing.
@@ -1152,6 +1197,12 @@ fn doctor_does_not_wait_longer_than_the_runner_and_can_be_interrupted() {
         "{}",
         said(&ended)
     );
+    // Whoever waits sees what for, and has what is known by then.
+    let shown = String::from_utf8(ended.stdout).unwrap();
+    assert!(shown.starts_with("ok       hub: "), "{shown}");
+    assert!(shown.contains("ok       realm shop: "), "{shown}");
+    let last = shown.lines().last().unwrap();
+    assert_eq!(last, "running  tests of catalog with price");
     assert_eq!(std::fs::read_dir(&temp).unwrap().count(), 0);
     let pid = std::fs::read_to_string(&running).unwrap();
     assert!(!std::path::Path::new("/proc").join(pid).join("exe").exists());

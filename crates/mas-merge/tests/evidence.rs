@@ -88,9 +88,17 @@ async fn adapt_lands_the_deterministic_candidate() {
     assert_eq!(asked, want);
 }
 
+/// The owner has the control run with the old behaviour, where everything passes. That says
+/// nothing about whether there is something to adapt.
 #[tokio::test]
 async fn tests_that_do_not_discriminate_are_no_proof() {
     let b = Bench::expanded().await;
+    b.repolicy("b", |p| {
+        for line in &mut p.require[..2] {
+            line.fixture_old_path = Some(OnOff::On);
+        }
+    })
+    .await;
     let _runner = b.runner(|_| Answer::Signed(TestResult::Passed));
     let base = b.head("b").await;
     b.offer("bob", "b", "stock_report/x.py").await;
@@ -1098,6 +1106,112 @@ async fn a_realm_that_was_broken_before_the_change_costs_no_round() {
     b.expect_merge("b").await;
 }
 
+/// Whose fault it is depends on what the runner has found out, and so does who has to do what.
+#[tokio::test]
+async fn a_broken_realm_is_blamed_on_whoever_broke_it() {
+    const ALONE: &str = TestExecution::BUILDS_ALONE;
+    const BROKEN: &str = TestExecution::BROKEN;
+    type Case = (Vec<&'static str>, Vec<&'static str>, Vec<&'static str>);
+    let cases: [Case; 4] = [
+        // With the version that its go.mod names, it builds.
+        (
+            vec![ALONE],
+            vec![COMPILES, OWN, BROKEN],
+            vec![
+                "does not compile at",
+                "does compile with the version of \"a\"",
+                "The owner of realm \"a\", \"alice\", sees whether",
+                "leaves the rest to the patch",
+            ],
+        ),
+        // Not even that.
+        (
+            vec![],
+            vec![COMPILES, OWN, BROKEN, ALONE],
+            vec!["Nor does it", "so its branch is broken"],
+        ),
+        // The runner is older than that, or could not tell.
+        (
+            vec![],
+            vec![COMPILES, OWN, BROKEN],
+            vec!["Either its branch is broken, or", "alice"],
+        ),
+        // It does build, but its tests could not even be started.
+        (
+            vec![COMPILES, ALONE],
+            vec![TESTS_COMPILE, OWN, BROKEN],
+            vec!["go vet objects to realm \"b\"", "as go test would"],
+        ),
+    ];
+    for (passed, failed, parts) in cases {
+        let vet = passed.contains(&COMPILES);
+        let b = Bench::expanded().await;
+        let _runner = b.runner(move |r| match r.phase {
+            Phase::Control => Answer::Ran(passed.clone(), failed.clone()),
+            _ => Answer::Silence,
+        });
+        b.offer("bob", "b", "stock_report/x.py").await;
+        let why = deferred(one(&b.actor("b")).await);
+        let text = b.all::<Problem>().await.remove(0).text.clone();
+        let expanded = b.records("a").await.remove(0).candidate.clone();
+        let always = [
+            "\"bob\"",
+            "by hand",
+            "branch main",
+            expanded.as_str(),
+            "close this problem",
+        ];
+        for part in parts.into_iter().chain(always) {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        for text in [&text, &why] {
+            assert_eq!(text.contains("compile"), !vet, "{text}");
+            assert!(!text.contains("no patch can help"), "{text}");
+            assert!(!text.contains("mas-runner:"), "{text}");
+        }
+        assert!(!text.contains("proves nothing"), "{text}");
+        assert_eq!(b.obligation("b").await, (ObligationState::Open, 1));
+    }
+}
+
+/// The patch mends what is broken. Whoever sees its tests pass wants to know why that does not do.
+#[tokio::test]
+async fn a_patch_that_repairs_a_broken_realm_is_told_so() {
+    for repairs in [true, false] {
+        let b = Bench::expanded().await;
+        let _runner = b.runner(move |r| match r.phase {
+            Phase::Control => Answer::Ran(vec![], vec![COMPILES, OWN, TestExecution::BROKEN]),
+            Phase::Green if !repairs => Answer::Ran(vec![], vec![COMPILES, OWN]),
+            _ => {
+                // After the first has been judged.
+                std::thread::sleep(Duration::from_millis(300));
+                Answer::Ran(vec![COMPILES, OWN], vec![])
+            }
+        });
+        let patch = b.offer("bob", "b", "stock_report/x.py").await;
+        for _ in 0..200 {
+            deferred(one(&b.actor("b")).await);
+            if b.all::<VerifyRequest>().await.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        deferred(one(&b.actor("b")).await);
+        deferred(one(&b.actor("b")).await);
+        let problems = b.all::<Problem>().await;
+        assert_eq!(problems.len(), 1);
+        let text = &problems[0].text;
+        let says = format!("Patch #{patch} repairs that, but proves nothing");
+        assert_eq!(text.contains(&says), repairs, "{text}");
+        // Closing it has its effect all the same.
+        let count = b.answered("b").await;
+        close(&b, &problems[0]).await;
+        deferred(one(&b.actor("b")).await);
+        assert!(b.answered("b").await > count);
+    }
+}
+
 /// The problem shows what the compiler said, or how the log ends if that was something else.
 #[tokio::test]
 async fn the_problem_quotes_what_matters_of_the_log() {
@@ -1141,11 +1255,12 @@ async fn the_problem_quotes_what_matters_of_the_log() {
 /// mend that.
 #[tokio::test]
 async fn tests_that_use_what_is_to_go_are_for_the_owner() {
+    const GONE: &str = TestExecution::TESTS_USE_WHAT_IS_GONE;
     let b = Bench::expanded().await;
     let log = b.world.blobs().put(LOG.as_bytes()).await.unwrap();
     let runner = b.runner_with_log(log, |r| match r.phase {
         Phase::Control => Answer::Ran(vec![], vec![COMPILES, TESTS_COMPILE, OWN]),
-        Phase::Green => Answer::Ran(vec![COMPILES], vec![TESTS_COMPILE, OWN]),
+        Phase::Green => Answer::Ran(vec![COMPILES], vec![TESTS_COMPILE, OWN, GONE]),
         _ => Answer::Ran(vec![COMPILES, TESTS_COMPILE, OWN], vec![]),
     });
     b.offer("bob", "b", "stock_report/x.py").await;
@@ -1157,8 +1272,8 @@ async fn tests_that_use_what_is_to_go_are_for_the_owner() {
     assert_eq!(b.obligation("b").await, (ObligationState::Open, 1));
     assert!(b.all::<Rejection>().await.is_empty());
     let problem = b.all::<Problem>().await.remove(0);
-    let key = format!("{CONTRACT}/tests-fail-without-patch:b#");
-    assert!(problem.key.starts_with(&key), "{}", problem.key);
+    let key = Problem::tests_use_what_is_gone(CONTRACT, "b", b.world.d1());
+    assert_eq!(problem.key, key);
     let expanded = b.records("a").await.remove(0).candidate.clone();
     for part in [
         "\nreport/report_test.go:12:20: unknown field Size",

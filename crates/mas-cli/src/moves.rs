@@ -7,7 +7,9 @@ use mas_trust::{Role, TaskRole, Verifier};
 use mas_vocab::kinds::{
     ContextDoc, Delegation, IssueState, Obligation, ObligationState, Problem, Question, Realm, Task,
 };
-use mas_vocab::{in_charge, realm_by_owner, scan_kind, scan_pages, Kind, StepExt, Typed};
+use mas_vocab::{
+    in_charge, is_passing, realm_by_owner, scan_kind, scan_pages, Kind, StepExt, Typed, EXHAUSTED,
+};
 
 use crate::participant::Participant;
 use crate::{Error, Result};
@@ -15,9 +17,9 @@ use crate::{Error, Result};
 const NOW: Duration = Duration::ZERO;
 /// Tuples read in one go.
 const PAGE: usize = 1_000;
-/// How the slug of a problem begins that says that a task's runs are used up, or its rounds.
+/// How the slug of a problem begins that says that a task's runs are used up. That its rounds are
+/// is [`EXHAUSTED`].
 const GIVEN_UP: &str = "given-up:";
-const EXHAUSTED: &str = "exhausted:";
 
 /// A realm of the caller, who is accepted as its owner.
 pub(crate) struct OwnRealm {
@@ -207,9 +209,16 @@ pub fn is_about_a_pinned_kit(problem: &Problem) -> bool {
 pub async fn retry(p: &Participant, problem: &str, note: Option<&str>) -> Result<Task> {
     let open = find_problem(p, problem, true).await?;
     let no_task = || {
+        let instead = match is_passing(&open) {
+            true => {
+                "The run is tried again by itself as soon as a runner can do it, and then the \
+                 problem closes by itself"
+            }
+            false => "Once its cause is mended, mas problem close lets things go on",
+        };
         Error::new(format!(
-            "problem {} is not about a worn-out task. If it is settled, close it with mas \
-             problem close",
+            "problem {} is not about a task that was given up or turned down too often, so there is \
+             nothing to put out again. {instead}",
             open.key
         ))
     };

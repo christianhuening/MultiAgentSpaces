@@ -21,6 +21,10 @@ use crate::{Error, Result};
 /// Lines shown of what the compiler says.
 pub(crate) const LINES: usize = 20;
 
+/// Most characters of the path that [`trial`] works in, or tests in Go cannot listen on sockets in
+/// directories of their own, see [`TrialConfig::work_dir`].
+pub(crate) const SHORT: usize = 28;
+
 /// What tests are given.
 pub(crate) const ENVIRONMENT: &str =
     "Tests do not get the environment of your shell. In the table [runner] of the profile, \
@@ -111,6 +115,7 @@ pub async fn rehearse(
     };
     let off = off.as_ref().unwrap_or(&on);
     all_can_run(&on, off)?;
+    fits_the_packages(kit, &on)?;
     let does_not_compile = on.broken.as_deref().map(|said| beginning(said, LINES));
     // In Python it is an error already.
     if on.tests.iter().all(|test| is_about_the_module(test)) {
@@ -176,6 +181,41 @@ fn all_can_run(on: &Tried, off: &Tried) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// Refuses a kit in Go with a file of another package than those that it is put beside. The provider
+/// would have to rename its package to mend that, or the kit has two in one directory.
+fn fits_the_packages(kit: &Path, tried: &Tried) -> Result<()> {
+    let Some(said) = &tried.broken else {
+        return Ok(());
+    };
+    let files = files_below(kit)?;
+    let is_of_the_kit = |name: &str| {
+        let of_kit = |path: &String| path.rsplit('/').next() == Some(name);
+        name.ends_with("_test.go") && files.iter().any(of_kit)
+    };
+    // found packages prices (price.go) and price (new_test.go) in prices
+    let clash = said.lines().find(|line| {
+        let named = line.split_once("found packages ");
+        let named = named
+            .into_iter()
+            .flat_map(|(_, rest)| rest.split(['(', ')']));
+        named.skip(1).step_by(2).any(is_of_the_kit)
+    });
+    // The directory is one that is gone by now, and the message would seem to be about that.
+    let in_copy = |line: &str| -> Option<String> {
+        let (said, dir) = line.rsplit_once(" in /")?;
+        let (_, dir) = dir.rsplit_once("/subject/")?;
+        Some(format!("{said} in {dir}"))
+    };
+    match clash.map(|line| in_copy(line).unwrap_or(line.into())) {
+        None => Ok(()),
+        Some(line) => Err(Error::new(format!(
+            "no change of the code of the provider can make this compile, so it could never \
+             pass:\n{line}\nAll files in one directory must have the same line package, or the same \
+             with _test at its end"
+        ))),
+    }
 }
 
 /// Whether some files of a kit are only there with the old behaviour, or without.
@@ -285,17 +325,7 @@ mod tests {
     fn tried(tests: &[&str]) -> Tried {
         Tried {
             tests: tests.iter().map(|t| (*t).to_owned()).collect(),
-            failed: Vec::new(),
-            skipped: Vec::new(),
-            reasons: Vec::new(),
-            broken: None,
-            alone: None,
-            ignored: Vec::new(),
-            left_out: Vec::new(),
-            hopeless: Vec::new(),
-            reaches_provider: None,
-            took: Duration::ZERO,
-            log: String::new(),
+            ..Tried::default()
         }
     }
 

@@ -54,7 +54,12 @@ impl Output {
                 .map_err(|e| Error::new(format!("cannot write JSON: {e}")))?;
             return self.line(&line);
         }
-        let text = block(&text());
+        self.text(&text())
+    }
+
+    /// Prints a text, with long digests cut.
+    fn text(&self, text: &str) -> Result<()> {
+        let text = block(text);
         self.line(
             if self.verbose {
                 text
@@ -224,9 +229,14 @@ pub async fn run(cli: Cli) -> Result<End> {
 }
 
 /// Does something that takes a while and leaves files about while it does, unless a signal comes
-/// first. Either way they are gone in the end; after a crash, whoever is next removes them.
-async fn with_scratch<T>(what: &str, work: impl Future<Output = Result<T>>) -> Result<T> {
-    let scratch = actors::WorkDir::open(None, what)?;
+/// first. Either way they are gone in the end; after a crash, whoever is next removes them. They
+/// are in `parent`, or in the usual place for temporary files.
+async fn with_scratch<T>(
+    what: &str,
+    parent: Option<&Path>,
+    work: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    let scratch = actors::WorkDir::open(parent)?;
     let _ = tempfile::env::override_temp_dir(scratch.path());
     let cancel = crate::stop_token(false)?;
     let done = cancel.run_until_cancelled(work).await;
@@ -334,14 +344,13 @@ fn extent(length: &Length) -> Extent {
 }
 
 async fn run_actor(p: &Participant, run: Run) -> Result<End> {
-    let kind = match &run {
-        Run::Runner(_) => "runner",
-        Run::Flow(_) => "flow",
-        Run::Merge(_) => "merge",
-        Run::Worker(_) => "worker",
+    let parent = match &run {
+        Run::Runner(_) => p.profile.runner.work_dir.as_deref(),
+        Run::Worker(_) => p.profile.worker.work_dir.as_deref(),
+        Run::Flow(_) | Run::Merge(_) => None,
     };
-    // For everything temporary that any library makes, so that it is found after a crash.
-    let scratch = actors::WorkDir::open(None, kind)?;
+    // For everything temporary that any library makes as well, so that it is found after a crash.
+    let scratch = actors::WorkDir::open(parent)?;
     let _ = tempfile::env::override_temp_dir(scratch.path());
     let (Run::Runner(length) | Run::Flow(length) | Run::Merge(length)) = &run else {
         let Run::Worker(worker) = run else {
@@ -349,13 +358,17 @@ async fn run_actor(p: &Participant, run: Run) -> Result<End> {
         };
         let spec = harness_spec(&worker)?;
         let cancel = crate::stop_token(worker.length.until_stdin_closes)?;
-        let ended = actors::worker(p, &spec, extent(&worker.length), &cancel).await?;
+        let extent = extent(&worker.length);
+        let ended = actors::worker(p, scratch.path(), &spec, extent, &cancel).await?;
         return Ok(end_of("worker", ended));
     };
     let cancel = crate::stop_token(length.until_stdin_closes)?;
     let extent = extent(length);
     Ok(match run {
-        Run::Runner(_) => end_of("runner", actors::runner(p, extent, &cancel).await?),
+        Run::Runner(_) => end_of(
+            "runner",
+            actors::runner(p, scratch.path(), extent, &cancel).await?,
+        ),
         Run::Flow(_) => end_of("flow", actors::flow(p, extent, &cancel).await?),
         _ => end_of("merge actor", actors::merge(p, extent, &cancel).await?),
     })

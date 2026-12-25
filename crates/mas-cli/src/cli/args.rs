@@ -71,8 +71,9 @@ Limits for each task go into the table [worker] of the profile: max_wall_clock (
 max_turns (unless set, 100 with api and no limit with claude) and max_budget_usd (claude only; no \
 limit unless set).
 
-For repositories in Go, the same table has go, the place of Go if it is not in PATH, and test_env, \
-the variables that tests need. ../check/run gives them no others: \
+For repositories in Go, the same table has go, the place of Go if it is not in PATH; run_timeout, \
+after which a run of the tests with ../check/run is cut off (5m unless set, like that of the runner); \
+and test_env, the variables that tests need. ../check/run gives them no others: \
 test_env = { KUBEBUILDER_ASSETS = \"/path/to/assets\" }, for example.";
 
 const KIT: &str = "\

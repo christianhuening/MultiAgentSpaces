@@ -708,6 +708,14 @@ impl TestExecution {
     /// provider's old behaviour. Like the others it is passed by no `green` run, so that such a
     /// run is no proof that there was something to adapt.
     pub const BROKEN: &'static str = "mas-runner:broken-without-change";
+    /// A passed or failed pseudo-test that such a run can have besides: whether the subject
+    /// builds with the versions its own files name, without the provider's checkout. It is
+    /// missing if that is not known.
+    pub const BUILDS_ALONE: &'static str = "mas-runner:builds-with-its-own-versions";
+    /// The failed pseudo-test of a run without the provider's old behaviour in which only the
+    /// tests do not compile, and what the compiler misses is something of the provider's that
+    /// they name themselves. It says why other tests failed and is no test of its own.
+    pub const TESTS_USE_WHAT_IS_GONE: &'static str = "mas-runner:tests-use-what-is-gone";
 
     /// Whether the subject was broken before anything was changed, see [`Self::BROKEN`]. That
     /// says nothing about the change, and running the tests again does not help.

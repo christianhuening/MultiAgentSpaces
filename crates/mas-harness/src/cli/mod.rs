@@ -32,8 +32,9 @@ pub enum CliBilling {
     /// The CLI's own subscription login. Removed from the child's environment are known
     /// credential, endpoint and provider-selection variables, any other variable named
     /// like a provider credential (such as `*_API_KEY` or `*_AUTH_TOKEN`; see
-    /// [`CliHarness::env_keep`]) and the space's own `MAS_*` variables. A credential under
-    /// an unusual name has to be named with [`CliHarness::env_remove`].
+    /// [`CliHarness::env_keep`]) and the space's own `MAS_*` variables, and so are those by
+    /// which programs in a pod find its cluster (`KUBERNETES_SERVICE_HOST` and `_PORT`). A
+    /// credential under an unusual name has to be named with [`CliHarness::env_remove`].
     Seat,
     /// An API key that the CLI itself reads from its inherited environment.
     ApiKey {
@@ -234,7 +235,8 @@ impl CliHarness {
     }
 
     /// Lets the child have a variable that is removed only because of the form of its
-    /// name, for example a key that the repository's tests need. Variables known to change
+    /// name, for example a key that the repository's tests need, or because it leads to the
+    /// cluster that this process runs in. Variables known to change
     /// the billing path make [`Harness::run`] fail.
     #[must_use]
     pub fn env_keep(mut self, name: impl Into<String>) -> Self {

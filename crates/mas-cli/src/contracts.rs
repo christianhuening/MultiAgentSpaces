@@ -5,13 +5,13 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
 
-use mas_go::OLD_PATH_OFF_TAG;
+use mas_go::{COMPILES, OLD_PATH_OFF_TAG, TESTS_COMPILE};
 use mas_trust::{
     Digest, KitManifest, OnOff, OracleClass, Phase, RequireLine, SubjectSelector, TaskRole,
     TestResult,
 };
 use mas_vocab::kinds::{
-    Change, ChangeRequire, ContextDoc, Dependency, Lineage, OpenTo, Realm, Task, TaskBrief,
+    Change, ChangeRequire, ContextDoc, Dependency, Lineage, OpenTo, Realm, Task, TaskBrief, TestKit,
 };
 use mas_vocab::{
     rd_kind, realm_by_owner, scan_pages, Dependencies, Framework, Git, Kind, RelPath, TestFiles,
@@ -230,20 +230,67 @@ pub async fn draft(p: &Participant, draft: &Draft) -> Result<(Proposal, Vec<Stri
     Ok((Proposal { change, task }, warnings))
 }
 
-/// The realms in Go that depend on a contract, by name. A test in one of them that names what a
-/// change takes away does not compile any more then, and no agent may touch it.
-pub async fn consumers_in_go(p: &Participant, contract: &str) -> Result<Vec<String>> {
+/// Who depends on a contract.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Consumers {
+    /// The realms, by name.
+    pub all: Vec<String>,
+    /// Those of them that are in Go. A test there that names what a change takes away does not
+    /// compile any more then, and no agent may touch it.
+    pub in_go: Vec<String>,
+}
+
+/// The realms that depend on a contract, besides `provider`.
+pub async fn consumers(p: &Participant, contract: &str, provider: &str) -> Result<Consumers> {
     let name = &p.profile.space;
     let verifier = p.require_verifier().await?;
     let known = Dependencies::read(p.space(), name, &verifier, Some(contract)).await?;
     let all = scan_pages(p.space(), &Realm::template_in(name), PAGE).await?;
-    let is_in_go = |realm: &str| {
+    let is_in_go = |realm: &&String| {
         realm_by_owner(&verifier, &all.items, realm)
             .is_some_and(|r| Framework::named(&r.framework) == Some(Framework::GoTest))
     };
     let consumers = known.in_force.iter().map(|d| d.realm.clone());
-    let consumers: BTreeSet<String> = consumers.filter(|realm| is_in_go(realm)).collect();
-    Ok(consumers.into_iter().collect())
+    let consumers: BTreeSet<String> = consumers.filter(|realm| realm != provider).collect();
+    Ok(Consumers {
+        in_go: consumers.iter().filter(is_in_go).cloned().collect(),
+        all: consumers.into_iter().collect(),
+    })
+}
+
+/// Refuses a change that pins a kit which no run could count for: a runner has more to say of
+/// tests in Go today than when the kit was published, and accepts no kit that does not declare it.
+/// Nobody could exchange it later.
+pub async fn check_kits(p: &Participant, change: &Change) -> Result<()> {
+    let verifier = p.require_verifier().await?;
+    let lines = change.require.expand.iter().chain(&change.require.contract);
+    let pinned: BTreeSet<&Digest> = lines.filter_map(|line| line.kit.as_ref()).collect();
+    for digest in pinned {
+        let template = TestKit::template_in(&p.profile.space).digest(digest);
+        let found = scan_pages(p.space(), &template, PAGE).await?.items;
+        let kit = found.iter().find_map(|kit| kit.verify(&verifier).ok());
+        let Some(kit) = kit.as_ref().and_then(|kit| kit.get::<KitManifest>()) else {
+            continue;
+        };
+        if Framework::named(&kit.framework) != Some(Framework::GoTest) {
+            continue;
+        }
+        let declared = |test: &&str| kit.declared_tests.iter().any(|t| t == test);
+        let lacking = [COMPILES, TESTS_COMPILE];
+        let lacking: Vec<&str> = lacking.into_iter().filter(|t| !declared(t)).collect();
+        if !lacking.is_empty() {
+            return Err(Error::new(format!(
+                "test kit {} ({digest}) was published with an older version of mas. It does not \
+                 declare \"{}\", which belongs to every run of tests in Go now, so no patch could \
+                 ever pass it, and a change cannot be altered once it is proposed. Publish the kit \
+                 again with mas kit publish, from the same directory, and then propose the change \
+                 with that",
+                kit.name,
+                lacking.join("\" and \"")
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// The caller's realm that provides the contract.

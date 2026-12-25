@@ -3,12 +3,13 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use mas_go::{Alone, Go, Mode, Options, OwnGoMod, Settings, FROM_PROVIDER};
+use mas_go::{Alone, Answer, Go, Missing, Mode, Options, OwnGoMod, Settings, FROM_PROVIDER};
 use serde_json::Value;
 use tempfile::TempDir;
 use tokio::sync::OnceCell;
@@ -81,17 +82,55 @@ pub fn write(root: &Path, files: &str) {
     flush(&path, &mut content);
 }
 
-/// All files below a directory with their contents.
+/// A test that listens on a socket in its own directory, and says which that is. The system allows
+/// a path of 107 characters.
+pub const SERVES: &str = r#"
+-- serves/a_test.go --
+package serves
+
+import (
+	"fmt"
+	"net"
+	"path/filepath"
+	"testing"
+)
+
+func TestServesOnASocket(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "server.sock")
+	fmt.Println("listens on " + path)
+	l, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.Close()
+	if t.Name() != "TestServesOnASocket" {
+		t.Error(t.Name())
+	}
+}
+"#;
+
+/// Where the tests in [`SERVES`] had their directories.
+pub fn served_in(said: &str) -> Vec<String> {
+    let paths = said.lines().filter_map(|l| l.split_once("listens on "));
+    let above = paths.map(|(_, path)| path.split_once("/TestServesOnASocket").unwrap().0);
+    above.map(str::to_owned).collect()
+}
+
+/// All files below a directory with their contents, and links with what they lead to.
 pub fn files(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     let mut found = BTreeMap::new();
     let mut dirs = vec![root.to_owned()];
     while let Some(dir) = dirs.pop() {
         for entry in std::fs::read_dir(&dir).unwrap() {
             let path = entry.unwrap().path();
-            if path.is_dir() {
+            let link = std::fs::read_link(&path);
+            if link.is_err() && path.is_dir() {
                 dirs.push(path);
             } else {
-                let content = std::fs::read(&path).unwrap();
+                let content = match link {
+                    Ok(to) => to.into_os_string().into_encoded_bytes(),
+                    Err(_) => std::fs::read(&path).unwrap(),
+                };
                 found.insert(path.strip_prefix(root).unwrap().to_owned(), content);
             }
         }
@@ -108,14 +147,27 @@ pub struct Report {
     /// What was said of failed tests, for people.
     pub why: Vec<(Vec<String>, String)>,
     pub timeout: bool,
+    /// What people are told besides.
+    pub notes: Vec<String>,
+    /// What the compiler says of tests that use what is gone.
+    pub uses_gone: Option<String>,
+    /// Modules that are not there, with the test that cannot be told for lack of them.
+    pub missing: Vec<(Option<String>, Vec<Missing>)>,
     /// For a listing.
     pub broken: Option<String>,
+    /// Whether it is only tests that are broken, whether nobody got as far as looking for tests, and
+    /// whether all is well without the provider's checkout.
+    pub compiles: bool,
+    pub tests_unknown: bool,
+    pub healthy_alone: Option<Answer>,
     pub alone: Option<Alone>,
     /// Files with tests that build constraints leave out, mistakes in the others, and whether
     /// tests get to the provider.
     pub ignored: Vec<String>,
     /// The same for packages that are left out.
     pub left_out: Vec<String>,
+    /// Directories of other modules with tests.
+    pub nested: Vec<String>,
     pub hopeless: Vec<String>,
     pub reaches_provider: Option<bool>,
     pub done: bool,
@@ -162,6 +214,17 @@ impl Report {
         ids.find(|id| id.starts_with(FROM_PROVIDER))
     }
 
+    /// The modules that were missing for a test, as `path version`.
+    #[track_caller]
+    pub fn missing_for(&self, test: &str) -> Vec<String> {
+        assert_eq!(self.missing.len(), 1, "{self}");
+        assert_eq!(self.missing[0].0.as_deref(), Some(test), "{self}");
+        let modules = self.missing[0].1.iter();
+        modules
+            .map(|m| format!("{} {}", m.module, m.version))
+            .collect()
+    }
+
     /// The report broke off, and this is why.
     #[track_caller]
     pub fn broke_off(&self, why: &str) {
@@ -172,7 +235,11 @@ impl Report {
 
 impl std::fmt::Display for Report {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{:?}\ndone: {}\n{}", self.outcomes, self.done, self.log)
+        write!(
+            f,
+            "{:?}\nmissing: {:?}\ndone: {}\n{}",
+            self.outcomes, self.missing, self.done, self.log
+        )
     }
 }
 
@@ -186,6 +253,8 @@ pub struct World {
     from_provider: Option<String>,
     base: Option<Alone>,
     ask_alone: bool,
+    /// The directory for a run, if it is to be a certain one.
+    private: Option<PathBuf>,
     /// On top of the environment of the runner, and of that for the tests.
     env: BTreeMap<String, OsString>,
 }
@@ -203,6 +272,7 @@ impl World {
             from_provider: None,
             base: None,
             ask_alone: false,
+            private: None,
             env: BTreeMap::from([("GOPROXY".into(), "off".into())]),
         };
         std::fs::create_dir(world.provider()).unwrap();
@@ -224,6 +294,14 @@ impl World {
 
     pub fn limit(mut self, limit: Duration) -> Self {
         self.limit = limit;
+        self
+    }
+
+    /// Has runs use a directory whose path is that long. A runner has 40 characters.
+    pub fn below(mut self, length: usize) -> Self {
+        let above = self.path("").as_os_str().len();
+        assert!(above < length, "TMPDIR is too long for this test");
+        self.private = Some(self.path(&"p".repeat(length - above)));
         self
     }
 
@@ -286,6 +364,9 @@ impl World {
         std::fs::create_dir_all(&versions).unwrap();
         let info = format!("{{\"Version\":\"{version}\",\"Time\":\"2024-01-01T00:00:00Z\"}}");
         std::fs::write(versions.join(format!("{version}.info")), info).unwrap();
+        let mut list = OpenOptions::new();
+        let list = list.create(true).append(true);
+        writeln!(list.open(versions.join("list")).unwrap(), "{version}").unwrap();
         let go_mod = versions.join(format!("{version}.mod"));
         std::fs::copy(source.join("go.mod"), go_mod).unwrap();
         let zip = "import os, sys, zipfile
@@ -343,7 +424,9 @@ with zipfile.ZipFile(target, 'w') as z:
             false => self.consumer(),
         };
         let provided = files(&fixture);
-        let private = tempfile::tempdir().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let private = self.private.clone();
+        let private = private.unwrap_or_else(|| temp.path().to_owned());
         let go = &self.adapter.go;
         let options = Options {
             settings: &self.settings,
@@ -356,7 +439,7 @@ with zipfile.ZipFile(target, 'w') as z:
         };
         let args = go.arguments(mode, dir, self.limit, &options);
         let path = OsString::from("/usr/local/bin:/usr/bin:/bin");
-        let env = go.environment(mode, &path, private.path()).unwrap();
+        let env = go.environment(mode, &path, &private).unwrap();
         let mut command = Command::new(&self.adapter.program);
         command.args(args).current_dir(self.consumer());
         if mode != Mode::Fetch {
@@ -377,8 +460,13 @@ with zipfile.ZipFile(target, 'w') as z:
         let output = child.wait_with_output().unwrap();
         assert_eq!(before, files(&self.consumer()), "the consumer was changed");
         assert_eq!(provided, files(&fixture), "the provider was changed");
-        let left = std::fs::read_dir(private.path().join("go-tmp")).unwrap();
-        assert_eq!(left.count(), 0, "something was left behind");
+        // The go command keeps no accounts there either, which it would do after its end.
+        let left: Vec<_> = files(&private).into_keys().collect();
+        let expected: &[&str] = match mode {
+            Mode::Fetch => &[],
+            Mode::List | Mode::Run => &["home/.config/go/telemetry/mode"],
+        };
+        assert_eq!(left, expected.iter().map(Path::new).collect::<Vec<_>>());
 
         let mut report = Report {
             success: output.status.success(),
@@ -413,11 +501,25 @@ with zipfile.ZipFile(target, 'w') as z:
                     report.why.push((tests.collect(), text(&line["text"])));
                 }
                 "timeout" => report.timeout = true,
-                "broken" => report.broken = Some(text(&line["text"])),
+                "note" => report.notes.push(text(&line["text"])),
+                "uses_gone" => report.uses_gone = Some(text(&line["text"])),
+                "missing" => {
+                    let modules = serde_json::from_value(line["modules"].clone()).unwrap();
+                    let test = line["test"].as_str().map(str::to_owned);
+                    report.missing.push((test, modules));
+                }
+                "broken" => {
+                    report.broken = Some(text(&line["text"]));
+                    report.compiles = line["compiles"].as_bool().unwrap();
+                    report.tests_unknown = line["tests_unknown"].as_bool().unwrap();
+                    let alone = serde_json::from_value(line["alone"].clone());
+                    report.healthy_alone = alone.unwrap();
+                }
                 "alone" => report.alone = Some(serde_json::from_value(line.clone()).unwrap()),
                 "seen" => {
                     let list = |of: &str| line[of].as_array().unwrap().iter().map(text).collect();
                     (report.ignored, report.left_out) = (list("ignored"), list("left_out"));
+                    report.nested = list("nested");
                     report.hopeless = list("hopeless");
                     report.reaches_provider = line["reaches_provider"].as_bool();
                 }
@@ -427,6 +529,14 @@ with zipfile.ZipFile(target, 'w') as z:
         }
         if mode == Mode::Run && report.done {
             for test in &report.discovered {
+                if report
+                    .missing
+                    .iter()
+                    .any(|(of, _)| of.as_ref() == Some(test))
+                {
+                    assert_eq!(report.outcome(test), None, "{report}");
+                    continue;
+                }
                 assert!(report.outcomes.contains_key(test), "{test} has no result");
                 let failed = report.outcomes[test] == "failed";
                 let explained = !report.why(test).is_empty();

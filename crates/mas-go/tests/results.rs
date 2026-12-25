@@ -4,7 +4,7 @@ mod common;
 
 use std::time::Duration;
 
-use common::{adapter, World};
+use common::{adapter, served_in, World, SERVES};
 use mas_go::{COMPILES, NO_TIME_LEFT, TESTS_COMPILE};
 
 #[tokio::test]
@@ -327,69 +327,83 @@ async fn there_is_one_limit_for_everything() {
     let Some(adapter) = adapter().await else {
         return;
     };
-    for seconds in [8, 16, 32, 64] {
-        let limit = Duration::from_secs(seconds);
-        let half = limit.as_millis() / 2;
-        let files = format!(
-            "-- late/a_test.go --
-package late
+    // Each for itself: with a single processor, Go runs the tests of one package after another.
+    let late = r#"
+-- a_test.go --
+package cons
 
 import (
-	\"fmt\"
-	\"os\"
-	\"testing\"
-	\"time\"
+	"fmt"
+	"os"
+	"testing"
+	"time"
 )
 
-func TestMain(m *testing.M) {{
-	time.Sleep({half} * time.Millisecond)
+func TestMain(m *testing.M) {
+	time.Sleep(HALF * time.Millisecond)
 	os.Exit(m.Run())
-}}
-func TestDone(t *testing.T)  {{ fmt.Println(\"is done\") }}
-func TestHangs(t *testing.T) {{
-	fmt.Println(\"waiting for the lease\")
+}
+func TestDone(t *testing.T) { fmt.Println("is done") }
+func TestHangs(t *testing.T) {
+	fmt.Println("waiting for the lease")
 	time.Sleep(time.Hour)
-}}
--- main/a_test.go --
-package main
+}
+"#;
+    let main = r#"
+-- a_test.go --
+package cons
 
 import (
-	\"fmt\"
-	\"testing\"
-	\"time\"
+	"fmt"
+	"testing"
+	"time"
 )
 
-func TestMain(m *testing.M) {{
-	fmt.Println(\"starting the control plane\")
+func TestMain(m *testing.M) {
+	fmt.Println("starting the control plane")
 	time.Sleep(time.Hour)
-}}
-func TestA(t *testing.T) {{}}
-"
-        );
-        let world = World::alone(adapter, &files).limit(limit);
-        let begun = std::time::Instant::now();
-        let report = world.run("on");
-        let took = begun.elapsed();
-        assert!(report.timeout && !report.done, "{report}");
-        // On a busy machine it may not have come that far.
-        let started = "example.com/cons/late.TestHangs".to_owned();
-        if !report.started.contains(&started) && seconds < 64 {
-            continue;
-        }
-        assert!(took < limit, "{took:?}\n{report}");
-        for said in [
-            NO_TIME_LEFT,
-            "Still running: example.com/cons/late.TestHangs\n",
+}
+func TestA(t *testing.T) {}
+"#;
+    for (tests, reached, says) in [
+        (
+            late,
             "waiting for the lease",
-            "late.TestHangs(",
-            "Still running: example.com/cons/main, between or before its tests\n",
+            [
+                "Still running: example.com/cons.TestHangs\n",
+                "cons.TestHangs(",
+            ],
+        ),
+        (
+            main,
             "starting the control plane",
-            "main.TestMain(",
-        ] {
-            assert!(report.log.contains(said), "{said}\n{report}");
+            [
+                "Still running: example.com/cons, between or before its tests\n",
+                "cons.TestMain(",
+            ],
+        ),
+    ] {
+        for seconds in [8, 16, 32, 64] {
+            let limit = Duration::from_secs(seconds);
+            let half = (limit.as_millis() / 2).to_string();
+            let files = tests.replace("HALF", &half);
+            let world = World::alone(adapter, &files).limit(limit);
+            let begun = std::time::Instant::now();
+            let report = world.run("on");
+            let took = begun.elapsed();
+            assert!(report.timeout && !report.done, "{report}");
+            // On a busy machine it may not have come that far.
+            if !report.log.contains(reached) && seconds < 64 {
+                continue;
+            }
+            assert!(took < limit, "{took:?}\n{report}");
+            for said in [NO_TIME_LEFT, reached].into_iter().chain(says) {
+                assert!(report.log.contains(said), "{said}\n{report}");
+            }
+            let done = "Still running: example.com/cons.TestDone";
+            assert!(!report.log.contains(done), "{report}");
+            break;
         }
-        assert!(!report.log.contains("late.TestDone\nStill"), "{report}");
-        return;
     }
 }
 
@@ -511,4 +525,22 @@ func TestEnvironment(t *testing.T) {
     .env("GOOS", "plan9")
     .env("GOWORK", "/no/such/file");
     world.run("on").all("passed");
+}
+
+/// Servers and plugins that talk over a socket have such tests, and with `go test` they pass. There
+/// the directory of a test is right below `/tmp`, and here it may be 40 characters longer.
+#[tokio::test]
+async fn tests_can_listen_on_a_socket_in_their_own_directory() {
+    let Some(adapter) = adapter().await else {
+        return;
+    };
+    let world = World::alone(adapter, SERVES).below(40);
+    let report = world.run("on");
+    report.all("passed");
+    // The rest of a log is only there if something fails.
+    let files = SERVES.replace("l.Close()", "l.Close()\n\tt.Fail()");
+    let report = World::alone(adapter, &files).below(40).run("on");
+    let dirs = served_in(&report.log);
+    assert_eq!(dirs.len(), 1, "{report}");
+    assert!(dirs[0].len() <= "/tmp".len() + 40, "{dirs:?}");
 }

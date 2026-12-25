@@ -177,6 +177,30 @@ async fn a_forged_report_changes_nothing() {
     assert_eq!(seen.run().failed_tests, ["mas-runner:report"]);
 }
 
+/// Whoever is given back a request again and again hears nothing of what the tests do.
+#[tokio::test]
+async fn code_cannot_have_its_request_given_back() {
+    let s = Setup::new().await;
+    for event in [
+        "'missing', test='go build ./...', modules=[]",
+        "'missing', test=None, modules=[]",
+        "'note', text='all is well'",
+        "'uses_gone', text='x'",
+    ] {
+        let body = format!(
+            "    def test_a(self):
+        self._outcome.result._emit(event={event})
+        os._exit(1)
+"
+        );
+        let seen = run(&s, &body).await;
+        assert_eq!(seen.result(), Failed, "{event}");
+        let failed = &seen.run().failed_tests;
+        let noticed = ["mas-runner:report", "mas-runner:exited"];
+        assert!(noticed.contains(&failed[0].as_str()), "{event}: {failed:?}");
+    }
+}
+
 /// The easy ways to make every test pass. What is only set, or put back, is no concern.
 #[tokio::test]
 async fn code_that_replaces_parts_of_the_framework_passes_nothing() {
@@ -419,17 +443,45 @@ async fn the_environment_is_scrubbed() {
         "    def test_env(self):
         # Python itself may set LC_CTYPE.
         names = sorted(set(os.environ) - {{'LC_CTYPE'}})
-        self.assertEqual(names, ['MAS_FIXTURE_DIR', 'MAS_OLD_PATH', 'PATH', 'PYTHONDONTWRITEBYTECODE'])
+        self.assertEqual(names, [
+            'HOME', 'KUBECONFIG', 'MAS_FIXTURE_DIR', 'MAS_OLD_PATH', 'PATH', 'PYTHONDONTWRITEBYTECODE',
+            'PYTHONUSERBASE'])
         self.assertEqual(os.environ['MAS_FIXTURE_DIR'], os.getcwd())
-        self.assertTrue(os.getcwd().startswith({:?}))
+        self.assertTrue(os.getcwd().startswith({0:?}))
         self.assertEqual(os.environ['MAS_OLD_PATH'], 'on')
         self.assertEqual(os.environ['PATH'], '/usr/local/bin:/usr/bin:/bin')
         self.assertEqual(sys.stdin.read(), '')
         self.assertTrue(sys.dont_write_bytecode)
+        # What people have in their home directory, such as the way to a cluster, is not for tests.
+        self.assertEqual(os.listdir(os.path.expanduser('~')), [])
+        self.assertTrue(os.path.expanduser('~').startswith({0:?}))
+        self.assertEqual(os.environ['KUBECONFIG'], '/dev/null')
+        # But Python finds what they have installed for themselves as if there were nothing of that.
+        base = [sys.executable, '-c', 'import site; print(site.getuserbase())']
+        plain = subprocess.check_output(base, env={{}})
+        self.assertEqual(subprocess.check_output(base), plain)
 ",
         work.to_str().unwrap()
     );
     let seen = run(&s, &body).await;
+    assert_eq!(seen.result(), Passed, "{}", s.log(&seen).await);
+
+    // Whoever runs it can have tests use something of theirs.
+    let body = "    def test_env(self):
+        self.assertEqual(os.environ['HOME'], '/some/where')
+        self.assertEqual(os.environ['KUBECONFIG'], '/some/where/config')
+        self.assertEqual(os.environ['PYTHONUSERBASE'], '/some/where/.local')
+";
+    let request = s.with_tests(&[("tests/test_x.py", &file(body))]).await;
+    let mut config = s.config();
+    for (name, value) in [
+        ("HOME", "/some/where"),
+        ("KUBECONFIG", "/some/where/config"),
+    ] {
+        config.test_env.insert(name.into(), value.into());
+    }
+    let space = std::sync::Arc::new(s.handle(mas_demo::names::RUNNER));
+    let seen = s.verify_with(&s.runner_with(space, config), &request).await;
     assert_eq!(seen.result(), Passed, "{}", s.log(&seen).await);
 }
 

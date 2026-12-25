@@ -93,6 +93,25 @@ async fn the_variables_of_a_brief_reach_the_command() {
     }
 }
 
+/// See the test of the same name for CLIs.
+#[tokio::test]
+async fn the_command_does_not_find_the_cluster_that_it_runs_in() {
+    for name in ["KUBERNETES_SERVICE_HOST", "KUBERNETES_SERVICE_PORT"] {
+        std::env::set_var(name, "of-the-pod");
+        let dir = tempfile::tempdir().unwrap();
+        let script = format!("echo \"${{{name}-none}}\" >> env.txt");
+        let mock = MockHarness::command("sh", ["-c", &script]);
+        run(&mock, Brief::new("x"), dir.path()).await;
+        let brief = Brief {
+            env: [(name.into(), "a brief's".into())].into(),
+            ..Brief::new("x")
+        };
+        run(&mock, brief, dir.path()).await;
+        let seen = std::fs::read_to_string(dir.path().join("env.txt")).unwrap();
+        assert_eq!(seen, "none\na brief's\n", "{name}");
+    }
+}
+
 #[tokio::test]
 async fn failure_carries_status_and_stderr() {
     let dir = tempfile::tempdir().unwrap();

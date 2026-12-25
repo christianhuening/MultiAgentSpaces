@@ -6,8 +6,12 @@ pub use mas_vocab::{block, one_line};
 /// How much of a digest or commit id is shown.
 const SHOWN: usize = 12;
 
+/// Before the digest of a blob, with the name of its hash function or without.
+const BLOB: [&str; 2] = ["blob ", "blob sha256:"];
+
 /// Shortens every run of 40 or more hexadecimal digits, that is commit ids, keys and
-/// digests, to the first twelve.
+/// digests, to the first twelve. Not those of blobs, which are there to be fetched: `mas blob
+/// get` takes nothing less.
 pub fn abbreviate(text: &str) -> String {
     let is_hex = |c: char| c.is_ascii_digit() || ('a'..='f').contains(&c);
     let mut out = String::with_capacity(text.len());
@@ -17,7 +21,8 @@ pub fn abbreviate(text: &str) -> String {
         let end = tail.find(|c| !is_hex(c)).unwrap_or(tail.len());
         let (run, after) = tail.split_at(end);
         out.push_str(before);
-        out.push_str(if run.len() >= 40 { &run[..SHOWN] } else { run });
+        let is_long = run.len() >= 40 && !BLOB.iter().any(|blob| out.ends_with(blob));
+        out.push_str(if is_long { &run[..SHOWN] } else { run });
         rest = after;
     }
     out.push_str(rest);
@@ -125,6 +130,14 @@ mod tests {
             )),
             "a at 2610365f6b0e, sha256:2610365f6b0e/1"
         );
+        // Nobody could fetch these otherwise.
+        let digest = format!("sha256:{commit}{}", "0".repeat(24));
+        let text = format!("log: blob {digest}; kit {digest}; blob {}", &digest[7..]);
+        let shown = format!(
+            "log: blob {digest}; kit sha256:2610365f6b0e; blob {}",
+            &digest[7..]
+        );
+        assert_eq!(abbreviate(&text), shown);
         for same in ["", "facade decade 1234567", "ünï"] {
             assert_eq!(abbreviate(same), same);
         }

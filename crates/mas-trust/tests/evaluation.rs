@@ -721,6 +721,35 @@ fn a_realm_that_was_broken_anyway_is_no_control() {
     assert!(!broken.leaves_open(TestResult::Failed) && !broken.leaves_open(TestResult::Passed));
 }
 
+/// The runner says of a control why its tests did not compile. A patch can mend that all the
+/// same, for example by returning another type, and then no run has such a test to pass.
+#[test]
+fn why_tests_did_not_compile_is_not_a_test_to_pass() {
+    let mut because = control();
+    let why = TestExecution::TESTS_USE_WHAT_IS_GONE.to_owned();
+    because.failed_tests.push(why.clone());
+    because.non_vacuity.declared += 1;
+    because.non_vacuity.executed += 1;
+    let eval = with_control_and_green(vec![because.clone()], vec![green()]);
+    assert!(eval.satisfied, "{}", eval.explain());
+
+    // By itself it shows nothing.
+    because.failed_tests = vec![why.clone()];
+    let eval = with_control_and_green(vec![because.clone()], vec![green()]);
+    assert!(!eval.satisfied);
+    // Nor does it make up for what else was wrong.
+    for other in [TestExecution::BROKEN, TestExecution::TIMED_OUT] {
+        because.failed_tests = vec![why.clone(), other.into()];
+        assert!(!with_control_and_green(vec![because.clone()], vec![green()]).satisfied);
+    }
+    // And a green run that has failed it has failed.
+    let mut bad = green();
+    bad.failed_tests.push(why);
+    bad.result = TestResult::Failed;
+    bad.runs.passed = 0;
+    assert!(!with_control_and_green(vec![control()], vec![bad]).satisfied);
+}
+
 /// The runner may check more than the kit has, where only the change is judged.
 #[test]
 fn a_green_run_may_have_a_test_that_the_control_did_not() {

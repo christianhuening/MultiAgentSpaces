@@ -15,6 +15,7 @@ import (
 	"io/fs"
 	"maps"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -61,7 +62,7 @@ func (s *suite) sources(pattern string) (found []source, err error) {
 	said := s.clean(strings.TrimSpace(stderr.String()))
 	switch {
 	case err != nil && s.isInRepository(said):
-		return nil, &fault{said}
+		return nil, &fault{s.explain(strings.Join(messages(said), "\n"))}
 	case err != nil:
 		return nil, s.machine("the module", said, err)
 	case said != "":
@@ -126,6 +127,7 @@ func (s *suite) discover() (packs []*pack, err error) {
 			packs = append(packs, p)
 		}
 	}
+	s.packs = packs
 	return packs, nil
 }
 
@@ -135,6 +137,9 @@ type seen struct {
 	ignored []string
 	// leftOut are those in packages whose tests are not to be run.
 	leftOut []string
+	// nested are the directories of other modules that have tests, seen from the root of the
+	// repository.
+	nested []string
 	// hopeless are the mistakes in the others that keep them from compiling whatever the code
 	// under test has, each with its place. They are only looked for if something does not compile.
 	hopeless []string
@@ -187,6 +192,78 @@ func (s *suite) notRun(found *seen) error {
 	})
 }
 
+// broken is what a listing says if something does not compile.
+type broken struct {
+	text string
+	// compiles says that it is only tests, or what vet says of them.
+	compiles bool
+	// testsUnknown says that nobody got as far as looking for tests.
+	testsUnknown bool
+	// alone is whether all is well without the provider's checkout, if somebody asked.
+	alone string
+}
+
+// healthyAlone tells whether everything compiles without the provider's checkout, tests included,
+// if it builds like that. It is empty if nobody has asked, or if that is no other question.
+func (s *suite) healthyAlone(builds string) string {
+	if !s.replaced {
+		return ""
+	}
+	if builds != yes {
+		return builds
+	}
+	// What is wrong with it nobody has to know.
+	quiet := *s
+	quiet.log, quiet.said = io.Discard, map[string]bool{}
+	built, err := quiet.goTest(s.tags(), []string{"./..."}, nil, nil)
+	switch {
+	case err != nil:
+		return unknown
+	case len(built.why) > 0:
+		return no
+	}
+	return yes
+}
+
+// nested finds the other modules in the repository that have tests.
+func (s *suite) nested() (found []string, err error) {
+	modules, tested := map[string]bool{}, map[string]bool{}
+	err = filepath.WalkDir(s.root, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return nil // The module itself may be all that can be read.
+		}
+		name := entry.Name()
+		hidden := strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_")
+		switch {
+		case entry.IsDir() && path != s.root && (hidden || name == "testdata" || name == "vendor"):
+			return filepath.SkipDir
+		case entry.IsDir() || hidden:
+		case name == "go.mod":
+			modules[filepath.Dir(path)] = true
+		case strings.HasSuffix(name, "_test.go"):
+			tested[filepath.Dir(path)] = true
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	for dir := range tested {
+		for dir != s.root && !modules[dir] {
+			dir = filepath.Dir(dir)
+		}
+		inside, err := filepath.Rel(s.root, dir)
+		if err != nil {
+			return nil, err
+		}
+		if modules[dir] && dir != s.module && !slices.Contains(found, inside) {
+			found = append(found, inside)
+		}
+	}
+	slices.Sort(found)
+	return found, nil
+}
+
 // hopeless finds what is no Go, and imports from modules that go.mod does not require. The go
 // command stops at the first thing that is wrong with a package, which can be one that a change
 // is to mend.
@@ -203,11 +280,11 @@ func (s *suite) hopeless() (found []string, err error) {
 		return fmt.Sprintf("%s:%d:%d", inside, pos.Line, pos.Column)
 	}
 	places := map[string]string{}
-	err = s.testFiles(func(path string, built bool) error {
+	err = s.testFiles(func(where string, built bool) error {
 		if !built {
 			return nil
 		}
-		file, err := parser.ParseFile(files, path, nil, parser.SkipObjectResolution)
+		file, err := parser.ParseFile(files, where, nil, parser.SkipObjectResolution)
 		var wrong scanner.ErrorList
 		if errors.As(err, &wrong) && len(wrong) > 0 {
 			found = append(found, at(wrong[0].Pos)+": "+wrong[0].Msg)
@@ -217,8 +294,15 @@ func (s *suite) hopeless() (found []string, err error) {
 		}
 		for _, one := range file.Imports {
 			name, err := strconv.Unquote(one.Path.Value)
-			if err == nil && name != "C" && places[name] == "" && !s.canHave(name, modules) {
-				places[name] = at(files.Position(one.Pos()))
+			place := at(files.Position(one.Pos()))
+			if err != nil || strings.ContainsFunc(name, unicode.IsControl) {
+				found = append(found, place+": "+one.Path.Value+" is no path of a package")
+				continue
+			}
+			// As the go command names it.
+			name = path.Clean(name)
+			if name != "C" && places[name] == "" && !s.canHave(name, modules) {
+				places[name] = place
 			}
 		}
 		return nil
@@ -250,7 +334,7 @@ func (s *suite) canHave(name string, modules map[string]*goMod) bool {
 	}
 	return below(s.mod.Module.Path) ||
 		slices.ContainsFunc(slices.Collect(maps.Keys(modules)), below) ||
-		slices.ContainsFunc(s.mod.Require, func(r struct{ Path string }) bool { return below(r.Path) })
+		slices.ContainsFunc(s.mod.Require, func(r requirement) bool { return below(r.Path) })
 }
 
 func (s *suite) reachesProvider(packs []*pack) *bool {

@@ -4,11 +4,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::future::Future;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use mas_core::SpaceError;
+use mas_go::{Missing, Settings, OWN_GO_MOD};
 use mas_trust::{
     sign_statement, Audience, BaseRef, Discharges, FixtureRun, KitManifest, KitRef, Lineage,
     LogRef, NonVacuityCounts, Observed, OnOff, OracleClass, Phase, PolicyRef, RunCounts,
@@ -23,7 +25,7 @@ use mas_vocab::{
 use tempfile::TempDir;
 use tokio::time::Instant;
 
-use crate::adapter::{interrupted, AdapterError, Outcome, Run, Target};
+use crate::adapter::{interrupted, AdapterError, Broken, Lack, Listing, Outcome, Run, Target};
 use crate::files::Contents;
 use crate::runner::{Runner, CALL_TIMEOUT};
 use crate::suite::{self, blocking, temp_dir, time_left, Files, Suite, Workspace};
@@ -72,9 +74,9 @@ struct Kit {
     tree: mas_trust::Digest,
     source_commit: Option<String>,
     minted: Option<TestKit>,
-    /// For a `control` run, what the compiler says if the subject does not even compile with the
-    /// old behaviour.
-    broken: Option<String>,
+    /// For a `control` run, what is wrong if the subject does not even compile with the old
+    /// behaviour.
+    broken: Option<Broken>,
 }
 
 /// Directories nothing is ever executed in; runs get copies.
@@ -120,9 +122,10 @@ impl Runner {
         }
     }
 
-    /// Carries out a request. `attempt` counts from 1.
+    /// Carries out the request whose tuple is `id`. `attempt` counts from 1.
     pub(crate) async fn execute(
         &self,
+        id: u64,
         request: &VerifyRequest,
         attempt: u32,
     ) -> Result<Product, Trouble> {
@@ -135,7 +138,7 @@ impl Runner {
         }
         self.check_key(self.refresh_trust().await?)?;
         let until = Instant::now() + self.config.prepare_timeout;
-        let (pristine, kit, rev) = self
+        let (pristine, kit, missing, rev) = self
             .bounded("preparing the checkouts", self.prepare(request, until))
             .await?;
         // Without a fixture the setting has no meaning, except to a provider's switch.
@@ -143,13 +146,23 @@ impl Runner {
 
         let started_at = Utc::now();
         let mut runs = Vec::new();
-        if let Some(why) = &kit.broken {
-            runs.push(Run::of_broken(why));
+        if let Some(broken) = &kit.broken {
+            runs.push(Run::of_broken(broken));
         }
         while kit.broken.is_none() && runs.len() < request.runs as usize {
             let (subject, fixture) = (pristine.subject(), pristine.provider());
             let workspace = Workspace::new(&self.config.work_dir, subject, fixture).await?;
-            runs.push(kit.suite.run(&self.sandbox, &workspace, old_path).await?);
+            let mut run = kit.suite.run(&self.sandbox, &workspace, old_path).await?;
+            if let Some(lack) = run.lack.take() {
+                let lack = lack.explained_by(&missing);
+                let has_failed = runs.iter().chain([&run]).any(Run::has_failed);
+                if lack.test == OWN_GO_MOD && has_failed {
+                    run.does_not_tell();
+                } else {
+                    self.settle(id, request.phase, &lack, &mut run)?;
+                }
+            }
+            runs.push(run);
         }
         let finished_at = Utc::now();
 
@@ -190,6 +203,27 @@ impl Runner {
         })
     }
 
+    /// Decides what a run shows without modules that this machine does not have. As a rule that is
+    /// nothing. But a patch cannot wait for ever for a version that does not exist.
+    fn settle(&self, id: u64, phase: Phase, lack: &Lack, run: &mut Run) -> Result<(), Trouble> {
+        // What was there before a change is not its fault.
+        if phase == Phase::Control || !lack.is_nowhere() {
+            return Err(refused(format!("no result: {lack}")));
+        }
+        let within = in_words(self.config.version_patience);
+        if !self.has_waited_for(id, &lack.modules) {
+            return Err(refused(format!(
+                "no result yet: {lack} If that does not turn up within {within}, the run counts as \
+                 failed."
+            )));
+        }
+        run.lacks(
+            lack,
+            &format!("It has not turned up within {within}. go.mod has to name one that exists."),
+        );
+        Ok(())
+    }
+
     /// The realm as its owner declared it, and the revision it was seen at.
     async fn realm(&self, name: &str) -> Result<(Realm, u64), Trouble> {
         let template = Realm::template_in(&self.config.space).realm(name);
@@ -202,28 +236,52 @@ impl Runner {
         }
     }
 
-    /// Downloads what a target's tests need. What is said about it is for this runner's
-    /// operator: the space must not learn it from a runner that has credentials.
-    async fn fetch(&self, target: Target<'_>, until: Instant) -> Result<(), AdapterError> {
-        let said = match self.sandbox.fetch(target, time_left(until)).await {
-            Ok(said) => said,
+    /// Downloads what a target's tests need, and returns what could not be had. What is said about
+    /// it is for this runner's operator: the space must not learn it from a runner that has
+    /// credentials.
+    async fn fetch(
+        &self,
+        target: Target<'_>,
+        until: Instant,
+    ) -> Result<Vec<Missing>, AdapterError> {
+        let fetched = match self.sandbox.fetch(target, time_left(until)).await {
+            Ok(fetched) => fetched,
             Err(AdapterError::Fetching { limit, output }) => {
                 tracing::warn!("fetching modules took more than {limit:?}: {output}");
                 return Err(AdapterError::Fetching { limit, output });
             }
             Err(other) => return Err(other),
         };
-        if !said.is_empty() {
+        if !fetched.said.is_empty() {
+            let said = &fetched.said;
             tracing::warn!("not everything that the tests need could be fetched: {said}");
         }
-        Ok(())
+        Ok(fetched.missing)
+    }
+
+    /// Lists the tests of a checkout. That may execute code, hence it is done in a copy.
+    async fn list(
+        &self,
+        (checkout, provider): (&Path, Option<&Path>),
+        tests: &TestFiles,
+        settings: &Settings,
+        asks: bool,
+        until: Instant,
+    ) -> Result<Listing, AdapterError> {
+        let copies = (checkout.to_owned(), provider.map(Path::to_owned));
+        let workspace = Workspace::new(&self.config.work_dir, copies.0, copies.1).await?;
+        // With the old behaviour, so that what goes with it is missed in `control`.
+        let target = workspace.to_list(tests, settings, OnOff::On, asks);
+        let missing = self.fetch(target, until).await?;
+        let listing = self.sandbox.list(target, time_left(until), &missing);
+        listing.await
     }
 
     async fn prepare(
         &self,
         request: &VerifyRequest,
         until: Instant,
-    ) -> Result<(Pristine, Kit, u64), Trouble> {
+    ) -> Result<(Pristine, Kit, Vec<Missing>, u64), Trouble> {
         let git = Git::new();
         let (realm, mut rev) = self.realm(&request.realm).await?;
         let mut pristine = Pristine {
@@ -256,12 +314,13 @@ impl Runner {
                 kit
             }
         };
+        let mut missing = Vec::new();
         if kit.broken.is_none() {
             let (subject, fixture) = (pristine.subject(), pristine.provider());
             let target = kit.suite.to_fetch(&subject, fixture.as_deref());
-            self.fetch(target, until).await?;
+            missing = self.fetch(target, until).await?;
         }
-        Ok((pristine, kit, rev))
+        Ok((pristine, kit, missing, rev))
     }
 
     /// The provider's expand commit for the request's contract and target, as its merge
@@ -305,7 +364,7 @@ impl Runner {
         let staging = pristine.staging()?;
         let staged = staging.path().to_owned();
         git.export_tests(url, source, &tests, &staged).await?;
-        // The listing may execute code, hence in a checkout of its own.
+        // Listed next to the tests of the commit that they come from.
         let plain = pristine.dir.path().join("listing");
         git.export_commit(url, source, &plain).await?;
         let (tree, archive, contents) = blocking({
@@ -332,13 +391,28 @@ impl Runner {
         };
         // Only where a consumer's change is what is being judged.
         let judged = matches!(request.phase, Phase::Green | Phase::Regression);
-        let asks = fixture.is_some() && judged;
         let settings = suite::settings(&realm.go);
-        let workspace = Workspace::new(&self.config.work_dir, plain, fixture).await?;
-        // With the old behaviour, so that what goes with it is missed in `control`.
-        let target = workspace.to_list(&tests, &settings, OnOff::On, asks);
-        self.fetch(target, until).await?;
-        let listing = self.sandbox.list(target, time_left(until)).await?;
+        let list = |asks| {
+            let places = (plain.as_path(), fixture.as_deref());
+            self.list(places, &tests, &settings, asks, until)
+        };
+        let listing = list(judged && fixture.is_some()).await;
+        let mut listing = listing.map_err(|e| match e {
+            AdapterError::Lacking { lack, .. } if lack.is_nowhere() => refused(format!(
+                "no test can be run: {lack} Realm {:?} names it without the change too, so its \
+                 owner has to publish it, or name another.",
+                request.realm
+            )),
+            other => other.into(),
+        })?;
+        listing.broken.take_if(|_| request.phase != Phase::Control);
+        if let (Some(broken), Some(_)) = (&mut listing.broken, &fixture) {
+            // Only now, as it takes long, it matters whether that is the provider's fault.
+            match list(true).await {
+                Ok(again) => broken.alone = again.broken.and_then(|b| b.alone),
+                Err(e) => tracing::info!("nobody knows whether it builds with its own go.mod: {e}"),
+            }
+        }
         let declared = listing.tests;
 
         let manifest = KitManifest {
@@ -371,7 +445,7 @@ impl Runner {
             tree,
             source_commit: Some(source.to_string()),
             minted: Some(kit),
-            broken: listing.broken.filter(|_| request.phase == Phase::Control),
+            broken: listing.broken,
         })
     }
 
@@ -515,7 +589,11 @@ impl Runner {
             },
             runs: tally.runs,
             non_vacuity: NonVacuityCounts {
-                declared: count(kit.suite.declared.len() + usize::from(tally.own_go_mod)),
+                declared: count(
+                    kit.suite.declared.len()
+                        + usize::from(tally.own_go_mod)
+                        + usize::from(tally.uses_gone),
+                ),
                 executed: count(tally.passed.len() + tally.failed.len()),
                 skipped: tally.skipped,
             },
@@ -539,6 +617,8 @@ struct Tally {
     skipped: u32,
     /// Whether there was a test besides the declared ones, see [`Run::own_go_mod`].
     own_go_mod: bool,
+    /// Whether the reason for others is listed as one more, see [`Run::uses_gone`].
+    uses_gone: bool,
 }
 
 impl Tally {
@@ -568,6 +648,10 @@ impl Tally {
                 Outcome::Skipped => skipped += 1,
             }
         }
+        let uses_gone = runs.iter().any(|r| r.uses_gone.is_some());
+        if uses_gone {
+            failed.insert(TestExecution::TESTS_USE_WHAT_IS_GONE.into());
+        }
         let good = runs.iter().filter(|r| r.passed()).count();
         Tally {
             result: if good == runs.len() {
@@ -583,7 +667,15 @@ impl Tally {
             failed: failed.into_iter().collect(),
             skipped,
             own_go_mod: runs.iter().any(|r| r.own_go_mod),
+            uses_gone,
         }
+    }
+}
+
+fn in_words(time: Duration) -> String {
+    match time.as_secs() {
+        s if s < 120 => format!("{s} s"),
+        s => format!("{} min", s / 60),
     }
 }
 
@@ -612,6 +704,10 @@ fn render_log(runs: &[Run]) -> Vec<u8> {
             log.extend_from_slice(b"\n[output truncated]");
         }
         log.push(b'\n');
+        for remark in &run.remarks {
+            log.extend_from_slice(remark.as_bytes());
+            log.push(b'\n');
+        }
     }
     log
 }

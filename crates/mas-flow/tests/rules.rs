@@ -1225,6 +1225,33 @@ async fn a_removal_task_by_somebody_else_does_not_replace_the_genuine_one() {
     }
 }
 
+/// The same if an attempt at it has failed: it rests for a while, and is open again then.
+#[tokio::test]
+async fn a_removal_task_that_failed_once_is_replaced_as_well() {
+    for rested in [false, true] {
+        let s = Setup::without(&["d"]).await;
+        let alice = s.owner("alice");
+        let mine = forged_removal(&s);
+        out_kind(&alice, DEFAULT_SPACE, &mine).await.unwrap();
+        let (agent, claimed) = s.claim("alice", "a", Contract).await;
+        agent
+            .fail(claimed.id(), claimed.fence, "no idea")
+            .await
+            .unwrap();
+        if rested {
+            s.clock
+                .advance(Duration::from_millis(s.kernel.config().backoff_base_ms));
+        }
+        s.expand().await;
+        s.tick().await;
+        s.prove("b", commit(0xb0)).await;
+        s.prove("c", commit(0xb1)).await;
+        assert_eq!(s.tick().await.removals, [mine.key()], "{rested}");
+        // Nobody waits for one that nobody can have yet.
+        assert_eq!(s.tasks(Contract).await.len(), if rested { 1 } else { 2 });
+    }
+}
+
 /// The key of the removal step is good for one commit, so it must not be wasted.
 #[tokio::test]
 async fn a_removal_task_by_somebody_else_at_the_last_moment_costs_one_pass() {
@@ -1363,6 +1390,69 @@ async fn a_dependency_withdrawn_during_the_work_waits_for_its_end() {
         .unwrap();
     assert_eq!(s.tick().await.withdrawn, ["inventory/d"]);
     assert_eq!(s.all::<Obligation>().await.len(), 2);
+}
+
+/// After a failed attempt a task rests for a while. That it once did must not keep it for ever.
+#[tokio::test]
+async fn a_task_that_failed_once_does_not_outlast_a_withdrawal() {
+    let s = Setup::fanned_out().await;
+    let (agent, claimed) = s.claim("dave", "d", Adapt).await;
+    agent
+        .fail(claimed.id(), claimed.fence, "no idea")
+        .await
+        .unwrap();
+    // The hub does not let go of it yet, which does not keep the rules from the others.
+    let forged = Task {
+        realm: "c".into(),
+        target: "nowhere".into(),
+        ..s.tasks(Adapt).await[0].item.clone()
+    };
+    let stranger = s.handle(&names::merge_actor("b"));
+    out_kind(&stranger, DEFAULT_SPACE, &forged).await.unwrap();
+    let gone = Step::new().take(Dependency::template().realm("d").into());
+    s.owner("dave").step(&gone, NOW).await.unwrap().unwrap();
+    assert_eq!(s.tick().await.withdrawn, [forged.key()]);
+
+    let backoff = Duration::from_millis(s.kernel.config().backoff_base_ms);
+    s.clock.advance(backoff);
+    assert_eq!(s.tick().await.withdrawn, ["inventory/d"]);
+    assert_eq!(s.all::<Obligation>().await.len(), 2);
+    assert!(s.tasks(Adapt).await.iter().all(|t| t.realm != "d"));
+}
+
+/// A merge actor that turns a patch down leaves the obligation of a realm to the rules whose
+/// owner has withdrawn. They notice.
+#[tokio::test]
+async fn a_rejection_wakes_the_rules() {
+    let s = Setup::fanned_out().await;
+    let patch = s.work_off("dave", "d", Adapt).await;
+    let gone = Step::new().take(Dependency::template().realm("d").into());
+    s.owner("dave").step(&gone, NOW).await.unwrap().unwrap();
+    let rules = s.rules_on(
+        s.flow(),
+        FlowConfig {
+            resync: Duration::from_secs(3600),
+            ..Setup::config()
+        },
+    );
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let job = tokio::spawn({
+        let cancel = cancel.clone();
+        async move { rules.run(cancel).await }
+    });
+    // Nothing yet: somebody has to say what becomes of the patch.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(s.all::<Obligation>().await.len(), 3);
+    s.consume_patch("d", "d").await;
+    s.turn_down("d", "d", patch).await;
+    let left = tokio::time::timeout(Duration::from_secs(10), async {
+        while s.all::<Obligation>().await.len() == 3 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
+    left.await.expect("the obligation is let go");
+    cancel.cancel();
+    job.await.unwrap().unwrap();
 }
 
 /// Any owner may declare a dependency for a realm that is not theirs, or that does not exist.
@@ -1873,6 +1963,29 @@ async fn a_patch_for_an_earlier_change_does_not_hold_a_withdrawal_up() {
     let gone = Step::new().take(Dependency::template().realm("d").into());
     s.owner("dave").step(&gone, NOW).await.unwrap().unwrap();
     assert_eq!(s.tick().await.withdrawn, ["inventory/d"]);
+}
+
+/// That a runner is in trouble says nothing about the work that is done. The merge actor closes
+/// the problem itself, and until then it holds up nothing.
+#[tokio::test]
+async fn a_runner_in_trouble_holds_no_removal_up() {
+    let s = Setup::fanned_out().await;
+    s.prove_all().await;
+    let problem = Problem {
+        key: Problem::key_for(CONTRACT, "runner-cannot-run:b"),
+        state: IssueState::Open,
+        text: "?".into(),
+    };
+    // Whoever else says so means something by it.
+    let bob = s.owner("bob");
+    out_kind(&bob, DEFAULT_SPACE, &problem).await.unwrap();
+    assert!(s.tick().await.is_idle());
+    let open = s.all::<Problem>().await.remove(0);
+    let step = Step::new().take(open.this());
+    bob.step(&step, NOW).await.unwrap().unwrap();
+    let actor = s.handle(&names::merge_actor("b"));
+    out_kind(&actor, DEFAULT_SPACE, &problem).await.unwrap();
+    assert_eq!(s.tick().await.removals.len(), 1);
 }
 
 /// The merge actor could never take a removal that no consumer's tests can prove.

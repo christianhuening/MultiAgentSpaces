@@ -48,13 +48,15 @@
 //! ```
 
 mod actor;
+mod blame;
 mod config;
 mod evidence;
 mod plan;
 mod reconcile;
 mod rules;
 mod settle;
+mod waiting;
 
 pub use actor::MergeActor;
+pub use blame::PINNED_BY_THE_CHANGE;
 pub use config::{reason, Checkpoint, MergeConfig, MergeError, Next, Outcome, Report};
-pub use evidence::PINNED_BY_THE_CHANGE;

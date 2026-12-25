@@ -11,12 +11,13 @@ use mas_trust::{
 };
 use mas_vocab::kinds::{self, ContextDoc, IssueState, Obligation, ObligationState, Task};
 use mas_vocab::{
-    in_charge, written_by_merge_actor, BlobStore, CommitId, GitError, Kind, StepExt, TemplateOf,
-    Typed, VocabError,
+    in_charge, is_passing, written_by_merge_actor, BlobStore, CommitId, GitError, Kind, StepExt,
+    TemplateOf, Typed, VocabError, EXHAUSTED, FIRST_ROUND,
 };
 
+use crate::blame::TEST_OUTPUT;
 use crate::config::{reason, Checkpoint, Halt, Next, Outcome, Refusal};
-use crate::evidence::TEST_OUTPUT;
+use crate::evidence::Gathered;
 use crate::plan::{provable, Plan};
 use crate::rules::{newer_than, Rules};
 use crate::{MergeActor, MergeError};
@@ -102,6 +103,8 @@ struct Again<'a> {
     detail: &'a str,
     context: &'a [ContextDoc],
     at_last: Option<&'a str>,
+    /// See [`Refusal::is_last`].
+    is_last: bool,
     head: &'a Option<CommitId>,
 }
 
@@ -141,16 +144,13 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             let id = i64::try_from(former.id()).unwrap_or(i64::MAX);
             same = same.meta(MetaKey::Id, Constraint::Ne(id.into()));
         }
-        let mut blocking: Vec<(Template, String)> = vec![
-            (
-                kinds::Problem::about(space, contract).into(),
-                format!("a problem is open for {contract}"),
-            ),
-            (
-                same,
-                format!("candidate {candidate} is being merged for another patch"),
-            ),
-        ];
+        let mut blocking: Vec<(Template, String)> = vec![(
+            same,
+            format!("candidate {candidate} is being merged for another patch"),
+        )];
+        let problems = self.blocking_problems(contract).await?;
+        let open = |problem| (problem, format!("a problem is open for {contract}"));
+        blocking.extend(problems.into_iter().map(open));
         if let Some(last) = plan.last_dependency {
             let dependencies = kinds::Dependency::template_in(space).contract(contract);
             blocking.push((
@@ -204,7 +204,12 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         };
         let Some(commit) = self.space.step(&step, Duration::ZERO).await? else {
             for (template, why) in blocking {
-                if self.space.rd(&template, Duration::ZERO).await?.is_some() {
+                let Some(there) = self.space.rd(&template, Duration::ZERO).await? else {
+                    continue;
+                };
+                // One that does not block may have come up just now.
+                let problem = Typed::<kinds::Problem>::try_from(there);
+                if !problem.is_ok_and(|problem| is_passing(&problem)) {
                     return Err(Halt::Defer(why));
                 }
             }
@@ -338,13 +343,19 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         };
         let patch = Typed::<kinds::Patch>::try_from(patch)?;
         let plan = self.plan(rules, &patch, &intent.candidate, true).await?;
-        let found = self.gather(rules, plan.questions()).await?;
+        let (found, none) = self.gather(rules, plan.questions(), &[]).await?;
+        self.wait_for(rules, &patch, intent.patch, true, [&found, &none])
+            .await?;
+        if let Some(halt) = self.quarrel(rules, &found, &Gathered::default()).await? {
+            return Err(halt);
+        }
         if !found.unproven.is_empty() {
             for (request, _) in &found.unproven {
                 self.ask(request).await?;
             }
             return Err(Halt::Defer(found.missing()));
         }
+        self.waits_no_more(intent.patch).await?;
         let statements = found.statements();
         let evaluation = evaluate_with(&rules.policy, &plan.extra, &plan.context, &statements);
         if !evaluation.satisfied {
@@ -541,7 +552,6 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
     ) -> Result<Outcome, MergeError> {
         let space = &self.config.space;
         let reason = why.reason;
-        let detail = cut(why.detail, MAX_DETAIL);
         let mut context = why.context;
         if let Some(diff) = patch {
             context.extend(self.rejected_diff(diff).await);
@@ -550,6 +560,11 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             Some(patch) => self.consumed_task(rules, patch).await?,
             None => None,
         };
+        let mut detail = cut(why.detail, MAX_DETAIL);
+        if let Some(task) = task.as_ref().filter(|_| why.until_closed.is_some()) {
+            let problem = kinds::Problem::nothing_to_adapt(task);
+            detail.push_str(&format!(", see problem {problem}"));
+        }
         let id = patch
             .map(Stored::id)
             .or(intent.map(|i| i.patch))
@@ -601,9 +616,13 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
                     detail: &detail,
                     context: &context,
                     at_last: why.at_last.as_deref(),
+                    is_last: why.is_last,
                     head: &head,
                 };
                 (step, next) = self.follow_up(rules, step, again).await?;
+                if let Some(text) = why.until_closed.as_ref().filter(|_| next != Next::Nothing) {
+                    step = self.out_until_closed(rules, step, task, text).await?;
+                }
             }
             if self.space.step(&step, Duration::ZERO).await?.is_some() {
                 return Ok(Outcome::Rejected {
@@ -615,6 +634,30 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             tokio::time::sleep(TRY_AGAIN).await;
         }
         Err(MergeError::Contended("reject the patch"))
+    }
+
+    /// Adds to a step the problem that keeps anybody from working on a task, unless it is there.
+    async fn out_until_closed(
+        &self,
+        rules: &Rules,
+        step: Step,
+        task: &Task,
+        text: &str,
+    ) -> Result<Step, MergeError> {
+        let space = &self.config.space;
+        let problem = kinds::Problem {
+            key: kinds::Problem::nothing_to_adapt(task),
+            state: IssueState::Open,
+            text: text.to_owned(),
+        };
+        let same = kinds::Problem::template_in(space)
+            .key(problem.key.as_str())
+            .state(IssueState::Open);
+        let same = by(&rules.identity, same);
+        if self.space.rd(&same, Duration::ZERO).await?.is_some() {
+            return Ok(step);
+        }
+        Ok(out_undeduped(step.absent(same), space, &problem)?)
     }
 
     /// Matches the rejections of patches for the realm.
@@ -637,8 +680,9 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
     }
 
     /// Whether a rejection uses up a round. It does not if the branch has moved on, if the
-    /// space gave the patch up, or if somebody who has no business in the realm offered it:
-    /// any agent may claim any task, and must not be able to use up the work of others.
+    /// space gave the patch up, if there was nothing to adapt, or if somebody who has no
+    /// business in the realm offered it: any agent may claim any task, and must not be able to
+    /// use up the work of others.
     async fn counts(
         &self,
         rules: &Rules,
@@ -647,7 +691,10 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         why: &str,
     ) -> Result<bool, MergeError> {
         let free = match why {
-            reason::STALE_BASE | reason::GIVEN_UP | reason::BAD_SIGNATURE => true,
+            reason::STALE_BASE
+            | reason::GIVEN_UP
+            | reason::BAD_SIGNATURE
+            | reason::NOTHING_TO_ADAPT => true,
             reason::AUTHOR_NOT_ADMITTED => {
                 let author = patch.tuple.get_str("author").unwrap_or_default();
                 author != rules.realm.owner && self.delegations(rules, author).await?.0.is_empty()
@@ -693,10 +740,11 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             detail,
             context,
             at_last,
+            is_last,
             head,
         } = again;
         let space = &self.config.space;
-        if reason == reason::ALREADY_REMOVED {
+        if [reason::ALREADY_REMOVED, reason::DEPENDENCY_WITHDRAWN].contains(&reason) {
             return Ok((step, Next::Nothing));
         }
         let obligation = match task.role {
@@ -710,16 +758,21 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
                 return Ok((step, Next::Nothing));
             }
         }
-        if counts && task.round >= self.config.max_rounds {
+        let is_last = is_last && task.round > FIRST_ROUND;
+        if counts && (is_last || task.round >= self.config.max_rounds) {
             if let Some(o) = &obligation {
                 step = step.replace(o, &o.with_state(ObligationState::Exhausted))?;
             }
-            let slug = format!("exhausted:{}", task.key());
+            let slug = format!("{EXHAUSTED}{}", task.key());
+            let round = match task.round >= self.config.max_rounds {
+                true => "its last round".to_owned(),
+                false => format!("round {}, and there is no other for now", task.round),
+            };
             let problem = kinds::Problem {
                 key: kinds::Problem::key_for(&task.contract, &slug),
                 state: IssueState::Open,
                 text: format!(
-                    "Task {} was rejected in its last round ({reason}).{}\n{detail}",
+                    "Task {} was rejected in {round} ({reason}).{}\n{detail}",
                     task.key(),
                     at_last.map_or_else(String::new, |more| format!(" {more}")),
                 ),

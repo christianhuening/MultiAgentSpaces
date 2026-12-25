@@ -29,8 +29,11 @@ use crate::RelPath;
 
 /// Longest path, in bytes, accepted from an archive, and longest single name in it. What
 /// file systems could not store must be refused before anything is written.
-const MAX_PATH_BYTES: usize = 2048;
+pub(crate) const MAX_PATH_BYTES: usize = 2048;
 const MAX_COMPONENT_BYTES: usize = 255;
+
+/// The name of the directories with Python's bytecode.
+pub(crate) const BYTECODE_DIR: &str = "__pycache__";
 
 /// Why a tree or an archive was refused.
 #[derive(Debug, thiserror::Error)]
@@ -44,9 +47,19 @@ pub enum TreeError {
         source: io::Error,
     },
     /// Symbolic links, hard links, devices and the like are not allowed.
-    #[error("{path:?} is neither a file nor a directory")]
+    #[error(
+        "{path:?} is neither a file nor a directory. Symbolic links are not allowed there: put a \
+         copy of what it leads to in its place"
+    )]
     NotAFile {
         /// The entry.
+        path: String,
+    },
+    /// Something in a checkout is a link, where files are to be put or taken away. Those would
+    /// not be the checkout's own.
+    #[error("{path} is a symbolic link, and nothing is put or taken away where one leads")]
+    LinkInTheWay {
+        /// The link.
         path: String,
     },
     /// The path is absolute, leaves the tree or is otherwise unusable.
@@ -73,7 +86,7 @@ pub(crate) fn io_error(path: &Path) -> impl FnOnce(io::Error) -> TreeError + '_ 
 /// `*.pyc` file.
 pub(crate) fn is_ignored(path: &str) -> bool {
     let (dirs, name) = path.rsplit_once('/').unwrap_or(("", path));
-    name.ends_with(".pyc") || dirs.split('/').any(|c| c == "__pycache__")
+    name.ends_with(".pyc") || dirs.split('/').any(|c| c == BYTECODE_DIR)
 }
 
 /// The files of a tree with their relative paths, sorted.
@@ -99,7 +112,7 @@ pub(crate) fn list(root: &Path) -> Result<Vec<(String, PathBuf)>, TreeError> {
             RelPath::new(rel.as_str()).map_err(|e| bad(e.why))?;
             let file_type = entry.file_type().map_err(io_error(&entry.path()))?;
             if file_type.is_dir() {
-                if name != "__pycache__" {
+                if name != BYTECODE_DIR {
                     dirs.push((format!("{rel}/"), entry.path()));
                 }
             } else if !file_type.is_file() {
@@ -215,8 +228,7 @@ pub fn unpack_archive(archive: &[u8], dest: &Path) -> Result<(), TreeError> {
 
     prepare_empty_dir(dest).map_err(io_error(dest))?;
     for (rel, content) in files {
-        let path = dest.join(&rel);
-        write_new(&path, &content, false).map_err(io_error(&path))?;
+        write_new(dest, &rel, &content, false)?;
     }
     Ok(())
 }
@@ -233,18 +245,45 @@ pub(crate) fn prepare_empty_dir(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Writes a file that must not exist yet, creating directories above it.
-pub(crate) fn write_new(path: &Path, content: &[u8], executable: bool) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+/// The directory `below` of the one at `root`, made if it is not there. Fails if one on the way is a
+/// link: that could lead anywhere.
+pub(crate) fn make_dirs(root: &Path, below: &str) -> Result<PathBuf, TreeError> {
+    let mut dir = root.to_owned();
+    for name in below.split('/').filter(|name| !name.is_empty()) {
+        dir.push(name);
+        match fs::symlink_metadata(&dir) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(meta) if meta.is_symlink() => {
+                let path = dir.display().to_string();
+                return Err(TreeError::LinkInTheWay { path });
+            }
+            // This fails if something else is there.
+            _ => fs::create_dir(&dir).map_err(io_error(&dir))?,
+        }
     }
+    Ok(dir)
+}
+
+/// Writes a file at `path` below `root`, where nothing must be yet, and makes the directories above
+/// it.
+pub(crate) fn write_new(
+    root: &Path,
+    path: &str,
+    content: &[u8],
+    executable: bool,
+) -> Result<(), TreeError> {
+    let (above, name) = path.rsplit_once('/').unwrap_or(("", path));
+    let path = make_dirs(root, above)?.join(name);
     let mut options = File::options();
+    // Does not follow a link either.
     options.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, if executable { 0o755 } else { 0o644 });
     #[cfg(not(unix))]
     let _ = executable;
-    io::Write::write_all(&mut options.open(path)?, content)
+    let file = options.open(&path);
+    file.and_then(|mut file| io::Write::write_all(&mut file, content))
+        .map_err(io_error(&path))
 }
 
 #[cfg(test)]

@@ -83,8 +83,8 @@ pub const WORKSPACE_PLACEHOLDER: &str = "{workspace}";
 /// Whether and how the model may run commands.
 ///
 /// Whatever is chosen, a command starts in the workspace, does not inherit variables that
-/// look like credentials or start with `MAS_`, gets those of [`Brief::env`], and is limited in
-/// time and output.
+/// look like credentials, start with `MAS_` or lead to the cluster that this process runs in,
+/// gets those of [`Brief::env`], and is limited in time and output.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum CommandAccess {
     /// Not at all: the model only has the file tools, which cannot leave the workspace except

@@ -6,6 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/build/constraint"
+	"go/parser"
+	"go/token"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -18,9 +22,11 @@ import (
 // alone is what listing says of whether a module builds without the provider's checkout.
 type alone struct {
 	Answer string `json:"answer"`
-	// Text says why, if the answer is not yes.
+	// Text says why, if the answer is not yes, and otherwise why nobody can tell here whether its
+	// tests can be built as well, if so.
 	Text string `json:"text"`
-	// Outside are the replacements in go.mod that lead out of the repository.
+	// Outside are the replacements in go.mod that lead out of the repository, and those of the
+	// provider's modules.
 	Outside []string `json:"outside"`
 	// VendorDiffers says that there is a vendor directory, but it is not known to be what
 	// "go mod vendor" makes.
@@ -34,6 +40,7 @@ const (
 
 	// These are texts by which others find a reason in the log.
 	notAlone      = "It does not build with its own go.mod: "
+	testsNotAlone = "Its tests do not pass with its own go.mod: "
 	notDownloaded = "could not be downloaded"
 	notInGoMod    = "go.mod does not require its module"
 
@@ -51,6 +58,9 @@ func (s *suite) build() ([]string, error) {
 		return nil, err
 	}
 	said, err := s.compile(flags)
+	if err == nil {
+		said, err = s.linked(said, flags)
+	}
 	if err != nil || said == "" {
 		return nil, err
 	}
@@ -91,12 +101,111 @@ func (s *suite) compile(flags []string) (string, error) {
 	return exit.Error(), nil
 }
 
+// linked takes out what is said of programs that are none on this system. A directory can hold one
+// for another, beside files for all. Then the linker finds no function main, but nobody expects it
+// to. "go vet" and "go test" have no objection either.
+func (s *suite) linked(said string, flags []string) (string, error) {
+	if !strings.Contains(said, noMain) {
+		return said, nil
+	}
+	var kept []string
+	about := ""
+	for line := range strings.Lines(said) {
+		line = strings.TrimRight(line, "\r\n")
+		if of, isHeader := strings.CutPrefix(line, "# "); isHeader {
+			about = of
+		} else if strings.Contains(line, noMain) && about != "" {
+			file, err := s.mainElsewhere(about, flags)
+			if err != nil {
+				return "", err
+			}
+			if file != "" {
+				if text := fmt.Sprintf("%s is not linked: its function main is in %s, which build "+
+					"constraints leave out here", about, file); !s.said[text] {
+					s.said[text] = true
+					fmt.Fprintln(s.log, text)
+				}
+				continue
+			}
+		}
+		kept = append(kept, line)
+	}
+	isHeader := func(line string) bool { return line == "" || strings.HasPrefix(line, "# ") }
+	if len(slices.DeleteFunc(slices.Clone(kept), isHeader)) == 0 {
+		return "", nil
+	}
+	return strings.Join(kept, "\n"), nil
+}
+
+// mainElsewhere is a file with the function main of a package that is only a program for another
+// system, or with other build tags. It is empty if there is none.
+func (s *suite) mainElsewhere(of string, flags []string) (string, error) {
+	args := append([]string{"list", "-e", "-find", "-json=Dir,IgnoredGoFiles"}, flags...)
+	out, err := output(s.goCommand(append(args, "--", of)...))
+	if err != nil {
+		return "", fmt.Errorf("go list: %w", err)
+	}
+	var one struct {
+		Dir            string
+		IgnoredGoFiles []string
+	}
+	if err := json.Unmarshal(out, &one); err != nil {
+		return "", fmt.Errorf("go list: %w", err)
+	}
+	for _, name := range one.IgnoredGoFiles {
+		file := filepath.Join(one.Dir, name)
+		text, err := os.ReadFile(file)
+		if err != nil {
+			continue
+		}
+		// What must be run by its name is a tool beside the package.
+		if expr, _, _ := constraintOf(bytes.SplitAfter(text, []byte("\n"))); expr != nil && !canBe(expr, true) {
+			continue
+		}
+		parsed, err := parser.ParseFile(token.NewFileSet(), file, text, parser.SkipObjectResolution)
+		if err != nil || parsed.Name.Name != "main" {
+			continue
+		}
+		for _, decl := range parsed.Decls {
+			f, ok := decl.(*ast.FuncDecl)
+			if ok && f.Recv == nil && f.Name.Name == "main" {
+				if inside, err := filepath.Rel(s.module, file); err == nil {
+					file = inside
+				}
+				return file, nil
+			}
+		}
+	}
+	return "", nil
+}
+
+// canBe says whether a constraint can have a value for somebody, as nobody sets the tag "ignore".
+func canBe(expr constraint.Expr, value bool) bool {
+	switch expr := expr.(type) {
+	case *constraint.TagExpr:
+		return expr.Tag != "ignore" || !value
+	case *constraint.NotExpr:
+		return canBe(expr.X, !value)
+	case *constraint.AndExpr:
+		if value {
+			return canBe(expr.X, true) && canBe(expr.Y, true)
+		}
+		return canBe(expr.X, false) || canBe(expr.Y, false)
+	case *constraint.OrExpr:
+		if value {
+			return canBe(expr.X, true) || canBe(expr.Y, true)
+		}
+		return canBe(expr.X, false) && canBe(expr.Y, false)
+	}
+	return false
+}
+
 // aloneAsItIs tells whether the module builds with its own go.mod, and vendor directory if it
 // has one, which is what everybody else will do with it.
 func (s *suite) aloneAsItIs() alone {
 	found := alone{Answer: yes, Outside: s.outside()}
-	if len(found.Outside) > 0 {
-		found.Answer, found.Text = no, leadsOut(found.Outside)
+	if out := slices.DeleteFunc(slices.Clone(found.Outside), s.leadsInside); len(out) > 0 {
+		found.Answer, found.Text = no, s.notForOthers(out)
 		return found
 	}
 	why, err := s.buildAlone()
@@ -115,10 +224,12 @@ func (s *suite) aloneAsItIs() alone {
 		fmt.Fprintf(s.log, "Whether vendor/ is what \"go mod vendor\" makes will not be checked: %s\n",
 			why)
 	}
+	found.Text = s.testsLack()
 	return found
 }
 
-// added are the replacements that lead out of the repository and were not there before.
+// added are the replacements by which others do not get what is tested, and that were not there
+// before.
 func (s *suite) added(before []string) []string {
 	return slices.DeleteFunc(s.outside(), func(r string) bool { return slices.Contains(before, r) })
 }
@@ -126,7 +237,7 @@ func (s *suite) added(before []string) []string {
 // notAlone tells why the module does not build with its own go.mod as it did before.
 func (s *suite) notAlone(added []string) (string, error) {
 	if len(added) > 0 {
-		return leadsOut(added), nil
+		return s.notForOthers(added), nil
 	}
 	if why, err := s.buildAlone(); why != "" || err != nil {
 		return why, err
@@ -136,44 +247,66 @@ func (s *suite) notAlone(added []string) (string, error) {
 			"known to be before the change.")
 		return "", nil
 	}
-	why, err := s.vendorDiffers()
-	if err != nil {
-		fmt.Fprintf(s.log, "Not checked: whether vendor/ is what \"go mod vendor\" makes. %v\n", err)
-		return "", nil
-	}
-	return why, nil
+	return s.vendorDiffers()
 }
 
-// outside are the replacements in go.mod that lead out of the repository, where others have
-// nothing or something else.
+// outside are the replacements in go.mod by which others do not get what is tested: where one leads
+// out of the repository they have nothing or something else, and one of a module of the provider's
+// is not used for the tests.
 func (s *suite) outside() (found []string) {
 	for _, r := range s.mod.Replace {
-		if r.New.Version != "" {
-			continue
-		}
-		dir := r.New.Path
-		if !filepath.IsAbs(dir) {
-			dir = filepath.Join(s.module, dir)
-		}
-		if inside, err := filepath.Rel(s.root, dir); err != nil || !filepath.IsLocal(inside) {
+		if s.leadsOut(r) || s.modules[r.Old.Path] != nil || slices.Contains(s.named(), r.Old.Path) {
 			found = append(found, r.String())
 		}
 	}
 	return found
 }
 
-func leadsOut(replaced []string) string {
-	return fmt.Sprintf("go.mod has a replace that leads out of this repository: %s",
-		strings.Join(replaced, ", "))
+func (s *suite) leadsOut(r replacement) bool {
+	if r.New.Version != "" {
+		return false
+	}
+	dir := r.New.Path
+	if !filepath.IsAbs(dir) {
+		dir = filepath.Join(s.module, dir)
+	}
+	inside, err := filepath.Rel(s.root, dir)
+	return err != nil || !filepath.IsLocal(inside)
+}
+
+// leadsInside says of a replacement, as go.mod has it, that others have what it leads to.
+func (s *suite) leadsInside(replaced string) bool {
+	return !slices.ContainsFunc(s.mod.Replace, func(r replacement) bool {
+		return r.String() == replaced && s.leadsOut(r)
+	})
+}
+
+// notForOthers says what is wrong with replacements.
+func (s *suite) notForOthers(replaced []string) string {
+	out := slices.DeleteFunc(slices.Clone(replaced), s.leadsInside)
+	if len(out) > 0 {
+		return "go.mod has a replace that leads out of this repository: " + strings.Join(out, ", ")
+	}
+	return "go.mod has a replace for a module of the provider's: " + strings.Join(replaced, ", ") +
+		". The tests do not use it, as they take that module from the provider's checkout. go.mod has " +
+		"to require a version of it that others can have, too"
 }
 
 // buildAlone builds the module with go.mod as it is. If that fails because of what is in the
 // repository it tells why.
 func (s *suite) buildAlone() (why string, err error) {
 	said, err := s.compile(s.tags())
+	if err == nil {
+		said, err = s.linked(said, s.tags())
+	}
 	if err != nil || said == "" {
 		return "", err
 	}
+	return s.wrongAlone(said)
+}
+
+// wrongAlone sorts what the go command says without the provider's checkout.
+func (s *suite) wrongAlone(said string) (why string, err error) {
 	// A module that is not what go.sum says could also be damaged here. But this proves nothing
 	// if it fails, so it need not be as sure as the build for the tests.
 	wrongSum := strings.Contains(said, "checksum mismatch") && strings.Contains(said, "go.sum:")
@@ -184,21 +317,25 @@ func (s *suite) buildAlone() (why string, err error) {
 	return strings.Join(messages(said), "\n"), nil
 }
 
+// hasVendor says whether there is a vendor directory. The go command also uses one that is a link.
 func (s *suite) hasVendor() bool {
-	info, err := os.Lstat(filepath.Join(s.module, "vendor"))
+	info, err := os.Stat(filepath.Join(s.module, "vendor"))
 	return err == nil && info.IsDir()
 }
 
-// vendor makes what the vendor directory should be, elsewhere.
-func (s *suite) vendor(command func(...string) *exec.Cmd) error {
+// vendor makes what the vendor directory should be, elsewhere. If the go command does not, it
+// returns what that says.
+func (s *suite) vendor(command func(...string) *exec.Cmd) (said string, err error) {
 	copied, err := s.copyOfGoMod("own")
 	if err != nil {
-		return err
+		return "", err
 	}
-	if _, err := output(command("mod", "vendor", "-modfile="+copied, "-o", s.vendored())); err != nil {
-		return fmt.Errorf("go mod vendor: %w", err)
+	out, err := command("mod", "vendor", "-modfile="+copied, "-o", s.vendored()).CombinedOutput()
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && exit.Exited() && s.ctx.Err() == nil {
+		return "go mod vendor:\n" + s.clean(strings.TrimSpace(string(out))), nil
 	}
-	return nil
+	return "", err
 }
 
 func (s *suite) vendored() string { return filepath.Join(s.temp, "vendor") }
@@ -209,8 +346,12 @@ func (s *suite) vendorDiffers() (string, error) {
 	if !s.hasVendor() {
 		return "", nil
 	}
-	if err := s.vendor(s.goCommand); err != nil {
+	said, err := s.vendor(s.goCommand)
+	if err != nil {
 		return "", err
+	}
+	if said != "" {
+		return s.wrongAlone(said)
 	}
 	have, err := files(filepath.Join(s.module, "vendor"))
 	if err != nil {
@@ -248,6 +389,9 @@ func (s *suite) vendorDiffers() (string, error) {
 // files are the paths of all files below a directory, sorted. There are none if there is no such
 // directory.
 func files(root string) (found []string, err error) {
+	if real, err := filepath.EvalSymlinks(root); err == nil {
+		root = real
+	}
 	err = filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil || entry.IsDir() {
 			return err
@@ -264,9 +408,14 @@ func files(root string) (found []string, err error) {
 
 // ---- what a failure means
 
-// inCode matches a message about a position in a source file, and says what the message is.
+// inCode matches a message about a position in a source file, and gives the file, the line and
+// what the message says.
 var inCode = regexp.MustCompile(
-	`(?m)^\s*(?:vet: )?[^\s:][^:\n]*\.(?:go|mod|sum|[sSchm]|cc|cpp|cxx|hpp):\d+(?::\d+)?: (.*)$`)
+	`(?m)^\s*(?:vet: )?([^\s:][^:\n]*\.(?:go|mod|sum|[sSchm]|cc|cpp|cxx|hpp)):(\d+)(?::\d+)?: (.*)$`)
+
+// aboutFile matches the file that a message is about. Another one can follow in a line of its own,
+// such as where a name was declared before.
+var aboutFile = regexp.MustCompile(`(?m)^(?:vet: )?([^\s:][^:\n]*):\d+`)
 
 // noMain is what the linker says of a program without a function main.
 const noMain = "function main is undeclared in the main package"
@@ -283,12 +432,27 @@ var inLayout = []string{
 	noMain,
 	"malformed import path ",
 	"invalid input directory name ",
+	"invalid input file name ",
+	"can only use path@version syntax with ",
+	": parsing //go:build line: ",
+	": unexpected NUL in input",
+	"invalid flag in #cgo ",
+	" source files not allowed when not using cgo",
+	": relocation target ",
+	"case-insensitive file name collision: ",
+	"case-insensitive import collision: ",
+	" is not in std (",
+	" but was required as: ",
+	"replacement directory ",
 	" outside main module or its selected dependencies",
 	"missing go.sum entry",
 	"updates to go.mod needed",
 	"inconsistent vendoring",
 	"use of cgo in test ",
 }
+
+// replacedByNothing matches a complaint about a replace that leads to a directory without a module.
+var replacedByNothing = regexp.MustCompile(`\(replaced by \.{0,2}/[^)\n]*\): reading `)
 
 // noLookup is what the go command says instead of downloading a module, and notRequired matches
 // that if there is none to download.
@@ -297,8 +461,14 @@ const noLookup = "module lookup disabled by GOPROXY=off"
 var notRequired = regexp.MustCompile(`(cannot find module providing package \S+): ` + noLookup)
 
 // notImported matches what the compiler says if a file with what it knows of an imported package
-// has vanished from Go's cache, or is damaged. It says so of a position in the code.
+// has vanished from Go's cache, or is damaged. It says so of a position in the code. Of builtin
+// there is none, as it only describes the language.
 var notImported = regexp.MustCompile(`could not import .* \((?:open |can't find export data)`)
+
+const builtin = "could not import builtin (open : no such file or directory)"
+
+// notInStd matches what the go command says of a package that is not where Go's own are.
+var notInStd = regexp.MustCompile(`package \S+ is not in std \(([^()\n]+)\)`)
 
 // tooNew matches what the go command says if something asks for a newer one.
 var tooNew = regexp.MustCompile(`(\S+) requires go >= (\S+) \(running go ([^\s;)]+)`)
@@ -312,7 +482,8 @@ func (s *suite) isInRepository(output string) bool {
 			return false
 		}
 	}
-	if notImported.MatchString(output) || tooNew.MatchString(output) {
+	output = strings.ReplaceAll(output, builtin, "builtin cannot be imported")
+	if notImported.MatchString(output) || tooNew.MatchString(output) || s.isInGo(output) {
 		return false
 	}
 	// Nothing in go.mod provides it. That is no matter of downloading.
@@ -322,8 +493,56 @@ func (s *suite) isInRepository(output string) bool {
 	return inCode.MatchString(output) || isInLayout(output)
 }
 
+// isInGo says whether something is about Go's own files: whatever this machine's Go cannot build,
+// others can.
+func (s *suite) isInGo(output string) bool {
+	for _, m := range notInStd.FindAllStringSubmatch(output, -1) {
+		// It is there after all. That there is only a directory is nothing special.
+		if files, _ := filepath.Glob(filepath.Join(m[1], "*.go")); len(files) > 0 {
+			return true
+		}
+	}
+	root := s.whereGoIs()
+	for _, m := range aboutFile.FindAllStringSubmatch(output, -1) {
+		if s.isGoFile(m[1], root) {
+			return true
+		}
+	}
+	return false
+}
+
+// isGoFile says whether the go command means a file of its own, below root.
+func (s *suite) isGoFile(file, root string) bool {
+	if strings.HasPrefix(file, "$GOROOT") {
+		return true
+	}
+	if root == "" {
+		return false
+	}
+	if !filepath.IsAbs(file) {
+		if _, err := os.Lstat(filepath.Join(root, "src", file)); err == nil && filepath.IsLocal(file) {
+			// It also names them as seen from the directory with its packages.
+			_, err := os.Lstat(filepath.Join(s.module, file))
+			return err != nil
+		}
+		file = filepath.Join(s.module, file)
+	}
+	inside, err := filepath.Rel(root, file)
+	return err == nil && filepath.IsLocal(inside)
+}
+
+// whereGoIs is the directory with Go, or empty if that cannot be found out.
+func (s *suite) whereGoIs() string {
+	if s.goroot == nil {
+		out, _ := s.elsewhere(s.goCommand("env", "GOROOT")).Output()
+		root := strings.TrimSpace(string(out))
+		s.goroot = &root
+	}
+	return *s.goroot
+}
+
 func isInLayout(output string) bool {
-	return slices.ContainsFunc(inLayout, func(text string) bool {
+	return replacedByNothing.MatchString(output) || slices.ContainsFunc(inLayout, func(text string) bool {
 		return strings.Contains(output, text)
 	})
 }
@@ -339,17 +558,17 @@ func (s *suite) machine(what, output string, err error) error {
 		err = errors.New(output)
 	}
 	if strings.Contains(output, noLookup) {
-		hint := fmt.Errorf("%s needs a module that %s. Whoever runs this needs access to it, and "+
-			"for a private one GOPRIVATE", what, notDownloaded)
+		l := &lacking{what: what, modules: notHere(output), hint: s.hint(output)}
 		if err != nil {
-			return fmt.Errorf("%w\n%w", err, hint)
+			return fmt.Errorf("%w\n%w", err, l)
 		}
-		return hint
+		return l
 	}
 	if err != nil {
 		return err
 	}
-	return fmt.Errorf("%s could not be built, and not because of what is in the repository", what)
+	return fmt.Errorf("%s could not be built, and it is not clear whether the repository or this "+
+		"machine is at fault", what)
 }
 
 // known is what people know a go.mod as that the go command names by its directory.
@@ -383,20 +602,25 @@ func (s *suite) clean(text string) string {
 func messages(output string) (all []string) {
 	output = notRequired.ReplaceAllString(output, "$1: "+notInGoMod)
 	about := ""
+	var of []string
 	for line := range strings.Lines(output) {
 		line = strings.TrimRight(line, "\r\n")
-		if of, isHeader := strings.CutPrefix(line, "# "); isHeader {
-			about, _, _ = strings.Cut(strings.Trim(of, "[]"), " ")
+		if name, isHeader := strings.CutPrefix(line, "# "); isHeader {
+			about, _, _ = strings.Cut(strings.Trim(name, "[]"), " ")
 			continue
 		}
 		switch {
 		case line == "":
 		case len(all) > 0 && strings.TrimLeft(line, " \t") != line:
 			all[len(all)-1] += "\n" + line
-		case about == "" || inCode.MatchString(line) || isInLayout(line) && !strings.Contains(line, noMain):
-			all = append(all, line)
 		default:
-			all = append(all, about+": "+line)
+			all, of = append(all, line), append(of, about)
+		}
+	}
+	for i, message := range all {
+		tells := inCode.MatchString(message) || isInLayout(message) && !strings.Contains(message, noMain)
+		if of[i] != "" && !tells {
+			all[i] = of[i] + ": " + message
 		}
 	}
 	return all
@@ -424,12 +648,14 @@ func shorten(text string) string {
 }
 
 // ending keeps the end of a text.
-func ending(text string) string {
+func ending(text string) string { return endOf(text, enough) }
+
+func endOf(text string, most int) string {
 	runes := []rune(text)
-	if len(runes) <= enough {
+	if len(runes) <= most {
 		return text
 	}
-	return "[...]\n" + string(runes[len(runes)-enough:])
+	return "[...]\n" + string(runes[len(runes)-most:])
 }
 
 func tail(text []byte) []byte {

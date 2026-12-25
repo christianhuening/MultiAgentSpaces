@@ -26,9 +26,9 @@
 //!
 //! # Layout of a run
 //!
-//! Each run gets a fresh directory below [`WorkerConfig::workspace_root`] with the checkout
-//! in `workspace` and, if the task names a fixture, that commit's files in `fixture` beside
-//! it. The agent's working directory is `workspace`, so [`test_env`] is the same for every
+//! Each run gets a fresh directory below [`WorkerConfig::workspace_root`], whose name is short
+//! because tests make sockets somewhere below it. It has the checkout in `workspace` and, if the
+//! task names a fixture, that commit's files in `fixture` beside it. The agent's working directory is `workspace`, so [`test_env`] is the same for every
 //! task of a role and can be given to the role's harness once:
 //!
 //! ```
@@ -45,16 +45,19 @@
 //! workspace as well, `check.py` for Python and `check/run` for Go, and the brief tells the
 //! agent to run the tests with it: an agent that may only start certain programs can neither
 //! set variables for one nor be expected to guess how the tests will be run. The one for Go is
-//! built for each run, with [`WorkerConfig::go`]; what it writes is in the run's directory, too.
-//! That holds nothing else: no keys, no credentials. It is removed when the run ends, however it
-//! ends, unless the process is killed.
+//! built for each run, with [`WorkerConfig::go`]; what it writes is in the run's directory, too, and
+//! each of its steps may take [`WorkerConfig::run_timeout`]. The directory holds nothing else: no
+//! keys, no credentials. It is removed when the run ends, however it ends, unless the process is
+//! killed.
 //!
 //! # What agents are told besides the task's brief
 //!
-//! Where the provider is, and how to test. Whoever works by delegation is told which files he
-//! may change, if there is a [`WorkerConfig::verifier`] to read the delegation with. In Go, the agent of a provider is told how to leave the old behaviour out when
-//! things are compiled. That of a consumer is told that no such switch belongs into its own
-//! code, and, if go.mod requires the provider's module, to raise the version there.
+//! Where the provider is, how to test, and how long that may take. If the repository has submodules
+//! or symbolic links, what a patch cannot do about them. Whoever works by delegation is told which
+//! files he may change, if there is a [`WorkerConfig::verifier`] to read the delegation with. In Go,
+//! the agent of a provider is told how to leave the old behaviour out when things are compiled. That
+//! of a consumer is told that no such switch belongs into its own code, and, if go.mod requires the
+//! provider's module, to raise the version there, and with which commands.
 //!
 //! # What tests can reach
 //!
@@ -63,10 +66,13 @@
 //! repositories in Go, the program above therefore gives them what a runner gives them and
 //! nothing of the person's environment: an empty home directory, a `PATH` of system
 //! directories, no access to modules over the network, and [`WorkerConfig::test_env`]. Only
-//! downloading modules uses the rest. An agent may also start tests in its own way, as programs
-//! of its own. For that case, whatever the language, its `KUBECONFIG` leads nowhere unless
-//! `test_env` says otherwise. This keeps accidents away from the cluster that somebody happens to
-//! work with; it is no sandbox.
+//! downloading modules uses the rest. That for Python leaves them the environment, as their packages
+//! can depend on it, but not the home directory, apart from packages installed there, nor a way to a
+//! cluster: `KUBECONFIG` is `/dev/null`, and `KUBERNETES_SERVICE_HOST` and `KUBERNETES_SERVICE_PORT`
+//! are gone, unless `test_env` has them. An agent may also start tests in its own way, as programs of
+//! its own. For that case the same is true of its variables, whatever the language, but its home
+//! directory is the person's, where its login is. This keeps accidents away from the cluster that
+//! somebody happens to work with; it is no sandbox.
 //!
 //! # What becomes part of the patch
 //!
@@ -81,10 +87,10 @@
 //!
 //! A diff is not published if it adds the worker's own signing key or any other key file,
 //! or the value of an environment variable whose name looks like a credential's, those in
-//! [`WorkerConfig::test_env`] included, or one of [`WorkerConfig::secrets`]. What the diff's removed or context lines contain as well does
-//! not count, since the repository has it already. The worker's own key is recognised as raw
-//! bytes, in hexadecimal and in base64, all others only as they are. This catches accidents,
-//! not an agent that hides what it gives away.
+//! [`WorkerConfig::test_env`] included, or one of [`WorkerConfig::secrets`]. What the diff's
+//! removed or context lines contain as well does not count, since the repository has it already.
+//! The worker's own key is recognised as raw bytes, in hexadecimal and in base64, all others only
+//! as they are. This catches accidents, not an agent that hides what it gives away.
 //!
 //! # Failure
 //!
@@ -92,11 +98,17 @@
 //! |---|---|---|
 //! | patch | consumed in the step that outs `patch` and `usage` | |
 //! | the agent ran, but there is no patch: it failed, changed nothing, reached the wall-clock limit or added a secret | failed with the reason: **counts as an attempt** | `usage` |
-//! | the agent changed nothing, and the realm's tests show why: they pass as they are, with the provider's old behaviour and without | released with the reason; this person's workers leave the task alone while the problem is open | `usage`, `problem` |
+//! | the agent changed nothing, and the realm's tests show why: without the provider's old behaviour they pass as they are, or the code compiles as it is and only the tests do not, because they use what is gone | released with the reason | `usage`, `problem` |
 //! | failure before the agent's model did anything: no repository, no Go for a realm that needs it, provider out of reach, login expired ([`HarnessEvent::Unavailable`](mas_harness::HarnessEvent::Unavailable)) | released with the reason | |
 //! | limit hit, refusal | released | `usage`, `capacity{state: limit}` |
 //! | lease lost | not touched | `usage` |
 //! | worker cancelled | released: whoever stops a worker neither blocks the task nor uses up its attempts | `usage` |
+//!
+//! Those two problems are for the realm's owner. The merge actor raises the same about a patch
+//! ([`mas_vocab::NothingToAdapt`], [`mas_vocab::TestsUseWhatIsGone`]). As long as one is open, a
+//! worker leaves the task alone if it was raised by the realm's merge actor or for the same person
+//! ([`mas_vocab::holds_back`]). To find out, the worker runs the tests in a checkout of their own,
+//! where no agent has been.
 //!
 //! While the space is out of reach the agent works on, and what ends the run is repeated
 //! for [`WorkerConfig::finish_timeout`]. A `usage` tuple carries a dedup key per claim, so

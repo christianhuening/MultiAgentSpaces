@@ -281,6 +281,62 @@ async fn what_does_not_compile_to_begin_with_is_told() {
             "invalid input directory name \"-b\"",
             "-- -b/b.go --\npackage b\n",
         ),
+        (
+            "the name of a file",
+            "invalid input file name \"-b_test.go\"",
+            "-- b/-b_test.go --\npackage b\n",
+        ),
+        (
+            "a version in an import",
+            "imports example.com/x/y@v2: can only use path@version syntax",
+            "-- b/b.go --\npackage b\n\nimport _ \"example.com/x/y@v2\"\n",
+        ),
+        (
+            "a constraint that is none",
+            "b.go: parsing //go:build line: unexpected end of expression",
+            "-- b/b.go --\n//go:build a &&\n\npackage b\n",
+        ),
+        (
+            "what is no text",
+            "b.go: unexpected NUL in input",
+            "-- b/b.go --\npackage b\n\0\n",
+        ),
+        (
+            "a flag for the linker",
+            "invalid flag in #cgo LDFLAGS: -Wl,-plugin=x",
+            "-- b/b.go --\npackage b\n\n// #cgo LDFLAGS: -Wl,-plugin=x\nimport \"C\"\n",
+        ),
+        (
+            "C without cgo",
+            "C source files not allowed when not using cgo or SWIG: b.c",
+            "-- b/b.go --\npackage b\n-- b/b.c --\nint x;\n",
+        ),
+        (
+            "a function that is nowhere",
+            "relocation target runtime.nowhere not defined",
+            "-- b/b.go --\npackage main\n\nimport _ \"unsafe\"\n\n\
+             //go:linkname x runtime.nowhere\nfunc x()\n\nfunc main() { x() }\n-- b/b.s --\n\n",
+        ),
+        (
+            "files that some systems take for one",
+            "case-insensitive file name collision: \"B.go\" and \"b.go\"",
+            "-- b/b.go --\npackage b\n-- b/B.go --\npackage b\n",
+        ),
+        (
+            "packages that some systems take for one",
+            "case-insensitive import collision: \"example.com/cons/",
+            "-- b/b.go --\npackage b\n-- B/b.go --\npackage b\n",
+        ),
+        (
+            "a package of Go's that is only a description",
+            "could not import builtin (open : no such file or directory)",
+            "-- b/b.go --\npackage b\n\nimport _ \"builtin\"\n",
+        ),
+        (
+            "a directory of Go's that is no package",
+            "b/b.go:3:8: package internal is not in std (",
+            "-- b/b.go --\npackage b\n\nimport _ \"internal\"\n",
+        ),
     ] {
         let world = World::alone(
             adapter,
@@ -297,16 +353,18 @@ async fn what_does_not_compile_to_begin_with_is_told() {
         // The log has it, too, and once.
         let line = broken.lines().next().unwrap();
         assert_eq!(report.log.matches(line).count(), 1, "{what}: {report}");
+        assert!(!report.tests_unknown, "{what}");
         let test_a = "example.com/cons.TestA".to_owned();
         assert!(report.discovered.contains(&test_a), "{what}: {report}");
 
         // Runs tell which of the two it is.
         let report = world.run("on");
         // The go command refuses to load a package with C in its tests.
-        let own = what == "C in a test" || !(file.contains("_test.go") || what == "vet");
+        let own = ["C in a test", "the name of a file"].contains(&what)
+            || !(file.contains("_test.go") || what == "vet");
         report.is(COMPILES, if own { "failed" } else { "passed" });
-        // That one compiles and is only no program.
-        let linked = what != "a program that cannot be linked";
+        // These compile and are only no programs.
+        let linked = !["a program that cannot be linked", "a function that is nowhere"].contains(&what);
         report.is(TESTS_COMPILE, if linked { "failed" } else { "passed" });
         report.is(".TestA", "passed");
     }
@@ -327,18 +385,33 @@ async fn a_go_mod_that_cannot_be_read_is_in_the_repository() {
     write(&world.consumer(), &format!("{go_mod}requires it\n"));
     let report = world.list();
     assert_eq!(report.discovered, [COMPILES, TESTS_COMPILE], "{report}");
-    let broken = report.broken.unwrap();
-    assert!(
-        broken.contains("go.mod:5: unknown directive: requires"),
-        "{broken}"
+    // In one sentence, without the places where it was read.
+    assert_eq!(
+        report.broken.as_deref(),
+        Some("go.mod:5: unknown directive: requires")
     );
+    assert!(report.tests_unknown && !report.compiles, "{report}");
+    assert!(!report.log.contains("errors parsing"), "{report}");
     assert_eq!(report.alone.unwrap().answer, Answer::No);
-    world.run("on").all("failed");
+    let report = world.run("on");
+    report.all("failed");
+    assert_eq!(
+        report.why(COMPILES),
+        "go.mod:5: unknown directive: requires"
+    );
+    write(
+        &world.consumer(),
+        "-- go.mod --\n\u{feff}module example.com/cons\n",
+    );
+    let report = world.list();
+    let broken = report.broken.unwrap();
+    assert!(broken.starts_with("go.mod:1: unexpected input"), "{broken}");
 
     // The same if the module is fine, but what it needs is not there.
     let vendored = "require example.com/dep v1.0.0\n-- vendor/modules.txt --\n";
     write(&world.consumer(), &format!("{go_mod}{vendored}"));
     let report = world.list();
+    assert!(report.tests_unknown);
     let broken = report.broken.unwrap();
     assert!(broken.contains("inconsistent vendoring"), "{broken}");
     world.run("on").all("failed");
@@ -427,7 +500,11 @@ async fn build_tags_are_set_and_packages_can_be_left_out() {
     let flags =
         "GOFLAGS (-tags=others) is not used. Build tags are set by build_tags in the table \
                  go of the realm.";
-    assert!(report.log.contains(flags), "{report}");
+    // It is not among what is said about downloads or tests.
+    for report in [&report, &world.fetch()] {
+        assert_eq!(report.notes, [flags], "{report}");
+        assert!(!report.log.contains("GOFLAGS"), "{report}");
+    }
     assert!(
         report.log.contains("no package matches ./nowhere/..."),
         "{report}"
@@ -569,13 +646,167 @@ pakage cons_test
         "-- typo_test.go --\npackage cons_test\n\nimport (\n\t\"example.com/con/later\"\n\t\
          \"fmtt\"\n\t\"testing\"\n)\n\nfunc TestTypo(t *testing.T) { later.X(fmtt.X) }\n\
          -- x/open_test.go --\npackage x\n\nfunc TestOpen() {\n\
-         -- y/word_test.go --\npakage y\n",
+         -- y/word_test.go --\npakage y\n\
+         -- z/odd_test.go --\npackage z\n\nimport (\n\t\"a\\x00b\"\n\t\"fmtt//x\"\n)\n",
     );
     let expected = [
         "typo_test.go:4:2: example.com/con/later is in no module that go.mod requires",
         "typo_test.go:5:2: fmtt is in no module that go.mod requires",
         "x/open_test.go:3:19: expected '}', found 'EOF'",
         "y/word_test.go:1:1: expected 'package', found pakage",
+        "z/odd_test.go:4:2: \"a\\x00b\" is no path of a package",
+        "z/odd_test.go:5:2: fmtt/x is in no module that go.mod requires",
     ];
     assert_eq!(world.list().hopeless, expected);
+}
+
+/// Some directories hold programs for another system only. Everybody else tests such a repository
+/// without a complaint.
+#[tokio::test]
+async fn a_program_for_another_system_does_not_count() {
+    let Some(adapter) = adapter().await else {
+        return;
+    };
+    let main = |header: &str| format!("{header}package main\n\nfunc main() {{}}\n");
+    let files = "-- a_test.go --\npackage cons\n\nimport \"testing\"\n\n\
+                 func TestA(t *testing.T) {}\n-- wasm/stub.go --\npackage main\n";
+    let program = |name: &str, header: &str| format!("{files}-- wasm/{name} --\n{}", main(header));
+    let world =
+        World::alone(adapter, &program("main.go", "//go:build js && wasm\n\n")).asks_alone();
+    let said = "example.com/cons/wasm is not linked: its function main is in wasm/main.go, which \
+                build constraints leave out here";
+    let listed = world.list();
+    assert_eq!(listed.broken, None, "{listed}");
+    assert_eq!(listed.alone.as_ref().unwrap().answer, Answer::Yes);
+    assert!(listed.log.contains(said), "{listed}");
+    let report = world.run("on");
+    report.all("passed");
+    assert!(report.log.contains(said), "{report}");
+    World::alone(adapter, &program("main_plan9.go", ""))
+        .run("on")
+        .all("passed");
+
+    // Everything else that is wrong still counts, there and elsewhere.
+    write(&world.consumer(), "-- b/b.go --\npackage main\n");
+    let report = world.run("on");
+    report.is(COMPILES, "failed");
+    let why = report.why(COMPILES);
+    assert!(
+        why.contains("example.com/cons/b: ") && !why.contains("/wasm"),
+        "{why}"
+    );
+
+    // Nor is a program one because of a tool that is nobody's program, or of what is no program.
+    for files in [
+        program("gen.go", "//go:build ignore\n\n"),
+        program("gen.go", "//go:build ignore && linux\n\n"),
+        format!("{files}-- wasm/other.go --\n//go:build js\n\npackage main\n"),
+    ] {
+        let world = World::alone(adapter, &files);
+        world.run("on").is(COMPILES, "failed");
+        assert!(world.list().broken.is_some());
+    }
+}
+
+/// Neither are they run, nor does anybody notice if a patch changes them.
+#[tokio::test]
+async fn other_modules_with_tests_are_named() {
+    let Some(adapter) = adapter().await else {
+        return;
+    };
+    let module = |dir: &str, name: &str| {
+        format!(
+            "-- {dir}go.mod --\nmodule example.com/{name}\n\ngo 1.24\n-- {dir}a.go --\npackage a\n"
+        )
+    };
+    let test = |file: &str| format!("-- {file} --\npackage a\n");
+    let files = [
+        module("", "root"),
+        test("a_test.go"),
+        module("svc/", "cons"),
+        test("svc/a_test.go"),
+        module("svc/lib/", "cons/lib"),
+        test("svc/lib/deeper/a_test.go"),
+        // Without tests, except for those of a module in it.
+        module("tools/", "tools"),
+        module("tools/gen/", "tools/gen"),
+        test("tools/gen/a_test.go"),
+        // None of these is a package of anybody's.
+        module("svc/testdata/m/", "m"),
+        test("svc/testdata/m/a_test.go"),
+        module("_old/", "old"),
+        test("_old/a_test.go"),
+        module("vendor/example.com/x/", "x"),
+        test("vendor/example.com/x/a_test.go"),
+        test("tools/testdata/a_test.go"),
+    ];
+    let world = World::alone(adapter, &files.concat());
+    let report = world.start(Mode::List, "on", "svc");
+    assert_eq!(report.nested, [".", "svc/lib", "tools/gen"], "{report}");
+    let report = world.start(Mode::List, "on", "svc/lib");
+    assert_eq!(report.nested, [".", "svc", "tools/gen"], "{report}");
+}
+
+/// Whoever works with a workspace does not notice what go.mod lacks.
+#[tokio::test]
+async fn what_only_a_workspace_provides_is_said_to_need_a_replace() {
+    let Some(adapter) = adapter().await else {
+        return;
+    };
+    let files = "-- go.work --\ngo 1.24\n\nuse (\n\t./svc\n\t./api\n)\n\
+        -- api/go.mod --\nmodule example.com/api\n\ngo 1.24\n-- api/a.go --\npackage api\n\
+        -- svc/go.mod --\nmodule example.com/cons\n\ngo 1.24\n\nrequire example.com/api v0.1.0\n\
+        -- svc/a.go --\npackage cons\n\nimport _ \"example.com/api\"\n";
+    let hint =
+        "\ngo.work is not used here, as others who use this module have none. go.mod needs a \
+                line \"replace example.com/api => ../api\"";
+    let world = World::alone(adapter, files);
+    let sums = "-- svc/go.sum --\n\
+        example.com/api v0.1.0 h1:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=\n\
+        example.com/api v0.1.0/go.mod h1:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=\n";
+    let broken = |world: &World| {
+        let report = world.start(Mode::List, "on", "svc");
+        report.broken.unwrap_or_default()
+    };
+    let text = broken(&world);
+    assert!(
+        text.contains("missing go.sum entry") && text.ends_with(hint),
+        "{text}"
+    );
+    let report = world.start(Mode::Run, "on", "svc");
+    assert!(report.why(COMPILES).ends_with(hint), "{report}");
+    // Somebody else might have it.
+    write(&world.consumer(), sums);
+    world.start(Mode::List, "on", "svc").broke_off(hint.trim());
+
+    // Not if nothing is missing, or the workspace is about others.
+    write(
+        &world.consumer(),
+        "-- svc/a.go --\npackage cons\n\nvar x int = \"\"\n",
+    );
+    let text = broken(&world);
+    assert!(
+        text.contains("svc/a.go:3:13") || text.contains("a.go:3:13"),
+        "{text}"
+    );
+    assert!(!text.contains("go.work"), "{text}");
+    write(
+        &world.consumer(),
+        "-- svc/go.mod --\nmodule example.com/cons\n\ngo 1.24\n-- svc/a.go --\npackage cons\n\n\
+         import _ \"example.com/none\"\n",
+    );
+    let text = broken(&world);
+    assert!(
+        text.contains("no required module provides package example.com/none"),
+        "{text}"
+    );
+    assert!(!text.contains("go.work"), "{text}");
+    write(
+        &world.consumer(),
+        "-- svc/a.go --\npackage cons\n\nimport _ \"example.com/api\"\n",
+    );
+    assert!(broken(&world).ends_with(hint));
+    write(&world.consumer(), "-- go.work --\ngo 1.24\n\nuse ./api\n");
+    let text = broken(&world);
+    assert!(!text.is_empty() && !text.contains("go.work"), "{text}");
 }

@@ -35,6 +35,15 @@ const PATTERNS: &[&str] = &[
 /// mode and competes with the key in API-key mode.
 const SEAT_TOKEN: &str = "CLAUDE_CODE_OAUTH_TOKEN";
 
+/// By these, every program in a pod finds the cluster that it runs in, and works on it with the
+/// pod's rights. An agent starts tests, and those of controllers work on whatever cluster they find.
+const CLUSTER: &[&str] = &["KUBERNETES_SERVICE_HOST", "KUBERNETES_SERVICE_PORT"];
+
+/// Whether a variable leads to the cluster that this process runs in.
+pub(crate) fn leads_to_cluster(name: &str) -> bool {
+    CLUSTER.contains(&name)
+}
+
 /// Variables of the space itself, which may hold its tokens and keys.
 pub(crate) fn is_space_variable(name: &str) -> bool {
     name.starts_with("MAS_") && !name.starts_with(run_mark::PREFIX)
@@ -72,11 +81,13 @@ pub(super) fn is_stripped(name: &str, billing: &CliBilling, keep: &[String]) -> 
 /// Names in the current environment that the child must not inherit. Values are not
 /// looked at.
 pub(super) fn to_strip(billing: &CliBilling, keep: &[String]) -> Vec<OsString> {
+    let is_kept = |name: &str| keep.iter().any(|kept| kept == name);
     std::env::vars_os()
         .map(|(name, _)| name)
         .filter(|name| {
-            name.to_str()
-                .is_some_and(|name| is_stripped(name, billing, keep))
+            name.to_str().is_some_and(|name| {
+                is_stripped(name, billing, keep) || leads_to_cluster(name) && !is_kept(name)
+            })
         })
         .collect()
 }

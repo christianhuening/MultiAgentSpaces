@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use mas_core::{Claimed, Constraint, MetaKey, Range, Space, SpaceError, Step, Template};
+use mas_go::Missing;
 use mas_trust::{Digest, KeyPair, Role, TestResult, TrustPolicy, Verifier};
 use mas_vocab::kinds::{self, VerifyRequest};
 use mas_vocab::{adopt, scan_kind, BlobStore, Kind, StepExt, Typed, VocabError, DEFAULT_SPACE};
@@ -59,6 +60,10 @@ pub struct RunnerConfig {
     pub retry_base: Duration,
     /// Upper bound of that time.
     pub retry_max: Duration,
+    /// How long a version of a module that does not exist may still turn up. If a patch names one,
+    /// its requests are given back for that long, and then the run counts as failed. This is
+    /// counted from when this runner has noticed, and forgotten when it stops.
+    pub version_patience: Duration,
     /// Python interpreter; see [`interpreter`] for the difference between a bare name and a
     /// path.
     pub python: PathBuf,
@@ -73,7 +78,8 @@ pub struct RunnerConfig {
     pub test_env: BTreeMap<String, String>,
     /// `PATH` given to the tests.
     pub test_path: OsString,
-    /// Where checkouts are made. Must exist.
+    /// Where checkouts are made. Must exist. A path of at most 35 characters leaves those of the
+    /// directories that tests in Go make short enough for sockets, see [`mas_go::Go::environment`].
     pub work_dir: PathBuf,
 }
 
@@ -91,6 +97,7 @@ impl RunnerConfig {
             log_limit: 1 << 20,
             retry_base: Duration::from_secs(2),
             retry_max: Duration::from_secs(300),
+            version_patience: Duration::from_secs(1800),
             python: PYTHON.into(),
             go: GO.into(),
             go_env: BTreeMap::new(),
@@ -180,6 +187,35 @@ impl fmt::Display for Outcome {
 struct Retry {
     failures: u32,
     at: Instant,
+    /// Since when it is known of versions of modules that they do not exist.
+    absent: HashMap<(String, String), Instant>,
+}
+
+impl Retry {
+    fn new() -> Self {
+        Retry {
+            failures: 0,
+            at: Instant::now(),
+            absent: HashMap::new(),
+        }
+    }
+
+    /// How long it has been known of all these versions that they do not exist, for the one that was
+    /// noticed last. `None` without any.
+    fn waited_for(&mut self, modules: &[Missing], now: Instant) -> Option<Duration> {
+        let since = modules.iter().map(|m| {
+            let version = (m.module.clone(), m.version.clone());
+            *self.absent.entry(version).or_insert(now)
+        });
+        since
+            .max()
+            .map(|since| now.saturating_duration_since(since))
+    }
+
+    /// Whether to go on keeping this after `now`: it is not over, or was so for less than `keep`.
+    fn matters(&self, now: Instant, keep: Duration) -> bool {
+        self.at > now || now.saturating_duration_since(self.at) < keep
+    }
 }
 
 /// Executes `verify-request`s and signs `evidence`. See the crate documentation.
@@ -260,6 +296,7 @@ impl Runner {
             timeout: config.run_timeout,
             log_limit: config.log_limit,
             go_adapter: Default::default(),
+            notes: Default::default(),
         };
         Ok(Runner {
             space,
@@ -374,8 +411,11 @@ impl Runner {
         let now = Instant::now();
         let waiting: HashMap<u64, Instant> = {
             let mut retries = self.lock_retries();
-            // Forget those somebody else must have dealt with.
-            retries.retain(|_, r| r.at + self.config.retry_max * 2 > now);
+            // Forget those somebody else must have dealt with. But a runner that is busy for long
+            // still has to know how long it has waited for a module.
+            let twice = self.config.retry_max.saturating_mul(2);
+            let keep = twice.max(self.config.version_patience);
+            retries.retain(|_, r| r.matters(now, keep));
             let waiting = retries.iter().filter(|(_, r)| r.at > now);
             waiting.map(|(id, r)| (*id, r.at)).collect()
         };
@@ -412,7 +452,7 @@ impl Runner {
                 request.realm,
                 request.subject
             );
-            self.execute(&request, attempt).await
+            self.execute(id, &request, attempt).await
         };
         // Whichever branch wins, the others are dropped; that kills running tests.
         let result = tokio::select! {
@@ -423,6 +463,9 @@ impl Runner {
             }
             result = work => Some(result),
         };
+        for note in self.sandbox.new_notes() {
+            tracing::warn!("{}", mas_vocab::one_line(&note));
+        }
         let outcome = match result {
             None => {
                 let reason = "the runner is stopping".into();
@@ -516,16 +559,22 @@ impl Runner {
     ) -> Outcome {
         {
             let mut retries = self.lock_retries();
-            let retry = retries.entry(claimed.id()).or_insert(Retry {
-                failures: 0,
-                at: Instant::now(),
-            });
+            let retry = retries.entry(claimed.id()).or_insert_with(Retry::new);
             let factor = 1u32.checked_shl(retry.failures).unwrap_or(u32::MAX);
             let pause = self.config.retry_base.saturating_mul(factor);
             retry.at = Instant::now() + pause.min(self.config.retry_max);
             retry.failures = retry.failures.saturating_add(1);
         }
         self.release(claimed, trouble.to_string(), cancel).await
+    }
+
+    /// Whether a request needs versions that have not existed for as long as this runner waits for
+    /// that to change. Remembers since when.
+    pub(crate) fn has_waited_for(&self, request: u64, modules: &[Missing]) -> bool {
+        let mut retries = self.lock_retries();
+        let retry = retries.entry(request).or_insert_with(Retry::new);
+        let waited = retry.waited_for(modules, Instant::now());
+        waited.is_some_and(|time| time >= self.config.version_patience)
     }
 
     /// Pauses before a call is repeated that the space did not answer, and says what for.
@@ -650,6 +699,41 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
+
+    #[test]
+    fn a_version_has_to_be_missing_for_as_long_as_the_others() {
+        let version = |version: &str| Missing {
+            module: "example.com/dep".into(),
+            version: version.into(),
+            reason: None,
+        };
+        let (one, two) = (version("v1.0.0"), version("v1.1.0"));
+        let second = Duration::from_secs(1);
+        let begin = Instant::now();
+        let mut retry = Retry::new();
+        let mut waited = |modules: &[&Missing], after: u32| {
+            let modules: Vec<Missing> = modules.iter().copied().cloned().collect();
+            retry.waited_for(&modules, begin + second * after)
+        };
+        assert_eq!(waited(&[], 0), None);
+        assert_eq!(waited(&[&one], 0), Some(Duration::ZERO));
+        assert_eq!(waited(&[&one], 5), Some(second * 5));
+        // The first may have been published, and the second only be noticed now.
+        assert_eq!(waited(&[&two], 6), Some(Duration::ZERO));
+        assert_eq!(waited(&[&two, &one], 9), Some(second * 3));
+    }
+
+    #[test]
+    fn a_request_is_forgotten_some_time_after_its_turn() {
+        let second = Duration::from_secs(1);
+        let now = Instant::now();
+        let mut retry = Retry::new();
+        retry.at = now + second;
+        for (keep, after, matters) in [(0, 0, true), (0, 1, false), (3, 3, true), (3, 4, false)] {
+            let is = retry.matters(now + second * after, second * keep);
+            assert_eq!(is, matters, "{keep} {after}");
+        }
+    }
 
     #[test]
     fn an_interpreter_behind_a_launcher_is_found() {

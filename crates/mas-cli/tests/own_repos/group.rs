@@ -3,6 +3,7 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -70,6 +71,8 @@ pub struct Group {
     // Before the directory they work in.
     actors: Vec<Running>,
     hub: Option<Running>,
+    /// What commands have in their environment besides.
+    pub env: BTreeMap<String, String>,
     /// Everything that any command has printed.
     printed: RefCell<Vec<u8>>,
     dir: TempDir,
@@ -87,6 +90,7 @@ impl Group {
             files,
             actors: Vec::new(),
             hub: None,
+            env: BTreeMap::new(),
             printed: RefCell::default(),
             dir: tempfile::tempdir().unwrap(),
         };
@@ -110,7 +114,7 @@ impl Group {
         self.root().join(path)
     }
 
-    fn git(&self, args: &[&str]) -> String {
+    pub fn git(&self, args: &[&str]) -> String {
         let mut git = Command::new("git");
         git.current_dir(self.root())
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -159,6 +163,14 @@ impl Group {
     pub fn file_on_main(&self, realm: &str, file: &str) -> String {
         let repo = format!("git/{realm}.git");
         self.git(&["-C", &repo, "show", &format!("main:{file}")])
+    }
+
+    /// The mode of an entry on main and what it is: `120000 blob` for a symbolic link.
+    pub fn kind_on_main(&self, realm: &str, path: &str) -> String {
+        let repo = format!("git/{realm}.git");
+        let line = self.git(&["-C", &repo, "ls-tree", "main", path]);
+        let words: Vec<&str> = line.split_whitespace().take(2).collect();
+        words.join(" ")
     }
 
     /// The commit main is at.
@@ -240,13 +252,19 @@ file = "contract/price.json"
         std::fs::write(&path, format!("{text}\n{more}")).unwrap();
     }
 
+    /// Changes a file, in which there has to be something to change.
+    pub fn replace(&self, file: &str, from: &str, to: &str) {
+        let path = self.path(file);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let changed = text.replace(from, to);
+        assert_ne!(text, changed, "{file} has no {from:?}");
+        std::fs::write(&path, changed).unwrap();
+    }
+
     /// Lets the hub offer a task again without the usual pause after a failed attempt.
     pub fn retry_at_once(&self) {
-        let path = self.path("setup/hub/server.toml");
-        let text = std::fs::read_to_string(&path).unwrap();
-        let fast = text.replace("backoff_base_ms = 1000", "backoff_base_ms = 10");
-        assert_ne!(text, fast);
-        std::fs::write(&path, fast).unwrap();
+        let (usual, fast) = ("backoff_base_ms = 1000", "backoff_base_ms = 10");
+        self.replace("setup/hub/server.toml", usual, fast);
     }
 
     fn command(&self, args: &[&str]) -> Command {
@@ -257,6 +275,7 @@ file = "contract/price.json"
             .env("ANTHROPIC_API_KEY", "must-not-be-passed-on")
             // No test may need the network.
             .env("GOPROXY", "off")
+            .envs(&self.env)
             .stdin(Stdio::null())
             .args(args);
         command
@@ -398,6 +417,20 @@ file = "contract/price.json"
             let actor = principal.split('-').next().unwrap();
             self.actor(principal, &[actor]);
         }
+    }
+
+    /// Adds a program to `agents` for one test.
+    pub fn agent(&self, name: &str, script: &str) {
+        let dir = self.path("agents");
+        if dir.is_symlink() {
+            std::fs::remove_file(&dir).unwrap();
+        }
+        if !dir.exists() {
+            copy(&self.given("agents"), &dir);
+        }
+        let path = dir.join(format!("{name}.sh"));
+        std::fs::write(&path, format!("#!/bin/sh\nset -eu\n{script}\n")).unwrap();
+        std::fs::set_permissions(&path, PermissionsExt::from_mode(0o755)).unwrap();
     }
 
     /// A worker with these programs of `agents`, by role.

@@ -10,23 +10,48 @@
 //! [`Go::arguments`] and [`Go::environment`] are what it is started with, and
 //! [`Go::leave_check`] prepares it for an agent.
 //!
-//! The adapter's report has one JSON object per line, each with the `token` that it was given and
-//! an `event`: `ready` first; `discovered` with all `tests` that there will be a result for;
-//! `start` with a `test`; `result` with a `test` and its `outcome` (`passed`, `skipped` or
-//! `failed`), of which a test can have several; `why` with a `text` for people about `tests` that
-//! have failed: the end of what they printed, or what the compiler says, for as many as there is
-//! room for; `timeout`, after which nothing follows; `done` at the end of a complete report. For
-//! [`Mode::List`] there are also `broken`, with the compiler's messages as `text`, if not
-//! everything compiles, `alone` with the fields of [`Alone`] if [`OwnGoMod::Ask`] asked for it,
-//! and `seen`, all between `discovered` and `done`.
+//! # The report
 //!
-//! What a listing has `seen` is for people. Files are given as seen from the module. `ignored` are
-//! those with tests that build constraints leave out, and `left_out` those in packages that
-//! [`Settings::skip_packages`] leaves out. `hopeless` are the mistakes in the others that no change
-//! of other files can mend, if not everything compiles: what is no Go, and packages of modules that
-//! `go.mod` does not require. `reaches_provider` says whether a package with tests uses a module of
-//! the provider's, itself or through others. That is null without [`OwnGoMod::Ask`], or if `go.mod`
-//! requires none.
+//! It has one JSON object per line, each with the `token` that the adapter was given and an
+//! `event`:
+//!
+//! - `ready` is the first.
+//! - `note` has a `text` for people, such as that `GOFLAGS` is not used. It can come at any time.
+//! - `discovered` has all `tests` that there will be a result for.
+//! - `start` has a `test`, and `result` a `test` and its `outcome`: `passed`, `skipped` or
+//!   `failed`. A test can have several.
+//! - `why` has a `text` for people about `tests` that have failed: the end of what they printed, or
+//!   what the compiler says. It is there for as many as there is room for.
+//! - `uses_gone` has a `text`, too: the compiler's complaints about tests that use what the provider
+//!   no longer has without its old behaviour. It is only there in a run without that in which
+//!   [`COMPILES`] has passed and [`TESTS_COMPILE`] has failed. No change of other files than the
+//!   tests can mend that.
+//! - `missing` has `modules`, a list of [`Missing`] that are not on this machine. [`Mode::Fetch`]
+//!   finds out why, with one event for each of them and null for the `test`. That need not matter: it
+//!   does if one of the other modes says so, too. There `test` is what cannot be told for lack of
+//!   them. If that is [`OWN_GO_MOD`], there is no result for it, and the report is complete otherwise.
+//!   In any other case nothing follows, not even `done`; there may have been no `discovered` before.
+//!   The list is empty if nobody knows which modules it is about.
+//! - `timeout` says that there is no time left. Nothing follows.
+//! - `done` is at the end of a complete report.
+//!
+//! For [`Mode::List`] there are also these, between `discovered` and `done`:
+//!
+//! - `broken` if not everything compiles. `text` has the compiler's messages. `compiles` says whether
+//!   it is only tests that do not compile, or that `go vet` objects to: [`COMPILES`] would pass.
+//!   `tests_unknown` says that nobody got as far as looking for tests, because `go.mod` cannot be
+//!   read, for example: then nothing is known of what that requires either. `alone` is an
+//!   [`Answer`]: whether everything is in order, tests included, without the provider's checkout. It
+//!   is null without [`OwnGoMod::Ask`], or if nothing is taken from the checkout.
+//! - `alone` has the fields of [`Alone`] if [`OwnGoMod::Ask`] asked for it.
+//! - `seen` is for people. Files are given as seen from the module. `ignored` are those with tests
+//!   that build constraints leave out, and `left_out` those in packages that
+//!   [`Settings::skip_packages`] leaves out. `nested` are the directories of other modules that have
+//!   tests, as seen from the root of the repository. None of those is among the tests here.
+//!   `hopeless` are the mistakes in files with tests that no change of other files can mend, if not
+//!   everything compiles: what is no Go, and packages of modules that `go.mod` does not require.
+//!   `reaches_provider` says whether a package with tests uses a module of the provider's, itself or
+//!   through others. That is null without [`OwnGoMod::Ask`], or if `go.mod` requires none.
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -50,15 +75,24 @@ pub const COMPILES: &str = "go build ./...";
 /// `go test` asks it. A package that does not compile itself fails both.
 pub const TESTS_COMPILE: &str = "go vet ./...";
 /// How the id of the test begins that the provider's checkout is what is used of it. The paths of
-/// the modules that this is about follow, sorted and separated by `", "`. It is only there if
-/// `go.mod` requires modules that the provider has.
+/// the modules that this is about follow, sorted and separated by `", "`. If the code of the module
+/// used none of their packages before the change, [`FOR_TESTS`] or [`FOR_NOTHING`] is at the end. It
+/// is only there if `go.mod` requires modules that the provider has.
 pub const FROM_PROVIDER: &str = "go.mod takes from the provider: ";
+/// The end of an id with [`FROM_PROVIDER`] if only tests used the provider's packages.
+pub const FOR_TESTS: &str = " (for tests only)";
+/// The same if nothing did.
+pub const FOR_NOTHING: &str = " (not used)";
 /// Id of the test that everything compiles with the versions `go.mod` names itself, that is
-/// without the provider's checkout, as it will for everybody else. It is in no listing, as only
-/// a machine that has these versions can tell: a run has it if [`OwnGoMod::Compare`] says so.
+/// without the provider's checkout, as it will for everybody else. With the provider's old
+/// behaviour, it is also about the tests that use the provider and have passed: they must not fail
+/// without the checkout, nor go on without end. It is in no listing, as only a machine that has
+/// these versions can tell: a run has it if [`OwnGoMod::Compare`] says so.
 pub const OWN_GO_MOD: &str = "go build -mod=readonly ./...";
 /// What the log says before the reason why [`OWN_GO_MOD`] failed.
 pub const NOT_ALONE: &str = "It does not build with its own go.mod: ";
+/// The same if it is built, but tests fail that pass with the provider's checkout.
+pub const TESTS_NOT_ALONE: &str = "Its tests do not pass with its own go.mod: ";
 /// What the log, or [`Alone::text`], says of a module that is not on this machine.
 pub const NOT_DOWNLOADED: &str = "could not be downloaded";
 /// What a message says of a package that is imported although `go.mod` names no module that has
@@ -73,12 +107,19 @@ pub const TEST_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 pub const OLDEST: (u32, u32) = (1, 24);
 /// Directory of an agent's program, beside its workspace, and the program in it.
 pub const CHECK: &str = "check/run";
+/// A file that this program leaves if the code compiles without the provider's old behaviour, and
+/// tests do not because they use what is gone then. It has the compiler's complaints, like the event
+/// `uses_gone` of the adapter. After the next run without such tests it is not there any more.
+pub const USES_GONE: &str = "check/uses-gone";
 
-const SOURCES: [(&str, &str); 9] = [
+const SOURCES: [(&str, &str); 12] = [
     ("go.mod", include_str!("../driver/go.mod")),
     ("main.go", include_str!("../driver/main.go")),
     ("suite.go", include_str!("../driver/suite.go")),
     ("provider.go", include_str!("../driver/provider.go")),
+    ("gone.go", include_str!("../driver/gone.go")),
+    ("modules.go", include_str!("../driver/modules.go")),
+    ("own.go", include_str!("../driver/own.go")),
     ("listing.go", include_str!("../driver/listing.go")),
     ("build.go", include_str!("../driver/build.go")),
     ("results.go", include_str!("../driver/results.go")),
@@ -173,9 +214,9 @@ pub struct Options<'a> {
     /// Those of the realm.
     pub settings: &'a Settings,
     /// For [`Mode::Run`], and [`Mode::Fetch`] before it: the whole id beginning with
-    /// [`FROM_PROVIDER`] that the listing declared, if it did. It passes if each of its modules
-    /// that `go.mod` still requires is taken from the provider's checkout, and at least one
-    /// module is.
+    /// [`FROM_PROVIDER`] that the listing declared, if it did. It passes if `go.mod` still requires a
+    /// module of the provider's, and if packages of these modules are still used where they were
+    /// before: by the code, or by tests.
     pub from_provider: Option<&'a str>,
     /// Whether to look at how it builds without the provider's checkout.
     pub own_go_mod: OwnGoMod<'a>,
@@ -190,10 +231,11 @@ pub enum OwnGoMod<'a> {
     /// For [`Mode::Run`] it is the same as `Skip`.
     Ask,
     /// [`Mode::Run`] sees that it is not worse than before the change, of which a listing said
-    /// this. If that built, there is a result for [`OWN_GO_MOD`], or the report breaks off
-    /// because this machine cannot tell. Otherwise there is one only if the change adds a
-    /// `replace` that leads out of the repository, which fails it; if it does not, the log says
-    /// why nothing was checked. [`Mode::Fetch`] downloads what it needs.
+    /// this. If that built, there is a result for [`OWN_GO_MOD`], or the event `missing` because
+    /// this machine cannot tell. Otherwise there is one only if the change adds one of the
+    /// replacements that [`Alone::outside`] is about, which fails it; if it does not, the log says
+    /// why nothing was checked. It passes, and the log says so, if it builds and there is no time
+    /// left for the tests. [`Mode::Fetch`] downloads what it needs.
     Compare(&'a Alone),
 }
 
@@ -202,9 +244,11 @@ pub enum OwnGoMod<'a> {
 pub struct Alone {
     /// Whether it does.
     pub answer: Answer,
-    /// Why, if it is not yes.
+    /// Why, if it is not yes. If it is, this is empty, or says why nobody can tell on this machine
+    /// whether the tests can be built as well. Then it is no fault of a change if they cannot.
     pub text: String,
-    /// The `replace` directives in `go.mod` that lead out of the repository.
+    /// The `replace` directives in `go.mod` by which others do not get what the tests get: those
+    /// that lead out of the repository, and all of the provider's modules. A change may add none.
     pub outside: Vec<String>,
     /// There is a vendor directory, and it is not known to be what `go mod vendor` makes.
     pub vendor_differs: bool,
@@ -220,6 +264,59 @@ pub enum Answer {
     No,
     /// This machine cannot tell.
     Unknown,
+}
+
+/// A version of a module that cannot be downloaded, as the event `missing` names it. It has nothing
+/// of what was said about it: that is by programs that have the credentials of whoever runs them.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Missing {
+    /// The path of the module.
+    pub module: String,
+    /// The version.
+    pub version: String,
+    /// Why. Only [`Mode::Fetch`] finds out.
+    pub reason: Option<Absence>,
+}
+
+/// Why a version of a module cannot be downloaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Absence {
+    /// Whoever has the module says that there is no such version. It can still be too new for a
+    /// proxy.
+    NoSuchVersion,
+    /// Anything else. The version may well exist.
+    Unavailable,
+}
+
+impl std::fmt::Display for Absence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Absence::NoSuchVersion => {
+                "the version does not exist, as far as the module proxy or repository says"
+            }
+            Absence::Unavailable => {
+                "it could not be downloaded here, for lack of access or of a network, for example"
+            }
+        })
+    }
+}
+
+impl Missing {
+    /// Takes the reason from what [`Mode::Fetch`] has said, if it has said anything of this version.
+    pub fn explained_by(mut self, fetched: &[Missing]) -> Self {
+        let same = |m: &&Missing| m.module == self.module && m.version == self.version;
+        self.reason = fetched.iter().find(same).and_then(|m| m.reason);
+        self
+    }
+}
+
+impl std::fmt::Display for Missing {
+    /// Without a reason it is the one that says the least.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let reason = self.reason.unwrap_or(Absence::Unavailable);
+        write!(f, "{} {}: {reason}", self.module, self.version)
+    }
 }
 
 /// The options as the adapter reads them.
@@ -244,8 +341,9 @@ pub struct Check {
     pub module: String,
     /// The settings of `MAS_OLD_PATH` to run the tests with.
     pub old_path: Vec<String>,
-    /// Longest time for each step: downloading, a run of the tests, building without the
-    /// provider's checkout.
+    /// Longest time for each step: downloading, a run of the tests, building and testing without
+    /// the provider's checkout. If it is over, the program says that this is `run_timeout` in the
+    /// table `[worker]` of the profile.
     pub seconds: u64,
     /// The commit that the agent begins with, in the workspace's repository.
     pub base: String,
@@ -415,25 +513,31 @@ impl Go {
 
     /// The variables that the adapter needs in any mode. For [`Mode::Fetch`] they go on top
     /// of the environment of whoever may use the modules; for the others they are all, with
-    /// `PATH` made from `path`. `private` is a directory for this run alone.
+    /// `PATH` made from `path`. `private` is a directory for this run alone, which the caller
+    /// removes. Its path should have at most 40 characters: that of `t.TempDir()` then has 4 more
+    /// before the name of the test, where it has `/tmp` with a plain `go test`, and a socket in it
+    /// can have no more than 107.
     ///
-    /// Tests are given a home directory with nothing in it: programs look for one, and must
-    /// not find the credentials in the real one.
+    /// Tests are given a home directory with nothing of anybody's in it: programs look for one, and
+    /// must not find the credentials in the real one.
     pub fn environment(
         &self,
         mode: Mode,
         path: &OsStr,
         private: &Path,
     ) -> io::Result<Vec<(&'static str, OsString)>> {
-        let (temp, home) = (private.join("go-tmp"), private.join("home"));
-        std::fs::create_dir_all(&temp)?;
+        std::fs::create_dir_all(private)?;
         let mut env: Vec<(&'static str, OsString)> = vec![
             ("GOCACHE", self.cache.clone().into()),
             ("GOMODCACHE", self.modules.clone().into()),
-            ("GOTMPDIR", temp.into()),
+            // Not a directory in there: paths of sockets must be short.
+            ("GOTMPDIR", private.into()),
         ];
         if mode != Mode::Fetch {
-            std::fs::create_dir_all(&home)?;
+            let home = private.join("home");
+            let accounts = home.join(NO_ACCOUNTS.0);
+            std::fs::create_dir_all(accounts.parent().unwrap_or(&home))?;
+            std::fs::write(accounts, NO_ACCOUNTS.1)?;
             env.push(("HOME", home.into()));
             env.push(("PATH", self.path(path)?));
         }
@@ -450,7 +554,9 @@ impl Go {
     /// Leaves the adapter in a run directory for an agent, as [`CHECK`]: called without
     /// arguments from anywhere, it runs the tests like the runner will and tells what
     /// failed. It exits with 0 if all passed, with 5 if there was nothing to run, and with 1
-    /// otherwise, also if the module no longer builds without the provider's checkout.
+    /// otherwise, also if the module no longer builds without the provider's checkout, or tests that
+    /// pass with it fail without it. [`USES_GONE`] is there afterwards if it is for the owner of
+    /// the tests to do something.
     ///
     /// Only what downloads modules, and git, get the environment that it is started in. Tests get
     /// what a runner gives them: [`TEST_PATH`], an empty home directory, Go's caches, and
@@ -475,6 +581,11 @@ impl Go {
         std::fs::rename(built, &program).map_err(failed())
     }
 }
+
+/// A file in a home directory, and its content, with which the go command keeps no accounts of how
+/// it is used there. A process that it leaves behind would do so after its end, while the directory
+/// is being removed. It is where Linux has such files.
+const NO_ACCOUNTS: (&str, &str) = (".config/go/telemetry/mode", "off");
 
 /// Go commands of ours download nothing and are not swayed by settings from elsewhere, such as
 /// another platform that somebody usually builds for.
@@ -576,6 +687,27 @@ mod tests {
         }
     }
 
+    /// A reason is only known of the version that was asked for.
+    #[test]
+    fn a_missing_module_is_explained_by_what_fetching_said() {
+        let missing = |text: &str| serde_json::from_str::<Missing>(text).unwrap();
+        let said = [
+            missing(r#"{"module":"a.b/c","version":"v1.0.0","reason":"unavailable"}"#),
+            missing(r#"{"module":"a.b/c","version":"v1.1.0","reason":"no-such-version"}"#),
+        ];
+        let found = missing(r#"{"module":"a.b/c","version":"v1.1.0","reason":null}"#);
+        let known = found.clone().explained_by(&said);
+        assert_eq!(known.reason, Some(Absence::NoSuchVersion));
+        let text = "a.b/c v1.1.0: the version does not exist, as far as the module proxy or \
+                    repository says";
+        assert_eq!(known.to_string(), text);
+        let unknown = found.explained_by(&said[..1]);
+        assert_eq!(unknown.reason, None);
+        assert!(unknown
+            .to_string()
+            .starts_with("a.b/c v1.1.0: it could not be"));
+    }
+
     /// Others look for them in the report and in the log.
     #[test]
     fn the_adapter_has_the_same_texts() {
@@ -587,8 +719,11 @@ mod tests {
             FROM_PROVIDER,
             OWN_GO_MOD,
             NOT_ALONE,
+            TESTS_NOT_ALONE,
             NOT_DOWNLOADED,
             NOT_IN_GO_MOD,
+            FOR_TESTS,
+            FOR_NOTHING,
         ] {
             let has = |(_, source): &(&str, &str)| source.contains(&quoted(text));
             assert!(SOURCES.iter().any(has), "{text}");

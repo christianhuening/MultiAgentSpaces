@@ -36,6 +36,10 @@
 //! of the code under test. If a module cannot be imported, the tests declared in it have
 //! failed, as when a class or module fixture fails.
 //!
+//! `HOME` is an empty directory and `KUBECONFIG` is `/dev/null`, unless
+//! [`RunnerConfig::test_env`] says otherwise. The packages that the runner's user has installed for
+//! themselves can still be imported: `PYTHONUSERBASE` leads there.
+//!
 //! # Go
 //!
 //! The adapter is a program of [`mas_go`], built when the first request needs it. It runs
@@ -49,20 +53,27 @@
 //! - Two tests are always declared: that all packages compile, [`mas_go::COMPILES`], and that
 //!   all tests do, [`mas_go::TESTS_COMPILE`]. Tests in a package that does not compile have
 //!   failed.
-//! - If the consumer's `go.mod` requires modules that the provider has, that they are taken from
-//!   the provider's checkout is declared, too ([`mas_go::FROM_PROVIDER`] and their paths). So
-//!   a provider that no longer has them, and a consumer that copies them, do not pass.
-//! - Listing builds everything with the old behaviour. If that does not compile, `control` is
-//!   not run: it fails with the pseudo-test `mas-runner:broken-without-change`, and its log
-//!   has what the compiler says. It would fail whatever the provider removes, and proves nothing.
-//!   All other runs are as usual.
+//! - If the consumer's `go.mod` requires modules that the provider has, one more test is declared:
+//!   that it goes on requiring one, and using what it used of them before the change
+//!   ([`mas_go::FROM_PROVIDER`] and their paths). So a consumer that copies them does not pass.
+//! - Listing builds everything with the old behaviour. If that does not compile, or `go vet`
+//!   objects, `control` is not run: it fails with the pseudo-test
+//!   `mas-runner:broken-without-change`, and its log has what the compiler says. It would fail
+//!   whatever the provider removes, and proves nothing. Whether the provider is at fault shows
+//!   `mas-runner:builds-with-its-own-versions`: it passes if everything is in order without
+//!   the provider's checkout, with the version that `go.mod` names, fails if it is not, and is left
+//!   out if nobody can tell here. All other runs are as usual.
+//! - A run without the old behaviour in which only tests do not compile, as they use what the
+//!   provider has no longer, also fails `mas-runner:tests-use-what-is-gone`, and its log has the
+//!   compiler's lines. No patch can mend that, as it cannot change tests.
 //! - If a consumer builds with its own `go.mod` before the change, without the provider's
 //!   checkout, it has to do so afterwards as well: otherwise its branch would be broken once the
 //!   patch is merged. As only a machine that can download the provider's modules can tell, no
 //!   kit declares that test, [`mas_go::OWN_GO_MOD`]. `green` and `regression` run it if the
 //!   answer for the commit before the change was yes on this machine, or if the patch adds a
-//!   `replace` that leads out of the repository. Then it counts as one more declared test.
-//!   Otherwise the log says that it was not checked, and why.
+//!   `replace` of the provider's modules or one that leads out of the repository. Then it counts
+//!   as one more declared test. Otherwise the log says that it was not checked, and why. In
+//!   `regression` the tests that use the provider have to pass in this way as well.
 //! - The realm says which build tags are set, and in which packages tests are neither declared nor
 //!   run, though they have to compile ([`mas_vocab::kinds::GoSettings`]). That holds for kits
 //!   as well.
@@ -71,8 +82,16 @@
 //!   other `*_test.go`.
 //! - Modules are downloaded beforehand, by programs that see this process's environment and
 //!   [`RunnerConfig::go_env`] but run no code of a repository. The tests are built and run
-//!   with `GOPROXY=off`. If a module is missing, the run breaks off, which proves nothing. Why it
-//!   could not be had is only logged, as such messages could contain credentials.
+//!   with `GOPROXY=off`.
+//! - A module that this machine does not have is no verdict on anybody's code: the request is
+//!   released, for as long as that takes, with the module, its version and one of two reasons. What
+//!   was said while it was fetched is only logged, as such messages can contain credentials. But
+//!   if the version does not exist, as far as the module proxy or repository says, waiting
+//!   may be in vain. After [`RunnerConfig::version_patience`] a run of a changed commit has failed
+//!   for it, with the test that needs the module: usually [`mas_go::OWN_GO_MOD`]. If other tests
+//!   have failed anyway, there is evidence at once, without that test.
+//! - `t.TempDir()` lies in the run's own directory, whose path is kept short: tests can listen on
+//!   sockets there if that of [`RunnerConfig::work_dir`] is not long.
 //!
 //! # What the statement lists
 //!
@@ -85,6 +104,9 @@
 //! `mas-runner:broken-without-change`. It is counted as executed. No run can pass it, so a
 //! `control` run that was cut off, perhaps only because the machine was slow, never has an
 //! answer in `green` and proves nothing.
+//!
+//! `mas-runner:tests-use-what-is-gone` is one as well, but comes on top of the tests that failed for
+//! that reason. As these are all there, it is counted as declared, too, and nothing is missing.
 //!
 //! # `pre-existing` kits
 //!

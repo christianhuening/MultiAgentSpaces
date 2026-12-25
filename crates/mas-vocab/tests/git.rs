@@ -518,8 +518,10 @@ async fn links_neither_leave_nor_enter_a_tree() {
     let commit = CommitId::new(git(&ws, &["rev-parse", "HEAD"])).unwrap();
     git(&ws, &["push", "-q", r.url.as_str(), "HEAD:refs/heads/link"]);
     let out = r.path("out");
-    let result = Git.export_commit(&r.url, &commit, &out).await;
-    assert!(matches!(result, Err(GitError::Unsupported { .. })));
+    let missing = Git.export_commit(&r.url, &commit, &out).await.unwrap();
+    assert_eq!(missing.links.len(), 1);
+    assert_eq!(missing.links[0].path, "link");
+    assert!(fs::symlink_metadata(out.join("link")).is_err());
 
     // Putting the tests back does not write through a link in the export.
     let root = r.path("root");

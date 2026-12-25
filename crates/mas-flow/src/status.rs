@@ -3,14 +3,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::{Mutex, PoisonError};
-use std::time::Duration;
 
-use mas_core::{EventKind, Lease, Space, Template, Timestamp};
+use mas_core::{Lease, Space, Timestamp};
 use mas_trust::{Phase, TaskRole, TestExecution, TestResult, Verifier};
-use mas_vocab::kinds::{
-    Evidence, Lineage, Obligation, ObligationState, OpenTo, Patch, Task, VerifyRequest,
+use mas_vocab::kinds::{Evidence, Lineage, Obligation, ObligationState, OpenTo, VerifyRequest};
+use mas_vocab::{
+    in_charge, one_line, scan_kind, CommitId, Field, GivenBack, Kind, Returned, Typed, VocabError,
+    DEFAULT_SPACE,
 };
-use mas_vocab::{in_charge, one_line, scan_kind, CommitId, Field, Kind, VocabError, DEFAULT_SPACE};
 use serde::Serialize;
 
 use crate::world::{Blocker, Scanner, Unreadable, Unverified, World};
@@ -115,28 +115,6 @@ pub struct ObligationStatus {
     pub merged: Option<CommitId>,
 }
 
-/// How often a tuple was claimed and given back without a result, and why the last time.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct GivenBack {
-    /// How often, lost leases included.
-    pub times: u32,
-    /// Who did it last.
-    pub by: String,
-    /// The reason given, or what the space noted.
-    pub reason: String,
-}
-
-impl fmt::Display for GivenBack {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let times = match self.times {
-            1 => "once".to_owned(),
-            n => format!("{n} times"),
-        };
-        let reason = self.reason.trim_end().replace('\n', "; ");
-        write!(f, "given back {times}, last by {}: {reason}", self.by)
-    }
-}
-
 /// An undecided patch.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PatchStatus {
@@ -231,50 +209,20 @@ pub struct EvidenceStatus {
     pub broken: bool,
 }
 
-/// Events read at a time.
-const EVENTS: usize = 1_000;
-
-/// Who gave which of these tuples back, by id. They are of one kind and about one contract.
-async fn given_back<T: Kind>(
+/// Which of these tuples, of one kind and about one contract, have been given back.
+async fn returned<T: Kind>(
     space: &(impl Space + ?Sized),
     space_name: &str,
     contract: &str,
-    ids: BTreeMap<u64, u64>,
-) -> Result<BTreeMap<u64, GivenBack>, VocabError> {
-    let mut found = BTreeMap::<u64, GivenBack>::new();
-    let Some(first) = ids.values().min() else {
-        return Ok(found);
-    };
-    let template = Template::new(space_name, T::KIND).eq("contract", contract);
-    let mut since = first.saturating_sub(1);
-    loop {
-        let batch = space
-            .events(&template, since, EVENTS, Duration::ZERO)
+    tuples: &[Typed<T>],
+) -> Result<Returned, VocabError> {
+    let mut returned = Returned::default();
+    if let Some(first) = tuples.iter().map(|t| t.envelope.rev).min() {
+        returned
+            .read::<T>(space, space_name, contract, first)
             .await?;
-        if batch.events.is_empty() {
-            return Ok(found);
-        }
-        since = batch.next_rev;
-        for event in batch.events {
-            let reason = match event.kind {
-                EventKind::Released | EventKind::Failed => event.reason.unwrap_or_default(),
-                EventKind::Expired => "the lease ran out".into(),
-                _ => continue,
-            };
-            let id = event.tuple.id();
-            if !ids.contains_key(&id) {
-                continue;
-            }
-            let times = found.get(&id).map_or(0, |g| g.times);
-            let by = event.lease.map(|l| l.holder).or(event.principal);
-            let last = GivenBack {
-                times: times.saturating_add(1),
-                by: by.unwrap_or_default(),
-                reason,
-            };
-            found.insert(id, last);
-        }
     }
+    Ok(returned)
 }
 
 /// [`status_in`] the space `dev`.
@@ -381,11 +329,10 @@ pub async fn status_in(
         },
     });
 
-    let ids = world.tasks.iter().map(|t| (t.id(), t.envelope.rev));
-    let mut back = given_back::<Task>(space, space_name, contract, ids.collect()).await?;
+    let back = returned(space, space_name, contract, &world.tasks).await?;
     let genuine = world.tasks.iter().filter(|t| world.is_genuine(t));
     let tasks = genuine.map(|t| TaskStatus {
-        given_back: back.remove(&t.id()),
+        given_back: back.of(t.id()).cloned(),
         key: t.key(),
         realm: t.realm.clone(),
         role: t.role,
@@ -400,8 +347,7 @@ pub async fn status_in(
 
     let tasks: Vec<_> = tasks.collect();
 
-    let ids = world.patches.iter().map(|p| (p.id(), p.envelope.rev));
-    let mut back = given_back::<Patch>(space, space_name, contract, ids.collect()).await?;
+    let back = returned(space, space_name, contract, &world.patches).await?;
     let patches = world.patches.iter().map(|p| PatchStatus {
         id: p.id(),
         realm: p.realm.clone(),
@@ -411,14 +357,13 @@ pub async fn status_in(
         author: p.author.clone(),
         offered_at: p.envelope.created_at,
         lease: p.envelope.lease.clone(),
-        given_back: back.remove(&p.id()),
+        given_back: back.of(p.id()).cloned(),
     });
     let patches: Vec<_> = patches.collect();
 
-    let ids = requests.iter().map(|r| (r.id(), r.envelope.rev));
-    let mut back = given_back::<VerifyRequest>(space, space_name, contract, ids.collect()).await?;
+    let back = returned(space, space_name, contract, &requests).await?;
     let pending = requests.into_iter().map(|r| RequestStatus {
-        given_back: back.remove(&r.id()),
+        given_back: back.of(r.id()).cloned(),
         kit: r.item.kit.to_string(),
         realm: r.item.realm,
         role: r.item.role,

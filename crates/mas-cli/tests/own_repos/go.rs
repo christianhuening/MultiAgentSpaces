@@ -4,13 +4,17 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-use mas_go::COMPILES;
+use mas_core::Step;
+use mas_go::{COMPILES, TESTS_COMPILE};
+use mas_trust::{DsseEnvelope, KeyPair, KitManifest};
+use mas_vocab::kinds::TestKit;
+use mas_vocab::Kind;
 
 use crate::group::{code, own_files, said, Group, A_MINUTE};
 
 /// Whether tests that need Go are to be left out, which has to be asked for. Fails if there is
 /// none otherwise.
-fn without_go() -> bool {
+pub fn without_go() -> bool {
     if std::env::var_os("MAS_TEST_WITHOUT_GO").is_some() {
         eprintln!("left out: MAS_TEST_WITHOUT_GO is set");
         return true;
@@ -23,24 +27,37 @@ fn without_go() -> bool {
     false
 }
 
-fn write(path: &Path, text: &str) {
+pub fn write(path: &Path, text: &str) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, text).unwrap();
 }
 
 /// All that the manifest says is in the space.
 fn group() -> Group {
-    let mut g = Group::with(own_files().join("go"));
+    let mut g = founded();
+    set_up(&mut g, "GOPROXY = \"off\"");
+    g
+}
+
+/// There are the repositories and the manifest, and nothing in a space yet.
+pub fn founded() -> Group {
+    let g = Group::with(own_files().join("go"));
     let ben = g.own_keys("ben");
     g.write_manifest(&ben);
-    let path = g.path("space.toml");
-    let manifest = std::fs::read_to_string(&path).unwrap();
-    let manifest = manifest.replace("[[realms]]\n", "[[realms]]\nframework = \"go-test\"\n");
     let shop = "name = \"shop\"\n";
-    let manifest = manifest.replace(shop, &format!("{shop}test_dir = \"svc\"\n"));
-    // Each takes a second or two.
-    let manifest = manifest.replace("min_green_runs = 3", "min_green_runs = 1");
-    std::fs::write(path, manifest).unwrap();
+    for (from, to) in [
+        ("[[realms]]\n", "[[realms]]\nframework = \"go-test\"\n"),
+        (shop, &format!("{shop}test_dir = \"svc\"\n")),
+        // Each takes a second or two.
+        ("min_green_runs = 3", "min_green_runs = 1"),
+    ] {
+        g.replace("space.toml", from, to);
+    }
+    g
+}
+
+/// The rest of [`group`], with what the runner's go command needs for downloads.
+pub fn set_up(g: &mut Group, go_env: &str) {
     g.ok(&["init", "space.toml", "--out", "setup"]);
     let hand_out = std::fs::read_to_string(g.path("setup/HANDOUT.txt")).unwrap();
     let ssh = "\n    [url \"ssh://git@HOST/\"] insteadOf = https://HOST/\n";
@@ -48,27 +65,42 @@ fn group() -> Group {
     // What the machines of the runner and of ann's agent have.
     let assets = g.path("space.toml");
     let runner = format!(
-        "\n[runner]\ngo = {:?}\ngo_env = {{ GOPROXY = \"off\" }}\ntest_env = {{ SHOP_ASSETS = {assets:?} }}\n",
-        go_of(&g, "runner")
+        "\n[runner]\ngo = {:?}\ngo_env = {{ {go_env} }}\ntest_env = {{ SHOP_ASSETS = {assets:?} }}\n",
+        go_of(g, "runner")
     );
     g.append("setup/runner/runner.toml", &runner);
-    let agent = format!("\n[worker]\ngo = {:?}\n", go_of(&g, "ann"));
+    let agent = format!("\n[worker]\ngo = {:?}\n", go_of(g, "ann"));
     g.append("setup/people/ann/agent.toml", &agent);
+    g.retry_at_once();
     g.serve();
     g.ok(&["apply", "space.toml", "--dir", "setup"]);
-    g
 }
 
-/// A go command that leaves a file when it is used: `WHOSE/used`.
-fn go_of(g: &Group, whose: &str) -> std::path::PathBuf {
+/// A go command that leaves a file when it is used, `WHOSE/used`, and says that modules are in
+/// `WHOSE/modules`.
+pub fn go_of(g: &Group, whose: &str) -> std::path::PathBuf {
     let path = g.path(&format!("{whose}/go"));
-    let used = g.path(&format!("{whose}/used"));
-    write(
-        &path,
-        &format!("#!/bin/sh\n: > '{}'\nexec go \"$@\"\n", used.display()),
+    let [used, modules] = ["used", "modules"].map(|name| g.path(&format!("{whose}/{name}")));
+    let text = format!(
+        "#!/bin/sh\n: > '{}'\nexport GOMODCACHE='{}'\nexec go \"$@\"\n",
+        used.display(),
+        modules.display()
     );
+    write(&path, &text);
     std::fs::set_permissions(&path, PermissionsExt::from_mode(0o755)).unwrap();
     path
+}
+
+/// A test that listens on a socket in its own directory, as those do that start a server. The
+/// system takes no path of more than 107 characters.
+pub fn serves(package: &str) -> String {
+    format!(
+        "package {package}\n\nimport (\n\t\"net\"\n\t\"path/filepath\"\n\t\"testing\"\n)\n\n\
+         func TestServesOnASocket(t *testing.T) {{\n\
+         \tpath := filepath.Join(t.TempDir(), \"server.sock\")\n\
+         \tlistener, err := net.Listen(\"unix\", path)\n\
+         \tif err != nil {{\n\t\tt.Fatal(len(path), err)\n\t}}\n\tlistener.Close()\n}}\n"
+    )
 }
 
 #[test]
@@ -290,6 +322,9 @@ fn a_kit_in_go_is_tried_before_anybody_relies_on_it() {
     let only = "prices.TestOff exist only with the build tag mas_old_path_off";
     refused(&g.path("other"), "old-shape", &[], &[only]);
 
+    write(&g.path("server/prices/server_test.go"), &serves("prices"));
+    published(&g.path("server"), "old-shape", &[], None);
+
     // What tests need on this machine is in the profile.
     let assets = "package prices\n\nimport (\n\t\"os\"\n\t\"testing\"\n)\n\n\
                   func TestAssets(t *testing.T) {\n\tif os.Getenv(\"ASSETS\") == \"\" {\n\
@@ -336,15 +371,17 @@ fn tests_in_go_that_name_the_old_are_left_to_their_owner() {
     let problem = open(&g)[0].clone();
     let key = problem["key"].as_str().unwrap();
     assert!(
-        key.starts_with("price/tests-fail-without-patch:shop#"),
+        key.starts_with("price/tests-use-what-is-gone:shop/"),
         "{key}"
     );
+    assert_eq!(problem["author"], "merge-shop");
     let text = problem["text"].as_str().unwrap();
     let commit = g.head_of("catalog");
     for says in [
         "shop/price_test.go:10:24: unknown field Cents in struct literal",
-        &format!("in go.mod to commit {commit}"),
-        "The owner, \"ben\", does it by hand",
+        &format!("in go.mod to commit {commit} (go get MODULE@{commit})"),
+        "The owner, \"ben\", does it by hand, on branch main",
+        "Then close this problem: what is left is adapted by the next patch",
     ] {
         assert!(text.contains(says), "{says}: {text}");
     }
@@ -367,6 +404,107 @@ fn tests_in_go_that_name_the_old_are_left_to_their_owner() {
         (&fields["state"], &fields["round"]),
         (&"proven".into(), &1.into())
     );
+}
+
+/// Whatever a runner has to say of tests in Go besides, a kit that was published before does not
+/// declare. No run with it would count, and the change could never be finished.
+#[test]
+fn a_kit_of_an_older_version_is_found_out_before_a_change_pins_it() {
+    if without_go() {
+        return;
+    }
+    let g = group();
+    g.publish_kits();
+    let key = KeyPair::load(g.path("setup/people/ann/owner.json")).unwrap();
+    // As they were published before, under the same names.
+    let publish_older = |name: &str| {
+        let kit = &g.json("admin", &["scan", "test-kit", &format!("name={name}")])["tuples"][0];
+        let kit = &kit["tuple"]["payload"];
+        let envelope: DsseEnvelope = serde_json::from_value(kit["envelope"].clone()).unwrap();
+        let statement: serde_json::Value =
+            serde_json::from_slice(&envelope.payload_bytes().unwrap()).unwrap();
+        let predicate = statement["predicate"].clone();
+        let mut manifest: KitManifest = serde_json::from_value(predicate).unwrap();
+        manifest.declared_tests.retain(|test| test != TESTS_COMPILE);
+        let archive = serde_json::from_value(kit["archive"].clone()).unwrap();
+        let older = TestKit::sign(&manifest, "catalog", "ann", archive, &key).unwrap();
+        g.step(
+            "owner-ann",
+            &Step::new().out(older.to_tuple("dev").unwrap()),
+        );
+        older.digest.to_string()
+    };
+    let refused = |output: std::process::Output, kit: &str, digest: &str| {
+        let says = said(&output);
+        assert_eq!(code(&output), 1, "{says}");
+        for part in [
+            format!(
+                "test kit {kit} (sha256:{}",
+                &digest["sha256:".len()..][..12]
+            ),
+            "was published with an older version of mas".into(),
+            "\"go vet ./...\"".into(),
+            "Publish the kit again with mas kit publish".into(),
+        ] {
+            assert!(says.contains(&part), "{part}: {says}");
+        }
+        let changes = g.json("admin", &["scan", "change"]);
+        assert_eq!(changes["tuples"], serde_json::json!([]));
+    };
+    // One for the removal would only be missed at the very end.
+    let removal = ["--removal-kit", "price-cents-gone"];
+    let draft = [&removal[..], &["--draft", "draft.json"]].concat();
+    let done = g.propose(&draft);
+    assert_eq!(code(&done), 0, "{}", said(&done));
+    let digest = publish_older("price-cents-gone");
+    refused(g.propose(&removal), "price-cents-gone", &digest);
+    // Somebody writes it into the draft.
+    let draft = std::fs::read_to_string(g.path("draft.json")).unwrap();
+    let expand = publish_older("price-new");
+    let known = g.json("admin", &["scan", "test-kit", "name=price-new"]);
+    let known = known["tuples"][0]["tuple"]["fields"]["digest"].as_str();
+    let edited = draft.replace(known.unwrap(), &expand);
+    assert_ne!(edited, draft);
+    write(&g.path("draft.json"), &edited);
+    refused(
+        g.run("owner-ann", &["propose", "draft.json"]),
+        "price-new",
+        &expand,
+    );
+    // It is as easy as it says.
+    write(&g.path("draft.json"), &draft);
+    let done = g.run("owner-ann", &["propose", "draft.json"]);
+    assert_eq!(code(&done), 0, "{}", said(&done));
+}
+
+/// A test that has time to pass with the runner has it with the agent, too, if both say so.
+#[test]
+fn the_check_of_the_agent_has_the_time_that_its_profile_says() {
+    if without_go() {
+        return;
+    }
+    let mut g = group();
+    let log = g.path("check.log");
+    let slow = "package prices\n\nimport (\n\t\"testing\"\n\t\"time\"\n)\n\n\
+                func TestSlow(t *testing.T) { time.Sleep(time.Hour) }";
+    let check = format!(
+        "cat > prices/slow_test.go <<'GO'\n{slow}\nGO\n../check/run > '{0}.new' 2>&1 || true\n\
+         mv '{0}.new' '{0}'\nexit 1",
+        log.display()
+    );
+    g.agent("slow", &check);
+    g.append("setup/people/ann/agent.toml", "run_timeout = \"5s\"\n");
+    g.publish_kits();
+    let done = g.propose(&["--removal-kit", "price-cents-gone"]);
+    assert_eq!(code(&done), 0, "{}", said(&done));
+    g.start(&["flow"]);
+    g.worker_with("ann", &[("expand", "slow")]);
+    g.until("the check is through", A_MINUTE, |_| log.exists());
+    g.stop_actors();
+    let log = std::fs::read_to_string(log).unwrap();
+    for says in ["The limit of 5 s", "run_timeout in the table [worker]"] {
+        assert!(log.contains(says), "{log}");
+    }
 }
 
 /// A change pins its kits. One that can never pass would block the contract for good.
@@ -414,6 +552,20 @@ fn a_kit_in_go_that_could_never_pass_is_refused() {
     );
     std::fs::remove_file(g.path("typo/prices/b_test.go")).unwrap();
     std::fs::remove_file(g.path("typo/prices/c_test.go")).unwrap();
+    // Named after the module, not after the directory it is put in.
+    write(
+        &g.path("other/prices/a_test.go"),
+        &serves("catalog").replace("OnASocket", "All"),
+    );
+    refused(
+        "other",
+        &[],
+        &[
+            "no change of the code of the provider can make this compile",
+            "found packages catalog (a_test.go) and prices (price.go) in prices\n",
+            "the same line package",
+        ],
+    );
     let output = publish("typo", "new-shape", &[]);
     assert_eq!(code(&output), 0, "{}", said(&output));
     for says in [
@@ -580,6 +732,100 @@ fn doctor_says_what_tests_in_go_do_not_show_and_why_they_fail() {
         ],
         &["files of shop"],
     );
+}
+
+/// What is outside of the module that is tested, and messages that are about go.mod itself.
+#[test]
+fn doctor_looks_beyond_the_module_and_at_what_go_says_of_go_mod() {
+    if without_go() {
+        return;
+    }
+    let mut g = founded();
+    let test = |package: &str| {
+        format!("package {package}\n\nimport \"testing\"\n\nfunc TestIt(t *testing.T) {{}}\n")
+    };
+    for module in ["api", "tools"] {
+        let at = format!("src/catalog/{module}");
+        let go_mod = format!("module example.com/catalog/{module}\n\ngo 1.24\n");
+        write(&g.path(&format!("{at}/go.mod")), &go_mod);
+        write(&g.path(&format!("{at}/it_test.go")), &test(module));
+    }
+    g.commit_all("catalog");
+    // One of the two has a realm of its own.
+    let api = format!(
+        "[[realms]]\nframework = \"go-test\"\nname = \"api\"\nowner = \"ann\"\nrepo = {:?}\n\
+         test_dir = \"api\"\nconsumes = [\"price\"]\n[contracts.price]\n",
+        g.path("git/catalog.git")
+    );
+    g.replace("space.toml", "[contracts.price]\n", &api);
+    // What only works with go.work, which no one else has who uses the module.
+    let lib = "src/invoice/lib";
+    write(
+        &g.path(&format!("{lib}/go.mod")),
+        "module example.com/lib\n\ngo 1.24\n",
+    );
+    write(&g.path(&format!("{lib}/lib.go")), "package lib\n");
+    write(
+        &g.path("src/invoice/go.work"),
+        "go 1.24\n\nuse .\nuse ./lib\n",
+    );
+    let uses = "package invoice\n\nimport _ \"example.com/lib\"\n";
+    g.commit("invoice", "invoice/lib.go", uses);
+    // Nobody knows what this requires.
+    let typo = g
+        .file_on_main("shop", "svc/go.mod")
+        .replace("require ", "requires ");
+    g.commit("shop", "svc/go.mod", &typo);
+    set_up(&mut g, "GOPROXY = \"off\"");
+    g.env.insert("GOFLAGS".into(), "-tags=e2e".into());
+    let doctor = g.run("runner", &["doctor"]);
+    let says = said(&doctor);
+    assert_eq!(code(&doctor), 1, "{says}");
+    for line in [
+        "WARNING  other modules of catalog: there are tests in tools, with a go.mod of its own",
+        "need a realm of their own in the manifest, whose test_dir is that directory",
+        "ok       tests of api with price: 1 run",
+        "ok       settings of Go: GOFLAGS (-tags=e2e) is not used.",
+        "FAILED   tests of invoice with price: it does not compile without any patch",
+        "go.work is not used here, as others who use this module have none. go.mod needs a line \
+         \"replace example.com/lib => ./lib\"",
+        "FAILED   tests of shop with price: it cannot be built without any patch: go.mod:5: \
+         unknown directive: requires",
+    ] {
+        assert!(says.contains(line), "{line}: {says}");
+    }
+    for wrong in [
+        "other modules of api",
+        "other modules of shop",
+        "go mod tidy",
+        "go.mod of shop",
+        "tests of shop: no package",
+        "could not be downloaded",
+    ] {
+        assert!(!says.contains(wrong), "{wrong}: {says}");
+    }
+    assert_eq!(says.matches("settings of Go").count(), 1, "{says}");
+    assert_eq!(says.matches("other modules of").count(), 1, "{says}");
+
+    // Tests that listen on sockets would fail wherever they are run, and nobody would know why.
+    let long = g.path("somewhere-below-a-path-that-is-long");
+    for (who, table) in [("owner-ann", "runner"), ("agent-ann", "worker")] {
+        let doctor = || said(&g.run(who, &["doctor", "--harness", "command"]));
+        let silent = "WARNING  work directory: ";
+        assert!(!doctor().contains(silent), "{}", doctor());
+        let profile = g.profile(who);
+        let text = std::fs::read_to_string(g.path(&profile)).unwrap();
+        let begin = match text.contains(&format!("\n[{table}]\n")) {
+            true => String::new(),
+            false => format!("[{table}]\n"),
+        };
+        g.append(&profile, &format!("{begin}work_dir = {long:?}\n"));
+        let line = format!("{silent}{} is a long path", long.display());
+        let says = doctor();
+        assert!(says.contains(&line), "{says}");
+        let table = format!("work_dir in the table [{table}] of the profile");
+        assert!(says.contains(&table), "{says}");
+    }
 }
 
 #[test]

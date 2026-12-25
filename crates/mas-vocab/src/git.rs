@@ -10,6 +10,7 @@
 //! effect: exports and candidates bypass them, and where git copies between files and
 //! objects by itself they are overridden. Contents are the same bytes everywhere.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
@@ -23,7 +24,9 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
 use crate::ident::check_name;
-use crate::tree::{prepare_empty_dir, write_new};
+use crate::links::{join, Missing, Node, Nodes, MAX_TARGET};
+use crate::test_files::{Found, NotFound};
+use crate::tree::{prepare_empty_dir, write_new, TreeError};
 use crate::{BranchName, CommitId, RelPath, RepoDir, RepoUrl, TestFiles};
 
 /// Candidates are published as `refs/mas/candidates/<commit>`.
@@ -70,8 +73,8 @@ pub enum GitError {
         /// The directory.
         path: RepoDir,
     },
-    /// The tree holds something v0.1 does not handle: a symbolic link, a submodule or an
-    /// unusable path.
+    /// There is something v0.1 does not handle: an unusable path, or a patch that does more to a
+    /// symbolic link or a submodule than to leave it alone or, if it is a link, to delete it.
     #[error("{path:?} is not supported: {why}")]
     Unsupported {
         /// The entry.
@@ -100,6 +103,16 @@ pub enum GitError {
     Invalid(String),
 }
 
+/// Of writing a checkout.
+impl From<TreeError> for GitError {
+    fn from(e: TreeError) -> Self {
+        match e {
+            TreeError::Io { path, source } => GitError::Io { what: path, source },
+            other => GitError::Invalid(other.to_string()),
+        }
+    }
+}
+
 fn io_error(what: impl Into<String>) -> impl FnOnce(io::Error) -> GitError {
     let what = what.into();
     move |source| GitError::Io { what, source }
@@ -125,6 +138,80 @@ pub struct Candidate {
     pub touched: Vec<String>,
     url: RepoUrl,
     repo: Scratch,
+    /// The base and the candidate.
+    before: Nodes<Blob>,
+    after: Nodes<Blob>,
+}
+
+/// A test that a patch changes without touching the test's own path. See
+/// [`Candidate::tests_behind_links`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TestBehindLink {
+    /// The path of the test, which is a symbolic link or below one.
+    pub test: String,
+    /// What the link leads to, by its path in the repository: before the patch, or with it if there
+    /// was nothing before.
+    pub file: String,
+}
+
+impl Candidate {
+    /// The tests that this changes, adds or takes away although their own paths are not among
+    /// [`Self::touched`]: a symbolic link leads to them. Hold [`TestBehindLink::test`] against
+    /// `forbid_paths` as well. The runs are with the tests of the base, so they do not show that
+    /// the branch would have others.
+    ///
+    /// Only code counts: in Go `*_test.go` files that are compiled, in Python `*.py` files. What
+    /// tests merely read, such as `testdata/crds` that leads to `config/crds`, a patch may have to
+    /// change, but it may not take away a link that is itself called testdata.
+    ///
+    /// Fails if nobody could have the tests of this, while those of the base can be had.
+    pub fn tests_behind_links(&self, tests: &TestFiles) -> Result<Vec<TestBehindLink>, GitError> {
+        let find = |nodes| tests.find(nodes, |blob: &Blob| blob.bytes);
+        // Without those of the base, there will be no runs.
+        let Ok(before) = find(&self.before) else {
+            return Ok(Vec::new());
+        };
+        let after = match find(&self.after) {
+            Ok(after) => after,
+            Err(NotFound::NoDirectory) => Vec::new(),
+            Err(NotFound::Refused { path, why }) => {
+                return Err(GitError::Unsupported { path, why })
+            }
+        };
+        let dir = tests.dir().below_root().unwrap_or_default();
+        let lost_links: Vec<String> = self
+            .before
+            .below(dir)
+            .filter(|(path, node)| {
+                let was_link = matches!(node, Node::Link(_));
+                let is_link = matches!(self.after.get(&join(dir, path)), Some(Node::Link(_)));
+                was_link && !is_link && tests.is_linked_testdata(path)
+            })
+            .map(|(path, _)| format!("{path}/"))
+            .collect();
+        let by_path = |found: Vec<Found<'_, Blob>>| -> BTreeMap<String, (String, String)> {
+            let counts = |path: &str| {
+                tests.is_source(path) || lost_links.iter().any(|link| path.starts_with(link))
+            };
+            let found = found.into_iter();
+            found
+                .filter(|test| test.is_linked && counts(&test.path))
+                .map(|test| (test.path, (test.real, test.file.oid.clone())))
+                .collect()
+        };
+        let (before, after) = (by_path(before), by_path(after));
+        let paths: BTreeSet<&String> = before.keys().chain(after.keys()).collect();
+        let changed = paths.into_iter().filter_map(|path| {
+            let (old, new) = (before.get(path), after.get(path));
+            let is_same = old.map(|(_, oid)| oid) == new.map(|(_, oid)| oid);
+            let (file, _) = old.or(new).filter(|_| !is_same)?;
+            Some(TestBehindLink {
+                test: join(dir, path),
+                file: file.clone(),
+            })
+        });
+        Ok(changed.collect())
+    }
 }
 
 /// Outcome of a successful [`Git::advance_branch`].
@@ -356,26 +443,64 @@ fn commit_id(command: &'static str, s: String) -> Result<CommitId, GitError> {
 }
 
 /// A file of a commit.
+#[derive(Debug)]
 struct Blob {
-    path: String,
     oid: String,
+    bytes: u64,
     executable: bool,
 }
 
-const LINK: &str = "symbolic links are not supported";
-const SUBMODULE: &str = "submodules are not supported";
+const LINK: &str = "120000";
+const SUBMODULE: &str = "160000";
 
-/// Refuses modes other than plain files. `None` stands for an absent side.
-fn check_mode(path: &str, mode: &str) -> Result<(), GitError> {
-    let why = match mode {
-        "120000" => LINK,
-        "160000" => SUBMODULE,
-        _ => return Ok(()),
-    };
-    Err(GitError::Unsupported {
+fn unsupported(path: &str, why: &'static str) -> GitError {
+    GitError::Unsupported {
         path: path.to_owned(),
         why,
-    })
+    }
+}
+
+/// Refuses what a patch must not do to links and submodules: those that a checkout has were all
+/// there when the owner of the repository looked.
+fn check_modes(path: &str, old: &str, new: &str) -> Result<(), GitError> {
+    match (old, new) {
+        (_, LINK) => Err(unsupported(
+            path,
+            "a patch cannot add or change a symbolic link",
+        )),
+        (_, SUBMODULE) => Err(unsupported(
+            path,
+            "a patch cannot add or change a submodule",
+        )),
+        (SUBMODULE, _) => Err(unsupported(path, "a patch cannot take away a submodule")),
+        _ => Ok(()),
+    }
+}
+
+/// Whether there is nothing at `path` in a workspace, nor anything but directories on the way there.
+fn is_gone(workspace: &Path, path: &str) -> bool {
+    let mut at = workspace.to_owned();
+    for name in path.split('/') {
+        at.push(name);
+        match fs::symlink_metadata(&at) {
+            Ok(there) if there.is_dir() => {}
+            Ok(_) => return false,
+            Err(e) => return e.kind() == io::ErrorKind::NotFound,
+        }
+    }
+    false
+}
+
+/// Refuses a patch that leaves a link without what it leads to. Its tests would not show it: they
+/// have what the link has led to before.
+fn check_links(before: &Nodes<Blob>, after: &Nodes<Blob>) -> Result<(), GitError> {
+    const WHY: &str =
+        "it is a symbolic link, and the patch takes away what it leads to; the patch \
+                       has to leave that, or delete the link as well";
+    match before.cut_off_in(after) {
+        None => Ok(()),
+        Some(link) => Err(unsupported(link, WHY)),
+    }
 }
 
 fn check_path(raw: &[u8]) -> Result<String, GitError> {
@@ -388,15 +513,18 @@ fn check_path(raw: &[u8]) -> Result<String, GitError> {
     Ok(path.to_owned())
 }
 
-/// Reads `--raw -z` output: the touched paths, after refusing unsupported new entries.
+/// Reads `--raw -z` output: the touched paths, after refusing what is unsupported.
 fn touched(command: &'static str, raw: &[u8]) -> Result<Vec<String>, GitError> {
     let mut paths = Vec::new();
     let mut parts = raw.split(|b| *b == 0).filter(|p| !p.is_empty());
     while let Some(meta) = parts.next() {
         let path = check_path(parts.next().ok_or_else(|| unexpected(command))?)?;
         let meta = std::str::from_utf8(meta).map_err(|_| unexpected(command))?;
-        let new_mode = meta.split(' ').nth(1).ok_or_else(|| unexpected(command))?;
-        check_mode(&path, new_mode)?;
+        let mut modes = meta.trim_start_matches(':').split(' ');
+        let (Some(old), Some(new)) = (modes.next(), modes.next()) else {
+            return Err(unexpected(command));
+        };
+        check_modes(&path, old, new)?;
         paths.push(path);
     }
     Ok(paths)
@@ -474,8 +602,13 @@ impl Git {
             .run()
             .await?;
         let tree = scratch.command_on("write-tree", &bare).run_id().await?;
-        // Better to refuse links here than when the first export fails.
-        self.list_tree(&scratch, &bare, &tree).await?;
+        // Better to refuse here what an export would. A directory with a repository of its own ends
+        // up as a submodule that nobody could get.
+        let nodes = self.nodes(&scratch, &bare, &tree).await?;
+        let mut submodules = nodes.iter().filter(|(_, n)| matches!(n, Node::Submodule));
+        if let Some((path, _)) = submodules.next() {
+            return Err(unsupported(path, "it has a repository of its own"));
+        }
         let who = "mas";
         let call =
             scratch
@@ -573,25 +706,34 @@ impl Git {
     }
 
     /// Writes the files of a remote commit into `dest`, which must be empty or not exist.
-    /// There is no `.git` in it. Commits with symbolic links or submodules are refused.
+    /// There is no `.git` in it.
+    ///
+    /// The directory of a submodule is empty, as `git clone` leaves it. A symbolic link is there if
+    /// it is relative and leads, through others or not, to something in the same commit. So whoever
+    /// follows one does not get out of the checkout. Returns what is missing.
     pub async fn export_commit(
         &self,
         url: &RepoUrl,
         commit: &CommitId,
         dest: &Path,
-    ) -> Result<(), GitError> {
+    ) -> Result<Missing, GitError> {
         let scratch = self.fetch(url, commit, true).await?;
-        let blobs = self
-            .list_tree(&scratch, &scratch.git_dir(), commit.as_str())
-            .await?;
+        let git_dir = scratch.git_dir();
+        let nodes = self.nodes(&scratch, &git_dir, commit.as_str()).await?;
         prepare_empty_dir(dest).map_err(io_error(dest.display().to_string()))?;
-        self.write_blobs(&scratch, blobs, dest).await
+        let files = nodes.iter().filter_map(|(path, node)| match node {
+            Node::File(blob) => Some((path, blob)),
+            _ => None,
+        });
+        self.write_blobs(&scratch, files.collect(), dest).await?;
+        Ok(nodes.complete(dest)?)
     }
 
     /// Writes the tests that a remote commit has into `dest`, which must be empty or not
     /// exist, with paths relative to their directory. [`TestFiles::replace`] puts them into a
     /// checkout, as for "tests from base". Python bytecode is left out, so that everything
-    /// there is covered by [`crate::tree_digest`].
+    /// there is covered by [`crate::tree_digest`]. There are only plain files: where tests are
+    /// symbolic links, there is what these lead to in that commit.
     pub async fn export_tests(
         &self,
         url: &RepoUrl,
@@ -600,38 +742,36 @@ impl Git {
         dest: &Path,
     ) -> Result<(), GitError> {
         let scratch = self.fetch(url, commit, true).await?;
-        let tree = match tests.dir().below_root() {
-            None => commit.to_string(),
-            Some(dir) => {
-                let tree = format!("{commit}:{dir}");
-                if !self.is_dir(&scratch, &tree).await? {
-                    return Err(GitError::DirNotFound {
-                        commit: commit.clone(),
-                        path: tests.dir().clone(),
-                    });
-                }
-                tree
-            }
-        };
-        let mut blobs = self.list_tree(&scratch, &scratch.git_dir(), &tree).await?;
-        blobs.retain(|b| tests.takes(&b.path));
+        let git_dir = scratch.git_dir();
+        // All of it: links can lead out of the directory of the tests.
+        let nodes = self.nodes(&scratch, &git_dir, commit.as_str()).await?;
+        let found = tests.find(&nodes, |blob| blob.bytes);
+        let found = found.map_err(|e| match e {
+            NotFound::NoDirectory => GitError::DirNotFound {
+                commit: commit.clone(),
+                path: tests.dir().clone(),
+            },
+            NotFound::Refused { path, why } => GitError::Unsupported { path, why },
+        })?;
         prepare_empty_dir(dest).map_err(io_error(dest.display().to_string()))?;
-        self.write_blobs(&scratch, blobs, dest).await
+        let files = found.iter().map(|test| (test.path.as_str(), test.file));
+        self.write_blobs(&scratch, files.collect(), dest).await
     }
 
-    /// Lists the files of a tree, given as an object id or `<commit>:<path>`.
-    async fn list_tree(
+    /// Lists what is in a tree or commit.
+    async fn nodes(
         &self,
         scratch: &Scratch,
         git_dir: &Path,
         tree: &str,
-    ) -> Result<Vec<Blob>, GitError> {
+    ) -> Result<Nodes<Blob>, GitError> {
         let out = scratch
             .command_on("ls-tree", git_dir)
-            .args(["-r", "-z", "--full-tree", tree])
+            .args(["-r", "-z", "--long", "--full-tree", tree])
             .run()
             .await?;
-        let mut blobs = Vec::new();
+        let mut nodes = Nodes::default();
+        let mut links = Vec::new();
         for record in out.split(|b| *b == 0).filter(|r| !r.is_empty()) {
             let tab = record
                 .iter()
@@ -639,35 +779,65 @@ impl Git {
                 .ok_or_else(|| unexpected("ls-tree"))?;
             let path = check_path(&record[tab + 1..])?;
             let meta = String::from_utf8_lossy(&record[..tab]);
-            let [mode, _, oid] = meta.split(' ').collect::<Vec<_>>()[..] else {
+            let [mode, _, oid, bytes] = meta.split_ascii_whitespace().collect::<Vec<_>>()[..]
+            else {
                 return Err(unexpected("ls-tree"));
             };
-            check_mode(&path, mode)?;
-            blobs.push(Blob {
-                path,
-                oid: oid.to_owned(),
-                executable: mode == "100755",
-            });
+            let node = match mode {
+                SUBMODULE => Node::Submodule,
+                LINK => {
+                    links.push((path, oid.to_owned(), bytes.parse()));
+                    continue;
+                }
+                _ => Node::File(Blob {
+                    oid: oid.to_owned(),
+                    bytes: bytes.parse().map_err(|_| unexpected("ls-tree"))?,
+                    executable: mode == "100755",
+                }),
+            };
+            let twice = |why| unsupported(&path, why);
+            nodes.insert(path.clone(), node).map_err(twice)?;
         }
-        Ok(blobs)
+        // Nobody reads a target that is too long to be one.
+        let is_readable = |bytes: &Result<usize, _>| bytes.as_ref().is_ok_and(|b| *b <= MAX_TARGET);
+        let to_read = links.iter().filter(|(_, _, bytes)| is_readable(bytes));
+        let to_read = to_read.map(|(path, oid, _)| (path.clone(), oid.as_str()));
+        let mut targets = BTreeMap::new();
+        let cat_file = scratch.command_on("cat-file", git_dir);
+        self.read_blobs(cat_file, to_read.collect(), |path, content| {
+            targets.insert(path, content);
+            Ok(())
+        })
+        .await?;
+        for (path, ..) in links {
+            let target = targets.remove(&path).unwrap_or_default();
+            let twice = |why| unsupported(&path, why);
+            nodes
+                .insert(path.clone(), Node::Link(target))
+                .map_err(twice)?;
+        }
+        Ok(nodes)
     }
 
-    /// Writes blobs below `dest`, where none of them exists yet.
-    async fn write_blobs(
+    /// Reads blobs and hands their contents to `take`, in the order given, with what stands beside
+    /// their ids. `call` is an empty `cat-file`.
+    async fn read_blobs<T>(
         &self,
-        scratch: &Scratch,
-        blobs: Vec<Blob>,
-        dest: &Path,
+        call: Call,
+        blobs: Vec<(T, &str)>,
+        mut take: impl FnMut(T, Vec<u8>) -> Result<(), GitError>,
     ) -> Result<(), GitError> {
+        if blobs.is_empty() {
+            return Ok(());
+        }
         let failed = || io_error("running git cat-file");
-        let call = scratch.command("cat-file").arg("--batch");
-        let mut child = call.command().spawn().map_err(failed())?;
+        let mut child = call.arg("--batch").command().spawn().map_err(failed())?;
         let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
             return Err(unexpected("cat-file"));
         };
         let mut stdout = BufReader::new(stdout);
-        for blob in blobs {
-            let request = format!("{}\n", blob.oid);
+        for (what, oid) in blobs {
+            let request = format!("{oid}\n");
             stdin
                 .write_all(request.as_bytes())
                 .await
@@ -687,19 +857,35 @@ impl Git {
                 return Err(unexpected("cat-file"));
             }
             content.truncate(size);
-            let path = dest.join(&blob.path);
-            write_new(&path, &content, blob.executable)
-                .map_err(io_error(path.display().to_string()))?;
+            take(what, content)?;
         }
         drop(stdin);
         child.wait().await.map_err(failed())?;
         Ok(())
     }
 
+    /// Writes files to paths below `dest`, where none of them exists yet.
+    async fn write_blobs(
+        &self,
+        scratch: &Scratch,
+        files: Vec<(&str, &Blob)>,
+        dest: &Path,
+    ) -> Result<(), GitError> {
+        let files = files.into_iter();
+        let blobs = files.map(|(path, blob)| ((path, blob.executable), blob.oid.as_str()));
+        let write = |(path, executable), content: Vec<u8>| {
+            write_new(dest, path, &content, executable).map_err(GitError::from)
+        };
+        let cat_file = scratch.command("cat-file");
+        self.read_blobs(cat_file, blobs.collect(), write).await
+    }
+
     /// Checks a remote commit out into a new repository at `workspace`, which must be empty
     /// or not exist. The history is complete, HEAD is detached, and there is no remote:
     /// an agent working there has nothing to push to. Files have the committed bytes; the
-    /// repository's `info/attributes` keeps git from converting them.
+    /// repository's `info/attributes` keeps git from converting them. The directories of
+    /// submodules are empty. Unlike in an export, all symbolic links are there, wherever they
+    /// lead, as in any clone: without one, the agent's own git would call it deleted.
     pub async fn clone_at(
         &self,
         url: &RepoUrl,
@@ -727,6 +913,9 @@ impl Git {
     /// The difference between a workspace made by [`Git::clone_at`] and `base`, untracked
     /// files included unless ignored. Commits, index and configuration the agent may have
     /// left in the workspace's repository do not matter and are not changed.
+    ///
+    /// Files in the directory of a submodule are not part of it, as for git itself, nor is it
+    /// missed if it is gone: it was empty.
     pub async fn diff_workspace(
         &self,
         workspace: &Path,
@@ -763,6 +952,7 @@ impl Git {
             .args(["--all", "--", "."])
             .run()
             .await?;
+        self.keep_submodules(&scratch, &workspace, base).await?;
         let diff = |format: &[&str]| {
             scratch
                 .command("diff")
@@ -772,10 +962,59 @@ impl Git {
                 .args([base.as_str(), "--"])
         };
         let touched = touched("diff", &diff(&["--raw", "-z"]).run().await?)?;
+        let tree = scratch.command("write-tree").run_id().await?;
+        self.before_and_after(&scratch, base, &tree).await?;
         Ok(WorkspaceDiff {
             diff: diff(&["--binary", "--full-index"]).run().await?,
             touched,
         })
+    }
+
+    /// Puts the submodules of `base` back into the index if there is nothing in the workspace where
+    /// their directories were. Empty directories get lost easily, and nobody means anything by it.
+    async fn keep_submodules(
+        &self,
+        scratch: &Scratch,
+        workspace: &Path,
+        base: &CommitId,
+    ) -> Result<(), GitError> {
+        let listed = scratch
+            .command("ls-tree")
+            .args(["-r", "-z", "--full-tree", base.as_str()])
+            .run()
+            .await?;
+        let mut lost = Vec::new();
+        for record in listed.split_inclusive(|b| *b == 0) {
+            let Some(rest) = record.strip_prefix(b"160000 commit ") else {
+                continue;
+            };
+            let path = rest.splitn(2, |b| *b == b'\t').nth(1).unwrap_or_default();
+            let path = check_path(path.strip_suffix(&[0]).unwrap_or(path))?;
+            if is_gone(workspace, &path) {
+                lost.extend_from_slice(record);
+            }
+        }
+        if !lost.is_empty() {
+            let call = scratch.command("update-index");
+            let call = call.args(["-z", "--index-info"]).stdin(&lost);
+            call.run().await?;
+        }
+        Ok(())
+    }
+
+    /// What there is at `base` and in the tree that a patch makes of it, once it is known that all
+    /// links still lead somewhere.
+    async fn before_and_after(
+        &self,
+        scratch: &Scratch,
+        base: &CommitId,
+        tree: &str,
+    ) -> Result<(Nodes<Blob>, Nodes<Blob>), GitError> {
+        let git_dir = scratch.git_dir();
+        let before = self.nodes(scratch, &git_dir, base.as_str()).await?;
+        let after = self.nodes(scratch, &git_dir, tree).await?;
+        check_links(&before, &after)?;
+        Ok((before, after))
     }
 
     /// Builds the candidate commit of section 11.3: `diff` applied to `base`, by the fixed
@@ -827,6 +1066,7 @@ impl Git {
         if touched.is_empty() {
             return Err(GitError::EmptyDiff);
         }
+        let (before, after) = self.before_and_after(&scratch, base, &tree).await?;
         let who = format!("mas-merge {realm}");
         let message = format!("{who}: {}", Digest::of_bytes(diff));
         let call = scratch.command("commit-tree").args([
@@ -843,6 +1083,8 @@ impl Git {
             touched,
             url: url.clone(),
             repo: scratch,
+            before,
+            after,
         })
     }
 

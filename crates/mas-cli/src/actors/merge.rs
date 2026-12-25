@@ -34,6 +34,8 @@ pub async fn merge(p: &Participant, extent: Extent, cancel: &CancellationToken) 
             set(&mut config.retry_after, tuning.retry_after);
             set(&mut config.reconcile_every, tuning.reconcile_every);
             set(&mut config.max_rounds, tuning.max_rounds);
+            set(&mut config.stuck_after, tuning.stuck_after);
+            set(&mut config.stuck_tries, tuning.stuck_tries);
             let (space, root) = (p.space().clone(), p.profile.root.clone());
             MergeActor::new(space, p.blobs(), key.clone(), root, config)
         })

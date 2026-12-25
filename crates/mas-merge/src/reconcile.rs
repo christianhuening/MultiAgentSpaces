@@ -42,6 +42,8 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
                 return Ok(reports);
             }
             if self.is_recorded(&rules, intent).await? {
+                // Perhaps by another instance.
+                self.waits_no_more(intent.patch).await?;
                 continue;
             }
             let patch = Template::new(&self.config.space, kinds::Patch::KIND).id(intent.patch);
@@ -64,6 +66,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
                     without_lease(cancel, work).await?
                 }
             };
+            self.decided(intent.patch, &outcome, cancel).await;
             reports.push(Report {
                 patch: intent.patch,
                 outcome,
@@ -99,6 +102,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
                 outcome: without_lease(cancel, work).await?,
             });
         }
+        self.close_what_is_over(&rules).await?;
         Ok(reports)
     }
 

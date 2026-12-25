@@ -3,21 +3,23 @@
 mod common;
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::{without_go, write, Seen, Setup};
+use common::{served_in, without_go, write, Seen, Setup, SERVES};
+use mas_core::Space;
 use mas_demo::{names, PROVIDER};
 use mas_go::{COMPILES, OWN_GO_MOD, TESTS_COMPILE};
 use mas_runner::{Outcome, Processed, Runner, RunnerConfig, RunnerError};
 use mas_trust::OnOff::{Off, On};
 use mas_trust::TestResult::{Failed, Passed};
-use mas_trust::{KitManifest, OracleClass, Phase, TaskRole};
-use mas_vocab::kinds::{Evidence, GoSettings, TestKit, VerifyRequest};
+use mas_trust::{KitManifest, OracleClass, Phase, TaskRole, TestExecution};
+use mas_vocab::kinds::{GoSettings, TestKit, VerifyRequest};
 use mas_vocab::{
-    out_kind, pack_dir, tree_digest, BlobStore, BuildTag, CommitId, PackagePattern, DEFAULT_SPACE,
+    out_kind, pack_dir, scan_kind, tree_digest, BlobStore, BuildTag, CommitId, Kind,
+    PackagePattern, DEFAULT_SPACE,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -268,18 +270,58 @@ async fn tests_that_use_what_is_to_go_are_told_from_the_code() {
                 func TestOld(t *testing.T) { Total(api.Item{Qty: 5}) }\n";
     let base = patch(&s, "b", &s.head("b"), test).await;
     let adapted = patch(&s, "b", &base, ADAPT).await;
-    for (phase, old_path, compile) in [(Phase::Green, Off, false), (Phase::Regression, On, true)] {
+    let old = "example.com/cons/report.TestOld";
+    let gone = TestExecution::TESTS_USE_WHAT_IS_GONE;
+    for (subject, phase, old_path, failed) in [
+        (
+            &adapted,
+            Phase::Green,
+            Off,
+            &[old, TOTAL, TESTS_COMPILE, gone][..],
+        ),
+        (&adapted, Phase::Regression, On, &[]),
+        // There is nothing else to adapt.
+        (
+            &adapted,
+            Phase::Control,
+            Off,
+            &[old, TOTAL, TESTS_COMPILE, gone],
+        ),
+        // Here it is the code as well, so nobody can tell yet.
+        (
+            &base,
+            Phase::Control,
+            Off,
+            &[old, TOTAL, COMPILES, TESTS_COMPILE],
+        ),
+    ] {
         let request = VerifyRequest {
             tests_from: base.clone(),
-            ..s.request("b", &adapted, phase, Some((&expanded, old_path)))
+            base: match phase {
+                Phase::Control => subject.clone(),
+                _ => base.clone(),
+            },
+            ..s.request("b", subject, phase, Some((&expanded, old_path)))
         };
         let seen = s.verify_with(&runner, &request).await;
-        let passed = |test: &str| seen.run().passed_tests.iter().any(|t| t == test);
-        assert!(passed(COMPILES), "{}", told(&s, &seen).await);
-        assert_eq!(passed(TESTS_COMPILE), compile);
+        let told = told(&s, &seen).await;
+        let run = seen.run();
+        assert_eq!(run.failed_tests, failed, "{told}");
+        assert!(!run.passed_tests.contains(&gone.to_owned()), "{told}");
+        assert!(!run.leaves_open(Passed) && !run.leaves_open(Failed));
+        // It counts as one more test, or the run would not be complete.
+        let all = 6 + u32::from(failed.contains(&gone));
+        let counts = &run.non_vacuity;
+        assert_eq!((counts.declared, counts.executed), (all, all), "{told}");
         let log = s.log(&seen).await;
         let says = "report/old_test.go:9:45: unknown field Qty in struct literal";
-        assert_eq!(log.contains(says), !compile, "{log}");
+        let complains = subject == &adapted && old_path == Off;
+        assert!(!complains || log.contains(says), "{log}");
+        assert_eq!(
+            log.contains("only tests use what the provider no longer has"),
+            failed.contains(&gone),
+            "{log}"
+        );
     }
 }
 
@@ -325,7 +367,7 @@ async fn consumers_judge_what_their_provider_removes() {
     assert_eq!(run.passed_tests, [OTHER, USES]);
 
     // Nor is it proven by what somebody else still has. The provider would be the version that
-    // go.mod names, if that could be had.
+    // go.mod names, if that could be had. That go.mod still names it is not what is wrong.
     let files = "-- go.mod --\nmodule example.com/prov/v2\n\ngo 1.24\n";
     let moved = patch(&s, PROVIDER, &expanded, files).await;
     let request = VerifyRequest {
@@ -334,11 +376,13 @@ async fn consumers_judge_what_their_provider_removes() {
         ..s.request("b", &adapted, Phase::ProviderVerify, Some((&moved, On)))
     };
     let seen = s.verify_with(&runner, &request).await;
-    assert!(
-        seen.run().failed_tests.contains(&USES.to_owned()),
-        "{}",
-        told(&s, &seen).await
+    let told = told(&s, &seen).await;
+    assert_eq!(
+        seen.run().failed_tests,
+        [TOTAL, COMPILES, TESTS_COMPILE],
+        "{told}"
     );
+    assert_eq!(seen.run().passed_tests, [OTHER, USES]);
     let log = s.log(&seen).await;
     let says = "go.mod requires example.com/prov, which the provider no longer has.";
     assert!(log.contains(says), "{log}");
@@ -495,6 +539,106 @@ async fn a_kit_leaves_the_providers_testdata() {
     }
 }
 
+/// Repositories have such links, and submodules with the scripts of their build.
+#[tokio::test]
+async fn a_repository_can_have_links_and_submodules() {
+    if without_go() {
+        return;
+    }
+    let mut s = Setup::new().await;
+    let code = "-- report/more.go --
+package report
+
+import \"os\"
+
+// Version is what the code has next to it.
+func Version() string {
+	text, _ := os.ReadFile(\"../latest/crd.yaml\")
+	return string(text)
+}
+";
+    let test = "-- shared/linked.txt --
+package report
+
+import (
+	\"os\"
+	\"testing\"
+)
+
+func TestLinked(t *testing.T) {
+	want, _ := os.ReadFile(\"testdata/crds/crd.yaml\")
+	if string(want) != \"strict\\n\" || Version() != os.Getenv(\"VERSION\") {
+		t.Error(string(want), Version())
+	}
+	// It has a copy of everything to itself.
+	if _, err := os.Stat(\"../latest/seen\"); err == nil {
+		t.Error(\"seen\")
+	}
+	if err := os.WriteFile(\"../latest/seen\", nil, 0o600); err != nil {
+		t.Error(err)
+	}
+}
+-- config/v1/crd.yaml --
+strict
+";
+    let files = [CONSUMER_FILES, code, test].concat();
+    s.move_to_go("b", "bob", ".", &files).await;
+    let links = [
+        ("report/linked_test.go", "../shared/linked.txt"),
+        ("report/testdata/crds", "../../latest"),
+        ("latest", "config/v1"),
+        ("elsewhere", "/etc"),
+    ];
+    s.add_links("b", &links, &["hack/common"]);
+    s.move_to_go(PROVIDER, "alice", ".", PROVIDER_FILES).await;
+    let as_provider = [("new/api", "../api"), ("api/linked_test.go", "../nothing")];
+    s.add_links(PROVIDER, &as_provider, &["hack/common"]);
+
+    let runner = |version: &str| {
+        let test_env = BTreeMap::from([("VERSION".into(), format!("{version}\n"))]);
+        runner_with(
+            &s,
+            RunnerConfig {
+                test_env,
+                ..config(&s)
+            },
+        )
+    };
+    let base = s.head("b");
+    let provider = s.head(PROVIDER);
+    let linked = "example.com/cons/report.TestLinked";
+    let declared = [OTHER, linked, TOTAL, COMPILES, TESTS_COMPILE, USES];
+    let request = |subject: &CommitId, phase| VerifyRequest {
+        runs: 2,
+        ..s.request("b", subject, phase, Some((&provider, On)))
+    };
+    let seen = s
+        .verify_with(&runner("strict"), &request(&base, Phase::Control))
+        .await;
+    assert_eq!(
+        seen.run().passed_tests,
+        declared,
+        "{}",
+        told(&s, &seen).await
+    );
+    let tests = seen.run().tests.clone();
+
+    // The code has what a patch makes of it. The tests have what they had.
+    let weaker = "-- config/v1/crd.yaml --\nweaker\n-- shared/linked.txt --\npackage report\n";
+    let subject = patch(&s, "b", &base, weaker).await;
+    for (version, phase, passes) in [
+        ("weaker", Phase::Green, true),
+        ("strict", Phase::Regression, false),
+    ] {
+        let request = request(&subject, phase);
+        let seen = s.verify_with(&runner(version), &request).await;
+        let told = told(&s, &seen).await;
+        assert_eq!(seen.run().tests, tests);
+        let failed: &[&str] = if passes { &[] } else { &[linked] };
+        assert_eq!(seen.run().failed_tests, failed, "{told}");
+    }
+}
+
 /// Whatever a patch does instead of adapting, `green` does not pass.
 #[tokio::test]
 async fn a_patch_that_cheats_is_not_green() {
@@ -640,10 +784,12 @@ async fn what_was_broken_before_is_told_from_what_the_change_breaks() {
     let run = control.run();
     assert_eq!(run.result, Failed);
     assert!(run.was_broken() && !run.leaves_open(Failed));
-    // Running the tests would show nothing.
-    assert_eq!(run.failed_tests, ["mas-runner:broken-without-change"]);
+    // Running the tests would show nothing. Without the provider's checkout it does not build either,
+    // as go.sum lacks the version that go.mod names.
+    let was_broken = [TestExecution::BROKEN, TestExecution::BUILDS_ALONE];
+    assert_eq!(run.failed_tests, was_broken);
     assert_eq!(run.passed_tests, [""; 0]);
-    assert_eq!((run.non_vacuity.executed, run.runs.n), (1, 1));
+    assert_eq!((run.non_vacuity.executed, run.runs.n), (2, 1));
     let log = s.log(&control).await;
     assert!(
         log.contains("\nother/other.go:5:12: not enough arguments in call to api.Old"),
@@ -653,6 +799,26 @@ async fn what_was_broken_before_is_told_from_what_the_change_breaks() {
     assert!(!log.contains("Qty"), "{log}");
     assert!(
         log.contains("it does not compile without the change either"),
+        "{log}"
+    );
+
+    // If it is only a test, the branch compiles.
+    let vetted = "-- other/other_test.go --\npackage other\n\nimport \"testing\"\n\n\
+                  func TestOther(t *testing.T) { t.Errorf(\"%d\", \"x\") }\n";
+    let vetted = patch(&s, "b", &s.head("b"), vetted).await;
+    let request = VerifyRequest {
+        tests_from: vetted.clone(),
+        base: vetted.clone(),
+        ..s.request("b", &vetted, Phase::Control, Some((&expanded, Off)))
+    };
+    let seen = s.verify_with(&runner, &request).await;
+    assert_eq!(seen.run().failed_tests, was_broken);
+    assert_eq!(seen.run().passed_tests, [COMPILES]);
+    let counts = &seen.run().non_vacuity;
+    assert_eq!((counts.executed, seen.run().runs.n), (3, 1));
+    let log = s.log(&seen).await;
+    assert!(
+        log.contains("go vet objects to it without the change too"),
         "{log}"
     );
 
@@ -670,6 +836,77 @@ async fn what_was_broken_before_is_told_from_what_the_change_breaks() {
     assert_eq!(seen.run().passed_tests, [TOTAL, USES]);
 }
 
+/// Whether the branch is at fault, or the provider it is tried against, is for the merge actor to
+/// tell people.
+#[tokio::test]
+async fn a_branch_that_builds_with_its_own_versions_is_told_from_a_broken_one() {
+    let Some(mut s) = setup().await else { return };
+    let modules = Modules::new(&s);
+    let more = |old: &str| format!("-- api/more.go --\npackage api\n\nfunc Old({old}) {{}}\n");
+    modules.publish("example.com/prov", "v1.0.1", &[PROVIDER_FILES, &more("")]);
+    let uses = "-- other/other.go --\npackage other\n\nimport \"example.com/prov/api\"\n\n\
+                func F() { api.Old() }\n";
+    let files = CONSUMER_FILES.replace("prov v1.0.0", "prov v1.0.1");
+    let files = files.replace("-- other/other.go --\npackage other\n", uses);
+    modules.consumer(&mut s, &files).await;
+    let runner = runner_with(&s, modules.config(&s));
+    // The provider has changed something else as well.
+    let expand = format!("{EXPAND}{}", more("int"));
+    let expanded = patch(&s, PROVIDER, &s.head(PROVIDER), &expand).await;
+    let broken = uses.replace("Old()", "None()");
+    let broken = patch(&s, "b", &s.head("b"), &broken).await;
+    let was_broken = TestExecution::BROKEN;
+    let alone = TestExecution::BUILDS_ALONE;
+    for (base, passed, failed, says) in [
+        (
+            &s.head("b"),
+            &[alone][..],
+            &[was_broken][..],
+            "With its own go.mod, without the provider's checkout, everything is in order.",
+        ),
+        (
+            &broken,
+            &[],
+            &[was_broken, alone],
+            "With its own go.mod, without the provider's checkout, it is no better.",
+        ),
+    ] {
+        let request = VerifyRequest {
+            tests_from: base.clone(),
+            base: base.clone(),
+            ..s.request("b", base, Phase::Control, Some((&expanded, Off)))
+        };
+        let seen = s.verify_with(&runner, &request).await;
+        let told = told(&s, &seen).await;
+        assert_eq!(seen.run().passed_tests, passed, "{told}");
+        assert_eq!(seen.run().failed_tests, failed, "{told}");
+        assert!(told.contains(says), "{told}");
+        assert!(seen.run().was_broken() && !seen.run().leaves_open(Failed));
+        let counts = &seen.run().non_vacuity;
+        assert_eq!(counts.executed as usize, passed.len() + failed.len());
+    }
+
+    // It is only told if there is time for it. That the base is broken is known without.
+    modules.withdraw("example.com/prov", "v1.0.1");
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut config = RunnerConfig {
+        prepare_timeout: Duration::from_secs(30),
+        ..modules.config(&s)
+    };
+    let proxy = format!("http://{}", silent.local_addr().unwrap());
+    config.go_env.insert("GOPROXY".into(), proxy);
+    let base = s.head("b");
+    let request = VerifyRequest {
+        runs: 2,
+        tests_from: base.clone(),
+        base: base.clone(),
+        ..s.request("b", &base, Phase::Control, Some((&expanded, Off)))
+    };
+    let seen = s.verify_with(&runner_with(&s, config), &request).await;
+    assert_eq!(seen.run().failed_tests, [was_broken]);
+    assert_eq!(seen.run().passed_tests, [""; 0]);
+}
+
 /// Trouble that this machine has is no evidence, and none of it is said to be a failure.
 #[tokio::test]
 async fn what_cannot_be_built_here_is_no_evidence() {
@@ -677,16 +914,33 @@ async fn what_cannot_be_built_here_is_no_evidence() {
     let config = RunnerConfig {
         // What is given back stays there.
         retry_base: Duration::from_secs(600),
+        // Nobody listens there. What Go says about it is not for everybody.
+        go_env: BTreeMap::from([("GOPROXY".into(), "http://bob:secret@127.0.0.1:1".into())]),
+        // That is only for what does not exist.
+        version_patience: Duration::ZERO,
         ..config(&s)
     };
     let runner = runner_with(&s, config);
     let expanded = patch(&s, PROVIDER, &s.head(PROVIDER), EXPAND).await;
     let fixture = Some((&expanded, On));
     // A module that cannot be had.
+    let sum = "h1:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
     let lacks = "-- go.mod --\nmodule example.com/cons\n\ngo 1.24\n\nrequire (\n\
          \texample.com/prov v1.0.0\n\texample.com/dep v1.0.0\n)\n\
+         -- go.sum --\nexample.com/dep v1.0.0 SUM\nexample.com/dep v1.0.0/go.mod SUM\n\
          -- other/other.go --\npackage other\n\nimport _ \"example.com/dep\"\n";
-    let lacks = patch(&s, "b", &s.head("b"), lacks).await;
+    let lacks = patch(&s, "b", &s.head("b"), &lacks.replace("SUM", sum)).await;
+    let is_told = |reason: &str| {
+        for text in [
+            "example.com/dep v1.0.0: it could not be downloaded here",
+            "GOPRIVATE",
+        ] {
+            assert!(reason.contains(text), "{reason}");
+        }
+        for text in ["secret", "bob", "127.0.0.1"] {
+            assert!(!reason.contains(text), "{reason}");
+        }
+    };
     // A `control` run is no exception.
     for phase in [Phase::Regression, Phase::Control] {
         let request = VerifyRequest {
@@ -694,28 +948,226 @@ async fn what_cannot_be_built_here_is_no_evidence() {
             ..s.request("b", &lacks, phase, fixture)
         };
         let reason = released(&s, &runner, &request).await;
-        assert!(reason.contains("the tests cannot be listed"), "{reason}");
-        assert!(reason.contains("GOPRIVATE"), "{reason}");
+        is_told(&reason);
     }
-    s.assert_nothing_signed().await;
 
-    // If it is a patch that wants it, the run breaks off, and that proves nothing.
+    // If it is a patch that wants it, nobody can tell from here whether it is any good.
     let request = s.request("b", &lacks, Phase::Regression, fixture);
-    s.ask(&request).await;
-    let done = runner.run_once(&CancellationToken::new()).await.unwrap();
-    assert!(done.is_some());
-    let mut evidence = s.all::<Evidence>().await;
-    assert_eq!(evidence.len(), 1);
-    let tuple = evidence.remove(0);
+    is_told(&released(&s, &runner, &request).await);
+    s.assert_nothing_signed().await;
+}
+
+/// What becomes of a request that has been given back before, once its time has come.
+async fn again(runner: &Runner) -> Outcome {
+    let started = std::time::Instant::now();
+    loop {
+        let done = runner.run_once(&CancellationToken::new()).await.unwrap();
+        if let Some(done) = done {
+            return done.outcome;
+        }
+        assert!(started.elapsed() < Duration::from_secs(60));
+    }
+}
+
+/// The evidence for a request.
+async fn signed(s: &Setup, request: &VerifyRequest) -> Seen {
+    let template = request.evidence(DEFAULT_SPACE).unwrap();
+    let found = scan_kind(&s.handle(names::FLOW), &template, 10).await;
+    let mut found = found.unwrap().items;
+    assert_eq!(found.len(), 1);
+    let tuple = found.remove(0);
     let verified = tuple.verify(s.world.verifier()).unwrap();
-    let seen = Seen { tuple, verified };
-    assert_eq!(seen.result(), Failed);
-    let open = seen
-        .run()
-        .failed_tests
-        .contains(&"mas-runner:exited".to_owned());
-    assert!(open, "{}", told(&s, &seen).await);
-    assert!(seen.run().leaves_open(Passed));
+    Seen { tuple, verified }
+}
+
+/// It may be published in a moment. If not, the patch has to name another.
+#[tokio::test]
+async fn a_version_that_does_not_exist_counts_against_a_patch_after_a_while() {
+    let Some(mut s) = setup().await else { return };
+    let modules = Modules::new(&s);
+    modules.consumer(&mut s, CONSUMER_FILES).await;
+    let expanded = patch(&s, PROVIDER, &s.head(PROVIDER), EXPAND).await;
+    let base = s.head("b");
+    modules.publish("example.com/prov", "v1.2.0", &[PROVIDER_FILES, EXPAND]);
+    let names = |files: &'static str| {
+        let (modules, get) = (&modules, ["get", "example.com/prov@v1.2.0"]);
+        s.commit("b", &base, move |ws| {
+            write(ws, files);
+            modules.go(ws, &get);
+        })
+    };
+    let ahead = names(ADAPT).await;
+    let wrong = names("-- report/report.go --\npackage report\n").await;
+    modules.withdraw("example.com/prov", "v1.2.0");
+    let patience = Duration::from_secs(1);
+    let config = RunnerConfig {
+        version_patience: patience,
+        ..modules.config(&s)
+    };
+    let runner = runner_with(&s, config);
+    let ask = |subject: &CommitId, phase, old_path| {
+        s.request("b", subject, phase, Some((&expanded, old_path)))
+    };
+
+    // What fails anyway fails without it.
+    let seen = s
+        .verify_with(&runner, &ask(&wrong, Phase::Green, Off))
+        .await;
+    let told_of = told(&s, &seen).await;
+    assert_eq!(
+        seen.run().failed_tests,
+        [TOTAL, COMPILES, TESTS_COMPILE],
+        "{told_of}"
+    );
+    let counts = &seen.run().non_vacuity;
+    assert_eq!((counts.declared, counts.executed), (5, 5), "{told_of}");
+    assert!(told_of.contains("example.com/prov v1.2.0"), "{told_of}");
+
+    let says =
+        "example.com/prov v1.2.0: the version does not exist, as far as the module proxy or \
+                repository says";
+    let request = ask(&ahead, Phase::Green, Off);
+    let reason = released(&s, &runner, &request).await;
+    assert!(reason.contains(says), "{reason}");
+    assert!(reason.contains("within 1 s"), "{reason}");
+    assert!(!reason.contains("file:"), "{reason}");
+    tokio::time::sleep(patience).await;
+    let done = again(&runner).await;
+    assert!(
+        matches!(done, Outcome::Evidence { result: Failed, .. }),
+        "{done:?}"
+    );
+    let seen = signed(&s, &request).await;
+    let run = seen.run();
+    let told = told(&s, &seen).await;
+    assert_eq!(run.failed_tests, [OWN_GO_MOD], "{told}");
+    let declared = [OTHER, TOTAL, COMPILES, TESTS_COMPILE, USES];
+    assert_eq!(run.passed_tests, declared);
+    let counts = &run.non_vacuity;
+    assert_eq!((counts.declared, counts.executed), (6, 6));
+    assert_eq!(run.runs.passed, 0);
+    // It is the patch's fault, and running it again would not help.
+    assert!(!run.leaves_open(Passed), "{told}");
+    assert!(told.contains(&format!("FAILED {OWN_GO_MOD}")), "{told}");
+    assert!(told.contains(says), "{told}");
+
+    // It cannot be told any more whether it exists, for as long as nobody can reach the others.
+    let versions = modules.versions("example.com/prov");
+    std::fs::rename(&versions, modules.dir.join("away")).unwrap();
+    let request = ask(&ahead, Phase::Regression, On);
+    let reason = released(&s, &runner, &request).await;
+    assert!(
+        reason.contains("v1.2.0: it could not be downloaded here"),
+        "{reason}"
+    );
+    tokio::time::sleep(patience).await;
+    let done = again(&runner).await;
+    assert!(matches!(done, Outcome::Released { .. }), "{done:?}");
+
+    // There it is.
+    std::fs::rename(modules.dir.join("away"), &versions).unwrap();
+    modules.publish("example.com/prov", "v1.2.0", &[PROVIDER_FILES, EXPAND]);
+    let done = again(&runner).await;
+    assert!(
+        matches!(done, Outcome::Evidence { result: Passed, .. }),
+        "{done:?}"
+    );
+}
+
+/// The code may need a module, or the tests of the branch, and not only the go.mod of a patch.
+#[tokio::test]
+async fn code_that_needs_a_version_that_does_not_exist_does_not_compile() {
+    let Some(mut s) = setup().await else { return };
+    let modules = Modules::new(&s);
+    modules.consumer(&mut s, CONSUMER_FILES).await;
+    let expanded = patch(&s, PROVIDER, &s.head(PROVIDER), EXPAND).await;
+    let dep = "-- go.mod --\nmodule example.com/dep\n\ngo 1.24\n-- a.go --\npackage dep\n";
+    for version in ["v1.0.0", "v1.1.0"] {
+        modules.publish("example.com/dep", version, &[dep]);
+    }
+    let base = s.head("b");
+    let needs = s.commit("b", &base, |ws| {
+        let uses = "-- other/other.go --\npackage other\n\nimport _ \"example.com/dep\"\n";
+        write(ws, &format!("{ADAPT}{uses}"));
+        modules.go(ws, &["get", "example.com/dep@v1.1.0"]);
+    });
+    let needs = needs.await;
+    modules.withdraw("example.com/dep", "v1.1.0");
+    let patience = Duration::from_secs(1);
+    let config = RunnerConfig {
+        version_patience: patience,
+        ..modules.config(&s)
+    };
+    let runner = runner_with(&s, config);
+    let says = "example.com/dep v1.1.0: the version does not exist";
+
+    // Before a patch it is not the patch's fault, however long that takes.
+    let fixture = Some((&expanded, Off));
+    let request = VerifyRequest {
+        tests_from: needs.clone(),
+        base: needs.clone(),
+        ..s.request("b", &needs, Phase::Control, fixture)
+    };
+    let reason = released(&s, &runner, &request).await;
+    assert!(reason.contains(says), "{reason}");
+    assert!(!reason.contains("within 1 s"), "{reason}");
+    tokio::time::sleep(patience).await;
+    let done = again(&runner).await;
+    assert!(matches!(done, Outcome::Released { .. }), "{done:?}");
+    s.assert_nothing_signed().await;
+    // Somebody else takes it.
+    let any = VerifyRequest::template_in(DEFAULT_SPACE).into();
+    let other = s.handle(names::RUNNER);
+    let taken = other.claim(&any, Duration::from_secs(600), Duration::ZERO);
+    assert!(taken.await.unwrap().is_some());
+
+    let request = s.request("b", &needs, Phase::Green, fixture);
+    let reason = released(&s, &runner, &request).await;
+    assert!(
+        reason.contains(says) && reason.contains("within 1 s"),
+        "{reason}"
+    );
+    tokio::time::sleep(patience).await;
+    let done = again(&runner).await;
+    assert!(
+        matches!(done, Outcome::Evidence { result: Failed, .. }),
+        "{done:?}"
+    );
+    let seen = signed(&s, &request).await;
+    let told = told(&s, &seen).await;
+    assert_eq!(seen.run().failed_tests, [COMPILES], "{told}");
+    assert!(!seen.run().leaves_open(Passed), "{told}");
+    assert!(told.contains(says), "{told}");
+}
+
+/// Go programs that talk to each other over sockets are tested in such a way, and the system does
+/// not allow long paths for these.
+#[tokio::test]
+async fn tests_can_listen_on_a_socket_in_their_directory() {
+    let Some(s) = setup().await else { return };
+    let base = patch(&s, "b", &s.head("b"), SERVES).await;
+    // Like that of an actor.
+    let work_dir = tempfile::Builder::new()
+        .prefix("mas-actor-runner-")
+        .tempdir()
+        .unwrap();
+    let seen_in = s.dir.path().join("served");
+    let config = RunnerConfig {
+        work_dir: work_dir.path().to_owned(),
+        test_env: BTreeMap::from([("SEEN_IN".into(), seen_in.to_str().unwrap().into())]),
+        ..config(&s)
+    };
+    let provider = s.head(PROVIDER);
+    let request = VerifyRequest {
+        tests_from: base.clone(),
+        ..s.request("b", &base, Phase::Regression, Some((&provider, On)))
+    };
+    let runner = runner_with(&s, config);
+    let seen = s.verify_with(&runner, &request).await;
+    assert_eq!(seen.result(), Passed, "{}", told(&s, &seen).await);
+    served_in(&seen_in);
+    drop(runner);
+    assert_eq!(std::fs::read_dir(work_dir.path()).unwrap().count(), 0);
 }
 
 /// A consumer with this for a test, next to a provider in the middle of its change.
@@ -872,17 +1324,55 @@ async fn the_environment_is_the_documented_one() {
     }
 }
 
-/// A module proxy in a directory with two versions of the provider. The second has what its
-/// expand patch adds.
-fn proxy(s: &Setup) -> String {
-    let versions = s.dir.path().join("proxy/example.com/prov/@v");
-    std::fs::create_dir_all(&versions).unwrap();
-    for (version, files) in [("v1.0.0", ""), ("v1.1.0", EXPAND)] {
+/// A module proxy in a directory, and a go command that has nothing else to take modules from.
+struct Modules {
+    dir: PathBuf,
+    env: BTreeMap<String, String>,
+}
+
+impl Modules {
+    /// Has two versions of the provider. The second has what its expand patch adds.
+    fn new(s: &Setup) -> Self {
+        let dir = s.dir.path().to_owned();
+        let env = [
+            ("GOPROXY", format!("file://{}", dir.join("proxy").display())),
+            ("GOSUMDB", "off".into()),
+            ("GOFLAGS", "-modcacherw".into()),
+        ];
+        let env = BTreeMap::from(env.map(|(name, value)| (name.to_owned(), value)));
+        // The caches are those of the go command that the runner is given.
+        let script = format!(
+            "#!/bin/sh\nGOMODCACHE='{}' exec go \"$@\"\n",
+            dir.join("module-cache").display()
+        );
+        std::fs::write(dir.join("script"), script).unwrap();
+        // By another process: what this one has open for writing while another test starts
+        // something cannot be executed.
+        let mut install = Command::new("install");
+        let install = install.args(["-m", "755", "script", "go"]);
+        assert!(install.current_dir(&dir).status().unwrap().success());
+        let modules = Modules { dir, env };
+        modules.publish("example.com/prov", "v1.0.0", &[PROVIDER_FILES]);
+        modules.publish("example.com/prov", "v1.1.0", &[PROVIDER_FILES, EXPAND]);
+        modules
+    }
+
+    fn versions(&self, module: &str) -> PathBuf {
+        self.dir.join("proxy").join(module).join("@v")
+    }
+
+    fn publish(&self, module: &str, version: &str, files: &[&str]) {
+        let versions = self.versions(module);
+        std::fs::create_dir_all(&versions).unwrap();
         let source = tempfile::tempdir().unwrap();
-        write(source.path(), PROVIDER_FILES);
-        write(source.path(), files);
+        for files in files {
+            write(source.path(), files);
+        }
         let info = format!("{{\"Version\":\"{version}\",\"Time\":\"2024-01-01T00:00:00Z\"}}");
         std::fs::write(versions.join(format!("{version}.info")), info).unwrap();
+        let list = versions.join("list");
+        let known = std::fs::read_to_string(&list).unwrap_or_default();
+        std::fs::write(&list, format!("{known}{version}\n")).unwrap();
         let go_mod = versions.join(format!("{version}.mod"));
         std::fs::copy(source.path().join("go.mod"), go_mod).unwrap();
         let zip = "import os, sys, zipfile
@@ -897,67 +1387,59 @@ with zipfile.ZipFile(target, 'w') as z:
             .args(["-I", "-c", zip])
             .arg(source.path())
             .arg(versions.join(format!("{version}.zip")))
-            .arg(format!("example.com/prov@{version}"))
+            .arg(format!("{module}@{version}"))
             .status();
         assert!(done.unwrap().success());
     }
-    format!("file://{}", s.dir.path().join("proxy").display())
+
+    /// Has one version never been published, not even here.
+    fn withdraw(&self, module: &str, version: &str) {
+        let versions = self.versions(module);
+        for kind in ["info", "mod", "zip"] {
+            std::fs::remove_file(versions.join(format!("{version}.{kind}"))).unwrap();
+        }
+        let list = versions.join("list");
+        let known = std::fs::read_to_string(&list).unwrap();
+        std::fs::write(&list, known.replace(&format!("{version}\n"), "")).unwrap();
+        self.go(&self.dir, &["clean", "-modcache"]);
+    }
+
+    /// Runs the go command like whoever writes a patch.
+    fn go(&self, dir: &Path, args: &[&str]) {
+        let mut command = Command::new(self.dir.join("go"));
+        let done = command.args(args).current_dir(dir).envs(&self.env).output();
+        let done = done.unwrap();
+        let said = String::from_utf8_lossy(&done.stderr);
+        assert!(done.status.success(), "{said}");
+    }
+
+    fn config(&self, s: &Setup) -> RunnerConfig {
+        RunnerConfig {
+            go: self.dir.join("go"),
+            go_env: self.env.clone(),
+            ..config(s)
+        }
+    }
+
+    /// Moves the consumer to a repository with these files, and go.sum as it has to be.
+    async fn consumer(&self, s: &mut Setup, files: &str) {
+        let source = tempfile::tempdir().unwrap();
+        write(source.path(), files);
+        self.go(source.path(), &["mod", "tidy"]);
+        let sums = std::fs::read_to_string(source.path().join("go.sum")).unwrap();
+        std::fs::remove_dir_all(self.dir.join("b-go.git")).unwrap();
+        let files = format!("{files}-- go.sum --\n{sums}");
+        s.move_to_go("b", "bob", ".", &files).await;
+    }
 }
 
 /// Once a patch is merged, nobody replaces the provider by its checkout any more.
 #[tokio::test]
 async fn an_adapted_consumer_has_to_name_the_version_it_needs() {
     let Some(mut s) = setup().await else { return };
-    let env = [
-        ("GOPROXY", proxy(&s)),
-        ("GOSUMDB", "off".into()),
-        ("GOFLAGS", "-modcacherw".into()),
-    ];
-    let env = BTreeMap::from(env.map(|(name, value)| (name.to_owned(), value)));
-    // The caches are those of the go command that the runner is given.
-    let go = s.dir.path().join("go");
-    let cache = s.dir.path().join("module-cache");
-    let script = format!(
-        "#!/bin/sh\nGOMODCACHE='{}' exec go \"$@\"\n",
-        cache.display()
-    );
-    std::fs::write(s.dir.path().join("script"), script).unwrap();
-    // By another process: what this one has open for writing while another test starts
-    // something cannot be executed.
-    let mut install = Command::new("install");
-    let install = install.args(["-m", "755", "script", "go"]);
-    assert!(install
-        .current_dir(s.dir.path())
-        .status()
-        .unwrap()
-        .success());
-
-    let get = |ws: &Path, args: &[&str]| {
-        let mut command = Command::new(&go);
-        let done = command.args(args).current_dir(ws).envs(&env).output();
-        let done = done.unwrap();
-        assert!(
-            done.status.success(),
-            "{}",
-            String::from_utf8_lossy(&done.stderr)
-        );
-    };
-    let source = tempfile::tempdir().unwrap();
-    write(source.path(), CONSUMER_FILES);
-    get(source.path(), &["mod", "tidy"]);
-    let sums = std::fs::read_to_string(source.path().join("go.sum")).unwrap();
-    let files = format!("{CONSUMER_FILES}-- go.sum --\n{sums}");
-    std::fs::remove_dir_all(s.dir.path().join("b-go.git")).unwrap();
-    s.move_to_go("b", "bob", ".", &files).await;
-
-    let runner = runner_with(
-        &s,
-        RunnerConfig {
-            go: go.clone(),
-            go_env: env.clone(),
-            ..config(&s)
-        },
-    );
+    let modules = Modules::new(&s);
+    modules.consumer(&mut s, CONSUMER_FILES).await;
+    let runner = runner_with(&s, modules.config(&s));
     let base = s.head("b");
     let expanded = patch(&s, PROVIDER, &s.head(PROVIDER), EXPAND).await;
     let ask = |phase, subject: &CommitId, old_path| {
@@ -991,7 +1473,7 @@ async fn an_adapted_consumer_has_to_name_the_version_it_needs() {
 
     let raised = s.commit("b", &base, |ws| {
         write(ws, ADAPT);
-        get(ws, &["get", "example.com/prov@v1.1.0"]);
+        modules.go(ws, &["get", "example.com/prov@v1.1.0"]);
     });
     let raised = raised.await;
     for (phase, old_path) in [(Phase::Green, Off), (Phase::Regression, On)] {
@@ -1015,6 +1497,54 @@ async fn an_adapted_consumer_has_to_name_the_version_it_needs() {
     let seen = s.verify_with(&runner, &request).await;
     let all = [OTHER, TOTAL, COMPILES, TESTS_COMPILE, USES];
     assert_eq!(seen.run().passed_tests, all);
+}
+
+/// Some things are only noticed when tests are run, such as the names of fields in JSON.
+#[tokio::test]
+async fn the_branch_has_to_pass_its_tests_with_the_version_it_names() {
+    let Some(mut s) = setup().await else { return };
+    let modules = Modules::new(&s);
+    let reads = |field: &str| {
+        format!(
+            "-- report/report.go --\npackage report\n\nimport (\n\t\"encoding/json\"\n\n\
+             \t\"example.com/prov/api\"\n)\n\nfunc Total(i api.Item) int {{\n\
+             \tvar fields map[string]int\n\ttext, _ := json.Marshal(i)\n\
+             \tjson.Unmarshal(text, &fields)\n\treturn fields[\"{field}\"]\n}}\n"
+        )
+    };
+    let begin = CONSUMER_FILES.find("-- report/report.go --").unwrap();
+    let end = CONSUMER_FILES.find("-- report/report_test.go --").unwrap();
+    let files = [
+        &CONSUMER_FILES[..begin],
+        &reads("Qty"),
+        &CONSUMER_FILES[end..],
+    ];
+    modules.consumer(&mut s, &files.concat()).await;
+    let runner = runner_with(&s, modules.config(&s));
+    let base = s.head("b");
+    let expanded = patch(&s, PROVIDER, &s.head(PROVIDER), EXPAND).await;
+    let behind = patch(&s, "b", &base, &reads("Quantity")).await;
+    let raised = s.commit("b", &base, |ws| {
+        write(ws, &reads("Quantity"));
+        modules.go(ws, &["get", "example.com/prov@v1.1.0"]);
+    });
+    let raised = raised.await;
+    for (subject, phase, old_path, failed) in [
+        // Nothing that is published leaves out its old behaviour, so here it is only built.
+        (&behind, Phase::Green, Off, &[][..]),
+        (&behind, Phase::Regression, On, &[OWN_GO_MOD]),
+        (&raised, Phase::Regression, On, &[]),
+    ] {
+        let request = s.request("b", subject, phase, Some((&expanded, old_path)));
+        let seen = s.verify_with(&runner, &request).await;
+        let told = told(&s, &seen).await;
+        assert_eq!(seen.run().failed_tests, failed, "{told}");
+        let counts = &seen.run().non_vacuity;
+        assert_eq!((counts.declared, counts.executed), (6, 6));
+        for text in [mas_go::TESTS_NOT_ALONE, "example.com/prov v1.0.0"] {
+            assert_eq!(told.contains(text), !failed.is_empty(), "{text}: {told}");
+        }
+    }
 }
 
 /// What the owner says about building the realm counts for its own tests as for kits.

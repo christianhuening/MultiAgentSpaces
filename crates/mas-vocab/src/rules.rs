@@ -41,7 +41,9 @@ pub mod roles {
 ///   dependency goes by the space's history, see [`crate::Dependencies`]: that somebody else
 ///   took it withdraws nothing.
 /// - A tuple that is taken by somebody whose business it is not is gone all the same. The
-///   flow rules put obligations and tasks back that disappeared like that.
+///   flow rules put obligations and tasks back that disappeared like that. An open problem
+///   holds up a removal only as long as no owner or merge actor takes it; what the tests of a
+///   realm show is not dismissed by that, which takes an owner concerned.
 pub fn standard_rules(space: &str) -> Vec<Rule> {
     use roles::*;
     use Verb::{Claim, Out, Take};
@@ -85,6 +87,9 @@ pub fn standard_rules(space: &str) -> Vec<Rule> {
         ),
         // The reconciler withdraws an intent whose merge did not happen.
         (MERGE_ACTOR, &[Out, Take], &["merge-intent", "obligation"]),
+        // It closes what it raised about a runner once the runner has answered, and puts what
+        // it raised in better words.
+        (MERGE_ACTOR, &[Take], &["problem"]),
         (FLOW, &[Out, Take], &["obligation", "task"]),
         (FLOW, &[Out], &["verify-request"]),
     ];
@@ -147,7 +152,7 @@ mod tests {
             ("merge-record", &[MERGE_ACTOR], &[], &[]),
             ("rejection", &[MERGE_ACTOR], &[], &[]),
             ("question", any, &[OWNER], &[]),
-            ("problem", any, &[OWNER], &[]),
+            ("problem", any, &[OWNER, MERGE_ACTOR], &[]),
             ("supersede", &[OWNER], &[], &[]),
             ("capacity", &[AGENT], &[AGENT], &[]),
             ("usage", &[AGENT], &[], &[]),

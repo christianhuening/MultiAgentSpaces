@@ -39,8 +39,8 @@ impl MockHarness {
     /// status decides between `Done` and `Failed`; a synthetic `Usage` precedes either.
     ///
     /// Like the child of a [`CliHarness`](crate::CliHarness), the program does not inherit
-    /// `MAS_*` variables nor those that look like a provider's credentials. What it needs of
-    /// them is given with [`Self::env`].
+    /// `MAS_*` variables nor those that look like a provider's credentials or lead to the cluster
+    /// that this process runs in. What it needs of them is given with [`Self::env`].
     pub fn command<A: Into<String>>(
         program: impl Into<PathBuf>,
         args: impl IntoIterator<Item = A>,

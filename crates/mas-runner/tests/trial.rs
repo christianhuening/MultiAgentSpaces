@@ -7,8 +7,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use common::without_go;
-use mas_go::{Answer, COMPILES, OWN_GO_MOD, TESTS_COMPILE};
+use common::{served_in, without_go, write, SERVES};
+use mas_go::{Absence, Answer, Missing, COMPILES, NOT_DOWNLOADED, OWN_GO_MOD, TESTS_COMPILE};
 use mas_runner::{RunnerConfig, Step, Trial, TrialConfig, TrialError, TrialRun, Tried};
 use mas_trust::OnOff::{self, Off, On};
 use mas_vocab::kinds::GoSettings;
@@ -323,6 +323,8 @@ async fn tells_what_tests_in_go_did() {
     assert!(alone.text.contains("example.com/prov"), "{alone:?}");
     assert_eq!(done.ignored, [""; 0]);
     assert_eq!(done.reaches_provider, Some(true));
+    assert!(done.nested.is_empty() && done.notes.is_empty());
+    assert_eq!((done.broken_alone, done.uses_gone), (None, None));
 
     // That something does not compile is no error.
     let done = place.go(Off).await.unwrap();
@@ -371,6 +373,168 @@ async fn tells_that_a_repository_in_go_is_broken() {
     );
     assert_eq!(done.failed, [TEST_B, TESTS_COMPILE]);
     assert_eq!(done.skipped, [""; 0]);
+    // It does not build with its own go.mod either, as go.sum has no line for the provider.
+    assert_eq!(done.broken_alone, Some(Answer::No));
+    assert!(!done.tests_unknown);
+
+    // Then nothing is known of what it requires.
+    let go_mod = "module example.com/cons\n\ngo 1.24\n\nrequires example.com/prov v1.0.0\n";
+    std::fs::write(place.path(CONSUMER.0), go_mod).unwrap();
+    let done = place.go(On).await.unwrap();
+    assert!(done.tests_unknown);
+    let says = "go.mod:5: unknown directive: requires";
+    assert_eq!(done.broken.as_deref(), Some(says));
+    assert_eq!(done.failed, [COMPILES, TESTS_COMPILE]);
+}
+
+/// Of a repository that has more than one module, and of the machine.
+#[tokio::test]
+async fn tells_what_is_left_out_in_go() {
+    if without_go() {
+        return;
+    }
+    let place = consumer();
+    write(
+        &place.path("cons"),
+        "-- e2e/go.mod --\nmodule example.com/e2e\n-- e2e/a_test.go --\npackage e2e\n\
+         -- a/old_test.go --\npackage a\n\nimport (\n\t\"testing\"\n\n\t\"example.com/prov\"\n)\n\n\
+         func TestOld(t *testing.T) { t.Log(prov.Old) }\n\
+         -- a/a.go --\npackage a\n\nconst A = 1\n",
+    );
+    let config = TrialConfig {
+        test_env: BTreeMap::from([("GOFLAGS".into(), "-tags=x".into())]),
+        ..TrialConfig::default()
+    };
+    let trial = Trial::new(offline(config)).unwrap();
+    let (tests, go) = (in_go(), GoSettings::default());
+    let (consumer, provider) = (place.path("cons"), place.path("prov"));
+    let run = |old_path| TrialRun {
+        tests: &tests,
+        go: &go,
+        kit: None,
+        checkout: &consumer,
+        provider: &provider,
+        old_path,
+    };
+    let done = trial.run(&run(Off)).await.unwrap();
+    assert_eq!(done.nested, ["e2e"]);
+    let [note] = &done.notes[..] else {
+        panic!("{:?}", done.notes);
+    };
+    assert!(note.starts_with("GOFLAGS (-tags=x) is not used."), "{note}");
+    // Everybody's tests, but nothing that only a runner makes of them.
+    let old = "example.com/cons/a.TestOld";
+    assert_eq!(done.failed, [TEST_A, old, TESTS_COMPILE], "{}", done.log);
+    let gone = done.uses_gone.unwrap();
+    assert!(gone.contains("undefined: prov.Old"), "{gone}");
+    // Once is enough.
+    let done = trial.run(&run(On)).await.unwrap();
+    assert_eq!((&done.notes, &done.uses_gone), (&vec![], &None));
+    // The code builds with its own go.mod, but the tests do not: go.sum has no line for the provider.
+    assert_eq!(done.failed, [OWN_GO_MOD], "{}", done.log);
+}
+
+/// Whether to ask for access, or for another version, depends on why there is none.
+#[tokio::test]
+async fn tells_which_modules_there_are_none_of() {
+    if without_go() {
+        return;
+    }
+    let place = consumer();
+    let versions = place.path("proxy/example.com/prov/@v");
+    std::fs::create_dir_all(&versions).unwrap();
+    for (name, text) in [
+        ("list", "v0.9.0\n"),
+        ("v0.9.0.info", "{\"Version\":\"v0.9.0\"}"),
+        ("v0.9.0.mod", "module example.com/prov\n"),
+    ] {
+        std::fs::write(versions.join(name), text).unwrap();
+    }
+    let hash = "h1:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+    let sums = |module: &str| format!("{module} v1.0.0 {hash}\n{module} v1.0.0/go.mod {hash}\n");
+    let sums = sums("example.com/prov") + &sums("example.com/dep");
+    std::fs::write(place.path("cons/go.sum"), sums).unwrap();
+    let proxy = format!("file://{}", place.path("proxy").display());
+    let go = GoSettings::default();
+    let (consumer, provider) = (place.path("cons"), place.path("prov"));
+    let what = TrialRun {
+        tests: &in_go(),
+        go: &go,
+        kit: None,
+        checkout: &consumer,
+        provider: &provider,
+        old_path: On,
+    };
+    let trial = Trial::new(TrialConfig {
+        go_env: BTreeMap::from([("GOPROXY".into(), proxy), ("GOSUMDB".into(), "off".into())]),
+        ..TrialConfig::default()
+    })
+    .unwrap();
+    // The provider's checkout is there, so its version matters only to the module's own go.mod.
+    let done = trial.run(&what).await.unwrap();
+    assert_eq!(done.failed, [""; 0], "{}", done.log);
+    let missing = |module: &str, reason| Missing {
+        module: module.into(),
+        version: "v1.0.0".into(),
+        reason: Some(reason),
+    };
+    let none = missing("example.com/prov", Absence::NoSuchVersion);
+    assert_eq!(done.missing, [none]);
+    assert_eq!(done.alone.unwrap().answer, Answer::Unknown);
+
+    // The code needs this one.
+    let go_mod = format!("{}require example.com/dep v1.0.0\n", CONSUMER.1);
+    std::fs::write(place.path("cons/go.mod"), go_mod).unwrap();
+    std::fs::create_dir_all(place.path("cons/c")).unwrap();
+    let code = "package c\n\nimport _ \"example.com/dep\"\n";
+    std::fs::write(place.path("cons/c/c.go"), code).unwrap();
+    let error = trial.run(&what).await.unwrap_err();
+    let TrialError::Incomplete(text) = &error else {
+        panic!("{error:?}");
+    };
+    assert!(text.contains(NOT_DOWNLOADED), "{text}");
+    let versions_of_dep = place.path("proxy/example.com/dep/@v");
+    std::fs::create_dir_all(versions_of_dep.parent().unwrap()).unwrap();
+    std::fs::rename(&versions, &versions_of_dep).unwrap();
+    std::fs::write(
+        versions_of_dep.join("v0.9.0.mod"),
+        "module example.com/dep\n",
+    )
+    .unwrap();
+    let error = trial.run(&what).await.unwrap_err();
+    let TrialError::Incomplete(text) = &error else {
+        panic!("{error:?}");
+    };
+    let says = format!("example.com/dep v1.0.0: {}", Absence::NoSuchVersion);
+    assert!(
+        text.contains(&says) && text.contains(NOT_DOWNLOADED),
+        "{text}"
+    );
+}
+
+/// What `doctor` tells people is what a runner does.
+#[tokio::test]
+async fn tests_in_go_can_listen_on_a_socket_in_their_directory() {
+    if without_go() {
+        return;
+    }
+    let place = consumer();
+    write(&place.path("cons"), SERVES);
+    // Like that of the command.
+    let work_dir = tempfile::Builder::new()
+        .prefix("mas-actor-doctor-")
+        .tempdir()
+        .unwrap();
+    let seen_in = place.path("served");
+    let config = TrialConfig {
+        work_dir: work_dir.path().to_owned(),
+        test_env: BTreeMap::from([("SEEN_IN".into(), seen_in.to_str().unwrap().into())]),
+        ..TrialConfig::default()
+    };
+    let done = place.go_with(config, On).await.unwrap();
+    assert_eq!(done.failed, [""; 0], "{}", done.log);
+    served_in(&seen_in);
+    assert_eq!(std::fs::read_dir(work_dir.path()).unwrap().count(), 0);
 }
 
 /// Whoever publishes a kit wants to know which of its tests fail, and why, in the way in which
@@ -443,6 +607,63 @@ async fn runs_a_kit_in_go() {
     let error = trial.run(&TrialRun { kit, ..what }).await.unwrap_err();
     assert!(matches!(&error, TrialError::NotRun(_)), "{error:?}");
     assert!(error.to_string().contains("more.go"), "{error}");
+}
+
+/// The tests are what a runner makes of them, so that both see the same.
+#[tokio::test]
+async fn links_in_go_are_what_a_runner_makes_of_them() {
+    if without_go() {
+        return;
+    }
+    let test = |name: &str| {
+        format!(
+            "package prov\n\nimport (\n\t\"os\"\n\t\"testing\"\n)\n\n\
+             func {name}(t *testing.T) {{\n\
+             \tif m, err := os.Lstat(\"testdata/in/data\"); err != nil || !m.Mode().IsRegular() {{\n\
+             \t\tt.Error(m, err)\n\t}}\n\
+             \tif m, err := os.Lstat(\"testdata/in\"); err != nil || !m.IsDir() {{\n\
+             \t\tt.Error(m, err)\n\t}}\n}}\n"
+        )
+    };
+    let (own, of_kit) = (test("TestOwn"), test("TestKit"));
+    let place = Place::new(&[
+        PROVIDER,
+        ("prov/shared/data", "data\n"),
+        ("prov/shared/own.txt", &own),
+        ("kit/kit_test.go", &of_kit),
+        ("kit/testdata/in/data", "of the kit\n"),
+    ]);
+    std::fs::create_dir_all(place.path("prov/hack/common")).unwrap();
+    std::fs::create_dir(place.path("prov/testdata")).unwrap();
+    for (link, target) in [
+        ("prov/own_test.go", "shared/own.txt"),
+        ("prov/testdata/in", "../shared"),
+        ("prov/AGENTS.md", "go.mod"),
+        ("prov/gone", "nothing"),
+    ] {
+        std::os::unix::fs::symlink(target, place.path(link)).unwrap();
+    }
+    let archive = pack_dir(&place.path("kit")).unwrap();
+    let provider = place.path("prov");
+    let trial = Trial::new(offline(TrialConfig::default())).unwrap();
+    for (kit, name) in [(None, "TestOwn"), (Some(archive.as_slice()), "TestKit")] {
+        let what = TrialRun {
+            tests: &in_go(),
+            go: &GoSettings::default(),
+            kit,
+            checkout: &provider,
+            provider: &provider,
+            old_path: On,
+        };
+        let done = trial.run(&what).await.unwrap();
+        let test = format!("example.com/prov.{name}");
+        assert_eq!(done.tests, [&test[..], COMPILES, TESTS_COMPILE]);
+        assert_eq!(done.failed, [""; 0], "{}", done.log);
+    }
+    // It stays as it is.
+    let data = std::fs::read(place.path("prov/shared/data")).unwrap();
+    assert_eq!(data, b"data\n");
+    assert!(place.path("prov/testdata/in").is_symlink());
 }
 
 #[tokio::test]

@@ -26,7 +26,8 @@
 // compile, that its tests do, and that it uses the provider's checkout. Tests in a package that
 // does not compile have failed. If something cannot be built for a reason that is not in the
 // repository, such as a module that is not there, or if the tests are killed or take too long,
-// the report breaks off: that says nothing about the code (build.go).
+// the report breaks off: that says nothing about the code (build.go). Only if it is the build
+// without the provider's checkout that lacks a module, everything else is reported (modules.go).
 //
 // "list" tells the tests from their source and builds them without running any.
 package main
@@ -54,9 +55,12 @@ const (
 	// testsCompile stands for the build of all tests, and for what "go test" has "go vet" look at.
 	testsCompile = "go vet ./..."
 	// fromProvider begins the test that the provider's checkout is what is used of it. The
-	// modules that this is about follow.
+	// modules that this is about follow, and one of the others if the code uses none of them.
 	fromProvider = "go.mod takes from the provider: "
-	// ownGoMod stands for the build with the versions that go.mod names itself.
+	forTests     = " (for tests only)"
+	forNothing   = " (not used)"
+	// ownGoMod stands for the build with the versions that go.mod names itself, and for the tests
+	// that use the provider with these (own.go).
 	ownGoMod = "go build -mod=readonly ./..."
 )
 
@@ -84,8 +88,8 @@ func main() {
 	switch {
 	case len(args) == 5 && slices.Contains([]string{"fetch", "list", "run"}, args[0]):
 		adapter(args)
-	case len(args) > 2 && args[0] == "exec":
-		execute(args[1], args[2:])
+	case len(args) > 3 && args[0] == "exec":
+		execute(args[1], args[2], args[3:])
 	case len(args) > 0 && args[0] == "pass":
 		// In the place of a test that is not to be run.
 	default:
@@ -103,8 +107,13 @@ type reporter interface {
 	why(tests []string, text string)
 	// timeout says that there is no time left. No more results follow.
 	timeout()
-	// broken says why something does not compile, for a listing.
-	broken(why string)
+	// missing names modules that are not on this machine. Without a test it says why, and otherwise
+	// what cannot be told for lack of them.
+	missing(test string, modules []missing)
+	// usesGone has complaints about tests that use what the provider no longer has.
+	usesGone(text string)
+	// broken says that something does not compile, for a listing.
+	broken(broken)
 	alone(alone)
 	seen(seen)
 }
@@ -157,8 +166,21 @@ func (r *jsonReport) why(tests []string, text string) {
 		r.emit("why", map[string]any{"tests": tests, "text": text})
 	}
 }
-func (r *jsonReport) timeout()          { r.emit("timeout", nil) }
-func (r *jsonReport) broken(why string) { r.emit("broken", map[string]any{"text": why}) }
+func (r *jsonReport) timeout()         { r.emit("timeout", nil) }
+func (r *jsonReport) note(text string) { r.emit("note", map[string]any{"text": text}) }
+func (r *jsonReport) missing(test string, modules []missing) {
+	all := []map[string]any{}
+	for _, m := range modules {
+		all = append(all, map[string]any{"module": m.module, "version": m.version,
+			"reason": orNull(m.reason)})
+	}
+	r.emit("missing", map[string]any{"test": orNull(test), "modules": all})
+}
+func (r *jsonReport) usesGone(text string) { r.emit("uses_gone", map[string]any{"text": text}) }
+func (r *jsonReport) broken(b broken) {
+	r.emit("broken", map[string]any{"text": b.text, "compiles": b.compiles,
+		"tests_unknown": b.testsUnknown, "alone": orNull(b.alone)})
+}
 func (r *jsonReport) alone(a alone) {
 	if a.Outside == nil {
 		a.Outside = []string{}
@@ -167,10 +189,18 @@ func (r *jsonReport) alone(a alone) {
 		"vendor_differs": a.VendorDiffers})
 }
 
+// orNull is null in JSON for an empty text.
+func orNull(text string) any {
+	if text == "" {
+		return nil
+	}
+	return text
+}
+
 func (r *jsonReport) seen(s seen) {
 	list := func(texts []string) []string { return append([]string{}, texts...) }
 	r.emit("seen", map[string]any{"ignored": list(s.ignored), "left_out": list(s.leftOut),
-		"hopeless": list(s.hopeless), "reaches_provider": s.reachesProvider})
+		"nested": list(s.nested), "hopeless": list(s.hopeless), "reaches_provider": s.reachesProvider})
 }
 
 func adapter(args []string) {
@@ -207,15 +237,18 @@ func adapter(args []string) {
 		log:      os.Stderr,
 		verbose:  true,
 	}
-	noFlags(s.log, s.command, s.env)
+	if text := noFlags(s.command, s.env); text != "" {
+		report.note(text)
+	}
 	limit := time.Duration(seconds) * time.Second
 	if mode == "fetch" {
 		// Whoever started this ends it if it takes too long.
 		s.limit = 0
 		err = s.prepared(func(s *suite) error {
-			s.fetch()
+			found := func(m missing) { report.missing("", []missing{m}) }
+			s.fetch(found)
 			if s.AskAlone || s.Base != nil && s.Base.Answer == yes {
-				s.fetchAlone()
+				s.fetchAlone(found)
 			}
 			return nil
 		})
@@ -235,15 +268,17 @@ func adapter(args []string) {
 }
 
 // noFlags says that flags for all go commands, from the environment or stored by "go env -w", do
-// not count.
-func noFlags(log io.Writer, command string, env []string) {
+// not count, if there are any.
+func noFlags(command string, env []string) string {
 	cmd := exec.Command(command, "env", "GOFLAGS")
 	cmd.Dir, cmd.Env = "/", env
 	out, err := cmd.Output()
-	if flags := strings.TrimSpace(string(out)); err == nil && flags != "" {
-		fmt.Fprintf(log, "GOFLAGS (%s) is not used. Build tags are set by build_tags in the "+
-			"table go of the realm.\n", flags)
+	flags := strings.TrimSpace(string(out))
+	if err != nil || flags == "" {
+		return ""
 	}
+	return fmt.Sprintf("GOFLAGS (%s) is not used. Build tags are set by build_tags in the table go "+
+		"of the realm.", flags)
 }
 
 // lookup finds a variable. The last one counts, as for a program that is started with them.

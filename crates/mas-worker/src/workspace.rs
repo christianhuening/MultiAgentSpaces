@@ -1,7 +1,7 @@
 //! What an agent leaves in its workspace, and getting rid of it. All functions but [`ignored`]
 //! block.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io::{self, BufRead, Read};
 use std::path::{Component, Path, PathBuf};
@@ -10,11 +10,17 @@ use std::process::Stdio;
 use mas_trust::Digest;
 use tempfile::TempDir;
 
-use crate::secrets::contains;
+use crate::secrets::{clip, contains};
 
 const GO_WORK: &str = "go.work";
 /// What is wrong with one that nobody else can use.
 const LEADS_OUT: &str = "it leads out of the repository";
+/// What is said about whatever is put into a directory that was empty.
+const SUBMODULE: &str = "a submodule, which no patch changes";
+
+/// How many submodules an agent is told by name, and how much of the path of each.
+const NAMED: usize = 3;
+const MAX_PATH: usize = 200;
 
 /// Editor swap files: vim's `.name.swp` (`.swo`, ... down to `.swa`), emacs' lock `.#name`
 /// and auto-save `#name#`.
@@ -105,6 +111,11 @@ pub(crate) struct Contents {
     junk: BTreeMap<PathBuf, &'static str>,
     /// Files and directories, relative to the workspace and with `/`.
     paths: HashSet<String>,
+    /// Those of the directories that are empty. In a new clone these are the submodules, as git
+    /// has no others.
+    empty: BTreeSet<String>,
+    /// Whether there are symbolic links.
+    has_links: bool,
 }
 
 impl Contents {
@@ -119,6 +130,48 @@ impl Contents {
             .find(|(at, _)| self.paths.contains(&path[..*at]));
         Some(known.map_or(path, |(at, _)| &path[at + 1..]))
     }
+
+    /// What an agent has to know if these are the contents of its new clone: a patch that does not
+    /// respect it cannot be made, and all the work was in vain.
+    pub(crate) fn about(&self) -> Vec<String> {
+        let mut about = Vec::new();
+        let mut named = self.empty.iter().take(NAMED).map(|s| clip(s, MAX_PATH));
+        if let Some(first) = named.next() {
+            let named: Vec<_> = [first].into_iter().chain(named).collect();
+            let more = match self.empty.len() - named.len() {
+                0 => String::new(),
+                n => format!(" and {n} more"),
+            };
+            let (named, submodules) = (named.join(", "), self.empty.len());
+            let (s, are, their) = match submodules {
+                1 => ("", "is", "its"),
+                _ => ("s", "are", "their"),
+            };
+            about.push(format!(
+                "The submodule{s} {named}{more} {are} empty here and where your patch is tested. A \
+                 patch cannot change that nor {their} version, so do without."
+            ));
+        }
+        if self.has_links {
+            about.push(
+                "This repository has symbolic links. A patch cannot add or change one, nor delete \
+                 or move what one leads to. If the task takes that, say so in your summary."
+                    .into(),
+            );
+        }
+        about
+    }
+
+    /// The submodule that a path is in, if these are the contents of a new clone.
+    fn submodule_of(&self, path: &str) -> Option<&str> {
+        let mut dirs = path.match_indices('/').map(|(at, _)| &path[..at]);
+        dirs.find_map(|dir| self.empty.get(dir).map(String::as_str))
+    }
+}
+
+/// Where something is in the workspace, if that can be said.
+fn relative<'a>(workspace: &Path, path: &'a Path) -> Option<&'a str> {
+    path.strip_prefix(workspace).ok()?.to_str()
 }
 
 /// Lists a workspace.
@@ -126,12 +179,16 @@ pub(crate) fn contents(workspace: &Path) -> io::Result<Contents> {
     let mut found = Contents::default();
     let mut dirs = vec![workspace.to_owned()];
     while let Some(dir) = dirs.pop() {
+        let mut is_empty = dir != workspace;
         for entry in fs::read_dir(&dir)? {
+            is_empty = false;
             let entry = entry?;
             let name = entry.file_name();
             let name = name.to_string_lossy();
             // Does not follow symbolic links.
-            let is_dir = entry.file_type()?.is_dir();
+            let file_type = entry.file_type()?;
+            let is_dir = file_type.is_dir();
+            found.has_links |= file_type.is_symlink();
             let path = entry.path();
             if name == ".git" {
                 if dir != workspace {
@@ -140,14 +197,17 @@ pub(crate) fn contents(workspace: &Path) -> io::Result<Contents> {
                 continue;
             }
             // Patches with other paths are refused.
-            if let Some(relative) = path.strip_prefix(workspace).ok().and_then(Path::to_str) {
-                found.paths.insert(relative.to_owned());
+            if let Some(path) = relative(workspace, &path) {
+                found.paths.insert(path.to_owned());
             }
             if is_dir {
                 dirs.push(path);
             } else if is_swap(&name) {
                 found.junk.insert(path, "an editor's swap file");
             }
+        }
+        if let Some(dir) = relative(workspace, &dir).filter(|_| is_empty) {
+            found.empty.insert(dir.to_owned());
         }
     }
     Ok(found)
@@ -173,6 +233,8 @@ pub(crate) struct LeftOut {
 /// Deletes the junk that was not there at the beginning, and tells what that was. `in_go` is what
 /// [`go_leftovers`] found at the beginning, if the repository is in Go: only then is anything
 /// taken for something that the go command has left.
+///
+/// What is new in a submodule stays, as git does not look there, but it is told once for each.
 pub(crate) fn remove_junk(
     workspace: &Path,
     before: &Contents,
@@ -183,6 +245,11 @@ pub(crate) fn remove_junk(
     }
     let now = contents(workspace)?;
     let mut left_out = Vec::new();
+    let mut submodules: BTreeSet<&str> = now
+        .paths
+        .iter()
+        .filter_map(|path| before.submodule_of(path))
+        .collect();
     for (path, what) in &now.junk {
         if before.junk.contains_key(path) {
             continue;
@@ -193,13 +260,21 @@ pub(crate) fn remove_junk(
             fs::remove_file(path)?;
         }
         let relative = path.strip_prefix(workspace).unwrap_or(path);
+        if let Some(submodule) = before.submodule_of(&relative.to_string_lossy()) {
+            submodules.insert(submodule);
+            continue;
+        }
         left_out.push(LeftOut {
             path: relative.to_string_lossy().into_owned(),
             what,
         });
     }
     if let Some(known) = in_go {
-        let is_new = |path: &str| now.paths.contains(path) && !before.paths.contains(path);
+        let is_new = |path: &str| {
+            now.paths.contains(path)
+                && !before.paths.contains(path)
+                && before.submodule_of(path).is_none()
+        };
         for path in now.paths.iter().filter(|path| is_new(path)) {
             // What cannot be read stays, for git to complain about.
             let Ok(Some((what, digest))) = go_leftover(workspace, path) else {
@@ -221,6 +296,10 @@ pub(crate) fn remove_junk(
             }
         }
     }
+    left_out.extend(submodules.into_iter().map(|path| LeftOut {
+        path: path.to_owned(),
+        what: SUBMODULE,
+    }));
     left_out.sort();
     Ok(left_out)
 }
@@ -329,6 +408,48 @@ mod tests {
         assert!(!path("sub/.git").exists());
     }
 
+    /// git has nothing else in a new clone that is empty.
+    #[test]
+    fn what_is_put_into_a_submodule_is_told() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        for sub in ["hack/common", "sub/untouched", "sub/gone", "sub/linked"] {
+            fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        write(dir, &[(".git/HEAD", b""), ("a.go", b"package a\n")]);
+        let before = contents(dir).unwrap();
+        assert_eq!(remove_junk(dir, &before, None).unwrap(), []);
+        // As `git submodule update` does it, with another in there.
+        write(
+            dir,
+            &[
+                ("hack/common/.git", b"gitdir: ../../.git/modules/common\n"),
+                ("hack/common/Taskfile.yaml", b"tasks\n"),
+                ("hack/common/tool", PROGRAM),
+                ("hack/common/deep/.git/HEAD", b""),
+                ("hack/common/.x.swp", b""),
+                ("a/.git/HEAD", b""),
+            ],
+        );
+        fs::remove_dir(dir.join("sub/gone")).unwrap();
+        fs::remove_dir(dir.join("sub/linked")).unwrap();
+        std::os::unix::fs::symlink("..", dir.join("sub/linked")).unwrap();
+        let left_out = remove_junk(dir, &before, Some(&HashSet::new())).unwrap();
+        let said: Vec<_> = left_out.iter().map(|l| (&*l.path, l.what)).collect();
+        assert_eq!(
+            said,
+            [
+                ("a/.git", "a repository of its own"),
+                ("hack/common", SUBMODULE)
+            ]
+        );
+        // With the one git would take it for a new version.
+        for gone in ["hack/common/.git", "hack/common/deep/.git"] {
+            assert!(!dir.join(gone).exists(), "{gone}");
+        }
+        assert!(dir.join("hack/common/Taskfile.yaml").exists());
+    }
+
     const PROGRAM: &[u8] = b"\x7fELF...\xff Go buildinf:\x08\x02...";
     const COVERAGE: &[u8] = b"mode: set\nexample.com/x/y.go:3.24,5.2 1 0\n";
     const OUTSIDE: &[u8] = b"go 1.24\n\nuse (\n\t.\n\t../../fixture\n)\n";
@@ -417,6 +538,27 @@ mod tests {
         for path in ["data/a", "data/b", "data/copy"] {
             assert!(dir.join(path).exists(), "{path}");
         }
+    }
+
+    /// Only of what there is, as every sentence more is one that an agent may overlook.
+    #[cfg(unix)]
+    #[test]
+    fn an_agent_is_told_what_a_patch_cannot_do_here() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let told = || contents(dir).unwrap().about();
+        write(dir, &[(".git/HEAD", b""), ("a", b"")]);
+        assert!(told().is_empty());
+        std::os::unix::fs::symlink("a", dir.join("b")).unwrap();
+        assert!(told().len() == 1 && told()[0].contains("symbolic links"));
+        fs::remove_file(dir.join("b")).unwrap();
+        fs::create_dir_all(dir.join("hack/common")).unwrap();
+        assert!(told().len() == 1 && told()[0].starts_with("The submodule hack/common is"));
+        for name in ["a1", "b1", "c1", "d1"] {
+            fs::create_dir(dir.join(name)).unwrap();
+        }
+        let text = "The submodules a1, b1, c1 and 2 more are empty here";
+        assert!(told()[0].starts_with(text), "{:?}", told());
     }
 
     /// Nobody writes to the other end of a FIFO, and a directory cannot be removed as a file.

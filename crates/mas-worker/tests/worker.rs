@@ -912,14 +912,87 @@ class Environment(unittest.TestCase):
             async move { worker.work_one(wait, &token()).await.unwrap() }
         };
         let read = || std::fs::read_to_string(&noted).unwrap();
-        // The worker runs the tests itself, with the old behaviour and without.
+        // The worker runs the tests itself, without the old behaviour.
         assert!(matches!(work("").await, Outcome::Failed { .. }));
-        assert_eq!(read(), format!("{seen}\n").repeat(2));
+        assert_eq!(read(), format!("{seen}\n"));
         let script = "echo \"$KUBECONFIG\" > \"$NOTED\"; echo x > notes.txt";
         let outcome = work(script).await;
         assert!(matches!(outcome, Outcome::Patched { .. }), "{outcome:?}");
         assert_eq!(read(), format!("{seen}\n"));
     }
+}
+
+/// The program that runs the tests of a repository in Python lets them have the environment of
+/// whoever starts it, except for what leads to a cluster, whatever an agent has set for itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn tests_in_python_find_nothing_in_the_home_directory_but_packages() {
+    let test = "import json, os, unittest
+try:
+    import package_of_the_person as package
+except ImportError:
+    package = None
+class Environment(unittest.TestCase):
+    def test_it(self):
+        env, home = os.environ, os.path.expanduser('~')
+        names = ['KUBECONFIG', 'KUBERNETES_SERVICE_HOST', 'KUBERNETES_SERVICE_PORT', 'ASSETS', 'OTHER']
+        seen = [env.get(name) for name in names]
+        seen += [os.path.realpath(home), os.listdir(home), package is not None]
+        # Not in the home directory of whoever runs these tests, should this go wrong.
+        if os.path.basename(home).startswith('home-'):
+            os.makedirs(os.path.join(home, '.kube'))
+        with open(env['NOTED'], 'a') as file:
+            file.write(json.dumps(seen) + '\\n')";
+    let edit = format!("cat > tests/test_environment.py <<'EOF'\n{test}\nEOF");
+    let s = Setup::new().await;
+    s.push_script("b", &edit);
+    s.out_task_after_expand("b").await;
+    let noted = s.dir.path().join("noted");
+    let home = s.dir.path().join("home");
+    let as_a_person = format!(
+        "set -e; export HOME='{}' OTHER=theirs
+         export KUBECONFIG=\"$HOME/.kube/config\"
+         export KUBERNETES_SERVICE_HOST=10.0.0.1 KUBERNETES_SERVICE_PORT=443
+         packages=$(python3 -m site --user-site || true)
+         mkdir -p \"$packages\"; touch \"$packages/package_of_the_person.py\" \"$HOME/x\"
+         python3 ../check.py || true
+         test -z \"$(ls .. | grep home)\"; echo x > notes.txt",
+        home.display()
+    );
+    let run = std::fs::canonicalize(s.dir.path()).unwrap();
+    for (script, other, theirs) in [("", None, false), (&*as_a_person, Some("theirs"), true)] {
+        let config = WorkerConfig {
+            test_env: [
+                ("NOTED".to_owned(), noted.display().to_string()),
+                ("ASSETS".to_owned(), "/opt/\"assets\"".to_owned()),
+            ]
+            .into(),
+            ..s.config("bob", shell(script))
+        };
+        let worker = s.worker_with("bob", config);
+        // A failed attempt keeps the task away for a moment.
+        let outcome = worker.work_one(Duration::from_secs(10), &token()).await;
+        let outcome = outcome.unwrap();
+        assert_eq!(
+            matches!(outcome, Outcome::Patched { .. }),
+            theirs,
+            "{outcome}"
+        );
+        let text = std::fs::read_to_string(&noted).unwrap();
+        std::fs::remove_file(&noted).unwrap();
+        // An agent runs them with the old behaviour as well.
+        assert_eq!(text.lines().count(), 1 + usize::from(theirs), "{text}");
+        for line in text.lines() {
+            let seen: Vec<serde_json::Value> = serde_json::from_str(line).unwrap();
+            let expected = serde_json::json!(["/dev/null", null, null, "/opt/\"assets\"", other]);
+            assert_eq!(serde_json::json!(seen[..5]), expected);
+            let home = Path::new(seen[5].as_str().unwrap());
+            assert!(home.starts_with(run.join("runs/bob")), "{home:?}");
+            let name = home.file_name().unwrap().to_str().unwrap();
+            assert!(name.starts_with("home-"), "{home:?}");
+            assert_eq!(seen[6..], [serde_json::json!([]), theirs.into()]);
+        }
+    }
+    assert!(!home.join(".kube").exists());
 }
 
 /// What the go command leaves behind can be something that is wanted elsewhere: here it would
@@ -937,6 +1010,62 @@ async fn nothing_is_taken_for_a_leftover_of_go_in_a_repository_in_python() {
     assert_eq!(
         patch.summary,
         "Left out of the patch: .x.swp (an editor's swap file)."
+    );
+}
+
+/// Many repositories have the scripts of their build in a submodule, and notes for agents under
+/// several names.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repository_may_have_submodules_and_links() {
+    let s = Setup::new().await;
+    let entry = format!("160000,{},hack/common", "1".repeat(40));
+    s.push_script(
+        "b",
+        &format!(
+            "ln -s README.md AGENTS.md; ln -s /etc/hosts hosts; echo read > README.md
+             mkdir -p hack/common; git add -A; git update-index --add --cacheinfo {entry}"
+        ),
+    );
+    s.out_task("b", OpenTo::Owner).await;
+    let script = "set -e; test \"$(cat AGENTS.md)\" = read; echo more >> AGENTS.md
+         test -z \"$(ls hack/common)\"
+         git init -q hack/common; echo x > hack/common/Taskfile.yaml";
+    let agent = MockHarness::from_fn(move |brief, workspace| {
+        // A patch that does not respect that is lost, and the work that it took.
+        for told in [
+            "The submodule hack/common is empty",
+            "This repository has symbolic links. A patch cannot add or change one,",
+        ] {
+            let is_there = brief.constraints.iter().any(|c| c.contains(told));
+            assert!(is_there, "{told}: {brief:?}");
+        }
+        let done = std::process::Command::new("/bin/sh")
+            .args(["-c", script])
+            .current_dir(workspace)
+            .status();
+        assert!(done.unwrap().success());
+        Vec::new()
+    });
+    let outcome = s.worker("bob", agent).work_one(NOW, &token()).await;
+    assert!(
+        matches!(outcome, Ok(Outcome::Patched { .. })),
+        "{outcome:?}"
+    );
+    let patch = &s.all::<Patch>().await[0];
+    assert_eq!(patch.touched, ["README.md"]);
+    let says = "Left out of the patch: hack/common (a submodule, which no patch changes).";
+    assert_eq!(patch.summary, says);
+
+    // Whoever gets the task again is told what was wrong.
+    let s = Setup::new().await;
+    s.out_task("b", OpenTo::Owner).await;
+    let script = "ln -s README.md NOTES.md";
+    let outcome = s.worker("bob", shell(script)).work_one(NOW, &token()).await;
+    assert!(matches!(outcome, Ok(Outcome::Failed { .. })), "{outcome:?}");
+    let why = &s.fail_reasons().await[0];
+    assert!(
+        why.contains("NOTES.md") && why.contains("a patch cannot add"),
+        "{why}"
     );
 }
 

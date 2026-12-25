@@ -1,17 +1,20 @@
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use mas_worker::{Outcome, Worker, WorkerConfig};
 use tokio_util::sync::CancellationToken;
 
-use super::{join, pause, set, Deadline, Ended, Extent, HarnessSpec, WorkDir};
+use super::{join, pause, set, Deadline, Ended, Extent, HarnessSpec};
 use crate::participant::Participant;
 use crate::Result;
 
 /// Works on tasks with the agent that `harness` describes, on the account of the profile's
-/// person.
+/// person. The checkouts are made in `work_dir`, whose path should be short, see
+/// [`WorkerConfig::workspace_root`].
 pub async fn worker(
     p: &Participant,
+    work_dir: &Path,
     harness: &HarnessSpec,
     extent: Extent,
     cancel: &CancellationToken,
@@ -19,7 +22,6 @@ pub async fn worker(
     let deadline = extent.deadline();
     let person = p.person()?;
     let tuning = &p.profile.worker;
-    let work_dir = WorkDir::open(tuning.work_dir.as_deref(), "worker")?;
     let mut secrets = harness.secrets();
     secrets.push(p.profile.token.reveal().to_owned());
     harness.check_budget(tuning.max_budget_usd)?;
@@ -35,7 +37,7 @@ pub async fn worker(
             &p.profile.principal,
             p.key()?,
             &p.profile.realms,
-            work_dir.path(),
+            work_dir,
             harness.default,
         )
     };
@@ -46,6 +48,7 @@ pub async fn worker(
     set(&mut config.renew_interval, tuning.renew_every);
     set(&mut config.poll_interval, tuning.poll);
     set(&mut config.max_wall_clock, tuning.max_wall_clock);
+    set(&mut config.run_timeout, tuning.run_timeout);
     set(&mut config.finish_timeout, tuning.finish_timeout);
     set(&mut config.limit_default, tuning.limit_pause);
     set(&mut config.go, tuning.go.clone());

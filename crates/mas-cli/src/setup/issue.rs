@@ -270,6 +270,25 @@ impl Desk<'_> {
         self.trust.revoked.iter().any(|r| r.key_id == *key)
     }
 
+    /// Lets the hub allow what it had no need to when it was set up, by an older version. What
+    /// it allows besides stays.
+    fn new_rules(&mut self) {
+        let rules = &mut self.server.kernel.rules;
+        let before = rules.len();
+        for rule in standard_rules(DEFAULT_SPACE) {
+            if !rules.contains(&rule) {
+                rules.push(rule);
+            }
+        }
+        if rules.len() > before {
+            self.issued.changes.push(
+                "hub: its permissions have what this version of mas needs besides, such as that a \
+                 merge actor may close what it has raised itself"
+                    .into(),
+            );
+        }
+    }
+
     /// The keys in the trust policy that still sign for somebody.
     fn active(&self, identity: &Identity) -> Vec<&TrustedKey> {
         let Some((role, subject)) = identity.signs_as() else {
@@ -472,6 +491,7 @@ impl Desk<'_> {
         let plans = self.plan(&parts)?;
         let first = self.trust.version == 0;
         let server_before = self.server.clone();
+        self.new_rules();
 
         // The trust policy is written last. If this is interrupted, the next call finds the
         // old one and does the same again with the files that are there.
@@ -878,8 +898,11 @@ const WORKER: &str = "
 # max_budget_usd is for --harness claude: with --harness api a worker that has it does not start.
 # go is where Go is, if it is not in PATH. The tests that the agent runs with ../check/run in
 # repositories in Go get no variable of your shell; what they need of this machine is in test_env.
+# A run of them that takes longer than run_timeout is cut off: give it at least as much as the
+# runner has.
 # [worker]
 # max_wall_clock = \"60m\"
+# run_timeout = \"5m\"
 # max_turns = 100
 # max_budget_usd = 5.0
 # go = \"/usr/local/go/bin/go\"
@@ -891,13 +914,27 @@ const RUNNER: &str = "
 # Tests get no variable of this machine's environment: test_path is their PATH, and test_env has
 # what else they need. A run that takes longer than run_timeout is cut off and shows nothing.
 # For repositories in Go, go is where Go is, if it is not in PATH, and go_env has what it takes to
-# download modules, such as private ones. No secret belongs into either table.
+# download modules, such as private ones. No secret belongs into either table. If a patch needs a
+# version of a module that does not exist, the runner looks again for version_patience, in case it
+# was published a moment ago, and only then counts that against the patch.
 # [runner]
 # run_timeout = \"5m\"
+# version_patience = \"30m\"
 # test_path = \"/usr/local/bin:/usr/bin:/bin\"
 # test_env = { KUBEBUILDER_ASSETS = \"/path/to/assets\" }
 # go = \"/usr/local/go/bin/go\"
 # go_env = { GOPRIVATE = \"git.example.com/group\" }
+";
+
+/// The same for a merge actor and the table `[merge]`.
+const MERGE: &str = "
+# After max_rounds patches that did not pass, a task waits for a person. If the runners have given
+# back what a patch waits for at least stuck_tries times, over a time of stuck_after, a problem says
+# so, with their reason; it holds nothing up and closes itself.
+# [merge]
+# max_rounds = 3
+# stuck_after = \"5m\"
+# stuck_tries = 3
 ";
 
 fn to_toml(identity: &Identity, profile: &Profile) -> Result<String> {
@@ -908,6 +945,7 @@ fn to_toml(identity: &Identity, profile: &Profile) -> Result<String> {
     match identity {
         Identity::Agent(_) if profile.worker == WorkerTuning::default() => text.push_str(WORKER),
         Identity::Runner if profile.runner == RunnerTuning::default() => text.push_str(RUNNER),
+        Identity::Merge(_) if profile.merge == MergeTuning::default() => text.push_str(MERGE),
         _ => {}
     }
     Ok(text)

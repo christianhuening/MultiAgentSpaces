@@ -5,7 +5,8 @@
 The working directory is the checkout under test; imports resolve as with
 "python3 -B -m unittest discover -s <test directory>". Standard output is a pipe to the
 runner and carries the report, one JSON object per line, each with the token read from
-standard input. Before any code under test is imported, the pipe is moved to another
+standard input. A directory "home" beside this file is the tests' home directory, unless they
+have been given another. Before any code under test is imported, the pipe is moved to another
 descriptor and standard output is pointed at standard error, so whatever that code prints
 ends up in the log.
 
@@ -16,6 +17,7 @@ what it replaced.
 
 import json
 import os
+import site
 import sys
 import traceback
 import unittest
@@ -134,6 +136,16 @@ class Result(unittest.TestResult):
             self.addError(test, err)
 
 
+def move_out():
+    """Keeps from tests what the user has in the home directory, such as access to a cluster."""
+    given = os.environ
+    # Except for modules, which programs started by tests find as they do without this.
+    given.setdefault("PYTHONUSERBASE", site.getuserbase())
+    here = os.path.dirname(os.path.abspath(__file__))
+    given.setdefault("HOME", os.path.join(here, "home"))
+    given.setdefault("KUBECONFIG", os.devnull)
+
+
 def main():
     mode, test_dir = sys.argv[1:]
     token = sys.stdin.readline().strip()
@@ -154,6 +166,7 @@ def main():
         while line:
             line = line[write(report, line):]
 
+    move_out()
     parts = machinery()
     sys.argv = [test_dir]
     sys.path.insert(0, os.getcwd())

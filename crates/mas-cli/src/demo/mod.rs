@@ -72,7 +72,7 @@ pub async fn run(args: Demo, verbose: bool) -> Result<End> {
     let cancel = crate::stop_token(false)?;
     // For everything temporary, so that it is found after a crash. The world is in there as
     // well unless it was given a place.
-    let scratch = WorkDir::open(None, "demo")?;
+    let scratch = WorkDir::open(None)?;
     let _ = tempfile::env::override_temp_dir(scratch.path());
     let code = Toolchain::find(args.language.into(), scratch.path()).await?;
     let (given, keep) = (args.dir.clone(), args.keep);

@@ -485,7 +485,12 @@ impl Fit<'_> {
     /// Tests that failed here and did not pass in `green`.
     fn failing_not_passed_by(&self, green: &Fit) -> Vec<String> {
         let passed = ids(&green.run.passed_tests);
-        let failed = ids(&self.run.failed_tests);
+        let mut failed = ids(&self.run.failed_tests);
+        // This only says why others failed, which are there themselves. A run that has nothing
+        // else shows nothing.
+        if failed.len() > 1 {
+            failed.remove(TestExecution::TESTS_USE_WHAT_IS_GONE);
+        }
         failed.difference(&passed).map(|t| t.to_string()).collect()
     }
 }

@@ -6,13 +6,13 @@ use std::path::{Path, PathBuf};
 use mas_trust::{KitManifest, OracleClass, Verifier};
 use mas_vocab::kinds::TestKit;
 use mas_vocab::{
-    out_kind, pack_dir, scan_pages, tree_digest, BlobStore, Framework, Kind, KitSelector,
-    TestFiles, TreeError, Typed,
+    copy_checkout, out_kind, pack_dir, scan_pages, tree_digest, BlobStore, Framework, Kind,
+    KitSelector, Missing, TestFiles, TreeError, Typed,
 };
 use serde::Serialize;
 
 use crate::actors::WorkDir;
-use crate::checkout::{files_below, Checkout};
+use crate::checkout::{about_missing, files_below, Checkout};
 use crate::moves::OwnRealm;
 use crate::participant::Participant;
 use crate::rehearsal::{is_about_the_module, rehearse, Rehearsal, ENVIRONMENT};
@@ -91,16 +91,17 @@ pub async fn publish(p: &Participant, source: &KitSource) -> Result<Published> {
 
     // Both are removed when dropped.
     let (scratch, head);
-    let checkout = match &source.against {
+    let tree = |e: TreeError| Error::new(e.to_string());
+    let (checkout, missing) = match &source.against {
         Some(dir) => {
-            scratch = WorkDir::open(None, "checkout")?;
+            scratch = WorkDir::open(None)?;
             let checkout = scratch.path().join("checkout");
-            copy_checkout(dir, &checkout)?;
-            checkout
+            let missing = copy_checkout(dir, &checkout).map_err(tree)?;
+            (checkout, missing)
         }
         None => {
             head = Checkout::of(&realm.repo_url, &realm.branch).await?;
-            head.root().to_owned()
+            (head.root().to_owned(), head.missing.clone())
         }
     };
     check_modules(&source.dir, &tests, &checkout)?;
@@ -117,7 +118,6 @@ pub async fn publish(p: &Participant, source: &KitSource) -> Result<Published> {
         )));
     }
 
-    let tree = |e: mas_vocab::TreeError| Error::new(e.to_string());
     let archive = pack_dir(&source.dir).map_err(tree)?;
     let archive = p.blobs().put(&archive).await?;
     let manifest = KitManifest {
@@ -144,13 +144,30 @@ pub async fn publish(p: &Participant, source: &KitSource) -> Result<Published> {
         }
     }
 
+    let mut warnings = unlikely(source, &rehearsal, &hint);
+    warnings.extend(about_missing(&missed(missing, source, &rehearsal)));
     Ok(Published {
         digest: kit.digest.to_string(),
         id,
         created: out.created,
-        warnings: unlikely(source, &rehearsal, &hint),
+        warnings,
         rehearsal,
     })
+}
+
+/// What the tests may have failed for want of. If they are to fail as long as nothing is changed,
+/// that is only what they have named themselves.
+fn missed(mut missing: Missing, source: &KitSource, rehearsal: &Rehearsal) -> Missing {
+    let to_pass = source.role == KitRole::OldShape || source.against.is_some();
+    let said = rehearsal.reasons.iter().map(|reason| &*reason.text);
+    let said: Vec<&str> = said.chain(rehearsal.does_not_compile.as_deref()).collect();
+    let is_missed = |path: &str| {
+        let is_named = || said.iter().any(|text| text.contains(path));
+        !rehearsal.failed.is_empty() && (to_pass || is_named())
+    };
+    missing.submodules.retain(|path| is_missed(path));
+    missing.links.retain(|link| is_missed(&link.path));
+    missing
 }
 
 /// What a kit should not have done in rehearsal. `hint` says which directory may be meant.
@@ -363,30 +380,4 @@ fn meant_instead(kit: &Path, tests: &TestFiles, checkout: &Path) -> Result<Optio
         }
     }
     Ok(None)
-}
-
-/// Copies a working tree without its repository.
-fn copy_checkout(from: &Path, to: &Path) -> Result<()> {
-    let mut left = vec![(from.to_owned(), to.to_owned())];
-    while let Some((from, to)) = left.pop() {
-        std::fs::create_dir_all(&to).map_err(Error::io(&to))?;
-        for entry in std::fs::read_dir(&from).map_err(Error::io(&from))? {
-            let entry = entry.map_err(Error::io(&from))?;
-            let (path, name) = (entry.path(), entry.file_name());
-            let kind = entry.file_type().map_err(Error::io(&path))?;
-            if name == ".git" || name == "__pycache__" {
-                continue;
-            } else if kind.is_dir() {
-                left.push((path, to.join(name)));
-            } else if kind.is_file() {
-                std::fs::copy(&path, to.join(name)).map_err(Error::io(&path))?;
-            } else {
-                return Err(Error::new(format!(
-                    "{} is neither a file nor a directory",
-                    path.display()
-                )));
-            }
-        }
-    }
-    Ok(())
 }

@@ -7,19 +7,21 @@ use std::time::Duration;
 use mas_core::{Claimed, Constraint, MetaKey, Range, Space, SpaceError, Stored, Template, Value};
 use mas_trust::{
     evaluate_with, forbidden_paths, is_patch_author_admitted, Admission, Digest, KeyPair,
-    PublicKey, TestResult, VerifiedStatement, Verifier,
+    PublicKey, VerifiedStatement, Verifier,
 };
 use mas_vocab::kinds::{self, VerifyRequest};
 use mas_vocab::{
-    written_by_owner, BlobError, BlobStore, Candidate, CommitId, Git, GitError, Kind, RepoUrl,
-    Typed,
+    written_by_owner, BlobError, BlobStore, Candidate, CommitId, Framework, Git, GitError, Kind,
+    RepoUrl, TestBehindLink, TestFiles, Typed,
 };
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{reason, Checkpoint, Halt, Outcome};
+use crate::evidence::Gathered;
 use crate::rules::Rules;
 use crate::settle::cut;
+use crate::waiting::Waiting;
 use crate::{MergeConfig, MergeError, Report};
 
 /// Most patches considered for one claim.
@@ -74,6 +76,7 @@ pub struct MergeActor<S, B> {
     deferred: Mutex<HashMap<u64, Instant>>,
     /// Commits known to be in the history of others, as repository, head and commit.
     pub(crate) contained: Mutex<HashSet<(RepoUrl, CommitId, CommitId)>>,
+    pub(crate) waiting: Mutex<Waiting>,
     hook: Option<Hook>,
 }
 
@@ -92,6 +95,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             verifier: Mutex::new(None),
             deferred: Mutex::new(HashMap::new()),
             contained: Mutex::new(HashSet::new()),
+            waiting: Mutex::default(),
             hook: None,
         }
     }
@@ -209,10 +213,20 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         let outcome = self
             .under_lease(&claimed, cancel, self.handle(&claimed))
             .await?;
+        self.decided(claimed.id(), &outcome, cancel).await;
         Ok(Some(Report {
             patch: claimed.id(),
             outcome,
         }))
+    }
+
+    /// Once a patch is decided on, nobody waits for what was still to be run for it.
+    pub(crate) async fn decided(&self, patch: u64, outcome: &Outcome, cancel: &CancellationToken) {
+        if matches!(outcome, Outcome::Merged { .. } | Outcome::Rejected { .. }) {
+            if let Some(Err(e)) = hurry(cancel, self.waits_no_more(patch)).await {
+                tracing::debug!(patch, "the next pass closes what is over: {e}");
+            }
+        }
     }
 
     /// Runs `work` while renewing the lease, and gives the patch back if it was not
@@ -440,7 +454,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             patch
                 .verify(&rules.verifier)
                 .map_err(|e| Halt::reject(reason::BAD_SIGNATURE, e))?;
-            self.admit(&rules, &patch, &candidate.touched).await?;
+            self.admit(&rules, &patch, &candidate).await?;
             let plan = self.plan(&rules, &patch, &candidate.commit, false).await?;
             if !published {
                 self.bounded(self.git.publish(&candidate)).await?;
@@ -450,24 +464,40 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
 
             // Whatever comes after this revision wakes the wait below.
             let seen = self.space.scan(&any, 0).await?.rev;
-            let found = self.gather(&rules, plan.questions()).await?;
+            let evaluate = |found: &Gathered<'_>| {
+                found.unproven.is_empty().then(|| {
+                    let (policy, extra) = (&rules.policy, &plan.extra);
+                    evaluate_with(policy, extra, &plan.context, &found.statements())
+                })
+            };
+            // Before a patch is blamed for a test that did not pass, the same is run without
+            // the patch. All that is read together: what is new in one run can make another
+            // one out of date, so that it has to be done again.
+            let mut without = Vec::new();
+            let (found, controls, evaluation) = loop {
+                let (found, controls) = self.gather(&rules, plan.questions(), &without).await?;
+                let evaluation = evaluate(&found);
+                let mut more = match &evaluation {
+                    Some(e) if !e.satisfied && e.blocked.is_none() => {
+                        self.controls(&rules, &patch, &plan, &found)
+                    }
+                    _ => Vec::new(),
+                };
+                more.retain(|control| !without.contains(control));
+                if more.is_empty() {
+                    break (found, controls, evaluation);
+                }
+                drop((found, controls));
+                without.extend(more);
+            };
+            self.wait_for(&rules, &patch, patch.id(), false, [&found, &controls])
+                .await?;
+            if let Some(halt) = self.quarrel(&rules, &found, &controls).await? {
+                return Err(halt);
+            }
             if let Some(halt) = self.hopeless(&rules, &patch, &plan, &found).await? {
                 return Err(halt);
             }
-            let evaluation = found.unproven.is_empty().then(|| {
-                let (policy, extra) = (&rules.policy, &plan.extra);
-                evaluate_with(policy, extra, &plan.context, &found.statements())
-            });
-            // Before a patch is blamed for a test that did not pass, the same is run without
-            // the patch.
-            let controls = match &evaluation {
-                Some(e) if !e.satisfied && e.blocked.is_none() => {
-                    self.controls(&rules, &patch, &plan, &found)
-                }
-                _ => Vec::new(),
-            };
-            let controls = controls.iter().map(|request| (request, TestResult::Passed));
-            let controls = self.gather(&rules, controls.collect()).await?;
             for (request, useless) in found.unproven.iter().chain(&controls.unproven) {
                 let question = ((*request).clone(), *useless);
                 if !asked.contains(&question) {
@@ -487,7 +517,8 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
                 }
                 if !evaluation.satisfied {
                     let why = evaluation.explain();
-                    return Err(self.blame(&rules, &plan, &found, &controls, why).await?);
+                    let blame = self.blame(&rules, &patch, &plan, &found, &controls, why);
+                    return Err(blame.await?);
                 }
                 let intent = self
                     .decide(
@@ -615,9 +646,23 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         &self,
         rules: &Rules,
         patch: &Typed<kinds::Patch>,
-        touched: &[String],
+        candidate: &Candidate,
     ) -> Result<(), Halt> {
-        let forbidden = forbidden_paths(&rules.policy, touched)?;
+        let touched = &candidate.touched;
+        let mut forbidden = forbidden_paths(&rules.policy, touched)?;
+        let (realm, dir) = (&rules.realm, rules.realm.test_dir.clone());
+        // No runner takes a realm whose tests are not like that.
+        let tests = Framework::named(&realm.framework)
+            .and_then(|framework| TestFiles::new(framework, dir).ok());
+        let behind = tests.map(|tests| candidate.tests_behind_links(&tests));
+        let behind = behind.transpose();
+        let behind = behind.map_err(|e| Halt::reject(reason::DOES_NOT_APPLY, e))?;
+        for changed in behind.into_iter().flatten() {
+            let TestBehindLink { test, file } = changed;
+            if !forbidden_paths(&rules.policy, &[&test])?.is_empty() {
+                forbidden.push(format!("{test}, where a symbolic link leads to {file}"));
+            }
+        }
         if !forbidden.is_empty() {
             let detail = format!("the policy forbids touching {}", forbidden.join(", "));
             return Err(Halt::reject(reason::FORBIDDEN_PATH, detail));

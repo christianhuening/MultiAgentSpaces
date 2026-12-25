@@ -3,14 +3,14 @@
 use std::path::Path;
 
 use mas_trust::KeyPair;
-use mas_vocab::kinds::Problem as ProblemTuple;
-use mas_vocab::Typed;
+use mas_vocab::kinds::{IssueState, Problem as ProblemTuple};
+use mas_vocab::{is_passing, Typed};
 use serde_json::json;
 
 use super::args::{self, Command, Doctor, Global, HarnessKind, Kit, Problem, Propose};
 use super::{with_scratch, End, Output};
-use crate::contracts::{self, Draft};
-use crate::doctor::{self, Agent, Finding};
+use crate::contracts::{self, Consumers, Draft};
+use crate::doctor::{self, Agent, Check, Finding, News};
 use crate::files::check_private;
 use crate::kits::{self, KitRole, KitSource};
 use crate::rehearsal::{is_about_the_module, LINES};
@@ -80,7 +80,8 @@ pub(super) async fn run(global: &Global, command: Command, out: &Output) -> Resu
                 against,
             };
             let p = global.participant()?;
-            let kit = with_scratch("kit", kits::publish(&p, &source)).await?;
+            let place = p.profile.runner.work_dir.as_deref();
+            let kit = with_scratch("kit", place, kits::publish(&p, &source)).await?;
             for line in &kit.warnings {
                 tracing::warn!("{line}");
             }
@@ -282,6 +283,9 @@ fn describe_applied(applied: &Applied, whole: bool) -> String {
     for line in &applied.left {
         text.push_str(&format!("left      {line}\n"));
     }
+    for line in &applied.hints {
+        text.push_str(&format!("hint      {line}\n"));
+    }
     let changed = applied.done.iter().filter(|c| c.changed).count();
     text.push_str(&match changed {
         0 => "nothing to change; ".to_owned(),
@@ -299,6 +303,19 @@ fn describe_applied(applied: &Applied, whole: bool) -> String {
     text
 }
 
+fn describe_check(check: &Check) -> String {
+    let mark = match check.finding {
+        Finding::Ok => "ok",
+        Finding::Warning => "WARNING",
+        Finding::Failed => "FAILED",
+    };
+    let mut text = format!("{mark:<8} {}: {}", check.what, check.detail);
+    if let Some(output) = &check.output {
+        text.push_str(&format!("\n{}", indented(output, "         | ")));
+    }
+    text
+}
+
 async fn run_doctor(global: &Global, a: Doctor, out: &Output) -> Result<End> {
     let agent = match a.harness {
         HarnessKind::Claude => Agent::Claude(a.claude_bin),
@@ -306,28 +323,28 @@ async fn run_doctor(global: &Global, a: Doctor, out: &Output) -> Result<End> {
         HarnessKind::Command => Agent::Command,
     };
     let p = global.participant()?;
-    let look = async { Ok(doctor::examine(&p, &agent).await) };
-    let report = with_scratch("doctor", look).await?;
+    // Nobody reads any more if this fails.
+    let mut shown = Ok(());
+    let mut tell = |news: News<'_>| {
+        if !out.json && shown.is_ok() {
+            shown = out.text(&match news {
+                News::Begins(what) => format!("running  {what}"),
+                News::Done(check) => describe_check(check),
+            });
+        }
+    };
+    let place = p.profile.runner.work_dir.as_deref();
+    let look = async { Ok(doctor::examine(&p, &agent, &mut tell).await) };
+    let report = with_scratch("doctor", place, look).await?;
+    shown?;
     let healthy = report.is_healthy();
     let json = json!({ "healthy": healthy, "checks": report.checks });
     out.show(&json, || {
-        let mut text = String::new();
-        for check in &report.checks {
-            let mark = match check.finding {
-                Finding::Ok => "ok",
-                Finding::Warning => "WARNING",
-                Finding::Failed => "FAILED",
-            };
-            text.push_str(&format!("{mark:<8} {}: {}\n", check.what, check.detail));
-            if let Some(output) = &check.output {
-                text.push_str(&format!("{}\n", indented(output, "         | ")));
-            }
-        }
-        text.push_str(match healthy {
+        match healthy {
             true => "Everything is in place.",
             false => "Something has to be mended first.",
-        });
-        text
+        }
+        .into()
     })?;
     Ok(if healthy { End::Done } else { End::No })
 }
@@ -356,15 +373,16 @@ async fn propose(global: &Global, a: Propose, out: &Output) -> Result<()> {
         _ => return Err(Error::new("give a FILE, or --contract and --new")),
     };
     let change = &proposal.change;
-    let mut in_go = contracts::consumers_in_go(&p, &change.contract).await?;
-    in_go.retain(|realm| *realm != change.realm);
+    contracts::check_kits(&p, change).await?;
+    let consumers = contracts::consumers(&p, &change.contract, &change.realm).await?;
+    let tests_of_consumers = tests_of_consumers(&change.contract, &consumers);
     if let Some(path) = a.draft {
         proposal.save(&path, &p.profile.space)?;
         return out.show(&json!({ "draft": path }), || {
             format!(
                 "nothing is proposed yet. Edit {0} as you like, then: mas propose {0}{1}",
                 path.display(),
-                tests_of_consumers(&in_go)
+                tests_of_consumers
             )
         });
     }
@@ -375,30 +393,85 @@ async fn propose(global: &Global, a: Propose, out: &Output) -> Result<()> {
              expect the old behaviour, change them by hand on its main branch once its first patch \
              has merged and before the removal: patches may not touch them, and the removal cannot \
              pass them{}",
-            change.contract,
-            change.from,
-            change.to,
-            commit.rev,
-            change.realm,
-            tests_of_consumers(&in_go)
+            change.contract, change.from, change.to, commit.rev, change.realm, tests_of_consumers
         )
     })
 }
 
-/// What the owners of consumers in Go may have to do by hand, and when.
-fn tests_of_consumers(in_go: &[String]) -> String {
-    if in_go.is_empty() {
+/// What the owners of consumers may have to do by hand, and when.
+fn tests_of_consumers(contract: &str, consumers: &Consumers) -> String {
+    let Consumers { all, in_go } = consumers;
+    if all.is_empty() {
         return String::new();
     }
+    let go = match in_go.is_empty() {
+        true => "",
+        false => {
+            ". In Go, a test that names it, such as a field of a struct, does not even compile once \
+             it is gone"
+        }
+    };
+    let raise = match in_go.is_empty() {
+        true => String::new(),
+        false => {
+            " (in Go, raises the version of the provider in go.mod to that patch first)".into()
+        }
+    };
     format!(
-        "\nIn Go, a test that names what is to go, such as a field of a struct, does not compile \
-         once it is gone, and no agent may change it. For {}, the owners best see now that their \
-         tests do without that. Where one cannot, a problem will say so once the first patch of \
-         the provider has merged. Then its owner raises the version of the provider in go.mod to \
-         that patch, where old and new are both there, changes the test, pushes both to the main \
-         branch and closes the problem",
-        in_go.join(" and ")
+        "\nTests of the consumers may use what is to go, too: in their code, or in test data such as \
+         JSON and YAML files. No agent may change either{go}. For {}, the owners best see now that \
+         their tests do without that. Where some do not, a problem will say so once the first patch \
+         of the provider has merged, where old and new are both there. Then the owner changes them by \
+         hand{raise}, pushes to the main branch, and has the work go on as \"mas problem list\" \
+         says.\nWhoever uses nothing of what changes takes {contract} out of what the realm consumes \
+         and publishes that with mas apply --withdraw",
+        all.join(" and ")
     )
+}
+
+/// What to do about open problems once their causes are mended.
+fn ways_out(open: &[Typed<ProblemTuple>]) -> String {
+    let open = open.iter().filter(|o| o.state == IssueState::Open);
+    let (passing, open): (Vec<_>, Vec<_>) = open.partition(|o| is_passing(o));
+    let worn_out = |o: &&Typed<ProblemTuple>| moves::is_about_a_worn_out_task(&o.key);
+    let (retry, close): (Vec<_>, Vec<_>) = open.into_iter().partition(worn_out);
+    let numbers = |which: &[&Typed<ProblemTuple>]| -> String {
+        let numbers: Vec<String> = which.iter().map(|o| format!("#{}", o.id())).collect();
+        numbers.join(", ")
+    };
+    let mut text = String::new();
+    let mut say = |which: &[&Typed<ProblemTuple>], what: &str| {
+        if !which.is_empty() {
+            text.push_str(&format!("\n{}: {what}.", numbers(which)));
+        }
+    };
+    say(
+        &retry,
+        "a task was given up or turned down too often. Once the cause is mended, mas problem retry \
+         NUMBER puts it out again, with what --note says for the agent. Closing the problem \
+         instead leaves the work undone",
+    );
+    say(
+        &close,
+        "once the cause is mended, mas problem close NUMBER lets things go on. As long as it is open, \
+         no old behaviour of that contract is removed",
+    );
+    say(
+        &passing,
+        "a runner lacks something. Nothing waits for this problem, and it closes by itself once the \
+         run is through. Whoever runs the runner sees to what it says",
+    );
+    let pinned: Vec<_> = retry
+        .into_iter()
+        .filter(|o| moves::is_about_a_pinned_kit(o))
+        .collect();
+    say(
+        &pinned,
+        &format!(
+            "retrying helps only if the patches were wrong, and not the test kit: {A_PINNED_KIT}"
+        ),
+    );
+    text
 }
 
 async fn run_problem(global: &Global, problem: Problem, out: &Output) -> Result<()> {
@@ -410,7 +483,12 @@ async fn run_problem(global: &Global, problem: Problem, out: &Output) -> Result<
             let unreadable = moves::unreadable(&p).await?;
             let mut json: Vec<_> = found
                 .iter()
-                .map(|o| json!({ "id": o.id(), "key": o.key, "state": o.state, "text": o.text }))
+                .map(|o| {
+                    json!({
+                        "id": o.id(), "key": o.key, "state": o.state, "text": o.text,
+                        "author": o.envelope.author,
+                    })
+                })
                 .collect();
             json.extend(unreadable.iter().map(|u| {
                 let (tuple, envelope) = (&u.stored.tuple, &u.stored.envelope);
@@ -441,19 +519,12 @@ async fn run_problem(global: &Global, problem: Problem, out: &Output) -> Result<
                 for (id, said) in texts.chain(errors) {
                     text.push_str(&format!("\n#{id}:\n{}\n", indented(said, "  ")));
                 }
-                text.push_str(
-                    "\nOnce the cause is mended: mas problem retry NUMBER puts a task out again \
-                     that was given up or turned down too often; mas problem close NUMBER settles \
-                     the others.",
-                );
-                let pinned = found.iter().filter(|o| moves::is_about_a_pinned_kit(o));
-                let pinned: Vec<String> = pinned.map(|o| format!("#{}", o.id())).collect();
-                if !pinned.is_empty() {
-                    text.push_str(&format!(
-                        " For {} that helps only if the patches were wrong, and not the test kit: \
-                         {A_PINNED_KIT}.",
-                        pinned.join(", ")
-                    ));
+                text.push_str(&ways_out(&found));
+                if !unreadable.is_empty() {
+                    text.push_str(
+                        "\nWhat is unreadable holds things up like the others; mas problem close \
+                         NUMBER takes it out of the space.",
+                    );
                 }
                 text
             })

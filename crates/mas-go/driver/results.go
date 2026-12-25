@@ -4,8 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"maps"
 	"regexp"
 	"slices"
 	"strings"
@@ -39,23 +39,30 @@ func (s *state) note(test, outcome string) {
 type finished struct {
 	// why are messages about packages that do not compile, or that vet objects to.
 	why []string
+	// took is how long the tests of each package ran, and running how long those have that were not
+	// done when there was no time left.
+	took, running map[string]time.Duration
 }
 
 // cutOff begins the last line about a package whose tests were killed by somebody else, for lack
 // of memory for example, or could not be started.
 var cutOff = []string{"signal: ", "*** Test killed with ", cannotStart}
 
-// goTest runs "go test" for packages and reports what the tests in packs do. Without a reporter
-// it only builds them, and has vet look at them.
-func (s *suite) goTest(packages []string, packs []*pack, r reporter) (*finished, error) {
-	flags, err := s.buildFlags(s.off)
-	if err != nil {
-		return nil, err
-	}
-	program, err := inPlaceOfTests("pass")
+// goTest runs "go test" for packages, built with the flags given, and reports what the tests in packs
+// do. Without a reporter it only builds them, and has vet look at them. With the error errLate there is
+// a result as well.
+func (s *suite) goTest(flags, packages []string, packs []*pack, r reporter) (*finished, error) {
+	instead, notes := []string{"pass"}, ""
 	if r != nil {
-		program, err = inPlaceOfTests("exec", s.running())
+		// Those of an earlier call would be about processes that have ended.
+		var err error
+		if notes, err = newDir(s.running()); err != nil {
+			return nil, err
+		}
+		defer remove(notes)
+		instead = []string{"exec", notes, s.testing()}
 	}
+	program, err := inPlaceOfTests(instead...)
 	if err != nil {
 		return nil, err
 	}
@@ -75,9 +82,10 @@ func (s *suite) goTest(packages []string, packs []*pack, r reporter) (*finished,
 		return nil, err
 	}
 	reading := &reading{
-		suite: s, report: r, states: map[string]*state{}, over: map[string]bool{},
+		suite: s, report: r, notes: notes, states: map[string]*state{}, over: map[string]bool{},
 		last: map[string]string{}, builds: map[string]*bytes.Buffer{},
-		outputs: map[[2]string]*bytes.Buffer{},
+		outputs: map[[2]string]*bytes.Buffer{}, begun: map[string]time.Time{},
+		finished: finished{took: map[string]time.Duration{}, running: map[string]time.Duration{}},
 	}
 	for _, p := range packs {
 		reading.states[p.path] = &state{
@@ -113,33 +121,39 @@ func (s *suite) goTest(packages []string, packs []*pack, r reporter) (*finished,
 				fmt.Fprintf(s.log, "%s", line)
 			default:
 				if trouble = reading.event(&e); trouble != nil {
-					s.end(cmd, reading.over)
+					reading.end(cmd)
 				}
 			}
 		case <-isLate:
 			isLate = nil
 			if untilStopped.Err() == nil && trouble == nil {
 				reading.giveUp()
-				s.interrupt(reading.over)
+				reading.interrupt()
 			}
 			// They tell where they are, if that is soon.
 			enough = time.After(min(max(s.limit/20, time.Second/2), 10*time.Second))
 		case <-enough:
 			enough = nil
-			s.end(cmd, reading.over)
+			reading.end(cmd)
 		}
-		if isLate == nil && len(s.tests(reading.over)) == 0 || untilStopped.Err() != nil {
-			s.end(cmd, reading.over)
+		if isLate == nil && len(reading.programs()) == 0 || untilStopped.Err() != nil {
+			reading.end(cmd)
 		}
 	}
 	ended := cmd.Wait()
 	if reading.late {
-		return nil, errLate
+		return &reading.finished, errLate
 	}
-	if text := strings.TrimSpace(s.clean(string(tail(stderr.Bytes())))); text != "" {
+	text := strings.TrimSpace(s.clean(string(tail(stderr.Bytes()))))
+	if text != "" {
 		fmt.Fprintf(s.log, "%s\n", text)
 	}
 	if trouble != nil {
+		var l *lacking
+		if errors.As(trouble, &l) {
+			// Only here does it say which.
+			l.modules = merged(l.modules, notHere(text))
+		}
 		return nil, trouble
 	}
 	for _, p := range packs {
@@ -149,6 +163,9 @@ func (s *suite) goTest(packages []string, packs []*pack, r reporter) (*finished,
 		}
 	}
 	if ended != nil && !reading.failed {
+		if strings.Contains(text, noLookup) {
+			return nil, s.machine("the module", text, nil)
+		}
 		return nil, fmt.Errorf("go test: %w", ended)
 	}
 	return &reading.finished, nil
@@ -159,6 +176,8 @@ type reading struct {
 	finished
 	suite  *suite
 	report reporter
+	// notes is where the programs with the tests leave a note.
+	notes  string
 	states map[string]*state
 	// over has the packages that are done.
 	over map[string]bool
@@ -168,6 +187,8 @@ type reading struct {
 	outputs map[[2]string]*bytes.Buffer
 	last    map[string]string
 	failed  bool
+	// begun is when the tests of a package were started.
+	begun map[string]time.Time
 	// late says that there is no time left. Nothing counts any more.
 	late bool
 }
@@ -187,6 +208,11 @@ func add[K comparable](to map[K]*bytes.Buffer, key K, text string) {
 // giveUp ends the results and tells which tests were running, with what they have printed.
 func (r *reading) giveUp() {
 	r.late = true
+	for path, begun := range r.begun {
+		if !r.over[path] {
+			r.running[path] = time.Since(begun)
+		}
+	}
 	log := r.suite.log
 	fmt.Fprintf(log, "There is no time left after %s.\n", r.suite.limit.Round(time.Second))
 	if r.report == nil {
@@ -194,7 +220,10 @@ func (r *reading) giveUp() {
 		return
 	}
 	r.report.timeout()
-	dirs := slices.Collect(maps.Values(r.suite.tests(r.over)))
+	var dirs []string
+	for _, p := range r.programs() {
+		dirs = append(dirs, p.dir)
+	}
 	for path, dir := range r.suite.dirs {
 		if !slices.Contains(dirs, dir) {
 			continue
@@ -229,8 +258,13 @@ func (r *reading) event(e *event) error {
 	if e.Package == "" {
 		return nil
 	}
-	if e.Test == "" && (e.Action == "pass" || e.Action == "skip" || e.Action == "fail") {
+	switch {
+	case e.Test != "":
+	case e.Action == "start":
+		r.begun[e.Package] = time.Now()
+	case e.Action == "pass" || e.Action == "skip" || e.Action == "fail":
 		r.over[e.Package] = true
+		r.took[e.Package] = time.Since(r.begun[e.Package])
 	}
 	test, _, isSubtest := strings.Cut(e.Test, "/")
 	key := [2]string{e.Package, test}

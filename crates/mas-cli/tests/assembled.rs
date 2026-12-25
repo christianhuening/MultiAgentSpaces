@@ -676,7 +676,7 @@ async fn what_was_signed_for_another_space_does_not_get_into_the_evidence() {
     assert_eq!(left_out.len(), planted.len(), "{left_out:#?}");
 
     let alice = s.world.participant(&names::agent("alice")).unwrap();
-    let report = doctor::examine(&alice, &doctor::Agent::Command).await;
+    let report = doctor::examine(&alice, &doctor::Agent::Command, &mut |_| ()).await;
     let about = |what: &str| report.checks.iter().find(|c| c.what == what);
     let delegated = about("delegation from realm d").unwrap();
     assert_eq!(delegated.finding, doctor::Finding::Warning);

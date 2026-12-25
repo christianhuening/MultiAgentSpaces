@@ -8,14 +8,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use mas_go::Alone;
+use mas_go::{Alone, Answer, Missing, OWN_GO_MOD};
 use mas_trust::OnOff;
 use mas_vocab::kinds::GoSettings;
-use mas_vocab::{block, unpack_archive, Framework, TestFiles};
+use mas_vocab::{block, unpack_archive, Framework, TestFiles, TreeError};
 use tempfile::TempDir;
 use tokio::time::Instant;
 
-use crate::adapter::{end_of, text, AdapterError, Outcome, Problem, Sandbox, FAILED_IMPORT};
+use crate::adapter::{
+    end_of, short_name, text, AdapterError, Outcome, Problem, Sandbox, FAILED_IMPORT,
+};
 use crate::files::{copy_dir, Contents};
 use crate::runner::{interpreter, GO, PREPARE_TIMEOUT, PYTHON, RUN_TIMEOUT};
 use crate::suite::{self, blocking, temp_dir, time_left, Files, Suite, Workspace};
@@ -44,7 +46,8 @@ pub struct TrialConfig {
     /// Limit for what comes before the run in Go: downloading modules, and listing the tests, for
     /// which everything is built.
     pub prepare_timeout: Duration,
-    /// Where the directory is made that all of this is done in. Must exist.
+    /// Where the directory is made that all of this is done in. Must exist. Its path should have at
+    /// most 28 characters, for the reason given at [`crate::RunnerConfig::work_dir`].
     pub work_dir: PathBuf,
 }
 
@@ -86,7 +89,10 @@ pub struct TrialRun<'a> {
     /// The archive of a kit, as [`mas_vocab::pack_dir`] makes it, whose files take the place of
     /// the tests that `checkout` has. Without one, those are run.
     pub kit: Option<&'a [u8]>,
-    /// The code under test. It is copied and stays as it is.
+    /// The code under test. It is copied and stays as it is. A runner has nothing that is left out
+    /// of the export of a commit ([`mas_vocab::Git::export_commit`]), so this should be one, or
+    /// what [`mas_vocab::copy_checkout`] makes of somebody's own checkout. The same goes for
+    /// [`Self::provider`].
     pub checkout: &'a Path,
     /// The checkout of its provider, which is `checkout` itself if it is its own.
     pub provider: &'a Path,
@@ -96,7 +102,7 @@ pub struct TrialRun<'a> {
 }
 
 /// What the tests did.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Tried {
     /// All tests, sorted. In Go [`mas_go::COMPILES`] and [`mas_go::TESTS_COMPILE`] are always
     /// among them. [`mas_go::OWN_GO_MOD`] is there if [`Self::alone`] says yes, as it will be for
@@ -112,6 +118,16 @@ pub struct Tried {
     /// In Go, what the compiler or vet says if not everything compiles. No patch can be judged by
     /// tests that are like that without any: a runner says so in a `control` run.
     pub broken: Option<String>,
+    /// If it is [`Self::broken`], whether everything, tests included, is in order without the
+    /// checkout of the provider, with the version that `go.mod` names. If so, it is the provider
+    /// that has changed something else. `None` if there is no provider, or nothing is taken from it.
+    pub broken_alone: Option<Answer>,
+    /// If it is [`Self::broken`], whether nobody got as far as looking for tests, because `go.mod`
+    /// cannot be read, for example. Then nothing is known of what that requires either.
+    pub tests_unknown: bool,
+    /// In a run in Go without the old behaviour, what the compiler says of tests that use what the
+    /// provider has no longer, if the code compiles. No change of the code can mend that.
+    pub uses_gone: Option<String>,
     /// In Go, whether the code under test also builds without the checkout of its provider, if
     /// that is another. Only if it does, or if it is known here, will a runner on this machine
     /// notice a patch that changes it.
@@ -121,6 +137,9 @@ pub struct Tried {
     pub ignored: Vec<String>,
     /// The same for the files in packages whose tests [`GoSettings::skip_packages`] leaves out.
     pub left_out: Vec<String>,
+    /// In Go, the directories of other modules in the repository that have tests, seen from its
+    /// root, which is `.`. Nobody runs those either.
+    pub nested: Vec<String>,
     /// In Go, the mistakes in files with tests that keep them from compiling whatever the code
     /// under test will have, each with its place: what is no Go, and packages of modules that
     /// `go.mod` does not require and the provider does not have. There are none if everything
@@ -130,6 +149,12 @@ pub struct Tried {
     /// others. If none does, all that shows what a change breaks is that something does not
     /// compile. `None` if the provider is not another, or `go.mod` requires none of its modules.
     pub reaches_provider: Option<bool>,
+    /// In Go, the versions of modules that could not be downloaded, each with the reason. The tests
+    /// have done without them, but perhaps it is why [`Self::alone`] is not known.
+    pub missing: Vec<Missing>,
+    /// What there is to tell about the settings of this machine, such as that `GOFLAGS` is not used.
+    /// Each is there once for all runs of a [`Trial`].
+    pub notes: Vec<String>,
     /// How long the run took. The limit for that is [`TrialConfig::run_timeout`].
     pub took: Duration,
     /// What was printed during the run.
@@ -208,7 +233,9 @@ pub enum TrialError {
         /// See above. For a run in Go, which tests were running, and the last that they printed.
         output: String,
     },
-    /// They ended early, or something they need could not be had, such as a module.
+    /// They ended early, or something they need could not be had. If that is a module, the text has
+    /// [`mas_go::NOT_DOWNLOADED`] in it, and that of [`mas_go::Absence::NoSuchVersion`] if that is
+    /// why.
     #[error("the tests ended before their report was complete; their output ends with:\n{0}")]
     Incomplete(String),
     /// They came to their end, but in a way that a runner does not accept, whatever they say.
@@ -221,6 +248,15 @@ pub enum TrialError {
     },
 }
 
+/// Why the tests are not in place.
+#[derive(Debug, thiserror::Error)]
+enum Failed {
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    #[error(transparent)]
+    Tree(#[from] TreeError),
+}
+
 fn not_run(e: impl std::fmt::Display) -> TrialError {
     TrialError::NotRun(e.to_string())
 }
@@ -230,8 +266,7 @@ impl Trial {
     /// shows when tests need it. The adapter for Go is built once, so for several runs one of
     /// these should do.
     pub fn new(config: TrialConfig) -> Result<Self, TrialError> {
-        let work_dir = tempfile::Builder::new()
-            .prefix("mas-trial-")
+        let work_dir = short_name("mas")
             .permissions(PermissionsExt::from_mode(0o700))
             .tempdir_in(&config.work_dir)
             .and_then(|dir| Ok((dir.path().canonicalize()?, dir)));
@@ -252,6 +287,7 @@ impl Trial {
                 timeout: config.run_timeout,
                 log_limit: LOG_LIMIT,
                 go_adapter: Default::default(),
+                notes: Default::default(),
             },
         })
     }
@@ -268,26 +304,27 @@ impl Trial {
         let tests = what.tests;
         // There until the copies are made.
         let pristine = temp_dir(work_dir, "mas-checkout-").map_err(not_run)?;
-        let (subject, files) = match what.kit {
-            None => {
-                let (tests, dir) = (tests.clone(), tests.dir().in_checkout(&subject));
-                let contents = blocking(move || Contents::of(&tests, &dir));
-                (subject, contents.await.map(Arc::new).map(Files::Own))
+        let copy = pristine.path().join("subject");
+        let files = blocking({
+            let (tests, archive) = (tests.clone(), what.kit.map(<[u8]>::to_vec));
+            let (to, staged) = (copy.clone(), pristine.path().join("tests"));
+            move || {
+                copy_dir(&subject, &to)?;
+                Ok::<_, Failed>(match archive {
+                    // As from a commit: with plain files in the place of links.
+                    None => {
+                        tests.take(&subject, &staged)?;
+                        tests.replace(&to, &staged)?;
+                        Files::Own(Arc::new(Contents::of(&tests, &staged)?))
+                    }
+                    Some(archive) => {
+                        unpack_archive(&archive, &staged)?;
+                        Files::Kit(Arc::new(tests.put_kit(&to, &staged)?))
+                    }
+                })
             }
-            Some(archive) => {
-                let (tests, archive) = (tests.clone(), archive.to_vec());
-                let staged = pristine.path().join("tests");
-                let copy = pristine.path().join("subject");
-                let to = copy.clone();
-                let files = blocking(move || {
-                    copy_dir(&subject, &to)?;
-                    unpack_archive(&archive, &staged).map_err(io::Error::other)?;
-                    tests.put_kit(&to, &staged).map_err(io::Error::other)
-                });
-                (copy, files.await.map(Arc::new).map(Files::Kit))
-            }
-        };
-        let files = files.map_err(not_run)?;
+        });
+        let (files, subject) = (files.await.map_err(not_run)?, copy);
         let place = || Workspace::new(work_dir, subject.clone(), fixture.clone());
 
         let settings = suite::settings(what.go);
@@ -320,9 +357,16 @@ impl Trial {
         let fetched = self.sandbox.fetch(target, time_left(until)).await;
         let fetched = fetched.map_err(|e| failed(Step::Fetch, e))?;
         // If something could not be downloaded, that may be why there is no result.
-        let with_fetched = |output: &str| last_lines(&format!("{fetched}\n{output}"));
-        let listing = match self.sandbox.list(target, time_left(until)).await {
+        let with_fetched = |output: &str| last_lines(&format!("{}\n{output}", fetched.said));
+        // What was said about it is what people can do something about.
+        let lacking = |output: &str| {
+            let last = output.trim_end().lines().next_back();
+            TrialError::Incomplete(with_fetched(last.unwrap_or_default()))
+        };
+        let left = time_left(until);
+        let listing = match self.sandbox.list(target, left, &fetched.missing).await {
             Ok(listing) => listing,
+            Err(AdapterError::Lacking { output, .. }) => return Err(lacking(&output)),
             Err(AdapterError::Listing { late, output, .. }) => {
                 return Err(match late {
                     true => too_long(Step::List, &output),
@@ -345,8 +389,14 @@ impl Trial {
         let started = Instant::now();
         let run = suite.run(&self.sandbox, &place, what.old_path).await;
         let took = started.elapsed();
-        let run = run.map_err(|e| failed(Step::Run, e))?;
+        let mut run = run.map_err(|e| failed(Step::Run, e))?;
         let log = text(&run.output);
+        match run.lack.take() {
+            None => {}
+            // That is told apart.
+            Some(lack) if lack.test == OWN_GO_MOD => run.does_not_tell(),
+            Some(_) => return Err(lacking(&log)),
+        }
         match &run.problem {
             None => {}
             Some(Problem::Timeout) => return Err(too_long(Step::Run, what_was_running(&log))),
@@ -368,7 +418,7 @@ impl Trial {
             return Err(TrialError::NotImportable { modules, output });
         }
         if run.own_go_mod {
-            all.insert(mas_go::OWN_GO_MOD.into());
+            all.insert(OWN_GO_MOD.into());
         }
         if all.is_empty() {
             return Err(TrialError::NoTests);
@@ -381,17 +431,24 @@ impl Trial {
             tests: tests.clone(),
             text: block(text),
         });
+        let broken = listing.broken.as_ref();
         Ok(Tried {
             failed: with(Outcome::Failed),
             skipped: with(Outcome::Skipped),
             reasons: reasons.collect(),
             tests: all.into_iter().collect(),
-            broken: listing.broken.as_deref().map(block),
+            broken: broken.map(|b| block(&b.text)),
+            broken_alone: broken.and_then(|b| b.alone),
+            tests_unknown: broken.is_some_and(|b| b.tests_unknown),
+            uses_gone: run.uses_gone.as_deref().map(block),
             alone: suite.alone,
             ignored: listing.seen.ignored,
             left_out: listing.seen.left_out,
+            nested: listing.seen.nested,
             hopeless: listing.seen.hopeless.iter().map(|h| block(h)).collect(),
             reaches_provider: listing.seen.reaches_provider,
+            missing: fetched.missing,
+            notes: self.sandbox.new_notes().iter().map(|n| block(n)).collect(),
             took,
             log,
         })

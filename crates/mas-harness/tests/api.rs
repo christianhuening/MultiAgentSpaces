@@ -223,6 +223,34 @@ async fn the_variables_of_a_brief_reach_commands() {
     }
 }
 
+/// See the test of the same name for CLIs.
+#[tokio::test]
+async fn commands_do_not_find_the_cluster_that_they_run_in() {
+    std::env::set_var("KUBERNETES_SERVICE_HOST", "of-the-pod");
+    std::env::set_var("KUBERNETES_SERVICE_PORT", "of-the-pod");
+    let command = "echo \"${KUBERNETES_SERVICE_HOST-none} ${KUBERNETES_SERVICE_PORT-none}\"";
+    for (given, seen) in [(None, "none none"), (Some("a brief's"), "a brief's none")] {
+        let setup = Setup::new(vec![
+            reply(
+                "tool_use",
+                json!([tool("t", "run_command", json!({"command": command}))]),
+            ),
+            reply("end_turn", json!([text("Done.")])),
+        ])
+        .await;
+        let given = given.map(|v: &str| ("KUBERNETES_SERVICE_HOST".to_owned(), v.to_owned()));
+        let brief = Brief {
+            env: given.into_iter().collect(),
+            ..Brief::new("Look around")
+        };
+        setup.run(brief).await;
+        let bodies = setup.bodies().await;
+        let output = bodies[1]["messages"][2]["content"][0]["content"].as_str();
+        let output = output.unwrap();
+        assert!(output.lines().any(|l| l == seen), "{output}");
+    }
+}
+
 #[tokio::test]
 async fn escaping_the_workspace_is_refused_and_reported() {
     let setup = Setup::new(vec![

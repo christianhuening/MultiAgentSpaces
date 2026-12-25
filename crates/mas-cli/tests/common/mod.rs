@@ -6,7 +6,7 @@ use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
-use mas_cli::actors::{self, AgentCommand, Ended, Extent, HarnessSpec};
+use mas_cli::actors::{self, AgentCommand, Ended, Extent, HarnessSpec, WorkDir};
 use mas_cli::world::{Pace, WorldDir, WorldOptions};
 use mas_cli::{Participant, Proposal, Span};
 use mas_demo::{names, repo_fixtures_dir};
@@ -101,8 +101,11 @@ impl Assembled {
             .spawn(async move { ("flow", actors::flow(&p, Extent::Forever, &c).await) });
         let p = s.world.participant(names::RUNNER).unwrap();
         let c = cancel.clone();
-        s.actors
-            .spawn(async move { ("runner", actors::runner(&p, Extent::Forever, &c).await) });
+        s.actors.spawn(async move {
+            let dir = WorkDir::open(None).unwrap();
+            let ended = actors::runner(&p, dir.path(), Extent::Forever, &c).await;
+            ("runner", ended)
+        });
         for realm in ["a", "b", "c", "d"] {
             let p = s.world.participant(&names::merge_actor(realm)).unwrap();
             let c = cancel.clone();
@@ -129,7 +132,8 @@ impl Assembled {
         let p = self.world.participant(&names::agent(person)).unwrap();
         let c = self.cancel.clone();
         self.actors.spawn(async move {
-            let ended = actors::worker(&p, &harness, extent, &c).await;
+            let dir = WorkDir::open(None).unwrap();
+            let ended = actors::worker(&p, dir.path(), &harness, extent, &c).await;
             ("worker", ended)
         });
     }

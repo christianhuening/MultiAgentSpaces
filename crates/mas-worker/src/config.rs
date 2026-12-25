@@ -28,7 +28,8 @@ pub struct WorkerConfig {
     /// mode and provider, because a worker has one capacity.
     pub harness_by_role: BTreeMap<TaskRole, Arc<dyn Harness>>,
     /// Where run directories are made. Should lie outside any git repository and hold
-    /// nothing an agent must not read.
+    /// nothing an agent must not read. A path of at most 28 characters leaves those of the
+    /// directories that tests in Go make short enough for sockets, see [`mas_go::Go::environment`].
     pub workspace_root: PathBuf,
     /// The go command, which tasks in realms with tests in Go need unless their agent runs no
     /// programs. A bare name is looked up in `PATH`.
@@ -38,9 +39,10 @@ pub struct WorkerConfig {
     /// The agent gets them as well, since it may start tests in its own way. `PATH`, `HOME` and
     /// names beginning with `MAS_` are refused.
     ///
-    /// Without `KUBECONFIG` among them, it is `/dev/null` for the agent: many tests of
-    /// controllers work on whatever cluster it leads to, and must not get at the person's by
-    /// accident.
+    /// Many tests of controllers work on whatever cluster they find, and must not get at the
+    /// person's by accident. So unless it is among these, `KUBECONFIG` is `/dev/null` for tests and
+    /// agent, and neither has `KUBERNETES_SERVICE_HOST` and `KUBERNETES_SERVICE_PORT`, by which
+    /// programs in a pod find the cluster that they run in.
     pub test_env: BTreeMap<String, String>,
     /// Name of the tuple space.
     pub space: String,
@@ -56,6 +58,12 @@ pub struct WorkerConfig {
     pub renew_interval: Duration,
     /// Longest time from claim to the end of the agent's run.
     pub max_wall_clock: Duration,
+    /// Longest time for each step of the program with which tests in Go are run: downloading
+    /// modules, a run of the tests, building without the provider's checkout. The default is that of a
+    /// runner, whose limit for a run (`run_timeout` in the table `[runner]` of its profile) should
+    /// not be longer than this one: an agent would see tests fail that pass there. Never more than
+    /// what is left of [`Self::max_wall_clock`]. Tests in Python have no limit of their own.
+    pub run_timeout: Duration,
     /// Most model turns, if the harness can enforce it.
     pub max_turns: Option<u32>,
     /// Most money per run, if the harness can enforce it.
@@ -116,6 +124,7 @@ impl WorkerConfig {
             lease_ttl: Duration::from_secs(120),
             renew_interval: Duration::from_secs(30),
             max_wall_clock: Duration::from_secs(60 * 60),
+            run_timeout: Duration::from_secs(300),
             max_turns: None,
             max_budget_usd: None,
             finish_timeout: Duration::from_secs(120),
@@ -148,6 +157,7 @@ impl WorkerConfig {
         for (name, value) in [
             ("renew_interval", self.renew_interval),
             ("max_wall_clock", self.max_wall_clock),
+            ("run_timeout", self.run_timeout),
             ("finish_timeout", self.finish_timeout),
             ("capacity_ttl", self.capacity_ttl),
             ("limit_default", self.limit_default),

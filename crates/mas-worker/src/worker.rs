@@ -6,19 +6,19 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use mas_core::{Constraint, MetaKey, OutOpts, Space, SpaceError, Step, Template, Value};
 use mas_harness::{Caps, Mode};
-use mas_trust::{Digest, Role, Verifier};
+use mas_trust::{Digest, Role, TaskRole, Verifier};
 use mas_vocab::kinds::{
     Capacity, CapacityState, Delegation, IssueState, OpenTo, Patch, Policy, Problem, Task,
     TrustPolicy,
 };
 use mas_vocab::{
-    adopt, in_charge, scan_kind, scan_pages, written_by_owner, BlobStore, Kind, TemplateOf, Typed,
-    VocabError,
+    adopt, holds_back, in_charge, scan_kind, scan_pages, written_by_owner, BlobStore, Kind,
+    TemplateOf, Typed, VocabError,
 };
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::job::{nothing_to_adapt, Job};
+use crate::job::Job;
 use crate::WorkerConfig;
 
 /// Tuples looked at in one scan.
@@ -483,8 +483,12 @@ impl Worker {
         }
         tasks.retain(|found| !busy.contains(&found.task.realm));
         if !tasks.is_empty() {
-            let done = self.nothing_to_adapt().await?;
-            tasks.retain(|found| !done.contains(&nothing_to_adapt(&found.task)));
+            let open = self.open_problems().await?;
+            let (person, verifier) = (&self.config.person, verifier.as_ref());
+            tasks.retain(|found| {
+                let is_for_people = |p| holds_back(p, &found.task, person, verifier);
+                found.task.role != TaskRole::Adapt || !open.iter().any(is_for_people)
+            });
         }
         if complete {
             self.state().returned.retain(|id, _| seen.contains(id));
@@ -583,14 +587,11 @@ impl Worker {
             .collect())
     }
 
-    /// Keys of the open problems of this person about tasks whose work was done already.
-    async fn nothing_to_adapt(&self) -> Result<BTreeSet<String>, WorkerError> {
+    /// Everything that people have not settled yet.
+    async fn open_problems(&self) -> Result<Vec<Typed<Problem>>, WorkerError> {
         let open = Problem::template_in(&self.config.space).state(IssueState::Open);
-        let found = scan_kind(&self.space, &open, SCAN).await?.items;
-        let mine = found
-            .into_iter()
-            .filter(|p| p.envelope.owner.as_ref() == Some(&self.config.person));
-        Ok(mine.map(|p| p.item.key).collect())
+        // All of them: anybody can raise as many as he likes.
+        Ok(scan_pages(&self.space, &open, SCAN).await?.items)
     }
 
     /// Realms in which a patch of this worker is waiting for its verdict, unless it has been

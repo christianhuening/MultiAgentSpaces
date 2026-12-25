@@ -12,7 +12,8 @@ use tempfile::TempDir;
 use crate::files::{create_private_dir, private_temp_dir};
 use crate::{Error, Result};
 
-/// Beginning of the names. Whatever is called like this and not locked is rubbish.
+/// Beginning of the names. Whatever is called like this and not locked is rubbish. What else the
+/// name could say would only make it longer, and tests in Go need short paths for their sockets.
 const PREFIX: &str = "mas-actor-";
 /// A file with this name in one says that it is not rubbish.
 const KEEP: &str = "keep";
@@ -32,7 +33,7 @@ pub struct WorkDir {
 impl WorkDir {
     /// A new directory below `parent`, or below the usual place for temporary files.
     /// Creates `parent` if necessary.
-    pub fn open(parent: Option<&Path>, actor: &str) -> Result<Self> {
+    pub fn open(parent: Option<&Path>) -> Result<Self> {
         let parent = match parent {
             Some(parent) => {
                 create_private_dir(parent)?;
@@ -42,12 +43,18 @@ impl WorkDir {
         };
         sweep(&parent);
         loop {
-            let dir = private_temp_dir(Some(&parent), &format!("{PREFIX}{actor}-"))?;
+            let dir = private_temp_dir(Some(&parent), PREFIX)?;
             // Without the lock, somebody else is sweeping and has been faster.
             if let Some(lock) = lock(dir.path()).map_err(Error::io(dir.path()))? {
                 return Ok(WorkDir { dir, _lock: lock });
             }
         }
+    }
+
+    /// How long the path of one below `parent` is.
+    pub fn length_below(parent: &Path) -> usize {
+        // tempfile adds six characters.
+        parent.join(PREFIX).as_os_str().len() + 6
     }
 
     /// Where it is.
@@ -149,11 +156,13 @@ mod tests {
     fn a_directory_is_private_and_goes_with_its_actor() {
         let temp = tempfile::tempdir().unwrap();
         let parent = temp.path().join("work");
-        let dir = WorkDir::open(Some(&parent), "worker").unwrap();
+        let dir = WorkDir::open(Some(&parent)).unwrap();
         for path in [&parent, dir.path()] {
             let mode = fs::metadata(path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o700);
         }
+        let length = dir.path().as_os_str().len();
+        assert_eq!(length, WorkDir::length_below(&parent));
         fs::write(dir.path().join("file"), "").unwrap();
         drop(dir);
         assert_eq!(names(&parent), Vec::<String>::new());
@@ -163,9 +172,9 @@ mod tests {
     fn the_next_actor_removes_what_a_crash_has_left_and_nothing_else() {
         let temp = tempfile::tempdir().unwrap();
         let parent = temp.path().join("work");
-        let running = WorkDir::open(Some(&parent), "worker").unwrap();
+        let running = WorkDir::open(Some(&parent)).unwrap();
         // The directory of a process that was killed: there, but not locked.
-        let killed = parent.join("mas-actor-runner-abc123");
+        let killed = parent.join("mas-actor-abc123");
         fs::create_dir_all(killed.join("task-1/deep")).unwrap();
         fs::write(killed.join("task-1/deep/file"), "").unwrap();
         // Neither of these is one.
@@ -175,7 +184,7 @@ mod tests {
         fs::write(parent.join("mas-actor-file"), "").unwrap();
         fs::create_dir(parent.join("other")).unwrap();
 
-        let next = WorkDir::open(Some(&parent), "merge").unwrap();
+        let next = WorkDir::open(Some(&parent)).unwrap();
         let name = |dir: &WorkDir| dir.path().file_name().unwrap().to_str().unwrap().to_owned();
         let mut left = vec!["mas-actor-file".into(), "mas-actor-link".into()];
         left.extend([name(&next), name(&running), "other".into()]);
@@ -187,7 +196,7 @@ mod tests {
     #[tokio::test]
     async fn what_is_kept_stays_and_what_is_removed_is_gone() {
         let temp = tempfile::tempdir().unwrap();
-        let open = || WorkDir::open(Some(temp.path()), "demo").unwrap();
+        let open = || WorkDir::open(Some(temp.path())).unwrap();
         let (kept, removed) = (open(), open());
         let path = kept.path().to_owned();
         fs::write(path.join("file"), "").unwrap();
@@ -208,7 +217,7 @@ mod tests {
             for _ in 0..8 {
                 threads.spawn(|| {
                     for _ in 0..50 {
-                        let dir = WorkDir::open(Some(temp.path()), "worker").unwrap();
+                        let dir = WorkDir::open(Some(temp.path())).unwrap();
                         let file = dir.path().join("file");
                         fs::write(&file, "mine").unwrap();
                         std::thread::yield_now();

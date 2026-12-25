@@ -9,10 +9,25 @@ use std::path::{Path, PathBuf};
 use mas_trust::Digest;
 
 use crate::ident::RepoDir;
-use crate::tree::{io_error, is_ignored, list, write_new, TreeError};
+use crate::links::{join, Node, Nodes, Place, MAX_LINKS};
+use crate::tree::{
+    io_error, is_ignored, list, make_dirs, prepare_empty_dir, write_new, TreeError, MAX_PATH_BYTES,
+};
 
 /// The name of the directories with files for tests in Go.
 const TESTDATA: &str = "testdata";
+
+/// Most files and bytes that the symbolic links among the tests may lead to. A few links that lead
+/// to each other's directories could make any number of them.
+const MAX_LINKED: usize = 10_000;
+const MAX_LINKED_BYTES: u64 = 100 << 20;
+const TOO_MANY: &str =
+    "the symbolic links among the tests lead to more than 10000 files or 100 MiB";
+const TOO_LONG: &str = "it is a symbolic link among the tests, and the paths below it get too long";
+const LINKED_DIR: &str =
+    "it is a symbolic link, and test_dir of the realm has to name the directory it leads to";
+const SUBMODULE_DIR: &str =
+    "it is a submodule, and tests have to be in the repository of the realm itself";
 
 /// A test framework that the runner has an adapter for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -63,6 +78,11 @@ impl fmt::Display for Framework {
 /// [`crate::Git::export_tests`] takes them out of a commit, a kit's archive has them, tree
 /// digests are over that tree, and [`Self::replace`] puts it into a checkout, or
 /// [`Self::put_kit`] if it is a kit's.
+///
+/// That tree has nothing but plain files. Where the repository has a symbolic link instead of a
+/// test file or of a directory of them, the tree has what the link leads to in the same commit. So
+/// nobody changes a test by changing what a link to it leads to. A link that does not lead to
+/// something in the repository, or to a directory that it is in itself, is left out.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TestFiles {
     framework: Framework,
@@ -98,6 +118,18 @@ impl TestFiles {
         }
     }
 
+    /// Whether the link at `path` stands for test files. The go command does not look for tests where
+    /// one leads to a directory, but tests read what is in a testdata directory.
+    fn selects_link(&self, path: &str) -> bool {
+        self.selects(path) || self.framework == Framework::GoTest && is_testdata(path)
+    }
+
+    /// Whether a link at `path` would be a testdata directory itself. No glob in [`Self::globs`]
+    /// matches that path.
+    pub(crate) fn is_linked_testdata(&self, path: &str) -> bool {
+        self.selects_link(path) && !self.selects(path)
+    }
+
     /// Whether the file at `path` is run or compiled with the tests rather than read by them.
     /// If it is there without belonging to a kit, others are tested than those of the kit.
     fn is_code(&self, path: &str) -> bool {
@@ -106,6 +138,14 @@ impl TestFiles {
             Framework::PythonUnittest => true,
             // The go command ignores what is in testdata.
             Framework::GoTest => self.selects(path) && !is_testdata(dirs),
+        }
+    }
+
+    /// Whether the test file at `path` is code, and not something that tests read.
+    pub(crate) fn is_source(&self, path: &str) -> bool {
+        match self.framework {
+            Framework::PythonUnittest => path.ends_with(".py"),
+            Framework::GoTest => self.is_code(path),
         }
     }
 
@@ -134,6 +174,69 @@ impl TestFiles {
         }
     }
 
+    /// Copies the tests that the checkout at `root` has into `dest`, which must be empty or not
+    /// exist, as [`crate::Git::export_tests`] does with those of a commit. Blocks.
+    pub fn take(&self, root: &Path, dest: &Path) -> Result<(), TreeError> {
+        let nodes = Nodes::of_dir(root)?;
+        let found = self.find(&nodes, |file| file.bytes).map_err(|e| match e {
+            NotFound::NoDirectory => {
+                let why = io::Error::new(io::ErrorKind::NotFound, "there is no such directory");
+                io_error(&self.dir.in_checkout(root))(why)
+            }
+            NotFound::Refused { path, why } => TreeError::BadPath { path, why },
+        })?;
+        prepare_empty_dir(dest).map_err(io_error(dest))?;
+        found
+            .iter()
+            .try_for_each(|test| copy_new(&test.file.path, dest, &test.path))
+    }
+
+    /// Finds the test files in a commit or a checkout. `bytes` is the size of a file.
+    pub(crate) fn find<'a, F>(
+        &self,
+        nodes: &'a Nodes<F>,
+        bytes: impl Fn(&F) -> u64,
+    ) -> Result<Vec<Found<'a, F>>, NotFound> {
+        let dir = self.dir.below_root().unwrap_or_default();
+        for end in dir.match_indices('/').map(|(at, _)| at).chain([dir.len()]) {
+            let why = match nodes.get(&dir[..end]) {
+                Some(Node::Link(_)) => LINKED_DIR,
+                Some(Node::Submodule) => SUBMODULE_DIR,
+                _ => continue,
+            };
+            let path = dir[..end].to_owned();
+            return Err(NotFound::Refused { path, why });
+        }
+        if !nodes.is_dir(dir) {
+            return Err(NotFound::NoDirectory);
+        }
+        let mut search = Search {
+            tests: self,
+            nodes,
+            bytes: &bytes,
+            found: Vec::new(),
+            linked: 0,
+            linked_bytes: 0,
+        };
+        for (path, node) in nodes.below(dir) {
+            let real = join(dir, path);
+            match node {
+                Node::File(file) if self.takes(path) => search.found.push(Found {
+                    path: path.to_owned(),
+                    real,
+                    file,
+                    is_linked: false,
+                }),
+                Node::Link(_) if self.selects_link(path) && !is_ignored(path) => search
+                    .follow(path, &mut vec![real.clone()])
+                    .map_err(|why| NotFound::Refused { path: real, why })?,
+                _ => {}
+            }
+        }
+        search.found.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(search.found)
+    }
+
     /// Puts the files in `tests` in place of those that the checkout at `root` has. Fails if
     /// there are others in `tests`, or if something in the checkout that is no test is in the
     /// way. Blocks.
@@ -143,12 +246,16 @@ impl TestFiles {
         match self.framework {
             Framework::PythonUnittest => {
                 remove(&dir).map_err(io_error(&dir))?;
-                fs::create_dir_all(&dir).map_err(io_error(&dir))?;
+                make_dirs(root, self.dir.below_root().unwrap_or_default())?;
             }
-            Framework::GoTest => remove_files(files_below(&dir, |p| self.selects(p))?)?,
+            Framework::GoTest => {
+                let is_test =
+                    |path: &str, is_link| self.selects(path) || is_link && self.selects_link(path);
+                remove_files(files_below(&dir, is_test)?)?;
+            }
         }
         for (path, from) in list(tests)? {
-            copy_new(&from, &dir.join(path))?;
+            copy_new(&from, &dir, &path)?;
         }
         Ok(())
     }
@@ -158,7 +265,8 @@ impl TestFiles {
     ///
     /// In Python they take the place of all tests there are, as with [`Self::replace`]. In Go
     /// they take the place of the `*_test.go` files, but the testdata directories stay: code
-    /// that is no test may embed what is in them. Files that the kit has there are put over them.
+    /// that is no test may embed what is in them. Files that the kit has there are put over them, and
+    /// in the place of links there.
     ///
     /// Fails if there are others than test files in `kit`, or if something in the checkout that
     /// is no test is in the way. Blocks.
@@ -168,10 +276,10 @@ impl TestFiles {
             Framework::GoTest => {
                 self.check(kit)?;
                 let dir = self.enter(root)?;
-                remove_files(files_below(&dir, |p| self.is_code(p))?)?;
+                remove_files(files_below(&dir, |path, _| self.is_code(path))?)?;
                 for (path, from) in list(kit)? {
                     clear_testdata(&dir, &path)?;
-                    copy_new(&from, &dir.join(path))?;
+                    copy_new(&from, &dir, &path)?;
                 }
             }
         }
@@ -183,22 +291,33 @@ impl TestFiles {
         Ok(KitFiles { tests, files })
     }
 
-    /// The directory in a checkout, once nothing above it leads elsewhere.
+    /// The directory in a checkout, once it is known that no link on the way there leads elsewhere.
+    /// In Python it can be one itself, as it is replaced as a whole.
     fn enter(&self, root: &Path) -> Result<PathBuf, TreeError> {
-        let mut dir = root.to_owned();
         let below = self.dir.below_root().unwrap_or_default();
-        for component in below.split('/').filter(|c| !c.is_empty()) {
+        let names: Vec<&str> = below.split('/').filter(|c| !c.is_empty()).collect();
+        let to_check = match self.framework {
+            Framework::PythonUnittest => names.len().saturating_sub(1),
+            Framework::GoTest => names.len(),
+        };
+        let mut dir = root.to_owned();
+        for (at, name) in names.iter().enumerate() {
+            dir.push(name);
+            if at >= to_check {
+                continue;
+            }
             match fs::symlink_metadata(&dir) {
                 Ok(m) if m.is_dir() => {}
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => return Err(io_error(&dir)(e)),
-                Ok(_) => {
-                    return Err(TreeError::NotAFile {
-                        path: dir.display().to_string(),
-                    })
+                Ok(m) => {
+                    let path = dir.display().to_string();
+                    return Err(match m.is_symlink() {
+                        true => TreeError::LinkInTheWay { path },
+                        false => TreeError::NotAFile { path },
+                    });
                 }
             }
-            dir.push(component);
         }
         Ok(dir)
     }
@@ -251,9 +370,110 @@ impl KitFiles {
         match self.tests.framework {
             Framework::PythonUnittest => Ok(true),
             Framework::GoTest => {
-                let other = |p: &str| self.tests.is_code(p) && !self.files.contains_key(p);
+                let other = |p: &str, _| self.tests.is_code(p) && !self.files.contains_key(p);
                 Ok(files_below(&dir, other)?.is_empty())
             }
+        }
+    }
+}
+
+/// A test file of a commit or a checkout.
+#[derive(Debug)]
+pub(crate) struct Found<'a, F> {
+    /// Its path in the tree of tests.
+    pub(crate) path: String,
+    /// Where it is in the repository.
+    pub(crate) real: String,
+    pub(crate) file: &'a F,
+    /// Whether a link leads from the one to the other.
+    pub(crate) is_linked: bool,
+}
+
+/// Why there are no test files to be had.
+#[derive(Debug)]
+pub(crate) enum NotFound {
+    NoDirectory,
+    /// There is something in the repository that cannot be dealt with, at a path in it.
+    Refused {
+        path: String,
+        why: &'static str,
+    },
+}
+
+/// Finds test files where links lead.
+struct Search<'a, 'b, F> {
+    tests: &'b TestFiles,
+    nodes: &'a Nodes<F>,
+    bytes: &'b dyn Fn(&F) -> u64,
+    found: Vec<Found<'a, F>>,
+    /// How many files links have led to so far, and the size of these.
+    linked: usize,
+    linked_bytes: u64,
+}
+
+impl<'a, F> Search<'a, '_, F> {
+    /// Adds what the last of `links` leads to as `path`. The others are those on the way there; all
+    /// are named by where they are in the repository.
+    fn follow(&mut self, path: &str, links: &mut Vec<String>) -> Result<(), &'static str> {
+        let at = links.last().map_or("", String::as_str);
+        let dir = match self.nodes.resolve(at) {
+            Ok(Place::Dir(dir)) => dir,
+            Ok(Place::File(real)) => return self.add(path, real),
+            Err(_) => return Ok(()),
+        };
+        let has = |link: &String| {
+            let below = link.strip_prefix(&dir);
+            dir.is_empty() || below.is_some_and(|rest| rest.starts_with('/'))
+        };
+        // There would be no end to a directory with a link to itself.
+        let is_endless = links.iter().any(has) || links.len() == MAX_LINKS;
+        let is_read = self.tests.framework == Framework::PythonUnittest || is_testdata(path);
+        if is_endless || !is_read {
+            return Ok(());
+        }
+        let nodes = self.nodes;
+        for (below, node) in nodes.below(&dir) {
+            let (path, real) = (join(path, below), join(&dir, below));
+            match node {
+                Node::File(_) => self.add(&path, real)?,
+                Node::Link(_) => {
+                    self.count(0)?;
+                    links.push(real);
+                    self.follow(&path, links)?;
+                    links.pop();
+                }
+                Node::Submodule | Node::EmptyDir => self.count(0)?,
+            }
+        }
+        Ok(())
+    }
+
+    fn add(&mut self, path: &str, real: String) -> Result<(), &'static str> {
+        let nodes = self.nodes;
+        let Some(Node::File(file)) = nodes.get(&real) else {
+            return Ok(());
+        };
+        self.count((self.bytes)(file))?;
+        if path.len() > MAX_PATH_BYTES {
+            return Err(TOO_LONG);
+        }
+        if self.tests.takes(path) {
+            self.found.push(Found {
+                path: path.to_owned(),
+                real,
+                file,
+                is_linked: true,
+            });
+        }
+        Ok(())
+    }
+
+    fn count(&mut self, bytes: u64) -> Result<(), &'static str> {
+        self.linked += 1;
+        self.linked_bytes = self.linked_bytes.saturating_add(bytes);
+        match self.linked > MAX_LINKED || self.linked_bytes > MAX_LINKED_BYTES {
+            true => Err(TOO_MANY),
+            false => Ok(()),
         }
     }
 }
@@ -263,8 +483,9 @@ fn is_testdata(dirs: &str) -> bool {
     dirs.split('/').any(|dir| dir == TESTDATA)
 }
 
-/// All that is no directory below `dir`, links included, if its relative path is `wanted`.
-fn files_below(dir: &Path, wanted: impl Fn(&str) -> bool) -> Result<Vec<PathBuf>, TreeError> {
+/// All that is no directory below `dir`, if it is `wanted`, by its relative path and by whether it is
+/// a link.
+fn files_below(dir: &Path, wanted: impl Fn(&str, bool) -> bool) -> Result<Vec<PathBuf>, TreeError> {
     let mut files = Vec::new();
     let mut left = vec![(String::new(), dir.to_owned())];
     while let Some((prefix, dir)) = left.pop() {
@@ -276,10 +497,10 @@ fn files_below(dir: &Path, wanted: impl Fn(&str) -> bool) -> Result<Vec<PathBuf>
             let entry = entry.map_err(io_error(&dir))?;
             let path = format!("{prefix}{}", entry.file_name().to_string_lossy());
             // Does not follow links.
-            let is_dir = entry.file_type().map_err(io_error(&entry.path()))?.is_dir();
-            if is_dir {
+            let kind = entry.file_type().map_err(io_error(&entry.path()))?;
+            if kind.is_dir() {
                 left.push((format!("{path}/"), entry.path()));
-            } else if wanted(&path) {
+            } else if wanted(&path, kind.is_symlink()) {
                 files.push(entry.path());
             }
         }
@@ -294,26 +515,30 @@ fn remove_files(files: Vec<PathBuf>) -> Result<(), TreeError> {
 }
 
 /// Takes away what the checkout has in the place of a file at `path`, or of a directory on the
-/// way to it, if that is within a testdata directory.
+/// way to it, if that is within a testdata directory or a link in the place of one.
 fn clear_testdata(dir: &Path, path: &str) -> Result<(), TreeError> {
     let mut at = dir.to_owned();
     let mut within = false;
     let mut components = path.split('/').peekable();
     while let Some(component) = components.next() {
         at.push(component);
-        let is_dir = fs::symlink_metadata(&at).is_ok_and(|m| m.is_dir());
-        if within && !(is_dir && components.peek().is_some()) {
+        let there = fs::symlink_metadata(&at);
+        let is_dir = there.as_ref().is_ok_and(|m| m.is_dir());
+        let is_link = there.is_ok_and(|m| m.is_symlink());
+        let is_testdata = component == TESTDATA;
+        if within && !(is_dir && components.peek().is_some()) || is_testdata && is_link {
             remove(&at).map_err(io_error(&at))?;
         }
-        within |= component == TESTDATA;
+        within |= is_testdata;
     }
     Ok(())
 }
 
-fn copy_new(from: &Path, to: &Path) -> Result<(), TreeError> {
+/// Copies a file to `path` below `root`, where there must be nothing yet.
+fn copy_new(from: &Path, root: &Path, path: &str) -> Result<(), TreeError> {
     let content = fs::read(from).map_err(io_error(from))?;
     let executable = is_executable(from).map_err(io_error(from))?;
-    write_new(to, &content, executable).map_err(io_error(to))
+    write_new(root, path, &content, executable)
 }
 
 fn digest(path: &Path) -> io::Result<Digest> {
@@ -648,6 +873,105 @@ mod tests {
             files(&root),
             [("a.py", "a"), ("tests/test_x.py", "new")].map(|(p, c)| (p.into(), c.into()))
         );
+    }
+
+    /// Whatever is where the links lead, nothing of it is changed.
+    #[cfg(unix)]
+    #[test]
+    fn nothing_is_put_or_taken_away_where_a_link_leads() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let (root, tests) = (temp.path().join("root"), temp.path().join("tests"));
+        let elsewhere = temp.path().join("elsewhere");
+        let theirs = [("in", "theirs"), ("x_test.go", "theirs")];
+        write(&elsewhere, &theirs);
+        let there = || files(&elsewhere) == theirs.map(|(p, c)| (p.to_owned(), c.to_owned()));
+        // What the tests have, the link that is in the way, and whether it makes way for tests of
+        // the repository and for a kit.
+        let cases = [
+            ("x_test.go", "x_test.go", true, true),
+            ("testdata/in", "testdata", true, true),
+            ("pkg/testdata/in", "pkg/testdata", true, true),
+            ("testdata/in", "testdata/in", true, true),
+            ("testdata/sub/in", "testdata/sub", true, true),
+            ("pkg/x_test.go", "pkg", false, false),
+            ("pkg/testdata/in", "pkg", false, false),
+            ("a_test.go/testdata/in", "a_test.go", true, true),
+            ("a/testdata/in", "a", false, false),
+        ];
+        for (path, link, for_tests, for_kit) in cases {
+            for (is_kit, makes_way) in [(false, for_tests), (true, for_kit)] {
+                for dir in [&root, &tests] {
+                    let _ = fs::remove_dir_all(dir);
+                }
+                write(&root, &[("go.mod", "")]);
+                write(&tests, &[(path, "new")]);
+                fs::create_dir_all(root.join(link).parent().unwrap()).unwrap();
+                symlink(&elsewhere, root.join(link)).unwrap();
+                let done = match is_kit {
+                    true => go(".").put_kit(&root, &tests).map(|has| {
+                        assert!(has.are_in(&root).unwrap());
+                    }),
+                    false => go(".").replace(&root, &tests),
+                };
+                let what = format!("{path} {link} {is_kit}");
+                assert!(there(), "{what}");
+                if makes_way {
+                    done.unwrap();
+                    let expected = [("go.mod", ""), (path, "new")];
+                    let mut expected = expected.map(|(p, c)| (p.to_owned(), c.to_owned()));
+                    expected.sort();
+                    assert_eq!(files(&root), expected, "{what}");
+                } else {
+                    let error = done.unwrap_err();
+                    assert!(
+                        matches!(&error, TreeError::LinkInTheWay { path } if path.ends_with(link)),
+                        "{what}: {error}"
+                    );
+                }
+            }
+        }
+        // In the place of tests that are gone, there is nothing.
+        let _ = fs::remove_dir_all(&root);
+        write(&root, &[("go.mod", "")]);
+        symlink(&elsewhere, root.join("testdata")).unwrap();
+        fs::remove_dir_all(&tests).unwrap();
+        fs::create_dir(&tests).unwrap();
+        go(".").replace(&root, &tests).unwrap();
+        assert!(fs::symlink_metadata(root.join("testdata")).is_err() && there());
+
+        // The directory of the module, or one above it.
+        write(&tests, &[("x_test.go", "new")]);
+        symlink(&elsewhere, root.join("link")).unwrap();
+        for dir in ["link", "link/sub"] {
+            assert!(go(dir).replace(&root, &tests).is_err(), "{dir}");
+            assert!(go(dir).put_kit(&root, &tests).is_err(), "{dir}");
+            assert!(there(), "{dir}");
+        }
+        // In Python all of the directory makes way, but nothing above it.
+        assert!(python("link/tests")
+            .unwrap()
+            .replace(&root, &tests)
+            .is_err());
+        assert!(there());
+        python("link").unwrap().replace(&root, &tests).unwrap();
+        assert!(there());
+        assert!(fs::symlink_metadata(root.join("link")).unwrap().is_dir());
+    }
+
+    /// A test may have done that.
+    #[cfg(unix)]
+    #[test]
+    fn a_kit_where_a_link_leads_is_not_there() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, kit) = (temp.path().join("root"), temp.path().join("kit"));
+        write(&root, &[("op/go.mod", "")]);
+        write(&kit, &[("x_test.go", "")]);
+        let has = go("op").put_kit(&root, &kit).unwrap();
+        assert!(has.are_in(&root).unwrap());
+        fs::rename(root.join("op"), root.join("moved")).unwrap();
+        std::os::unix::fs::symlink("moved", root.join("op")).unwrap();
+        assert!(!has.are_in(&root).unwrap_or(false));
     }
 
     #[cfg(unix)]

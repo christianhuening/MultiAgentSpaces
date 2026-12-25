@@ -72,7 +72,9 @@ mas init --help        # shows an example of space.toml
    `go.mod`, the root unless set, and
    `go = { build_tags = ["TAG"], skip_packages = ["./test/e2e/..."] }` sets tags that every build
    has, and names packages whose tests are compiled but not run, such as those that need a
-   cluster.
+   cluster. A module of its own inside a repository needs a realm of its own; otherwise its
+   tests are neither run nor protected. Repositories with submodules and symbolic links can take
+   part; the directories of submodules are empty for the tests.
 2. Make the setup and take the root key offline. `setup/HANDOUT.txt` says who gets which file.
 
    ```sh
@@ -91,7 +93,10 @@ mas init --help        # shows an example of space.toml
    `doctor` on the runner's machine runs the tests of all repositories once, as the runner will;
    building Go repositories for the first time can take minutes. The tests get no variables of
    your shell. What they need, such as `KUBEBUILDER_ASSETS`, goes into `test_env` in the table
-   `[runner]` of `runner.toml`, and `run_timeout` there limits a run.
+   `[runner]` of `runner.toml`, and `run_timeout` there limits a run. If a version of a Go module
+   does not exist yet, the runner waits `version_patience` for it, 30 minutes unless set. Keep
+   `work_dir` or `TMPDIR` short: tests that put a Unix socket into `t.TempDir()` fail below a long
+   path, and `doctor` warns.
    Owners whose files are not in `setup` run `mas --profile owner.toml apply space.toml`.
    The hub and the actors of step 4 run until you stop them; give each a terminal or a
    service.
@@ -99,7 +104,8 @@ mas init --help        # shows an example of space.toml
    tokens are spent. It also says if a realm in your profile does not accept your patches;
    the worker claims nothing there. Variables for the tests that an agent runs go into `test_env`
    in the table `[worker]` of `agent.toml`. Put `KUBECONFIG` there only if tests may use that
-   cluster; otherwise it is `/dev/null`.
+   cluster; otherwise it is `/dev/null`. `run_timeout` there limits each step of the agent's own check
+   of a Go repository, 5 minutes unless set; it should not be shorter than the runner's needs.
 
    ```sh
    mas --profile setup/operator/flow.toml run flow
@@ -140,10 +146,17 @@ mas init --help        # shows an example of space.toml
    `mas delegate` lets a colleague's agent do an absent owner's work; for a consumer in Go it has
    to allow `go.mod`, `go.sum` and, if there is one, `vendor/**` as well.
 
-   In Go a consumer's test that names what is to go stops compiling, and no agent may change
-   tests. Its owner best changes it before the proposal. Otherwise the problem
-   `tests-fail-without-patch` names the lines after the provider's first patch has merged: raise the
-   provider's version in `go.mod` to the commit it says, change the test, push, and close it.
+   No agent may change tests or their data. In Go a consumer's test that names what is to go stops
+   compiling, so its owner best changes it before the proposal. Otherwise the problem
+   `tests-use-what-is-gone` names the lines after the provider's first patch has merged: raise the
+   provider's version in `go.mod` to the commit it says, change the test, push, and close it. If
+   nothing but tests used the old, there is no work left for an agent; the problem then says how to
+   withdraw the dependency until the change is finished. Old test data in YAML or JSON is only
+   noticed when two patches have failed.
+
+   A consumer's `go.mod` has to end up with a version of the provider that its code *and* its tests
+   work with. The agent raises it to the commit of the provider's first patch, so whoever runs
+   agents or the runner must be able to download that commit as a module version.
 
 6. Show others what was verified. They compare the name of the space in the report with the
    one they expect.
@@ -176,8 +189,8 @@ What a repository must do to take part is listed in
 - **The same goes for each person's worker.** The agent runs your repository's tests against
   the provider's code, and may run python3, go and gofmt without asking, and with them any
   program, as you: beside your ssh keys, your logins and your signing key. Use a user account
-  or a container of its own for it. Tests in Go run without your environment, and
-  `KUBECONFIG=/dev/null` keeps an agent from your current cluster by accident; one that looks for
+  or a container of its own for it. The tests that MAS starts get an empty home directory, and
+  `KUBECONFIG=/dev/null` keeps the agent from your current cluster by accident; one that looks for
   `~/.kube/config` itself still finds it.
   `mas kit publish` runs the kit's code on the owner's machine, too.
 - **`--harness api` is limited.** The agent reads your repository and the provider's and edits
@@ -185,7 +198,7 @@ What a repository must do to take part is listed in
   as you.
 - **Cost.** `max_turns` is 100 with `--harness api` unless set; with `claude` there is no limit
   unless you set `max_turns` or `max_budget_usd` in the `[worker]` table of `agent.toml`.
-- **Only Python's `unittest` and `go test`.** A Go repository takes part with one module. Files
+- **Only Python's `unittest` and `go test`.** In Go a realm is one module. Files
   behind a build tag count only if `build_tags` names it. Go must be 1.24 or newer, and at least as
   new as the newest `go` line in the `go.mod` files of all repositories and their dependencies: no
   other toolchain is downloaded.

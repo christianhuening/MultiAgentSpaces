@@ -16,7 +16,7 @@ use tokio::process::Command;
 use tokio::time::Instant;
 
 use super::{ApiConfig, CommandAccess, WORKSPACE_PLACEHOLDER};
-use crate::cli::env::is_space_variable;
+use crate::cli::env::{is_space_variable, leads_to_cluster};
 use crate::process::{read_chunk, ProcessGroup};
 use crate::redact::Secrets;
 use crate::run_mark::RunMark;
@@ -227,7 +227,10 @@ impl Toolbox {
                 .map(|(name, _)| name)
                 .filter(|name| {
                     let name = name.to_string_lossy();
-                    name == config.api_key_env || is_space_variable(&name) || looks_secret(&name)
+                    name == config.api_key_env
+                        || is_space_variable(&name)
+                        || leads_to_cluster(&name)
+                        || looks_secret(&name)
                 })
                 .collect(),
             env: env.clone(),

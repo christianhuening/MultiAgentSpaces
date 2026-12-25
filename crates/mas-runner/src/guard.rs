@@ -15,6 +15,8 @@ trap '' HUP INT TERM
 read -r nothing
 for i in 1 2 3; do
     for p in $(grep -Fls -- \"$1\" /proc/[0-9]*/environ 2>/dev/null); do
+        # Its id may be that of another process by now.
+        grep -Fqs -- \"$1\" \"$p\" || continue
         p=${p#/proc/}
         kill -s KILL \"${p%/environ}\" 2>/dev/null
     done

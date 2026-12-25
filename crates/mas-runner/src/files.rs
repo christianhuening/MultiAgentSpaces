@@ -1,23 +1,30 @@
-//! Copying and comparing checkouts, which hold only directories and plain files.
+//! Copying and comparing checkouts. Links in them are never followed.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
 use mas_trust::Digest;
 use mas_vocab::TestFiles;
 
-/// Copies a directory to `dest`, which must not exist.
+/// Copies a checkout to `dest`, which must not exist. A link stays the same link.
 pub(crate) fn copy_dir(src: &Path, dest: &Path) -> io::Result<()> {
     fs::create_dir(dest)?;
     for entry in fs::read_dir(src)? {
         let entry = entry?;
-        let to = dest.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            copy_dir(&entry.path(), &to)?;
+        let (from, to) = (entry.path(), dest.join(entry.file_name()));
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            copy_dir(&from, &to)?;
+        } else if kind.is_symlink() {
+            symlink(fs::read_link(&from)?, to)?;
+        } else if kind.is_file() {
+            fs::copy(from, to)?;
         } else {
-            fs::copy(entry.path(), to)?;
+            let why = format!("{} is neither a file nor a directory", from.display());
+            return Err(io::Error::other(why));
         }
     }
     Ok(())
@@ -66,6 +73,41 @@ mod tests {
     use mas_vocab::{Framework, RepoDir};
 
     use super::*;
+
+    /// As it is, so that a link within a checkout leads to something within the copy. What it leads
+    /// to is not copied in its place, wherever that is.
+    #[test]
+    fn links_are_copied_as_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        fs::create_dir_all(a.join("sub/empty")).unwrap();
+        fs::write(a.join("sub/file"), "1").unwrap();
+        let links = [
+            ("file", "sub/file"),
+            ("dir", "sub"),
+            ("sub/up", ".."),
+            ("gone", "nothing"),
+            ("sub/device", "/dev/zero"),
+        ];
+        for (link, target) in links {
+            symlink(target, a.join(link)).unwrap();
+        }
+        copy_dir(&a, &b).unwrap();
+        for (link, target) in links {
+            assert_eq!(fs::read_link(b.join(link)).unwrap(), Path::new(target));
+        }
+        assert!(b.join("sub/empty").is_dir());
+        fs::write(b.join("file"), "2").unwrap();
+        assert_eq!(fs::read(a.join("sub/file")).unwrap(), b"1");
+        assert_eq!(fs::read(b.join("sub/file")).unwrap(), b"2");
+
+        // Nobody writes to the other end of a FIFO.
+        let fifo = std::process::Command::new("mkfifo")
+            .arg(a.join("fifo"))
+            .status();
+        assert!(fifo.unwrap().success());
+        assert!(copy_dir(&a, &dir.path().join("c")).is_err());
+    }
 
     #[test]
     fn changed_and_missing_files_are_noticed_and_new_ones_are_not() {

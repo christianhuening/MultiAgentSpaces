@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -5,24 +6,30 @@ use mas_core::SpaceError;
 use mas_runner::{Runner, RunnerConfig};
 use tokio_util::sync::CancellationToken;
 
-use super::{join, longest, pause, set, Ended, Extent, WorkDir};
+use super::{join, longest, pause, set, Ended, Extent};
 use crate::participant::Participant;
 use crate::Result;
 
-/// Executes test requests and signs what it saw.
-pub async fn runner(p: &Participant, extent: Extent, cancel: &CancellationToken) -> Result<Ended> {
+/// Executes test requests and signs what it saw. Does all of it in `work_dir`, whose path should
+/// be short, see [`RunnerConfig::work_dir`].
+pub async fn runner(
+    p: &Participant,
+    work_dir: &Path,
+    extent: Extent,
+    cancel: &CancellationToken,
+) -> Result<Ended> {
     let key = p.key()?;
     let tuning = &p.profile.runner;
-    let work_dir = WorkDir::open(tuning.work_dir.as_deref(), "runner")?;
     let mut config = RunnerConfig {
         space: p.profile.space.clone(),
-        work_dir: work_dir.path().to_owned(),
+        work_dir: work_dir.to_owned(),
         ..RunnerConfig::new(&p.profile.space_id)
     };
     set(&mut config.lease, tuning.lease);
     set(&mut config.claim_wait, tuning.poll);
     set(&mut config.run_timeout, tuning.run_timeout);
     set(&mut config.prepare_timeout, tuning.prepare_timeout);
+    set(&mut config.version_patience, tuning.version_patience);
     set(&mut config.python, tuning.python.clone());
     set(&mut config.go, tuning.go.clone());
     set(&mut config.go_env, tuning.go_env.clone());

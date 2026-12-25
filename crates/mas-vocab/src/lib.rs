@@ -13,11 +13,14 @@
 //!   [`check_change`], [`Dependencies`], [`Announced`], [`Merges`], [`in_charge`],
 //!   [`written_by_owner`] and [`written_by_merge_actor`] say which of the tuples it lets
 //!   through count.
+//! - [`NothingToAdapt`], [`TestsUseWhatIsGone`], [`holds_back`] and [`is_passing`] are what
+//!   several actors have to agree on about problems; [`Returned`] says what was given back.
 //! - [`BlobStore`] holds what is too large for a tuple.
 //! - [`TestFiles`] says which files of a repository are its tests, and puts a kit in their
 //!   place. [`tree_digest`], [`pack_dir`] and [`unpack_archive`] turn them into digests and
 //!   archives and back.
-//! - [`Git`] wraps the system git binary.
+//! - [`Git`] wraps the system git binary. [`Missing`] is what an export lacks of its commit;
+//!   [`copy_checkout`] copies a working copy in the same way.
 //! - [`one_line`] and [`block`] make text from the space safe to print.
 //!
 //! ```
@@ -36,9 +39,12 @@ mod authority;
 mod blob;
 mod field;
 mod git;
+mod given_back;
 mod ident;
 mod kind;
 pub mod kinds;
+mod links;
+mod problems;
 mod rules;
 mod test_files;
 mod text;
@@ -50,7 +56,10 @@ pub use authority::{
 };
 pub use blob::{BlobError, BlobStore, FsBlobStore, MemBlobStore};
 pub use field::{Field, FieldArg, FieldReader};
-pub use git::{Advance, Candidate, Git, GitError, WorkspaceDiff, CANDIDATE_REF_PREFIX};
+pub use git::{
+    Advance, Candidate, Git, GitError, TestBehindLink, WorkspaceDiff, CANDIDATE_REF_PREFIX,
+};
+pub use given_back::{GivenBack, Returned};
 pub use ident::{
     check_name, obligation_key, task_key, BranchName, BuildTag, CommitId, IdentError, KitSelector,
     PackagePattern, RelPath, RepoDir, RepoUrl, FIRST_ROUND, NONE, OLD_PATH_OFF_TAG, PRE_EXISTING,
@@ -58,6 +67,11 @@ pub use ident::{
 pub use kind::{
     out_kind, out_kind_with, rd_kind, scan_kind, scan_pages, transition, Kind, Malformed,
     SignedKind, StepExt, TemplateOf, Typed, TypedSnapshot, VocabError, DEFAULT_SPACE,
+};
+pub use links::{copy_checkout, Missing, MissingLink};
+pub use problems::{
+    holds_back, is_passing, NothingToAdapt, TestsUseWhatIsGone, EXHAUSTED, NOTHING_TO_ADAPT,
+    RUNNER_CANNOT_RUN, TESTS_USE_WHAT_IS_GONE,
 };
 pub use rules::{roles, standard_rules};
 pub use test_files::{Framework, KitFiles, TestFiles};

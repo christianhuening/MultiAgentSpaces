@@ -124,6 +124,9 @@ tuning! {
         poll: Span,
         /// Longest time for one task.
         max_wall_clock: Span,
+        /// Longest time for one run of a repository's tests in Go by the agent. It should be no
+        /// shorter than that of the runner, or tests fail for the agent that pass there.
+        run_timeout: Span,
         /// Most model turns per task.
         max_turns: u32,
         /// Most US dollars per task.
@@ -132,7 +135,9 @@ tuning! {
         finish_timeout: Span,
         /// Pause after a limit without a known end.
         limit_pause: Span,
-        /// Where checkouts are made; a fresh temporary directory if absent.
+        /// In which directory to make the one that everything is done in; the usual one for temporary
+        /// files if absent. Its path should be short, such as /srv/mas: tests in Go that listen on a
+        /// socket in a directory of theirs cannot do so if the whole path has 100 characters.
         work_dir: PathBuf,
         /// The go command, for realms with tests in Go. A bare name is looked up in `PATH`.
         go: PathBuf,
@@ -155,12 +160,18 @@ tuning! {
         /// Longest time for fetching repositories and kits, and for downloading the modules
         /// that tests in Go need.
         prepare_timeout: Span,
+        /// How long a request is given back if a patch needs a version of a Go module that does
+        /// not exist, as far as the module proxy or its repository says. After that it counts
+        /// against the patch: one that was published a moment ago would have turned up.
+        version_patience: Span,
         /// Python interpreter. If it is started by a wrapper, for example to confine the
         /// tests, the path of the wrapper.
         python: PathBuf,
         /// `PATH` given to the tests.
         test_path: String,
-        /// Where checkouts are made; a fresh temporary directory if absent.
+        /// In which directory to make the one that everything is done in; the usual one for temporary
+        /// files if absent. Its path should be short, such as /srv/mas: tests in Go that listen on a
+        /// socket in a directory of theirs cannot do so if the whole path has 100 characters.
         work_dir: PathBuf,
         /// The go command, for realms with tests in Go. A bare name is looked up in `PATH`.
         go: PathBuf,
@@ -191,6 +202,11 @@ tuning! {
         reconcile_every: Span,
         /// Rounds of a task before a person has to look at it.
         max_rounds: u32,
+        /// For how long the runners have to have given back a request before people are told by a
+        /// problem, and how often at least.
+        stuck_after: Span,
+        /// See `stuck_after`.
+        stuck_tries: u32,
     }
 }
 

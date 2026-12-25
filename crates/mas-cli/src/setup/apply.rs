@@ -4,18 +4,18 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
-use mas_core::{Space, Step, Template};
+use mas_core::{Constraint, Space, Step, Template};
 use mas_trust::{DsseEnvelope, Role, Verifier};
-use mas_vocab::kinds::{Dependency, Lineage, Policy, Realm, TrustPolicy};
+use mas_vocab::kinds::{Dependency, IssueState, Lineage, Policy, Problem, Realm, TrustPolicy};
 use mas_vocab::{
-    out_kind, rd_kind, realm_by_owner, roles, scan_kind, scan_pages, transition, written_by_owner,
-    Dependencies, Kind, RelPath, StepExt, Typed,
+    is_passing, out_kind, rd_kind, realm_by_owner, roles, scan_kind, scan_pages, transition,
+    written_by_owner, Dependencies, Kind, RelPath, StepExt, Typed,
 };
 use serde::Serialize;
 
 use super::issue::read_envelope;
 use super::{Identity, Manifest, RealmEntry, TRUST_POLICY_FILE};
-use crate::checkout::Checkout;
+use crate::checkout::{without_tests, Checkout};
 use crate::participant::Participant;
 use crate::{Error, Result};
 
@@ -45,6 +45,8 @@ pub struct Applied {
     pub warnings: Vec<String>,
     /// What somebody else has to do, as whom the caller cannot act.
     pub left: Vec<String>,
+    /// What would keep the work from going on, although the space has what the manifest says.
+    pub hints: Vec<String>,
 }
 
 impl Applied {
@@ -411,7 +413,15 @@ impl<'a> Owner<'a> {
         // Before anything is written: a realm nobody can fetch stops all work on it.
         for realm in self.realms() {
             let head = Checkout::of(&realm.repo_url()?, &realm.branch).await;
-            head.map_err(|e| Error::new(format!("realm {}: {e}", realm.name)))?;
+            let head = head.map_err(|e| Error::new(format!("realm {}: {e}", realm.name)))?;
+            // Whoever sets up a group may well add the tests later.
+            if let Some((why, more)) = without_tests(&realm.tests()?, &head) {
+                applied.hints.push(format!(
+                    "realm {}: {why} at the head of {}{more}. Until that is mended, no patch for it \
+                     can be tested",
+                    realm.name, realm.branch
+                ));
+            }
         }
         for realm in self.realms() {
             self.realm(realm, applied).await?;
@@ -544,6 +554,7 @@ impl<'a> Owner<'a> {
             if withdraw {
                 self.withdraw(name, &contract, declared).await?;
                 self.note(applied, format!("{what}: withdrawn"), true);
+                self.still_open(name, &contract, applied).await?;
             } else {
                 applied.warnings.push(format!(
                     "the space says that {what}, the manifest does not. To take it back, add \
@@ -620,6 +631,28 @@ impl<'a> Owner<'a> {
         }
     }
 
+    /// Names the problems about a realm that has just stopped to depend on a contract. Nobody has to
+    /// solve them any more, but they hold things up until they are closed.
+    async fn still_open(&self, realm: &str, contract: &str, applied: &mut Applied) -> Result<()> {
+        let about = Problem::template_in(&self.p.profile.space)
+            .key(Constraint::Prefix(format!("{contract}/")))
+            .state(IssueState::Open);
+        for problem in scan_pages(self.p.space(), &about, PAGE).await?.items {
+            let subject = problem.slug().and_then(|slug| slug.split_once(':'));
+            let rest = subject.and_then(|(_, subject)| subject.strip_prefix(realm));
+            if rest.is_some_and(|rest| rest.starts_with(['/', '#'])) && !is_passing(&problem) {
+                applied.hints.push(format!(
+                    "problem #{0}, {1}, is still open and holds the removal of old behaviour of \
+                     {contract} up. If it was only about what {realm} had to adapt, it is settled \
+                     now: mas problem close {0}",
+                    problem.id(),
+                    problem.key
+                ));
+            }
+        }
+        Ok(())
+    }
+
     async fn lineage(
         &self,
         entry: &RealmEntry,
@@ -671,6 +704,7 @@ impl<'a> Owner<'a> {
                     self.withdraw(&old.realm, &contract, declared).await?;
                     let what = format!("{} depends on {contract}", old.realm);
                     self.note(applied, format!("{what}: withdrawn"), true);
+                    self.still_open(&old.realm, &contract, applied).await?;
                 }
                 let step = Step::new().take(old.this());
                 if self.p.space().step(&step, NOW).await?.is_none() {

@@ -12,8 +12,9 @@ use mas_vocab::kinds::{
     Problem, Question, Realm, Rejection, Task, TrustPolicy,
 };
 use mas_vocab::{
-    adopt, check_change, in_charge, roles, scan_kind, written_by_merge_actor, written_by_owner,
-    Announced, CommitId, Dependencies, Kind, Merges, TemplateOf, Typed, VocabError,
+    adopt, check_change, in_charge, is_passing, roles, scan_kind, written_by_merge_actor,
+    written_by_owner, Announced, CommitId, Dependencies, Kind, Merges, TemplateOf, Typed,
+    VocabError,
 };
 use serde::Serialize;
 use tracing::debug;
@@ -270,13 +271,14 @@ fn is_for(obligation: &Obligation, change: &Change) -> bool {
 pub const NO_CONSUMER: &str = "no-consumer/";
 
 /// Whether the removal for a change has to wait for an open problem. That the rules found no
-/// consumer of another contract says nothing about this one.
+/// consumer of another contract says nothing about this one, and that a runner is in trouble
+/// nothing about any.
 fn concerns(problem: &Typed<Problem>, change: &Change) -> bool {
     let elsewhere = problem.envelope.role == roles::FLOW
         && problem.key.split_once('/').is_some_and(|(contract, slug)| {
             contract != change.contract && slug.starts_with(NO_CONSUMER)
         });
-    !elsewhere
+    !elsewhere && !is_passing(problem)
 }
 
 /// Matches tuples created after the one with this id.

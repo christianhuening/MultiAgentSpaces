@@ -37,12 +37,15 @@ type arrangement struct {
 
 // textReport remembers what matters for the exit status.
 type textReport struct {
+	silent
 	counts map[string]int
 	bad    []string
+	// gone are the complaints about tests that use what is gone.
+	gone string
 }
 
-func (r *textReport) discovered([]string) {}
-func (r *textReport) start(string)        {}
+func (r *textReport) usesGone(text string) { r.gone = text }
+
 func (r *textReport) result(test, outcome string) {
 	ours := test == compiles || test == testsCompile || test == ownGoMod ||
 		strings.HasPrefix(test, fromProvider)
@@ -54,11 +57,6 @@ func (r *textReport) result(test, outcome string) {
 		r.bad = append(r.bad, test)
 	}
 }
-func (r *textReport) why([]string, string) {}
-func (r *textReport) timeout()             {}
-func (r *textReport) broken(string)        {}
-func (r *textReport) alone(alone)          {}
-func (r *textReport) seen(seen)            {}
 
 // Exit statuses.
 const (
@@ -100,23 +98,35 @@ func checked(switches []string) (int, error) {
 	}
 	stopOnSignal()
 	// Whoever made this directory removes it, should this program not come to that.
-	temp, err := os.MkdirTemp(dir, "t")
+	temp, err := newDir(dir)
 	if err != nil {
 		return 0, err
 	}
 	defer remove(temp)
-	for _, name := range []string{"home", "tmp"} {
-		if err := os.Mkdir(filepath.Join(temp, name), 0o700); err != nil {
+	accounts := filepath.Join(temp, "home", filepath.FromSlash(".config/go/telemetry"))
+	for _, dir := range []string{accounts, filepath.Join(temp, "tmp")} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return 0, err
 		}
 	}
+	// The go command keeps no accounts of its use there, which it would do after its end.
+	if err := os.WriteFile(filepath.Join(accounts, "mode"), []byte("off"), 0o600); err != nil {
+		return 0, err
+	}
 	above := filepath.Dir(dir)
+	// The worker reads it if its agent has changed nothing (USES_GONE).
+	gone := filepath.Join(dir, "uses-gone")
+	if err := os.Remove(gone); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return 0, err
+	}
 	c := checking{
-		arrangement: set, temp: temp,
+		arrangement: set, temp: temp, gone: gone,
 		workspace: filepath.Join(above, set.Workspace),
 		provider:  filepath.Join(above, set.Provider),
 	}
-	noFlags(os.Stdout, c.Go, append(os.Environ(), c.testEnv()...))
+	if text := noFlags(c.Go, append(os.Environ(), c.testEnv()...)); text != "" {
+		fmt.Println(text)
+	}
 	return c.run(switches)
 }
 
@@ -137,6 +147,13 @@ func remove(dir string) {
 type checking struct {
 	arrangement
 	temp, workspace, provider string
+	// gone is the file for complaints about tests that use what is gone.
+	gone string
+	// base is a checkout of the state before the change, or why there is none, once somebody has
+	// asked for it.
+	base    string
+	noBase  error
+	hasBase bool
 }
 
 func (c *checking) testEnv() (env []string) {
@@ -181,17 +198,22 @@ func (c *checking) run(switches []string) (int, error) {
 		before = nil // There was none.
 	}
 	bad, tested := false, 0
+	// did is what the tests did with the old behaviour, if that was looked at.
+	var did *ran
 	for at, old := range switches {
 		fmt.Printf("== tests with MAS_OLD_PATH=%s\n", old)
 		r := &textReport{counts: map[string]int{}}
 		said, err := c.fetch(c.suite(c.workspace, old, nil))
 		if err == nil {
 			s := c.suite(c.workspace, old, os.Stdout)
-			s.before = before
-			err = s.judge(false, r)
+			s.before, s.usedBefore = before, func() (string, error) { return c.usedBefore(old) }
+			s.ran = &ran{}
+			if err = s.judge(false, r); err == nil && old == "on" {
+				did = s.ran
+			}
 		}
 		if err == nil && at == len(switches)-1 && !slices.Contains(r.bad, compiles) {
-			said, err = c.checkAlone(r)
+			said, err = c.checkAlone(r, did)
 		}
 		if err != nil {
 			// Perhaps because of a module that could not be had.
@@ -202,10 +224,23 @@ func (c *checking) run(switches []string) (int, error) {
 		}
 		fmt.Printf("%d passed, %d failed, %d skipped\n",
 			r.counts[passed], r.counts[failed], r.counts[skipped])
+		if r.gone != "" {
+			fmt.Printf("Not for you to mend: these tests use what the provider no longer has without "+
+				"its old behaviour. You must not change tests, and nothing else helps. Whoever owns "+
+				"them is told. See to it that everything else is in order.\n%s\n", r.gone)
+			if err := os.WriteFile(c.gone, []byte(r.gone), 0o600); err != nil {
+				return someFailed, err
+			}
+		}
 		if errors.Is(err, errStopped) {
 			return someFailed, err
 		} else if err != nil {
 			fmt.Printf("the tests could not be run to the end: %v\n", err)
+		}
+		if errors.Is(err, errLate) {
+			fmt.Printf("The limit of %d s for each step is run_timeout in the table [worker] of the "+
+				"profile, or what was left of max_wall_clock. Whoever runs the worker can raise it.\n",
+				c.Seconds)
 		}
 		bad = bad || err != nil || r.counts[failed] > 0
 		tested += r.counts[passed]
@@ -228,9 +263,9 @@ func (c *checking) fetch(s suite) ([]byte, error) {
 	s.log = &said
 	err := s.prepared(func(s *suite) error {
 		if s.AskAlone {
-			s.fetchAlone()
+			s.fetchAlone(nil)
 		} else {
-			s.fetch()
+			s.fetch(nil)
 		}
 		return nil
 	})
@@ -243,14 +278,33 @@ func (c *checking) fetch(s suite) ([]byte, error) {
 }
 
 // checkAlone reports a module that does not build without the provider's checkout, if it did
-// before the change: then the runner turns it down. It returns what fetching said.
-func (c *checking) checkAlone(r *textReport) ([]byte, error) {
+// before the change, or of which tests fail without it that pass otherwise: then the runner turns it
+// down. did is what they do with the checkout, if somebody has looked. It returns what fetching said.
+func (c *checking) checkAlone(r *textReport, did *ran) ([]byte, error) {
 	if c.workspace == c.provider {
 		return nil, nil
 	}
 	now, said, err := c.alone(c.workspace)
-	if err != nil || now.Answer == yes && !now.VendorDiffers {
+	if err != nil {
 		return said, err
+	}
+	s := c.suite(c.workspace, "on", os.Stdout)
+	var tests string
+	failing := func(s *suite) error {
+		if did == nil {
+			return nil
+		}
+		tests, err = s.failsAlone(did)
+		return err
+	}
+	builds := now.Answer == yes && !now.VendorDiffers && len(now.Outside) == 0
+	var l *lacking
+	if builds {
+		// If all is well, nobody has to know what it was like before.
+		err = s.prepared(failing)
+		if err == nil && tests == "" || err != nil && !errors.As(err, &l) {
+			return said, err
+		}
 	}
 	var base alone
 	if checkout, err := c.checkoutOfBase(); err != nil {
@@ -258,7 +312,6 @@ func (c *checking) checkAlone(r *textReport) ([]byte, error) {
 	} else if base, _, err = c.alone(checkout); err != nil {
 		return nil, err
 	}
-	s := c.suite(c.workspace, "on", os.Stdout)
 	s.Base = &base
 	err = s.prepared(func(s *suite) error {
 		added := s.added(base.Outside)
@@ -269,14 +322,29 @@ func (c *checking) checkAlone(r *textReport) ([]byte, error) {
 			}
 			return nil
 		}
-		why, err := s.notAlone(added)
-		if why != "" {
-			fmt.Printf("Without the provider's checkout this does not build, but before your "+
-				"change it did. go.mod has to name a version of the provider that has what you use "+
-				"now, and the rest has to fit.\n%s%s\n", notAlone, why)
+		if !builds {
+			why, err := s.notAlone(added)
+			if why != "" {
+				fmt.Printf("Without the provider's checkout this does not build, but before your "+
+					"change it did. go.mod has to name a version of the provider that has what you "+
+					"use now, and the rest has to fit.\n%s%s\n", notAlone, why)
+				r.result(ownGoMod, failed)
+			}
+			if why != "" || err != nil {
+				return err
+			}
+		}
+		if tests == "" {
+			// Now it is known what does not matter as it was like that before.
+			if err := failing(s); err != nil {
+				return err
+			}
+		}
+		if tests != "" {
+			fmt.Printf("%s%s\n", testsNotAlone, tests)
 			r.result(ownGoMod, failed)
 		}
-		return err
+		return nil
 	})
 	return said, err
 }
@@ -300,8 +368,33 @@ func (c *checking) alone(checkout string) (found alone, said []byte, err error) 
 	return found, said, err
 }
 
-// checkoutOfBase makes a checkout of the state before the change.
+// usedBefore tells what of the module used the provider before the change.
+func (c *checking) usedBefore(old string) (used string, err error) {
+	checkout, err := c.checkoutOfBase()
+	if err != nil {
+		return "", err
+	}
+	s := c.suite(checkout, old, io.Discard)
+	if _, err := c.fetch(s); err != nil {
+		return "", err
+	}
+	err = s.prepared(func(s *suite) error {
+		used, err = s.usage()
+		return err
+	})
+	return used, err
+}
+
+// checkoutOfBase makes a checkout of the state before the change, once.
 func (c *checking) checkoutOfBase() (string, error) {
+	if !c.hasBase {
+		c.hasBase = true
+		c.base, c.noBase = c.makeBase()
+	}
+	return c.base, c.noBase
+}
+
+func (c *checking) makeBase() (string, error) {
 	dir := filepath.Join(c.temp, "base")
 	if _, err := c.git(c.temp, "clone", "--quiet", "--shared", "--no-checkout", "--template=",
 		c.workspace, dir); err != nil {

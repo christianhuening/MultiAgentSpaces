@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -57,63 +58,108 @@ func inPlaceOfTests(args ...string) (string, error) {
 }
 
 // execute becomes a test program, after leaving a note in a directory that it runs. "go test"
-// does not tell which processes it has started, and does not end them when it is ended.
-func execute(dir string, command []string) {
+// does not tell which processes it has started, and does not end them when it is ended. What tests
+// ask Go to put somewhere for them comes into temp.
+func execute(notes, temp string, command []string) {
 	where, err := os.Getwd()
 	if err != nil {
 		give(err)
 	}
-	note := filepath.Join(dir, strconv.Itoa(os.Getpid()))
-	if err := os.WriteFile(note, []byte(where), 0o600); err != nil {
+	id := os.Getpid()
+	note := begun(id) + "\n" + where
+	if err := os.WriteFile(filepath.Join(notes, strconv.Itoa(id)), []byte(note), 0o600); err != nil {
 		give(err)
 	}
-	if _, err := os.Lstat(filepath.Join(dir, over)); err == nil {
+	if _, err := os.Lstat(filepath.Join(notes, over)); err == nil {
 		give(errLate)
+	}
+	if err := os.Setenv("GOTMPDIR", temp); err != nil {
+		give(err)
 	}
 	err = syscall.Exec(command[0], command, os.Environ())
 	give(fmt.Errorf("%s%s: %w", cannotStart, command[0], err))
 }
 
-// tests are the processes that run tests of packages that are not done, by their ids, with the
-// directories of the packages.
-func (s *suite) tests(done map[string]bool) map[int]string {
-	notes, err := os.ReadDir(s.running())
+// begun is when a process was started, in a unit of the system's. It is empty if there is none, or
+// if the system does not say so.
+func begun(id int) string {
+	text, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", id))
+	if err != nil {
+		return ""
+	}
+	// The second field is the name of the program in parentheses, which can have anything in it.
+	fields := strings.Fields(string(text[bytes.LastIndexByte(text, ')')+1:]))
+	const at = 22 - 3
+	if len(fields) <= at {
+		return ""
+	}
+	return fields[at]
+}
+
+// program is a process that runs the tests of a package, or has done so.
+type program struct {
+	id int
+	// begun is when it was started, dir the directory of the package.
+	begun, dir string
+}
+
+// signal sends a signal to a program unless it has ended. Then somebody else can have its id.
+func (p program) signal(what os.Signal) {
+	// Where the system can do that, this stays with the process that has the id now.
+	process, err := os.FindProcess(p.id)
+	if err != nil {
+		return
+	}
+	defer process.Release()
+	same := begun(p.id) == p.begun
+	if p.begun == "" {
+		group, err := syscall.Getpgid(p.id)
+		same = err == nil && group == syscall.Getpgrp()
+	}
+	if same {
+		_ = process.Signal(what)
+	}
+}
+
+// programs are those of packages that are not done.
+func (r *reading) programs() (found []program) {
+	notes, err := os.ReadDir(r.notes)
 	if err != nil {
 		return nil
 	}
 	isDone := map[string]bool{}
-	for path := range done {
-		isDone[s.dirs[path]] = true
+	for path := range r.over {
+		isDone[r.suite.dirs[path]] = true
 	}
-	found := map[int]string{}
 	for _, note := range notes {
 		id, err := strconv.Atoi(note.Name())
 		if err != nil {
 			continue
 		}
-		// Somebody else can have the id of a process that has ended.
-		dir, err := os.ReadFile(filepath.Join(s.running(), note.Name()))
-		if err == nil && !isDone[string(dir)] {
-			found[id] = string(dir)
+		text, err := os.ReadFile(filepath.Join(r.notes, note.Name()))
+		begun, dir, isWhole := strings.Cut(string(text), "\n")
+		if err == nil && isWhole && !isDone[dir] {
+			found = append(found, program{id, begun, dir})
 		}
 	}
 	return found
 }
 
 // interrupt has the tests print what they are doing, and end.
-func (s *suite) interrupt(done map[string]bool) {
-	if err := os.WriteFile(filepath.Join(s.running(), over), nil, 0o600); err != nil {
-		fmt.Fprintln(s.log, err)
+func (r *reading) interrupt() {
+	// Whoever has not left its note yet finds this.
+	if err := os.WriteFile(filepath.Join(r.notes, over), nil, 0o600); err != nil {
+		fmt.Fprintln(r.suite.log, err)
 	}
-	for id := range s.tests(done) {
-		_ = syscall.Kill(id, syscall.SIGQUIT)
+	for _, p := range r.programs() {
+		p.signal(syscall.SIGQUIT)
 	}
 }
 
 // end ends "go test" and the tests of packages that are not done.
-func (s *suite) end(command *exec.Cmd, done map[string]bool) {
-	for id := range s.tests(done) {
-		_ = syscall.Kill(id, syscall.SIGKILL)
+func (r *reading) end(command *exec.Cmd) {
+	for _, p := range r.programs() {
+		p.signal(syscall.SIGKILL)
 	}
 	_ = command.Process.Kill()
 }

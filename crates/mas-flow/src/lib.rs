@@ -75,9 +75,11 @@ mod rules;
 mod status;
 mod world;
 
+#[doc(no_inline)]
+pub use mas_vocab::GivenBack;
 pub use rules::{FlowConfig, Rules, Tick};
 pub use status::{
-    status, status_in, ChangeStatus, EvidenceStatus, GivenBack, ObligationStatus, PatchStatus,
-    RealmStatus, Removal, RequestStatus, Status, TaskStatus,
+    status, status_in, ChangeStatus, EvidenceStatus, ObligationStatus, PatchStatus, RealmStatus,
+    Removal, RequestStatus, Status, TaskStatus,
 };
 pub use world::{Blocker, Unreadable, Unverified};

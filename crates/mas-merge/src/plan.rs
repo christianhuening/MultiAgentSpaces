@@ -9,8 +9,8 @@ use mas_trust::{
 };
 use mas_vocab::kinds::{self, Obligation, ObligationState, VerifyRequest};
 use mas_vocab::{
-    decided_at, in_charge, Announced, BlobStore, CommitId, Dependencies, Kind, KitSelector, Merges,
-    Typed,
+    decided_at, in_charge, written_by_owner, Announced, BlobStore, CommitId, Dependencies, Kind,
+    KitSelector, Merges, Typed,
 };
 
 use crate::config::{reason, Halt};
@@ -218,6 +218,12 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         // The provider commit evidence must be about. The provider's own patches are judged
         // with the candidate as the provider.
         let mut obligation = None;
+        if adapting && !landed && !self.depends(rules, contract).await? {
+            return Err(Halt::reject(
+                reason::DEPENDENCY_WITHDRAWN,
+                format!("realm {own} does not depend on {contract} any more, by its owner's word"),
+            ));
+        }
         let fixture = if adapting {
             obligation = Some(if landed {
                 mas_vocab::obligation_key(contract, own)
@@ -366,6 +372,24 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             context,
             extra,
         })
+    }
+
+    /// Whether this realm depends on a contract, as far as its owners have said and not taken
+    /// back.
+    async fn depends(&self, rules: &Rules, contract: &str) -> Result<bool, crate::MergeError> {
+        let (space, realm) = (&self.config.space, &self.config.realm);
+        let declared = kinds::Dependency::template_in(space)
+            .realm(realm)
+            .contract(contract);
+        let declared = self.all(&declared).await?;
+        let stands =
+            |d: &Typed<kinds::Dependency>| written_by_owner(&rules.verifier, &d.envelope, realm);
+        if declared.iter().any(stands) {
+            return Ok(true);
+        }
+        // Anybody may have taken it. That takes reading the history.
+        let all = Dependencies::read(&self.space, space, &rules.verifier, Some(contract)).await?;
+        Ok(all.in_force.iter().any(|d| d.realm == *realm))
     }
 
     /// Key of the obligation an adapt patch would discharge.

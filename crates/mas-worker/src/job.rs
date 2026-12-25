@@ -11,8 +11,12 @@ use futures_util::StreamExt;
 use mas_core::{OutOpts, SpaceError, Step};
 use mas_harness::{Brief, ContextDoc, HarnessEvent, Limits};
 use mas_trust::{sign_statement, Delegation, FixtureRef, Statement, TaskRole};
-use mas_vocab::kinds::{IssueState, Patch, Problem, Realm, Task, Usage};
-use mas_vocab::{realm_by_owner, scan_pages, CommitId, Git, Kind, StepExt, VocabError};
+use mas_vocab::kinds::{IssueState, Patch, Problem, Realm, Usage};
+use mas_vocab::{
+    realm_by_owner, scan_pages, CommitId, Git, Kind, NothingToAdapt, StepExt, TestsUseWhatIsGone,
+    VocabError,
+};
+use tempfile::TempDir;
 use tokio::sync::Notify;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -46,8 +50,9 @@ const MAX_NAMED: usize = 20;
 const MAX_PATH: usize = 200;
 /// How long git may take to say which of them it leaves out anyway.
 const GIT_ANSWERS: Duration = Duration::from_secs(10);
-/// The slug under which it is raised that a task's work is done already.
-const NOTHING_TO_ADAPT: &str = "nothing-to-adapt:";
+/// How many of the compiler's lines a problem has, and how much of each.
+const MAX_LINES: usize = 10;
+const MAX_LINE: usize = 300;
 
 /// Why there is no patch.
 enum End {
@@ -58,11 +63,10 @@ enum End {
     Unavailable(String),
     Limit(Option<chrono::DateTime<chrono::Utc>>),
     Refused(String),
-    /// The realm's tests do not fail with the new version as they are. With the text for
-    /// people.
-    NothingToAdapt {
-        reason: &'static str,
-        text: String,
+    /// No agent can do anything about the task, but people can: they are told with a problem.
+    ForPeople {
+        reason: String,
+        problem: Problem,
     },
 }
 
@@ -78,6 +82,16 @@ fn is_passing(error: &SpaceError) -> bool {
         error,
         SpaceError::Unavailable { .. } | SpaceError::Internal { .. }
     )
+}
+
+/// What a consumer's tests do without its provider's old behaviour if nobody has changed anything.
+enum Unchanged {
+    /// None fails. Whether any has passed.
+    ShowsNothing { tested: bool },
+    /// The code compiles, but not the tests, as they use what is gone. With what the compiler says.
+    UsesGone(String),
+    /// They fail, as they should.
+    Fails,
 }
 
 struct Offered {
@@ -201,11 +215,11 @@ impl<'a> Job<'a> {
                     until,
                 }
             }
-            End::NothingToAdapt { reason, text } => {
+            End::ForPeople { reason, problem } => {
                 // First, as it is what keeps this person's workers off the task.
-                self.raise(text).await;
-                self.release(reason).await;
-                let reason = reason.to_owned();
+                self.raise(problem).await;
+                let reason = self.secrets.reason(&reason);
+                self.release(&reason).await;
                 Outcome::Failed { task, reason }
             }
         };
@@ -235,13 +249,8 @@ impl<'a> Job<'a> {
         }
     }
 
-    /// Raises the problem that the task's work is done already.
-    async fn raise(&self, text: String) {
-        let problem = Problem {
-            key: nothing_to_adapt(&self.claim.task),
-            state: IssueState::Open,
-            text,
-        };
+    /// Raises the problem that the task is not for an agent.
+    async fn raise(&self, problem: Problem) {
         let tuple = match problem.to_tuple(&self.worker.config.space) {
             Ok(tuple) => tuple,
             Err(error) => {
@@ -251,7 +260,7 @@ impl<'a> Job<'a> {
         };
         // Not the kind's own key: a problem that was closed or that is somebody else's would
         // swallow this one.
-        let opts = || OutOpts::new().dedup(self.name("nothing-to-adapt"));
+        let opts = || OutOpts::new().dedup(self.name("problem"));
         let out = || self.worker.space.out(tuple.clone(), opts());
         self.insist("raise the problem", out).await;
     }
@@ -402,18 +411,31 @@ impl<'a> Job<'a> {
     }
 
     async fn attempt(&self, usage: &mut Option<Usage>) -> Result<Offered, End> {
+        let dir = self.run_dir()?;
+        let result = self.work_in(dir.path(), usage).await;
+        self.clear(dir).await;
+        result
+    }
+
+    /// Makes a run directory. Its name is short because tests make sockets somewhere below it, whose
+    /// paths must be.
+    fn run_dir(&self) -> Result<TempDir, End> {
         let root = &self.worker.config.workspace_root;
-        let dir = std::fs::create_dir_all(root)
+        std::fs::create_dir_all(root)
             // Absolute, because the brief names the fixture's path.
             .and_then(|()| std::fs::canonicalize(root))
-            .and_then(|root| tempfile::Builder::new().prefix("task-").tempdir_in(root))
-            .map_err(|e| End::failed("creating a workspace", e))?;
-        let result = self.work_in(dir.path(), usage).await;
+            .and_then(|root| {
+                let mut dir = tempfile::Builder::new();
+                dir.prefix("").rand_bytes(3).tempdir_in(root)
+            })
+            .map_err(|e| End::failed("creating a workspace", e))
+    }
+
+    async fn clear(&self, dir: TempDir) {
         let removed = tokio::task::spawn_blocking(move || workspace::remove(dir)).await;
         if let Err(error) = removed.unwrap_or_else(|e| Err(std::io::Error::other(e))) {
             tracing::warn!(task = %self.key, %error, "cannot remove the workspace");
         }
-        result
     }
 
     async fn work_in(&self, dir: &Path, usage: &mut Option<Usage>) -> Result<Offered, End> {
@@ -431,10 +453,11 @@ impl<'a> Job<'a> {
             .step("reading the branch", deadline, head)
             .await?
             .ok_or_else(|| End::failed("realm", format!("no branch {}", realm.branch)))?;
+        let mut seconds = None;
         if let Some(tests) = tests.as_ref().filter(|_| runs_programs) {
             // Before the rest, which would be in vain without the framework on this machine.
             let leave = self.leave_check(tests, &base, dir, deadline).await;
-            leave.map_err(|end| match end {
+            seconds = leave.map_err(|end| match end {
                 End::Failed(why) => End::Unavailable(format!("{COULD_NOT_WORK}: {why}")),
                 end => end,
             })?;
@@ -453,6 +476,7 @@ impl<'a> Job<'a> {
         };
 
         let mut brief = self.brief();
+        brief.constraints.extend(before.0.about());
         let delegation = self.claim.delegation.as_ref();
         brief.constraints.extend(delegation.map(allowed_paths));
         if let Some(fixture) = &task.fixture {
@@ -463,7 +487,7 @@ impl<'a> Job<'a> {
         }
         if let Some(tests) = &tests {
             if runs_programs {
-                brief.constraints.push(tests.how_to_test());
+                brief.constraints.push(tests.how_to_test(seconds));
             }
             let (tests, dir, fixture) = (tests.clone(), dir.to_owned(), task.fixture.clone());
             let delegation = delegation.cloned();
@@ -498,7 +522,7 @@ impl<'a> Job<'a> {
             // An agent that cannot run programs was denied that by its person, so the worker
             // does not run any either.
             if let Some(tests) = tests.filter(|_| runs_programs) {
-                let found = self.is_there_anything(&realm, &tests, &base, dir, deadline);
+                let found = self.is_there_anything(&realm, &tests, &base, deadline);
                 match found.await {
                     Err(End::Failed(why)) => {
                         tracing::warn!(task = %self.key, %why, "cannot tell whether that is right");
@@ -531,28 +555,29 @@ impl<'a> Job<'a> {
         self.offer(&patch, usage.as_ref(), until).await
     }
 
-    /// Puts the program that runs the tests into a run directory.
+    /// Puts the program that runs the tests into a run directory. Returns how many seconds each step
+    /// may take, if there is a limit to that.
     async fn leave_check(
         &self,
         tests: &Tests,
         base: &CommitId,
         dir: &Path,
         until: Instant,
-    ) -> Result<(), End> {
+    ) -> Result<Option<u64>, End> {
         let left = until.saturating_duration_since(Instant::now());
         let leave = tests.leave_check(dir, &self.worker.config, base, left);
         self.step("preparing the tests", until, leave).await
     }
 
-    /// Fails with [`End::NothingToAdapt`] if no test of a consumer fails at the base, neither
-    /// with the old behaviour of its provider nor without. They are run in a checkout of
-    /// their own, where the agent has changed nothing.
+    /// Fails with [`End::ForPeople`] if a consumer's tests show at the base, without the old
+    /// behaviour of its provider, that no agent can do anything: none fails, or they use themselves
+    /// what is gone. The merge actor says the same of a patch. They are run in a run directory of
+    /// their own, where no agent has been.
     async fn is_there_anything(
         &self,
         realm: &Realm,
         tests: &Tests,
         base: &CommitId,
-        dir: &Path,
         deadline: Instant,
     ) -> Result<(), End> {
         let task = &self.claim.task;
@@ -560,59 +585,83 @@ impl<'a> Job<'a> {
         let Some(fixture) = task.fixture.as_ref().filter(|_| is_consumer) else {
             return Ok(());
         };
-        let again = dir.join("unchanged");
-        std::fs::create_dir(&again).map_err(|e| End::failed("creating a workspace", e))?;
+        let dir = self.run_dir()?;
+        let unchanged = self.run_unchanged(realm, tests, base, fixture, dir.path(), deadline);
+        let unchanged = unchanged.await;
+        self.clear(dir).await;
+        let (reason, key, text) = match unchanged? {
+            Unchanged::ShowsNothing { tested } => {
+                let nothing = NothingToAdapt {
+                    contract: &task.contract,
+                    target: &task.target,
+                    realm: &task.realm,
+                    base,
+                    provider: &fixture.realm,
+                    provider_commit: &fixture.commit,
+                    tested,
+                };
+                let key = Problem::nothing_to_adapt(task);
+                (nothing.reason().to_owned(), key, nothing.text())
+            }
+            Unchanged::UsesGone(said) => {
+                let uses = TestsUseWhatIsGone {
+                    contract: &task.contract,
+                    realm: &task.realm,
+                    owner: Some(&realm.owner),
+                    branch: realm.branch.as_str(),
+                    provider: &fixture.realm,
+                    provider_commit: &fixture.commit,
+                    only_tests: true,
+                };
+                let said = self.secrets.mask(&said);
+                let lines = said.lines().take(MAX_LINES);
+                let lines: Vec<_> = lines.map(|line| clip(line, MAX_LINE)).collect();
+                let lines = lines.join("\n");
+                let text = format!("{} The compiler says:\n\n{lines}", uses.text());
+                let (contract, realm, target) = (&task.contract, &task.realm, &task.target);
+                let key = Problem::tests_use_what_is_gone(contract, realm, target);
+                (uses.reason(), key, text)
+            }
+            Unchanged::Fails => return Ok(()),
+        };
+        let state = IssueState::Open;
+        let problem = Problem { key, state, text };
+        Err(End::ForPeople { reason, problem })
+    }
+
+    /// Runs a consumer's tests as they are at the base, without its provider's old behaviour.
+    async fn run_unchanged(
+        &self,
+        realm: &Realm,
+        tests: &Tests,
+        base: &CommitId,
+        fixture: &FixtureRef,
+        dir: &Path,
+        deadline: Instant,
+    ) -> Result<Unchanged, End> {
         let git = Git::new();
-        let checkout = again.join(WORKSPACE);
+        let checkout = dir.join(WORKSPACE);
         let clone = git.clone_at(&realm.repo_url, base, &checkout);
         self.step("cloning the realm", deadline, clone).await?;
-        self.export_fixture(fixture, &again.join(FIXTURE), deadline)
+        self.export_fixture(fixture, &dir.join(FIXTURE), deadline)
             .await?;
-        self.leave_check(tests, base, &again, deadline).await?;
+        self.leave_check(tests, base, dir, deadline).await?;
         let left = deadline.saturating_duration_since(Instant::now());
         let env = self.worker.config.agent_env();
         let status = tokio::select! {
             biased;
             () = self.stop.cancelled() => return Err(End::Stopped),
-            status = tests.run_check(&again, env, left) => status,
+            status = tests.run_check(dir, env, left) => status,
         };
-        let (name, contract, target) = (&task.realm, &task.contract, &task.target);
-        let commits = format!(
-            "commit {base} of {name:?}, commit {} of {:?}",
-            fixture.commit, fixture.realm
-        );
-        let (reason, found) = match status {
-            Some(0) => (
-                "there is nothing to adapt, the tests pass already",
-                format!(
-                    "The tests of realm {name:?} pass with version {target} of {contract:?} \
-                     already, with the old behaviour and without it ({commits}). So there is \
-                     nothing for an agent to adapt, and no patch could show that it adapted \
-                     anything"
-                ),
-            ),
-            Some(NOTHING_TESTED) => (
-                "no test shows whether there is anything to adapt",
-                format!(
-                    "No test of realm {name:?} shows whether it works with version {target} of \
-                     {contract:?}: there are none, or all were skipped ({commits}). So an agent \
-                     cannot find out what to adapt, and no patch could show that it adapted \
-                     anything"
-                ),
-            ),
-            _ => return Ok(()),
-        };
-        let text = format!(
-            "{found}: for that, tests have to fail before it. Running an agent again changes \
-             nothing about that. If {name:?} uses what changes, see to it that a test in its \
-             repository runs and fails without the old behaviour, then close this problem. If it \
-             does not, take {contract:?} out of what it consumes and publish that with mas apply \
-             --withdraw, then close this problem; the removal of the old behaviour is then not \
-             tested with {name:?}. If no other realm depends on {contract:?}, nothing is left \
-             that could prove the removal, so the old behaviour stays and the change is not \
-             finished: then only the test helps."
-        );
-        Err(End::NothingToAdapt { reason, text })
+        match status {
+            Some(0) => return Ok(Unchanged::ShowsNothing { tested: true }),
+            Some(NOTHING_TESTED) => return Ok(Unchanged::ShowsNothing { tested: false }),
+            _ => {}
+        }
+        let (tests, dir) = (tests.clone(), dir.to_owned());
+        let said = blocking(move || Ok(tests.uses_gone(&dir)));
+        let said = self.step("reading what the compiler says", deadline, said);
+        Ok(said.await?.map_or(Unchanged::Fails, Unchanged::UsesGone))
     }
 
     /// Tells the log what does not become part of the patch, and returns it as a sentence, which
@@ -688,7 +737,8 @@ impl<'a> Job<'a> {
         let commit = CommitId::new(&fixture.commit).map_err(|e| End::failed("fixture", e))?;
         let git = Git::new();
         let export = git.export_commit(&realm.repo_url, &commit, dest);
-        self.step("exporting the fixture", until, export).await
+        self.step("exporting the fixture", until, export).await?;
+        Ok(())
     }
 
     fn brief(&self) -> Brief {
@@ -915,11 +965,6 @@ async fn blocking<T: Send + 'static>(
     tokio::task::spawn_blocking(f)
         .await
         .map_err(std::io::Error::other)?
-}
-
-/// Key of the problem that there is nothing to adapt.
-pub(crate) fn nothing_to_adapt(task: &Task) -> String {
-    Problem::key_for(&task.contract, &format!("{NOTHING_TO_ADAPT}{}", task.key()))
 }
 
 /// What goes with the patch: the agent's summary, as much of it as there is room for, and what

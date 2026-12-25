@@ -9,12 +9,12 @@ use std::time::Duration;
 
 use mas_core::{Claimed, Space, Step, Template};
 use mas_demo::{names, repo_fixtures_dir, DemoOptions, DemoWorld, CONSUMERS, CONTRACT};
-use mas_kernel::{Clock, Handle, Kernel, Location, ManualClock, SystemClock};
+use mas_kernel::{Clock, Config, Handle, Kernel, Location, ManualClock, SystemClock};
 use mas_merge::{Checkpoint, MergeActor, MergeConfig, Outcome};
 use mas_trust::*;
 use mas_vocab::kinds::{
     Evidence, IssueState, MergeRecord, Obligation, ObligationState, OpenTo, Patch, Problem, Task,
-    TaskBrief, VerifyRequest,
+    TaskBrief, TestKit, VerifyRequest,
 };
 use mas_vocab::{
     out_kind, scan_kind, transition, BlobStore, CommitId, FsBlobStore, Git, Kind, KitSelector,
@@ -50,6 +50,9 @@ pub enum Answer {
     Skipped,
     /// Signs that these tests passed and those failed.
     Ran(Vec<&'static str>, Vec<&'static str>),
+    /// Signs this, but about another list of the realm's own tests, as if its settings or the
+    /// runner's version of the language had changed.
+    About(&'static str, Box<Answer>),
     /// Takes the request and never answers.
     Silence,
 }
@@ -73,6 +76,11 @@ impl Drop for Runner {
 impl Bench {
     /// The seeded world, before the change is proposed.
     pub async fn bare(clock: Arc<dyn Clock>) -> Self {
+        Self::bare_with(clock, |_| {}).await
+    }
+
+    /// The same, with other settings of the space.
+    async fn bare_with(clock: Arc<dyn Clock>, edit: impl FnOnce(&mut Config)) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let options = DemoOptions::default();
         let world = DemoWorld::create(&repo_fixtures_dir(), &dir.path().join("w"), options)
@@ -80,6 +88,7 @@ impl Bench {
             .unwrap();
         let mut config = world.kernel_config();
         config.backoff_base_ms = 1;
+        edit(&mut config);
         let kernel = Kernel::open_with_clock(&Location::Memory, config, clock).unwrap();
         world.seed(|p| kernel.handle(p)).await.unwrap();
         // So that every movement of a branch leaves a line in its log.
@@ -117,7 +126,11 @@ impl Bench {
     }
 
     pub async fn proposed_at(clock: Arc<dyn Clock>) -> Self {
-        let b = Self::bare(clock).await;
+        Self::proposed_with(clock, |_| {}).await
+    }
+
+    async fn proposed_with(clock: Arc<dyn Clock>, edit: impl FnOnce(&mut Config)) -> Self {
+        let b = Self::bare_with(clock, edit).await;
         let alice = b.handle(&names::owner("alice"));
         b.world.propose_change(&alice).await.unwrap().unwrap();
         b
@@ -134,7 +147,11 @@ impl Bench {
     }
 
     async fn expanded_at(clock: Arc<dyn Clock>) -> Self {
-        let b = Self::proposed_at(clock).await;
+        Self::expanded_with(clock, |_| {}).await
+    }
+
+    pub async fn expanded_with(clock: Arc<dyn Clock>, edit: impl FnOnce(&mut Config)) -> Self {
+        let b = Self::proposed_with(clock, edit).await;
         let runner = b.runner(truth);
         b.offer("alice", "a", "inventory_api/expand.py").await;
         b.expect_merge("a").await;
@@ -439,6 +456,19 @@ impl Bench {
         (o.state, o.round)
     }
 
+    /// Open problems.
+    pub async fn problems(&self) -> Vec<Typed<Problem>> {
+        let mut all = self.all::<Problem>().await;
+        all.retain(|p| p.state == IssueState::Open);
+        all
+    }
+
+    /// How often the runner has answered about a realm.
+    pub async fn answered(&self, realm: &str) -> usize {
+        let all = self.all::<Evidence>().await;
+        all.iter().filter(|e| e.request.realm == realm).count()
+    }
+
     pub async fn records(&self, realm: &str) -> Vec<Typed<MergeRecord>> {
         let mut all = self.all::<MergeRecord>().await;
         all.retain(|r| r.realm == realm);
@@ -490,15 +520,52 @@ pub fn names_both_spaces(b: &Bench, why: &str) {
     assert!(why.contains(here) && why.contains("elsewhere"), "{why}");
 }
 
+/// Offers a patch for realm b and stops its actor when the branch has moved, before the merge is
+/// on record. Its lease does not outlast it for long.
+pub async fn stop_when_pushed(b: &Bench) {
+    b.offer("bob", "b", "stock_report/x.py").await;
+    let config = MergeConfig {
+        lease: Duration::from_millis(300),
+        ..b.config("b")
+    };
+    let actor = crash_at(b.actor_with(config), Checkpoint::Pushed);
+    let cancel = CancellationToken::new();
+    actor.process_one(NOW, &cancel).await.unwrap_err();
+}
+
 /// Stops an actor at a checkpoint.
 pub fn crash_at(actor: Actor, at: Checkpoint) -> Actor {
     use std::ops::ControlFlow::{Break, Continue};
     actor.with_checkpoints(move |c| if c == at { Break(()) } else { Continue(()) })
 }
 
+/// A realm's own tests as the runner publishes them. One test is only on this list.
+pub fn own_tests(world: &DemoWorld, realm: &str, list: &str) -> TestKit {
+    let manifest = KitManifest {
+        name: format!("pre-existing:{realm}"),
+        role: "pre-existing".into(),
+        oracle: OracleClass::PreExisting,
+        realm: None,
+        framework: "python-unittest".into(),
+        test_dir: "tests".into(),
+        tree_digest: Digest::of_bytes(realm),
+        declared_tests: ["a", "b", &format!("only_{list}")]
+            .map(|name| format!("test_it.T.{name}"))
+            .into(),
+        network: "none".into(),
+    };
+    let key = world.key(names::RUNNER).unwrap();
+    let archive = Digest::of_bytes("archive");
+    TestKit::sign(&manifest, realm, names::RUNNER, archive, key).unwrap()
+}
+
 pub fn evidence(world: &DemoWorld, r: &VerifyRequest, answer: &Answer) -> Evidence {
     let Answer::Signed(expected) = truth(r) else {
         unreachable!()
+    };
+    let (list, answer) = match answer {
+        Answer::About(list, answer) => (*list, &**answer),
+        answer => ("", answer),
     };
     let (result, key, subject) = match answer {
         Answer::Signed(result) => (*result, names::RUNNER, &r.subject),
@@ -515,13 +582,16 @@ pub fn evidence(world: &DemoWorld, r: &VerifyRequest, answer: &Answer) -> Eviden
             };
             (result, names::RUNNER, &r.subject)
         }
-        Answer::Silence => unreachable!(),
+        Answer::Silence | Answer::About(..) => unreachable!(),
     };
     let (kit, tree) = match &r.kit {
         KitSelector::PreExisting => {
             let of = |what: &str| Digest::of_bytes(format!("{what} {} {}", r.realm, r.tests_from));
             let kit = KitRef {
-                manifest_digest: of("kit"),
+                manifest_digest: match list {
+                    "" => of("kit"),
+                    list => own_tests(world, &r.realm, list).digest,
+                },
                 role: "pre-existing".into(),
                 oracle: OracleClass::PreExisting,
                 author: names::RUNNER.into(),

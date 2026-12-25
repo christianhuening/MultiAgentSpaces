@@ -11,7 +11,7 @@ use mas_core::{
 use mas_trust::{FixtureRef, TaskRole, Verifier};
 use mas_vocab::kinds::{
     Change, Dependency, IssueState, MergeIntent, MergeRecord, Obligation, ObligationState, OpenTo,
-    Problem, Question, Realm, Task, TrustPolicy,
+    Problem, Question, Realm, Rejection, Task, TrustPolicy,
 };
 use mas_vocab::{one_line, roles, Kind, StepExt, Typed, VocabError, DEFAULT_SPACE, FIRST_ROUND};
 use tokio_util::sync::CancellationToken;
@@ -24,7 +24,7 @@ use crate::world::{Blocker, Duty, Unreadable, Unverified, World, NO_CONSUMER};
 const NOW: Duration = Duration::ZERO;
 
 /// Changes to these kinds can give the rules something to do.
-const WATCHED: [&str; 10] = [
+const WATCHED: [&str; 11] = [
     // Can make a merge record or change count, or no longer count.
     TrustPolicy::KIND,
     Realm::KIND,
@@ -37,6 +37,8 @@ const WATCHED: [&str; 10] = [
     Task::KIND,
     Question::KIND,
     Problem::KIND,
+    // Then the obligation of a realm that has withdrawn can go.
+    Rejection::KIND,
 ];
 
 /// Settings of [`Rules`].
@@ -309,11 +311,9 @@ impl<S: Space> Rules<S> {
     /// since they were written, and the unproven obligations of realms whose owner has
     /// withdrawn the dependency, with their tasks.
     async fn tidy(&self, world: &World, tick: &mut Tick) -> Result<(), VocabError> {
-        // Neither somebody's lease nor a backoff allows a take.
-        let free = |t: &&Typed<Task>| {
-            let e = &t.envelope;
-            !e.dead && e.lease.is_none() && e.not_before.is_none()
-        };
+        // Nobody takes what somebody else holds. Whether a task still rests after a failed
+        // attempt is for the hub to say: then it refuses the step, and a later pass comes back.
+        let free = |t: &&Typed<Task>| !t.envelope.dead && t.envelope.lease.is_none();
         for o in &world.foreign_obligations {
             if self.step(&Step::new().take(o.this())).await?.is_some() {
                 tick.withdrawn.push(o.key());
@@ -603,14 +603,18 @@ impl<S: Space> Rules<S> {
         };
         let mut step = world.gate(change, expand);
         // Whoever wrote a task under this key beforehand, its brief is not this one. One that
-        // is held stays until its holder is done with it.
-        let free = |t: &&Typed<Task>| {
-            let e = &t.envelope;
-            !e.dead && e.lease.is_none() && e.not_before.is_none()
-        };
+        // is held stays until its holder is done with it, and so does one that rests after a
+        // failed attempt: it could hold the removal up again and again.
         let same = world.tasks.iter().filter(|t| t.key() == task.key());
-        for other in same.filter(free) {
-            step = step.take(other.this());
+        for other in same {
+            let e = &other.envelope;
+            let rests = match e.not_before {
+                Some(until) => until > self.hub_time().await?,
+                None => false,
+            };
+            if !e.dead && e.lease.is_none() && !rests {
+                step = step.take(other.this());
+            }
         }
         // The guards alone would let a second task through once the first has been worked
         // on without success. The step's key does not: it is good for one commit, ever. So

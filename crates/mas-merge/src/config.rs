@@ -41,6 +41,11 @@ pub struct MergeConfig {
     /// has moved on, or because its author had no business offering it, opens the same round
     /// again, within reason.
     pub max_rounds: u32,
+    /// People are told of a run that this actor waits for if runners have given it back for so
+    /// long and
+    pub stuck_after: Duration,
+    /// so many times. It goes on waiting all the same.
+    pub stuck_tries: u32,
 }
 
 impl MergeConfig {
@@ -58,6 +63,8 @@ impl MergeConfig {
             poll: Duration::from_secs(5),
             reconcile_every: Duration::from_secs(60),
             max_rounds: 3,
+            stuck_after: Duration::from_secs(5 * 60),
+            stuck_tries: 3,
         }
     }
 }
@@ -76,6 +83,12 @@ pub mod reason {
     /// Leases on the patch kept running out, so the space gave it up before there was a
     /// decision.
     pub const GIVEN_UP: &str = "given-up";
+    /// The realm's tests pass without the old behaviour before anybody has changed anything, so
+    /// no patch could show that it adapted something. Costs no round.
+    pub const NOTHING_TO_ADAPT: &str = "nothing-to-adapt";
+    /// The realm does not depend on the contract any more, by its owner's word. The work is not
+    /// reopened.
+    pub const DEPENDENCY_WITHDRAWN: &str = "dependency-withdrawn";
 }
 
 /// What became of one patch or merge intent.
@@ -247,6 +260,12 @@ pub(crate) struct Refusal {
     pub context: Vec<ContextDoc>,
     /// What people have to know if nobody tries again, since that was the last round.
     pub at_last: Option<String>,
+    /// Whether that is so whatever round it is, unless it is the first: another patch has
+    /// failed for the same reason, and it does not look like the patches' fault.
+    pub is_last: bool,
+    /// Text of the problem that has to be closed before anybody tries again: that there is
+    /// nothing to adapt.
+    pub until_closed: Option<String>,
 }
 
 impl Refusal {
@@ -256,6 +275,8 @@ impl Refusal {
             detail: detail.to_string(),
             context: Vec::new(),
             at_last: None,
+            is_last: false,
+            until_closed: None,
         }
     }
 }
