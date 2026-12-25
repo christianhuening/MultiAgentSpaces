@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
 
+use mas_go::OLD_PATH_OFF_TAG;
 use mas_trust::{
     Digest, KitManifest, OnOff, OracleClass, Phase, RequireLine, SubjectSelector, TaskRole,
     TestResult,
@@ -11,12 +12,13 @@ use mas_trust::{
 use mas_vocab::kinds::{
     Change, ChangeRequire, ContextDoc, Dependency, Lineage, OpenTo, Task, TaskBrief,
 };
-use mas_vocab::{rd_kind, scan_pages, Git, Kind, RelPath, FIRST_ROUND};
+use mas_vocab::{rd_kind, scan_pages, Framework, Git, Kind, RelPath, TestFiles, FIRST_ROUND};
 
 use crate::kits::{self, KitRole};
 use crate::moves::OwnRealm;
 use crate::participant::Participant;
 use crate::proposal::Proposal;
+use crate::setup::test_files;
 use crate::{Error, Result};
 
 const NOW: Duration = Duration::ZERO;
@@ -190,7 +192,9 @@ pub async fn draft(p: &Participant, draft: &Draft) -> Result<(Proposal, Vec<Stri
         },
         content,
     };
-    let brief = brief(draft, realm.test_dir.as_str(), &from.head, &to, &used);
+    let tests = test_files(&realm.framework, Some(&realm.test_dir))
+        .map_err(|why| Error::new(format!("realm {}: {why}", realm.realm)))?;
+    let brief = brief(draft, &tests, &from.head, &to, &used);
     let change = Change {
         contract: contract.into(),
         from: from.head.clone(),
@@ -254,10 +258,16 @@ fn pinned(kit: &Digest, fixture_old_path: Option<OnOff>) -> RequireLine {
     }
 }
 
-fn brief(draft: &Draft, test_dir: &str, from: &str, to: &str, kits: &[KitManifest]) -> TaskBrief {
+fn brief(
+    draft: &Draft,
+    tests: &TestFiles,
+    from: &str,
+    to: &str,
+    kits: &[KitManifest],
+) -> TaskBrief {
     let contract = &draft.contract;
     let mut constraints = vec![
-        format!("Do not touch anything below {test_dir}/."),
+        format!("Do not touch {tests}."),
         "Do not remove the old behaviour yet: others still rely on it. It goes in a later task."
             .into(),
     ];
@@ -276,11 +286,19 @@ fn brief(draft: &Draft, test_dir: &str, from: &str, to: &str, kits: &[KitManifes
             kit.declared_tests.join(", ")
         ));
     }
+    // How the two files look that this takes is what the worker tells its agent.
+    let compiled = match tests.framework() {
+        Framework::PythonUnittest => String::new(),
+        Framework::GoTest => format!(
+            " What only the compiler can leave out, such as a field of a struct, is left out \
+             with the build tag {OLD_PATH_OFF_TAG}."
+        ),
+    };
     TaskBrief {
         objective: format!(
             "Contract {contract} goes from version {from} to {to}. {}\n\nAdd the new behaviour \
              beside the old one. When the environment variable MAS_OLD_PATH is \"off\" at the \
-             time of a call, leave the old behaviour out; otherwise have both.",
+             time of a call, leave the old behaviour out; otherwise have both.{compiled}",
             draft.description.trim()
         ),
         context: Vec::new(),
@@ -305,5 +323,35 @@ mod tests {
         assert_eq!(choice("x@off").unwrap().old_path, Some(OnOff::Off));
         assert!(choice("x@maybe").is_err());
         assert!(choice("@on").is_err());
+    }
+
+    #[test]
+    fn a_provider_is_told_what_its_tests_are_and_how_to_leave_the_old_out() {
+        let draft = Draft {
+            contract: "price".into(),
+            new: "price.json".into(),
+            place: None,
+            to: None,
+            description: "Cents go.".into(),
+            expand_kits: Vec::new(),
+            removal_kits: Vec::new(),
+            without_removal_kit: false,
+        };
+        let told = |framework: &str| {
+            let tests = test_files(framework, None).unwrap();
+            let brief = brief(&draft, &tests, "v1", "v2", &[]);
+            (brief.objective, brief.constraints[0].clone())
+        };
+        let (objective, constraint) = told("python-unittest");
+        assert!(objective.ends_with("leave the old behaviour out; otherwise have both."));
+        assert_eq!(constraint, "Do not touch anything below tests/.");
+        let (objective, constraint) = told("go-test");
+        let says = "MAS_OLD_PATH is \"off\" at the time of a call, leave the old behaviour out";
+        assert!(objective.contains(says), "{objective}");
+        assert!(objective.ends_with("the build tag mas_old_path_off."));
+        assert!(
+            constraint.starts_with("Do not touch any *_test.go file, nor"),
+            "{constraint}"
+        );
     }
 }

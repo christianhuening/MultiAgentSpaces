@@ -24,6 +24,9 @@ pub async fn runner(p: &Participant, extent: Extent, cancel: &CancellationToken)
     set(&mut config.run_timeout, tuning.run_timeout);
     set(&mut config.prepare_timeout, tuning.prepare_timeout);
     set(&mut config.python, tuning.python.clone());
+    set(&mut config.go, tuning.go.clone());
+    set(&mut config.go_env, tuning.go_env.clone());
+    set(&mut config.test_env, tuning.test_env.clone());
     set(&mut config.test_path, tuning.test_path.clone());
 
     let deadline = extent.deadline();

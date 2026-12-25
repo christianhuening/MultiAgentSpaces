@@ -1,13 +1,17 @@
 //! Checks a participant's setup before anything depends on it.
 
-use std::collections::BTreeMap;
+use std::collections::btree_map::{BTreeMap, Entry};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use mas_trust::{Digest, KeyId, Role, Verifier};
+use mas_go::{Go, COMPILES, OWN_GO_MOD};
+use mas_runner::{Trial, TrialError, Tried};
+use mas_trust::{Digest, KeyId, OnOff, Role, Verifier};
 use mas_vocab::kinds::{Delegation, Policy, Realm};
 use mas_vocab::{
-    realm_by_owner, roles, scan_pages, written_by_owner, BlobStore, Dependencies, Kind, Typed,
+    realm_by_owner, roles, scan_pages, written_by_owner, BlobStore, Dependencies, Framework, Kind,
+    TestFiles, Typed,
 };
 use serde::Serialize;
 
@@ -15,15 +19,25 @@ use crate::actors::API_BUDGET;
 use crate::checkout::Checkout;
 use crate::participant::Participant;
 use crate::process::{command, run};
-use crate::rehearsal::own_tests;
-use crate::setup::{check_framework, is_loopback};
+use crate::rehearsal::{compiler_messages, trial};
+use crate::setup::{is_loopback, test_files};
 use crate::text::one_line;
 use crate::{Error, Result};
 
 /// Tuples read in one go.
 const PAGE: usize = 1_000;
-/// Longest time for a program to say its version, or for one repository.
+/// Longest time for a program to say its version, or for fetching one repository. Its tests
+/// have longer.
 const LIMIT: Duration = Duration::from_secs(60);
+
+/// What the adapter for Go says before the reason why a module does not build with its own
+/// go.mod, and about a module that is not on this machine.
+const OWN_BUILD: &str = "It does not build with its own go.mod: ";
+const NOT_DOWNLOADED: &str = "could not be downloaded";
+const MODULES: &str =
+    "Modules are downloaded by the user who runs this. A private one takes GOPRIVATE, from the \
+     environment or from go_env in the table [runner] of the profile, and access to its host by \
+     ~/.netrc or the ssh agent";
 
 /// How a check went.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -122,12 +136,12 @@ pub async fn examine(p: &Participant, agent: &Agent) -> Report {
         }
         blobs(p, &mut report).await;
     }
-    programs(p, &role, &mut report).await;
+    git(&role, &mut report).await;
     if role == roles::AGENT {
         look_for_agent(p, agent, &mut report).await;
     }
     if let Some(verifier) = verifier {
-        if let Err(e) = repositories(p, &role, &verifier, &mut report).await {
+        if let Err(e) = repositories(p, &role, agent, &verifier, &mut report).await {
             report.fail("repositories", e.to_string());
         }
     }
@@ -305,35 +319,71 @@ async fn version(program: &Path) -> Result<String> {
     Ok(first.unwrap_or("no version given").to_owned())
 }
 
-async fn programs(p: &Participant, role: &str, report: &mut Report) {
-    let works_with_git = [
+async fn git(role: &str, report: &mut Report) {
+    let works_with_it = [
         roles::RUNNER,
         roles::MERGE_ACTOR,
         roles::OWNER,
         roles::AGENT,
     ];
-    if works_with_git.contains(&role) {
+    if works_with_it.contains(&role) {
         match version(Path::new("git")).await {
             Ok(v) => report.ok("git", v),
             Err(e) => report.fail("git", e.to_string()),
         }
     }
-    let python = match (&p.profile.runner.python, role) {
-        (Some(python), roles::RUNNER) => python.clone(),
-        _ => "python3".into(),
+}
+
+/// What tests with a framework need to run at all.
+async fn language(
+    p: &Participant,
+    role: &str,
+    agent: &Agent,
+    framework: Framework,
+    report: &mut Report,
+) {
+    let runner = &p.profile.runner;
+    let or = |set: &Option<PathBuf>, usual: &str| set.clone().unwrap_or_else(|| usual.into());
+    let (what, found) = match (framework, role) {
+        // An agent starts it by this name.
+        (Framework::PythonUnittest, roles::AGENT) => {
+            ("python", version(Path::new("python3")).await)
+        }
+        (Framework::PythonUnittest, _) => ("python", version(&or(&runner.python, "python3")).await),
+        (Framework::GoTest, _) => {
+            let go = match role {
+                roles::AGENT => or(&p.profile.worker.go, "go"),
+                _ => or(&runner.go, "go"),
+            };
+            let found = Go::find(&go, &std::env::temp_dir()).await;
+            let found = found.map(|go| format!("{}, {}", go.version(), go.program().display()));
+            ("go", found.map_err(|e| Error::new(e.to_string())))
+        }
     };
-    match (role, version(&python).await) {
-        (roles::RUNNER | roles::OWNER | roles::AGENT, Ok(v)) => report.ok("python", v),
-        (roles::RUNNER, Err(e)) => report.fail("python", e.to_string()),
-        (roles::OWNER, Err(e)) => report.warn(
-            "python",
+    match (found, role) {
+        (Ok(found), _) => report.ok(what, found),
+        (Err(e), roles::OWNER) => report.warn(
+            what,
             format!("{e}. You need it to publish test kits (mas kit publish)"),
         ),
-        (roles::AGENT, Err(e)) => report.warn(
-            "python",
-            format!("{e}. Your agent cannot run the tests before it offers a patch"),
-        ),
-        _ => {}
+        (Err(e), roles::AGENT) => match (framework, agent) {
+            (Framework::PythonUnittest, _) => report.warn(
+                what,
+                format!("{e}. Your agent cannot run the tests before it offers a patch"),
+            ),
+            (Framework::GoTest, Agent::Api(_)) => report.warn(
+                what,
+                format!(
+                    "{e}. With --allow-commands, your worker gives tasks in repositories in Go \
+                     back without it"
+                ),
+            ),
+            (Framework::GoTest, _) => report.fail(
+                what,
+                format!("{e}. Your worker gives tasks in repositories in Go back without it"),
+            ),
+        },
+        (Err(e), _) => report.fail(what, e.to_string()),
     }
 }
 
@@ -363,9 +413,17 @@ async fn look_for_agent(p: &Participant, agent: &Agent, report: &mut Report) {
     }
 }
 
+/// A realm with what is at the head of its branch.
+struct Fetched<'a> {
+    realm: &'a Typed<Realm>,
+    tests: TestFiles,
+    checkout: Checkout,
+}
+
 async fn repositories(
     p: &Participant,
     role: &str,
+    agent: &Agent,
     verifier: &Verifier,
     report: &mut Report,
 ) -> Result<()> {
@@ -378,6 +436,8 @@ async fn repositories(
         roles::MERGE_ACTOR | roles::OWNER | roles::AGENT => p.profile.realms.clone(),
         _ => return Ok(()),
     };
+    // Besides those whose tests the participant runs.
+    let mut providers = Vec::new();
     if let (roles::AGENT, Some(person)) = (role, &p.profile.person) {
         let own = wanted.len();
         let delegated = Delegation::template_in(name).grantee(person);
@@ -417,8 +477,16 @@ async fn repositories(
         }
         // Its tests run against the providers' checkouts, too.
         let provides = |r: &&Typed<Realm>| !r.provides.is_empty();
-        wanted.extend(all.iter().filter(provides).map(|r| r.realm.clone()));
+        providers.extend(all.iter().filter(provides).map(|r| r.realm.clone()));
     }
+    if role != roles::MERGE_ACTOR {
+        let named = |realm| Framework::named(&realm_by_owner(verifier, &all, realm)?.framework);
+        let frameworks: BTreeSet<Framework> = wanted.iter().filter_map(|r| named(r)).collect();
+        for framework in frameworks {
+            language(p, role, agent, framework, report).await;
+        }
+    }
+    wanted.extend(providers);
     wanted.sort();
     wanted.dedup();
     if wanted.is_empty() {
@@ -437,123 +505,240 @@ async fn repositories(
             );
             continue;
         };
-        if let Err(why) = check_framework(&tuple.framework) {
-            report.fail(&what, why);
+        let tests = match test_files(&tuple.framework, Some(&tuple.test_dir)) {
+            Ok(tests) => tests,
+            Err(why) => {
+                report.fail(&what, why.to_string());
+                continue;
+            }
+        };
+        let (url, branch) = (&tuple.repo_url, &tuple.branch);
+        let fetched = tokio::time::timeout(LIMIT, Checkout::of(url, branch)).await;
+        let checkout = match fetched.unwrap_or_else(|_| {
+            let seconds = LIMIT.as_secs();
+            Err(Error::new(format!("no answer within {seconds} s")))
+        }) {
+            Ok(checkout) => checkout,
+            Err(e) => {
+                report.fail(
+                    &what,
+                    format!(
+                        "{url}: {e}. git runs without your configuration and credential helpers; \
+                         what it uses is ~/.ssh and the ssh agent, or ~/.netrc"
+                    ),
+                );
+                continue;
+            }
+        };
+        if let Some(why) = without_tests(&tests, &checkout) {
+            report.fail(&what, format!("{url}: {why} at the head of {branch}"));
             continue;
         }
-        let looked = tokio::time::timeout(LIMIT, fetched(tuple)).await;
-        match looked.unwrap_or_else(|_| {
-            Err(Error::new(format!(
-                "no answer within {} s",
-                LIMIT.as_secs()
-            )))
-        }) {
-            Ok(checkout) => {
-                let (url, branch, head) = (&tuple.repo_url, &tuple.branch, &checkout.head);
-                let mut detail = format!("{url} fetched, {branch} at {head}");
-                if role == roles::MERGE_ACTOR {
-                    detail.push_str(". Whether you may push was not tried");
-                }
-                report.ok(&what, detail);
-                checkouts.insert(realm, (tuple, checkout));
-            }
-            Err(e) => report.fail(
-                &what,
-                format!(
-                    "{}: {e}. git runs without your configuration and credential helpers; what \
-                     it uses is ~/.ssh and the ssh agent, or ~/.netrc",
-                    tuple.repo_url
-                ),
-            ),
+        let mut detail = format!("{url} fetched, {branch} at {}", checkout.head);
+        if role == roles::MERGE_ACTOR {
+            detail.push_str(". Whether you may push was not tried");
         }
+        report.ok(&what, detail);
+        let fetched = Fetched {
+            realm: tuple,
+            tests,
+            checkout,
+        };
+        checkouts.insert(realm, fetched);
     }
     if role == roles::RUNNER {
-        tests(p, verifier, &checkouts, report).await?;
+        run_tests(p, verifier, &checkouts, report).await?;
     }
     Ok(())
 }
 
-async fn fetched(realm: &Realm) -> Result<Checkout> {
-    let checkout = Checkout::of(&realm.repo_url, &realm.branch).await?;
-    if !checkout.root().join(realm.test_dir.as_str()).is_dir() {
-        return Err(Error::new(format!(
-            "there is no test directory {} at the head of {}",
-            realm.test_dir, realm.branch
-        )));
+/// What is not where the realm says that its tests are.
+fn without_tests(tests: &TestFiles, checkout: &Checkout) -> Option<String> {
+    let dir = tests.dir().in_checkout(checkout.root());
+    match tests.framework() {
+        Framework::PythonUnittest => {
+            (!dir.is_dir()).then(|| format!("there is no test directory {}", tests.dir()))
+        }
+        Framework::GoTest => {
+            if dir.join("go.mod").is_file() {
+                return None;
+            }
+            let place = tests.dir().below_root().unwrap_or("the root");
+            let others = checkout.files().unwrap_or_default();
+            let mut others: Vec<&str> = others
+                .iter()
+                .filter_map(|path| path.strip_suffix("/go.mod"))
+                .collect();
+            others.sort_unstable();
+            others.truncate(5);
+            let others = match others.is_empty() {
+                true => String::new(),
+                false => format!(", but in {}", others.join(", ")),
+            };
+            Some(format!(
+                "test_dir has to be the directory of go.mod, and there is none in {place}{others}"
+            ))
+        }
     }
-    Ok(checkout)
 }
 
 /// Runs the tests of every realm that has to do with a contract, as they are now. If they
 /// cannot run here, or fail without any patch, no patch for the realm can be judged.
-async fn tests(
+async fn run_tests(
     p: &Participant,
     verifier: &Verifier,
-    checkouts: &BTreeMap<String, (&Typed<Realm>, Checkout)>,
+    checkouts: &BTreeMap<String, Fetched<'_>>,
     report: &mut Report,
 ) -> Result<()> {
-    let python = p.profile.runner.python.as_deref();
-    let python = python.unwrap_or(Path::new("python3"));
     let name = &p.profile.space;
     let dependencies = Dependencies::read(p.space(), name, verifier, None).await?;
     // That of a provider also judges the tests of its consumers, when the old behaviour is
     // removed.
     let policies = policies(p, verifier).await?;
-    for (provider, (tuple, provided)) in checkouts {
-        for contract in &tuple.provides {
+    let mut trials: BTreeMap<Framework, Trial> = BTreeMap::new();
+    for (provider, provided) in checkouts {
+        for contract in &provided.realm.provides {
             let consumers = dependencies.in_force.iter();
             let consumers = consumers.filter(|d| d.contract == *contract);
             let consumers = consumers
                 .map(|d| d.realm.as_str())
                 .filter(|c| c != provider);
             for realm in std::iter::once(provider.as_str()).chain(consumers) {
-                let Some((tuple, checkout)) = checkouts.get(realm) else {
+                let Some(Fetched {
+                    tests, checkout, ..
+                }) = checkouts.get(realm)
+                else {
                     continue;
                 };
+                let framework = tests.framework();
+                let trial = match trials.entry(framework) {
+                    Entry::Occupied(known) => known.into_mut(),
+                    Entry::Vacant(new) => new.insert(trial(&p.profile.runner, framework)?),
+                };
+                let (root, provided) = (checkout.root(), provided.checkout.root());
+                let own_go_mod = framework == Framework::GoTest && realm != provider;
+                let done = trial.run(tests, root, provided, OnOff::On, own_go_mod);
                 let what = format!("tests of {realm} with {contract}");
-                let (root, dir) = (checkout.root(), &tuple.test_dir);
-                match own_tests(python, root, dir, provided.root()).await {
-                    Ok(done) if done.failed.is_empty() => {
-                        let (skipped, run) = (done.skipped.len(), done.tests.len());
-                        let strict = [realm, provider.as_str()]
-                            .into_iter()
-                            .filter_map(|r| Some((policies.get(r)?.non_vacuity.max_skipped, r)))
-                            .filter(|(most, _)| skipped > *most as usize)
-                            .min();
-                        match strict {
-                            Some((most, whose)) => report.fail(
-                                &what,
-                                format!(
-                                    "none fails, but {skipped} of {run} are skipped: {}. The \
-                                     policy of {whose} allows {most}, so no run of them counts. \
-                                     Either see that they run here, or let the owner of {whose} \
-                                     set max_skipped under [realms.policy] in the manifest and \
-                                     apply it",
-                                    done.skipped.join(", ")
-                                ),
-                            ),
-                            None if skipped > 0 => report.ok(
-                                &what,
-                                format!("{} run, none fails, {skipped} are skipped", run - skipped),
-                            ),
-                            None => report.ok(&what, format!("{run} run, none fails")),
+                match (done.await, framework) {
+                    (Ok(done), Framework::PythonUnittest) => {
+                        judge(&what, &done, [realm, provider], &policies, report);
+                    }
+                    (Ok(mut done), Framework::GoTest) => {
+                        if !without_builds(&what, realm, &mut done, report) {
+                            judge(&what, &done, [realm, provider], &policies, report);
                         }
                     }
-                    Ok(done) => report.fail(
-                        &what,
-                        format!(
-                            "{} fail without any patch: {}. Until they pass here, no patch for \
-                             this realm can",
-                            done.failed.len(),
-                            done.failed.join(", ")
-                        ),
-                    ),
-                    Err(e) => report.fail(&what, gist(&e.to_string())),
+                    (Err(e), _) => report.fail(&what, explained(&e)),
                 }
             }
         }
     }
     Ok(())
+}
+
+/// Reports whether a repository in Go compiles, takes that out of what its tests did, and
+/// returns whether there is no more to say.
+fn without_builds(what: &str, realm: &str, done: &mut Tried, report: &mut Report) -> bool {
+    if done.failed.iter().any(|test| test == OWN_GO_MOD) {
+        let said = done.log.split_once(OWN_BUILD).map_or("", |(_, said)| said);
+        let mut said = said.lines().filter(|l| !l.starts_with("exit status"));
+        let why = match said.next() {
+            Some(line) => line.trim_end_matches("; to add:").to_owned(),
+            // The machine could not even try.
+            None => format!("a module {NOT_DOWNLOADED}. {MODULES}"),
+        };
+        report.warn(
+            &format!("go.mod of {realm}"),
+            format!(
+                "with the version of the provider that go.mod names, instead of its checkout, \
+                 this does not build here, so nobody will notice if a patch forgets to raise \
+                 that version: {why}"
+            ),
+        );
+    }
+    let messages = compiler_messages(done);
+    for tests in [&mut done.tests, &mut done.failed] {
+        tests.retain(|test| test != OWN_GO_MOD && test != COMPILES);
+    }
+    if let Some(messages) = messages {
+        let first = messages.lines().next().unwrap_or_default();
+        report.fail(
+            what,
+            format!(
+                "it does not compile without any patch, so {} of {} tests cannot run or fail: \
+                 {first}. Until it does here, no patch for this realm can pass",
+                done.failed.len(),
+                done.tests.len()
+            ),
+        );
+        return true;
+    }
+    if done.tests.is_empty() {
+        report.warn(
+            what,
+            "it compiles, but there are no tests. Of what a patch breaks, only what the compiler \
+             finds will be noticed",
+        );
+        return true;
+    }
+    false
+}
+
+/// `whose` are the realm and the provider, whose policies say what may be skipped.
+fn judge(
+    what: &str,
+    done: &Tried,
+    whose: [&str; 2],
+    policies: &BTreeMap<String, mas_trust::Policy>,
+    report: &mut Report,
+) {
+    let (skipped, run) = (done.skipped.len(), done.tests.len());
+    if !done.failed.is_empty() {
+        report.fail(
+            what,
+            format!(
+                "{} fail without any patch: {}. Until they pass here, no patch for this realm can",
+                done.failed.len(),
+                done.failed.join(", ")
+            ),
+        );
+        return;
+    }
+    let strict = whose
+        .into_iter()
+        .filter_map(|r| Some((policies.get(r)?.non_vacuity.max_skipped, r)))
+        .filter(|(most, _)| skipped > *most as usize)
+        .min();
+    match strict {
+        Some((most, whose)) => report.fail(
+            what,
+            format!(
+                "none fails, but {skipped} of {run} are skipped: {}. The policy of {whose} allows \
+                 {most}, so no run of them counts. Either see that they run here, or let the \
+                 owner of {whose} set max_skipped under [realms.policy] in the manifest and \
+                 apply it",
+                done.skipped.join(", ")
+            ),
+        ),
+        None if skipped > 0 => report.ok(
+            what,
+            format!("{} run, none fails, {skipped} are skipped", run - skipped),
+        ),
+        None => report.ok(what, format!("{run} run, none fails")),
+    }
+}
+
+/// Why it is not known what tests do, with what to do about it.
+fn explained(e: &TrialError) -> String {
+    let text = e.to_string();
+    if !text.contains(NOT_DOWNLOADED) {
+        return gist(&text);
+    }
+    // First comes what downloading said, and then what was missing for the build.
+    let mut said = text.lines().skip(1);
+    let why = said.find(|line| !line.starts_with(['#']) && !line.starts_with("go: downloading "));
+    let why = why.unwrap_or("no reason given");
+    format!("a module {NOT_DOWNLOADED}: {why}. {MODULES}")
 }
 
 /// The newest policy of each realm that has one.

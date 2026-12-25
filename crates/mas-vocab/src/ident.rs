@@ -2,6 +2,7 @@
 //! git command lines.
 
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use mas_trust::{Digest, TaskRole};
@@ -134,6 +135,25 @@ validated_string!(
     "relative path",
     check_rel_path
 );
+validated_string!(
+    /// A directory of a repository: a path like [`RelPath`], or `.` for its root.
+    RepoDir,
+    "directory",
+    check_repo_dir
+);
+
+impl RepoDir {
+    /// The path from the root of the repository, `None` for the root itself.
+    pub fn below_root(&self) -> Option<&str> {
+        (self.0 != ".").then_some(self.0.as_str())
+    }
+
+    /// The directory in a checkout.
+    pub fn in_checkout(&self, root: &Path) -> PathBuf {
+        self.below_root()
+            .map_or_else(|| root.to_owned(), |dir| root.join(dir))
+    }
+}
 
 fn check_commit(s: &str) -> Result<(), &'static str> {
     let ok = s.len() == 40 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
@@ -214,6 +234,13 @@ fn check_rel_path(s: &str) -> Result<(), &'static str> {
         }
     }
     Ok(())
+}
+
+fn check_repo_dir(s: &str) -> Result<(), &'static str> {
+    match s {
+        "." => Ok(()),
+        _ => check_rel_path(s),
+    }
 }
 
 /// Checks a name used in keys: realm, contract, version, person and the like. It must not

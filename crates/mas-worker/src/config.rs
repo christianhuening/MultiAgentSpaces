@@ -27,6 +27,9 @@ pub struct WorkerConfig {
     /// Where run directories are made. Should lie outside any git repository and hold
     /// nothing an agent must not read.
     pub workspace_root: PathBuf,
+    /// The go command, which tasks in realms with tests in Go need unless their agent runs no
+    /// programs. A bare name is looked up in `PATH`.
+    pub go: PathBuf,
     /// Name of the tuple space.
     pub space: String,
     /// Checks who wrote or signed realms, tasks and delegations before the worker relies on
@@ -94,6 +97,7 @@ impl WorkerConfig {
             harness,
             harness_by_role: BTreeMap::new(),
             workspace_root: workspace_root.into(),
+            go: "go".into(),
             space: DEFAULT_SPACE.into(),
             verifier: None,
             lease_ttl: Duration::from_secs(120),

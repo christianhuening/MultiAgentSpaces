@@ -12,7 +12,7 @@ use mas_trust::{
     TrustPolicy, TrustedKey, Verifier,
 };
 use mas_vocab::{
-    kinds, roles, standard_rules, BranchName, CommitId, FsBlobStore, Git, Kind, RelPath, RepoUrl,
+    kinds, roles, standard_rules, BranchName, CommitId, FsBlobStore, Git, Kind, RepoUrl,
     SignedKind, VocabError, DEFAULT_SPACE,
 };
 use serde::{Deserialize, Serialize};
@@ -21,12 +21,9 @@ use tokio::process::Command;
 
 use crate::file::{self, KitFiles, RealmFile, WorldFile};
 use crate::{
-    names, policies, DemoError, DemoKits, CONSUMERS, CONTRACT, FRAMEWORK, PERSONS, PROVIDER,
-    TEST_DIR, TRUST_DOMAIN,
+    names, policies, DemoError, DemoKits, Language, CONSUMERS, CONTRACT, PERSONS, PROVIDER,
+    TRUST_DOMAIN,
 };
-
-/// The contract's file in the provider's repository; its digest names the version.
-pub(crate) const CONTRACT_FILE: &str = "contract/inventory.json";
 
 /// What may vary between worlds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,6 +35,8 @@ pub struct DemoOptions {
     /// Consumers whose dependency [`DemoWorld::seed`] does not declare. The flow then never
     /// hears of them, although they still use the contract.
     pub omit_dependencies: Vec<String>,
+    /// What the services are written in. The fixtures must be in the same language.
+    pub language: Language,
 }
 
 impl Default for DemoOptions {
@@ -45,6 +44,7 @@ impl Default for DemoOptions {
         DemoOptions {
             space_id: "mas-demo".into(),
             omit_dependencies: Vec::new(),
+            language: Language::default(),
         }
     }
 }
@@ -101,17 +101,18 @@ pub struct DemoWorld {
     pub(crate) new_contract: String,
 }
 
-/// `demo/fixtures` of the source tree this crate was built from.
+/// The fixtures for the default options, those in Python: `demo/fixtures` of the source tree this
+/// crate was built from.
 pub fn repo_fixtures_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../demo/fixtures")
+    Language::default().fixtures_dir()
 }
 
-/// Realm, owner and what a patch may touch.
-const REALMS: [(&str, &str, &[&str]); 4] = [
-    (PROVIDER, PERSONS[0], &["inventory_api/**", "contract/**"]),
-    (CONSUMERS[0], PERSONS[1], &["stock_report/**"]),
-    (CONSUMERS[1], PERSONS[2], &["reorder_check/**"]),
-    (CONSUMERS[2], PERSONS[3], &["label_printer/**"]),
+/// Realm and owner.
+const REALMS: [(&str, &str); 4] = [
+    (PROVIDER, PERSONS[0]),
+    (CONSUMERS[0], PERSONS[1]),
+    (CONSUMERS[1], PERSONS[2]),
+    (CONSUMERS[2], PERSONS[3]),
 ];
 
 impl DemoWorld {
@@ -152,11 +153,12 @@ impl DemoWorld {
         let verifier = Verifier::new(root.clone(), &options.space_id, &envelope)?;
 
         let mut realms = Vec::new();
-        for (realm, owner, source_paths) in REALMS {
+        let source_paths = options.language.source_paths();
+        for ((realm, owner), source_paths) in REALMS.into_iter().zip(source_paths) {
             let key = &keys[&names::owner(owner)];
             realms.push(
                 DemoRealm::create(
-                    &options.space_id,
+                    &options,
                     &fixtures,
                     &work_dir,
                     (realm, owner, source_paths),
@@ -167,13 +169,13 @@ impl DemoWorld {
         }
 
         let blobs = Arc::new(FsBlobStore::open(work_dir.join("blobs"))?);
-        let (_, author, _) = REALMS[0];
+        let (_, author) = REALMS[0];
         let author_key = &keys[&names::owner(author)];
-        let kits = DemoKits::publish(&fixtures.join("kits"), &*blobs, author, author_key).await?;
+        let kits_dir = fixtures.join("kits");
+        let kits =
+            DemoKits::publish(options.language, &kits_dir, &*blobs, author, author_key).await?;
 
-        let provider = &realms[0];
-        let (old, new) =
-            contract_versions(&provider.tuple.repo_url, &provider.head, &agents.expand).await?;
+        let (old, new) = contract_versions(&options, &realms[0], &agents.expand).await?;
         if old == new {
             return Err(DemoError::Fixtures(
                 "the expand script does not change the contract".into(),
@@ -231,7 +233,7 @@ impl DemoWorld {
             .collect::<Result<Vec<_>, _>>()?;
         // The provider must be the first, and all must be there.
         let names = realms.iter().map(|r| r.tuple.realm.as_str());
-        if !names.eq(REALMS.iter().map(|(realm, ..)| *realm)) {
+        if !names.eq(REALMS.iter().map(|(realm, _)| *realm)) {
             return Err(DemoError::world(
                 &work_dir,
                 "not the realms of the scenario",
@@ -375,6 +377,11 @@ impl DemoWorld {
         &self.options.space_id
     }
 
+    /// What the services are written in.
+    pub fn language(&self) -> Language {
+        self.options.language
+    }
+
     /// A default-deny kernel configuration: the standard rules on [`DEFAULT_SPACE`] and one
     /// principal per actor, under the names of [`names`].
     pub fn kernel_config(&self) -> Config {
@@ -383,7 +390,7 @@ impl DemoWorld {
             Principal::new(names::FLOW, roles::FLOW),
             Principal::new(names::RUNNER, roles::RUNNER),
         ];
-        for (realm, person, _) in REALMS {
+        for (realm, person) in REALMS {
             principals.push(Principal::new(
                 names::merge_actor(realm),
                 roles::MERGE_ACTOR,
@@ -407,7 +414,7 @@ impl DemoWorld {
 
 impl DemoRealm {
     async fn create(
-        space_id: &str,
+        options: &DemoOptions,
         fixtures: &Path,
         work_dir: &Path,
         (realm, owner, source_paths): (&str, &str, &[&str]),
@@ -424,11 +431,12 @@ impl DemoRealm {
         let head = Git::new()
             .init_bare_from_dir(&service, &bare, &branch)
             .await?;
+        let tests = options.language.tests()?;
         let is_provider = realm == PROVIDER;
         let policy = if is_provider {
-            policies::provider(space_id, realm, owner)
+            policies::provider(&options.space_id, realm, owner, &tests)
         } else {
-            policies::consumer(space_id, realm, owner)
+            policies::consumer(&options.space_id, realm, owner, &tests)
         };
         Ok(DemoRealm {
             tuple: kinds::Realm {
@@ -436,8 +444,8 @@ impl DemoRealm {
                 owner: owner.into(),
                 repo_url,
                 branch,
-                test_dir: RelPath::new(TEST_DIR)?,
-                framework: FRAMEWORK.into(),
+                test_dir: tests.dir().clone(),
+                framework: tests.framework().to_string(),
                 provides: Vec::from_iter(is_provider.then(|| CONTRACT.into())),
             },
             head,
@@ -520,7 +528,7 @@ fn signed<T: SignedKind>(
 
 fn key_names() -> Vec<String> {
     let mut names = vec![names::ROOT.to_owned(), names::RUNNER.to_owned()];
-    for (realm, person, _) in REALMS {
+    for (realm, person) in REALMS {
         names.push(names::merge_actor(realm));
         names.push(names::owner(person));
         names.push(names::agent(person));
@@ -543,7 +551,7 @@ fn trust_policy(keys: &BTreeMap<String, KeyPair>, space_id: &str) -> TrustPolicy
         TrustedKey::new(keys[name].public(), role, subject, realms)
     };
     let mut trusted_keys = vec![trusted(names::RUNNER, Role::Runner, names::RUNNER, &[])];
-    for (realm, person, _) in REALMS {
+    for (realm, person) in REALMS {
         let merge = names::merge_actor(realm);
         trusted_keys.extend([
             trusted(&names::owner(person), Role::Owner, person, &[realm]),
@@ -560,10 +568,10 @@ fn trust_policy(keys: &BTreeMap<String, KeyPair>, space_id: &str) -> TrustPolicy
     }
 }
 
-/// The contract file at `commit`, and after the expand script edited a scratch export.
+/// The provider's contract file, as it is and after the expand script edited a scratch export.
 async fn contract_versions(
-    url: &RepoUrl,
-    commit: &CommitId,
+    options: &DemoOptions,
+    provider: &DemoRealm,
     expand: &Path,
 ) -> Result<(String, String), DemoError> {
     let temp = std::env::temp_dir();
@@ -572,8 +580,10 @@ async fn contract_versions(
     scratch.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
     let scratch = scratch.tempdir().map_err(DemoError::io(&temp))?;
     let checkout = scratch.path().join("a");
-    Git::new().export_commit(url, commit, &checkout).await?;
-    let file = checkout.join(CONTRACT_FILE);
+    Git::new()
+        .export_commit(&provider.tuple.repo_url, &provider.head, &checkout)
+        .await?;
+    let file = checkout.join(options.language.contract_file());
     let old = fs::read_to_string(&file).map_err(DemoError::io(&file))?;
     let path = std::env::var_os("PATH").unwrap_or_else(|| OsString::from("/usr/bin:/bin"));
     let output = Command::new(expand)

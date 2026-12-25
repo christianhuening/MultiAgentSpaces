@@ -5,7 +5,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use mas_core::Timestamp;
-use mas_vocab::{tree_digest, Advance, BranchName, CommitId, Git, GitError, RelPath, RepoUrl};
+use mas_vocab::{
+    tree_digest, Advance, BranchName, CommitId, Framework, Git, GitError, RelPath, RepoDir,
+    RepoUrl, TestFiles,
+};
 use tempfile::TempDir;
 
 const AT: Timestamp = Timestamp(1_700_000_000_999);
@@ -39,6 +42,10 @@ fn write(root: &Path, files: &[(&str, &[u8])]) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, content).unwrap();
     }
+}
+
+fn tests_in(dir: &str) -> TestFiles {
+    TestFiles::new(Framework::PythonUnittest, RepoDir::new(dir).unwrap()).unwrap()
 }
 
 struct Repo {
@@ -463,14 +470,16 @@ async fn export_and_overlay_give_the_committed_trees() {
     Git.export_commit(&r.url, &c.commit, &subject)
         .await
         .unwrap();
-    let tests = RelPath::new("tests").unwrap();
+    let tests = tests_in("tests");
     assert_ne!(
         tree_digest(&subject.join("tests")).unwrap(),
         tree_digest(&out.join("tests")).unwrap()
     );
-    Git.overlay_dir(&r.url, &r.base, &tests, &subject)
+    let from_base = r.path("from-base");
+    Git.export_tests(&r.url, &r.base, &tests, &from_base)
         .await
         .unwrap();
+    tests.replace(&subject, &from_base).unwrap();
     assert_eq!(
         tree_digest(&subject.join("tests")).unwrap(),
         tree_digest(&out.join("tests")).unwrap()
@@ -480,9 +489,10 @@ async fn export_and_overlay_give_the_committed_trees() {
         fs::read(subject.join("app/main.py")).unwrap(),
         b"quantity = 1\n"
     );
-    let nope = RelPath::new("nope").unwrap();
+    let nope = r.path("nope");
     assert!(matches!(
-        Git.overlay_dir(&r.url, &r.base, &nope, &subject).await,
+        Git.export_tests(&r.url, &r.base, &tests_in("nope"), &nope)
+            .await,
         Err(GitError::DirNotFound { .. })
     ));
 }
@@ -511,14 +521,15 @@ async fn links_neither_leave_nor_enter_a_tree() {
     let result = Git.export_commit(&r.url, &commit, &out).await;
     assert!(matches!(result, Err(GitError::Unsupported { .. })));
 
-    // Overlaying does not write through a link in the export.
+    // Putting the tests back does not write through a link in the export.
     let root = r.path("root");
     fs::create_dir(&root).unwrap();
     symlink(&outside, root.join("tests")).unwrap();
-    let tests = RelPath::new("tests").unwrap();
-    Git.overlay_dir(&r.url, &r.base, &tests, &root)
+    let (tests, from_base) = (tests_in("tests"), r.path("from-base"));
+    Git.export_tests(&r.url, &r.base, &tests, &from_base)
         .await
         .unwrap();
+    tests.replace(&root, &from_base).unwrap();
     assert!(root.join("tests/test_a.py").is_file());
     assert_eq!(fs::read(outside.join("test_a.py")).unwrap(), b"precious");
 
@@ -562,7 +573,7 @@ fn futures_are_send() {
     send(Git.branch_head(&url, &b));
     send(Git.dir_exists(&url, &c, &d));
     send(Git.export_commit(&url, &c, p));
-    send(Git.overlay_dir(&url, &c, &d, p));
+    send(Git.export_tests(&url, &c, &tests_in("d"), p));
     send(Git.clone_at(&url, &c, p));
     send(Git.diff_workspace(p, &c));
     send(Git.build_candidate(&url, "B", &c, b"", AT));

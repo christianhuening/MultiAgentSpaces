@@ -1,6 +1,6 @@
 //! Claiming requests, keeping their leases and completing them.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -23,6 +23,11 @@ pub(crate) const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 /// Requests looked through for one that is not waiting for its retry.
 const SCAN_LIMIT: usize = 1000;
 
+/// The interpreter unless another is asked for.
+pub(crate) const PYTHON: &str = "python3";
+/// The go command unless another is asked for.
+pub(crate) const GO: &str = "go";
+
 /// Settings of a [`Runner`].
 #[derive(Debug, Clone)]
 pub struct RunnerConfig {
@@ -34,9 +39,11 @@ pub struct RunnerConfig {
     pub lease: Duration,
     /// How long [`Runner::run_once`] waits for a request.
     pub claim_wait: Duration,
-    /// Wall-clock limit of one run of a kit, and of listing its tests.
+    /// Wall-clock limit of one run of a kit, and of listing its tests in Python.
     pub run_timeout: Duration,
-    /// Limit for fetching everything a request needs, listing included.
+    /// Limit for everything before the runs of a request: its repositories, for Go also its
+    /// modules, and listing the tests. For Go all of it is built then, which takes long the
+    /// first time.
     pub prepare_timeout: Duration,
     /// Most runs a request may ask for.
     pub max_runs: u32,
@@ -50,6 +57,15 @@ pub struct RunnerConfig {
     /// Python interpreter; see [`interpreter`] for the difference between a bare name and a
     /// path.
     pub python: PathBuf,
+    /// The go command; see [`mas_go::Go::find`]. The caches it uses are those that it has in
+    /// the environment of this process.
+    pub go: PathBuf,
+    /// Variables for downloading modules, such as `GOPRIVATE` and `GOPROXY`, on top of those of
+    /// this process. Tests do not get them.
+    pub go_env: BTreeMap<String, String>,
+    /// Variables for the tests besides those of section 11.5, which they do not override, such
+    /// as `KUBEBUILDER_ASSETS`. The code of every patch can read them.
+    pub test_env: BTreeMap<String, String>,
     /// `PATH` given to the tests.
     pub test_path: OsString,
     /// Where checkouts are made. Must exist.
@@ -70,7 +86,10 @@ impl RunnerConfig {
             log_limit: 1 << 20,
             retry_base: Duration::from_secs(2),
             retry_max: Duration::from_secs(300),
-            python: "python3".into(),
+            python: PYTHON.into(),
+            go: GO.into(),
+            go_env: BTreeMap::new(),
+            test_env: BTreeMap::new(),
             test_path: "/usr/local/bin:/usr/bin:/bin".into(),
             work_dir: std::env::temp_dir(),
         }
@@ -92,8 +111,11 @@ pub enum RunnerError {
         why: String,
     },
     /// The interpreter is missing.
-    #[error("no program {} found", .0.display())]
+    #[error("no program {} found, which tests in Python need", .0.display())]
     NoPython(PathBuf),
+    /// The go command that was asked for is missing.
+    #[error("no program {} found, which tests in Go need", .0.display())]
+    NoGo(PathBuf),
     /// The directory for checkouts is unusable.
     #[error("work directory {}: {source}", .path.display())]
     WorkDir {
@@ -200,7 +222,19 @@ impl Runner {
                 why,
             });
         }
-        config.python = interpreter(&config.python).ok_or(RunnerError::NoPython(config.python))?;
+        let has_go = is_program(&config.go);
+        if !has_go && config.go != Path::new(GO) {
+            return Err(RunnerError::NoGo(config.go));
+        }
+        let python = interpreter(&config.python).ok_or_else(|| config.python.clone());
+        match &python {
+            Ok(python) => config.python.clone_from(python),
+            // Where all tests are in Go nobody needs it.
+            Err(name) if has_go && name == Path::new(PYTHON) => {
+                tracing::info!("no program {PYTHON} found: tests in Python cannot be run");
+            }
+            Err(name) => return Err(RunnerError::NoPython(name.clone())),
+        }
         // Tests change their working directory; the paths they are given must not move.
         config.work_dir =
             std::fs::canonicalize(&config.work_dir).map_err(|source| RunnerError::WorkDir {
@@ -208,11 +242,15 @@ impl Runner {
                 source,
             })?;
         let sandbox = Sandbox {
-            python: config.python.clone(),
+            python,
+            go: config.go.clone(),
+            go_env: config.go_env.clone(),
             path: config.test_path.clone(),
+            env: config.test_env.clone(),
             work_dir: config.work_dir.clone(),
             timeout: config.run_timeout,
             log_limit: config.log_limit,
+            go_adapter: Default::default(),
         };
         Ok(Runner {
             space,
@@ -567,10 +605,21 @@ pub fn interpreter(python: &Path) -> Option<PathBuf> {
 }
 
 fn found_in(path: &OsStr, name: &Path) -> Option<PathBuf> {
-    let found = std::env::split_paths(path)
-        .map(|dir| dir.join(name))
-        .find(|p| p.is_absolute() && p.is_file())?;
+    let found = looked_up(path, name)?;
     Some(started_by(&found).unwrap_or(found))
+}
+
+fn looked_up(path: &OsStr, name: &Path) -> Option<PathBuf> {
+    std::env::split_paths(path)
+        .map(|dir| dir.join(name))
+        .find(|p| p.is_absolute() && p.is_file())
+}
+
+fn is_program(program: &Path) -> bool {
+    if program.components().count() > 1 {
+        return program.is_file();
+    }
+    std::env::var_os("PATH").is_some_and(|path| looked_up(&path, program).is_some())
 }
 
 /// Where the interpreter is that a launcher starts, asked in the environment of this process.

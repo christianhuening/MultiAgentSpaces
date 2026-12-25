@@ -1,5 +1,6 @@
 //! What one participant needs to take part: a single TOML file.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -78,7 +79,8 @@ pub struct Profile {
     /// Settings for `mas run worker`.
     #[serde(default, skip_serializing_if = "is_default")]
     pub worker: WorkerTuning,
-    /// Settings for `mas run runner`.
+    /// Settings for `mas run runner`. Those about how tests run also hold where `mas kit
+    /// publish` and `mas doctor` run some.
     #[serde(default, skip_serializing_if = "is_default")]
     pub runner: RunnerTuning,
     /// Settings for `mas run merge`.
@@ -132,6 +134,8 @@ tuning! {
         limit_pause: Span,
         /// Where checkouts are made; a fresh temporary directory if absent.
         work_dir: PathBuf,
+        /// The go command, for realms with tests in Go. A bare name is looked up in `PATH`.
+        go: PathBuf,
     }
 }
 
@@ -144,7 +148,8 @@ tuning! {
         poll: Span,
         /// Longest time for one run of a test kit.
         run_timeout: Span,
-        /// Longest time for fetching repositories and kits.
+        /// Longest time for fetching repositories and kits, and for downloading the modules
+        /// that tests in Go need.
         prepare_timeout: Span,
         /// Python interpreter. If it is started by a wrapper, for example to confine the
         /// tests, the path of the wrapper.
@@ -153,6 +158,16 @@ tuning! {
         test_path: String,
         /// Where checkouts are made; a fresh temporary directory if absent.
         work_dir: PathBuf,
+        /// The go command, for realms with tests in Go. A bare name is looked up in `PATH`.
+        go: PathBuf,
+        /// Variables for downloading Go modules, such as `GOPRIVATE` and `GOPROXY`. Tests do
+        /// not get them. No place for a password or a token, not even within the address of a
+        /// proxy: those belong into `~/.netrc`, which Go reads itself, as does git, or, for a
+        /// repository that is reached by ssh, to the ssh agent.
+        go_env: BTreeMap<String, String>,
+        /// Variables for the tests, such as `KUBEBUILDER_ASSETS`. The code of every patch can
+        /// read them, so nothing secret belongs here either.
+        test_env: BTreeMap<String, String>,
     }
 }
 
@@ -255,7 +270,12 @@ mod tests {
                 lease: Some(Span(Duration::from_secs(5))),
                 ..Default::default()
             },
-            runner: RunnerTuning::default(),
+            runner: RunnerTuning {
+                go: Some("/opt/go/bin/go".into()),
+                go_env: Some(BTreeMap::from([("GOPRIVATE".into(), "git.example".into())])),
+                test_env: Some(BTreeMap::new()),
+                ..Default::default()
+            },
             merge: MergeTuning::default(),
             flow: FlowTuning::default(),
         }

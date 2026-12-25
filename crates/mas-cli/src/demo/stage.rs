@@ -92,11 +92,18 @@ impl Stage {
         path
     }
 
-    /// This program with other arguments. Checkouts go below the world, so that nothing is
-    /// left behind elsewhere by those that are killed.
+    /// For what must not be left behind elsewhere by processes that are killed.
+    pub(super) fn scratch(&self) -> PathBuf {
+        self.dir.join("tmp")
+    }
+
+    /// This program with other arguments.
     fn mas(&self, args: Vec<OsString>) -> Command {
         let mut command = process::command(&self.program, args);
-        command.env("TMPDIR", self.dir.join("tmp"));
+        command.env("TMPDIR", self.scratch());
+        // For Go. The services need nothing from elsewhere, and what go.mod names cannot be
+        // had there.
+        command.env("GOPROXY", "off");
         command
     }
 

@@ -8,14 +8,15 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use mas_core::{OutOpts, SpaceError, Step};
-use mas_harness::{exit_status, Brief, ContextDoc, HarnessEvent, Limits};
+use mas_harness::{Brief, ContextDoc, HarnessEvent, Limits};
 use mas_trust::{sign_statement, FixtureRef, Statement, TaskRole};
 use mas_vocab::kinds::{IssueState, Patch, Problem, Realm, Task, Usage};
-use mas_vocab::{realm_by_owner, scan_pages, CommitId, Git, Kind, RelPath, StepExt, VocabError};
+use mas_vocab::{realm_by_owner, scan_pages, CommitId, Git, Kind, StepExt, VocabError};
 use tokio::sync::Notify;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+use crate::framework::{Tests, FIXTURE, NOTHING_TESTED, WORKSPACE};
 use crate::secrets::{clip, Secrets};
 use crate::worker::{mode, Claim, Outcome};
 use crate::{workspace, Worker, COULD_NOT_WORK};
@@ -38,10 +39,6 @@ const MAX_SUMMARY: usize = 16 * 1024;
 const MAX_SAID: usize = 1024;
 /// The slug under which it is raised that a task's work is done already.
 const NOTHING_TO_ADAPT: &str = "nothing-to-adapt:";
-/// Exit status of check.py if there was no test to run.
-const NOTHING_TESTED: i32 = 5;
-/// The test framework the worker can tell an agent how to use.
-const PYTHON_UNITTEST: &str = "python-unittest";
 
 /// Why there is no patch.
 enum End {
@@ -410,9 +407,19 @@ impl<'a> Job<'a> {
         let config = &self.worker.config;
         let deadline = self.claim.since + config.max_wall_clock;
         let task = &self.claim.task;
-        let checkout = dir.join("workspace");
+        let checkout = dir.join(WORKSPACE);
 
         let realm = self.realm(&task.realm, deadline).await?;
+        let tests = Tests::of(&realm, task.role);
+        let runs_programs = config.harness_for(task.role).caps().runs_programs;
+        if let Some(tests) = tests.as_ref().filter(|_| runs_programs) {
+            // First, as without the framework on this machine all else would be in vain.
+            let leave = self.leave_check(tests, dir, deadline).await;
+            leave.map_err(|end| match end {
+                End::Failed(why) => End::Unavailable(format!("{COULD_NOT_WORK}: {why}")),
+                end => end,
+            })?;
+        }
         let git = Git::new();
         let head = git.branch_head(&realm.repo_url, &realm.branch);
         let base = self
@@ -427,16 +434,21 @@ impl<'a> Job<'a> {
             Arc::new(self.step("listing the workspace", deadline, list).await?)
         };
 
-        let runs_programs = config.harness_for(task.role).caps().runs_programs;
         let mut brief = self.brief();
         if let Some(fixture) = &task.fixture {
-            let dest = dir.join("fixture");
+            let dest = dir.join(FIXTURE);
             self.export_fixture(fixture, &dest, deadline).await?;
-            brief.context.push(fixture_doc(fixture, &dest));
+            let how = tests.as_ref().and_then(Tests::about_fixture);
+            brief.context.push(fixture_doc(fixture, &dest, how));
         }
-        if runs_programs && realm.framework == PYTHON_UNITTEST {
-            write_check(dir, &realm.test_dir, task.role)?;
-            brief.constraints.push(how_to_test(task.role).into());
+        if let Some(tests) = &tests {
+            if runs_programs {
+                brief.constraints.push(tests.how_to_test());
+            }
+            let (tests, dir, fixture) = (tests.clone(), dir.to_owned(), task.fixture.clone());
+            let read = blocking(move || Ok(tests.how_to_change(&dir, fixture.as_ref())));
+            let more = self.step("reading the checkouts", deadline, read).await?;
+            brief.constraints.extend(more);
         }
 
         let summary = self.drive(brief, &checkout, deadline, usage).await?;
@@ -458,8 +470,9 @@ impl<'a> Job<'a> {
             );
             // An agent that cannot run programs was denied that by its person, so the worker
             // does not run any either.
-            if runs_programs {
-                match self.is_there_anything(&realm, &base, dir, deadline).await {
+            if let Some(tests) = tests.filter(|_| runs_programs) {
+                let found = self.is_there_anything(&realm, &tests, &base, dir, deadline);
+                match found.await {
                     Err(End::Failed(why)) => {
                         tracing::warn!(task = %self.key, %why, "cannot tell whether that is right");
                     }
@@ -489,39 +502,43 @@ impl<'a> Job<'a> {
         self.offer(&patch, usage.as_ref(), until).await
     }
 
+    /// Puts the program that runs the tests into a run directory.
+    async fn leave_check(&self, tests: &Tests, dir: &Path, until: Instant) -> Result<(), End> {
+        let left = until.saturating_duration_since(Instant::now());
+        let leave = tests.leave_check(dir, &self.worker.config.go, left);
+        self.step("preparing the tests", until, leave).await
+    }
+
     /// Fails with [`End::NothingToAdapt`] if no test of a consumer fails at the base, neither
     /// with the old behaviour of its provider nor without. They are run in a checkout of
     /// their own, where the agent has changed nothing.
     async fn is_there_anything(
         &self,
         realm: &Realm,
+        tests: &Tests,
         base: &CommitId,
         dir: &Path,
         deadline: Instant,
     ) -> Result<(), End> {
         let task = &self.claim.task;
-        let Some(fixture) = task
-            .fixture
-            .as_ref()
-            .filter(|_| task.role == TaskRole::Adapt && realm.framework == PYTHON_UNITTEST)
-        else {
+        let is_consumer = task.role == TaskRole::Adapt;
+        let Some(fixture) = task.fixture.as_ref().filter(|_| is_consumer) else {
             return Ok(());
         };
         let again = dir.join("unchanged");
         std::fs::create_dir(&again).map_err(|e| End::failed("creating a workspace", e))?;
-        let checkout = again.join("workspace");
         let git = Git::new();
+        let checkout = again.join(WORKSPACE);
         let clone = git.clone_at(&realm.repo_url, base, &checkout);
         self.step("cloning the realm", deadline, clone).await?;
-        self.export_fixture(fixture, &again.join("fixture"), deadline)
+        self.export_fixture(fixture, &again.join(FIXTURE), deadline)
             .await?;
-        write_check(&again, &realm.test_dir, task.role)?;
+        self.leave_check(tests, &again, deadline).await?;
         let left = deadline.saturating_duration_since(Instant::now());
-        let tests = exit_status("python3", &["-B", "../check.py"], &[], &checkout, left);
         let status = tokio::select! {
             biased;
             () = self.stop.cancelled() => return Err(End::Stopped),
-            status = tests => status,
+            status = tests.run_check(&again, left) => status,
         };
         let (name, contract, target) = (&task.realm, &task.contract, &task.target);
         let commits = format!(
@@ -833,56 +850,19 @@ pub(crate) fn nothing_to_adapt(task: &Task) -> String {
     Problem::key_for(&task.contract, &format!("{NOTHING_TO_ADAPT}{}", task.key()))
 }
 
-/// Puts the program that runs the tests into a run directory.
-fn write_check(dir: &Path, test_dir: &RelPath, role: TaskRole) -> Result<(), End> {
-    std::fs::write(dir.join("check.py"), check_script(test_dir, role))
-        .map_err(|e| End::failed("creating a workspace", e))
-}
-
-/// The program with which an agent runs the tests, for a run directory of the worker.
-fn check_script(test_dir: &RelPath, role: TaskRole) -> String {
-    let (provider, old_path) = match role {
-        TaskRole::Adapt => ("fixture", "[\"on\", \"off\"]"),
-        TaskRole::Expand | TaskRole::Contract => ("workspace", "[\"on\"]"),
-    };
-    // A JSON string is a Python string as well.
-    let test_dir = serde_json::Value::from(test_dir.as_str());
-    let body = include_str!("check.py");
-    format!("TEST_DIR = {test_dir}\nPROVIDER = \"{provider}\"\nOLD_PATH = {old_path}\n\n{body}")
-}
-
-fn how_to_test(role: TaskRole) -> &'static str {
-    match role {
-        TaskRole::Adapt => {
-            "To test your change, run `python3 ../check.py`. It runs this repository's tests the \
-             way they will be judged, once with the provider's old behaviour and once without. \
-             The variables MAS_FIXTURE_DIR and MAS_OLD_PATH are set for you; do not set them \
-             yourself."
-        }
-        TaskRole::Expand => {
-            "To test your change, run `python3 ../check.py`. It runs this repository's tests with \
-             the old behaviour, and `python3 ../check.py off` without: then tests of the old \
-             behaviour fail, and only they may. The variables MAS_FIXTURE_DIR and MAS_OLD_PATH \
-             are set for you; do not set them yourself."
-        }
-        TaskRole::Contract => {
-            "To test your change, run `python3 ../check.py`. It runs this repository's tests the \
-             way they will be judged. The variables MAS_FIXTURE_DIR and MAS_OLD_PATH are set for \
-             you; do not set them yourself."
-        }
-    }
-}
-
-fn fixture_doc(fixture: &FixtureRef, dest: &Path) -> ContextDoc {
+/// Where the provider is and how it is judged with. `how` is another way to leave its old
+/// behaviour out.
+fn fixture_doc(fixture: &FixtureRef, dest: &Path, how: Option<String>) -> ContextDoc {
     let dest = dest.display();
+    let how = how.map(|how| format!(" {how}")).unwrap_or_default();
     ContextDoc {
         name: "provider checkout".into(),
         content: format!(
             "The provider this work depends on (realm {}, commit {}) is checked out for \
              reading at\n\n    {dest}\n\nwhich is ../fixture seen from the workspace. Tests find \
              it through the environment variable MAS_FIXTURE_DIR, and MAS_OLD_PATH=off makes it \
-             leave out its old behaviour. The result is judged without the old behaviour and must \
-             also work with it. Changes to that directory are discarded.",
+             leave out its old behaviour.{how} The result is judged without the old behaviour and \
+             must also work with it. Changes to that directory are discarded.",
             fixture.realm, fixture.commit
         ),
     }

@@ -11,7 +11,7 @@ use mas_trust::{
     sign_statement, Audience, DsseEnvelope, KeyId, KeyPair, PublicKey, Revocation, Role, Statement,
     TrustPolicy, TrustedKey, Verifier,
 };
-use mas_vocab::{standard_rules, DEFAULT_SPACE};
+use mas_vocab::{standard_rules, Framework, DEFAULT_SPACE};
 use serde::Serialize;
 
 use super::manifest::Part;
@@ -783,16 +783,24 @@ impl Desk<'_> {
                 "mas --profile flow.toml run flow".into(),
             ],
         );
-        say(
-            "runner/",
-            &[
-                "A machine of its own that all owners trust, since its key signs the test \
-                 results. It must be able to fetch all repositories and runs the code in them, \
-                 so nothing else belongs there."
+        let mut runner = vec![
+            "A machine of its own that all owners trust, since its key signs the test \
+             results. It must be able to fetch all repositories and runs the code in them, \
+             so nothing else belongs there."
+                .to_owned(),
+        ];
+        let go = Framework::GoTest.name();
+        if manifest.realms.iter().any(|realm| realm.framework == go) {
+            runner.push(
+                "For the repositories in Go it needs Go, and access to the modules they need. For \
+                 private ones, GOPRIVATE goes into go_env in the table [runner] of the profile, \
+                 and what gives access to their host into ~/.netrc or the ssh agent."
                     .into(),
-                "mas --profile runner.toml run runner".into(),
-            ],
-        );
+            );
+        }
+        runner.push("mas --profile runner.toml doctor".into());
+        runner.push("mas --profile runner.toml run runner".into());
+        say("runner/", &runner);
         for realm in &manifest.realms {
             let line = format!(
                 "Whoever may push to {} of {}: the owner {}, or the operator if the group \

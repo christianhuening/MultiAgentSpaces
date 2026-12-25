@@ -260,9 +260,11 @@ async fn run_world(world: World, out: &Output) -> Result<()> {
         World::Create {
             dir,
             listen,
+            language,
             fixtures,
             fast,
         } => {
+            let language = mas_demo::Language::from(language);
             let second = |n| Span(Duration::from_secs(n));
             let pace = fast.then(|| Pace {
                 lease: second(5),
@@ -271,7 +273,8 @@ async fn run_world(world: World, out: &Output) -> Result<()> {
                 backoff_ms: 500,
             });
             let options = WorldOptions {
-                fixtures: fixtures.unwrap_or_else(mas_demo::repo_fixtures_dir),
+                language,
+                fixtures: fixtures.unwrap_or_else(|| language.fixtures_dir()),
                 listen,
                 pace,
                 worker: Default::default(),

@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -22,7 +24,7 @@ use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
 pub struct Setup {
-    dir: TempDir,
+    pub dir: TempDir,
     file: Option<TempDir>,
     pub world: DemoWorld,
     pub kernel: Kernel,

@@ -26,6 +26,7 @@ mas-client = { path = "../mas-client", version = "0.1.0" }
 mas-core = { path = "../mas-core", version = "0.1.0" }
 mas-demo = { path = "../mas-demo", version = "0.1.0" }
 mas-flow = { path = "../mas-flow", version = "0.1.0" }
+mas-go = { path = "../mas-go", version = "0.1.0" }
 mas-harness = { path = "../mas-harness", version = "0.1.0" }
 mas-kernel = { path = "../mas-kernel", version = "0.1.0" }
 mas-merge = { path = "../mas-merge", version = "0.1.0" }

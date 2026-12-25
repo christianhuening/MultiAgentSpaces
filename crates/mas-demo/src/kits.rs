@@ -4,10 +4,10 @@ use mas_trust::{KeyPair, KitManifest, OracleClass};
 use mas_vocab::kinds::TestKit;
 use mas_vocab::{pack_dir, tree_digest, BlobStore};
 
-use crate::{DemoError, FRAMEWORK, PROVIDER, TEST_DIR};
+use crate::{DemoError, Language, PROVIDER};
 
-/// The provider's published kits. Archive and tree digest are of a kit's test directory
-/// itself, so the archive unpacks to what belongs *into* the manifest's `test_dir`.
+/// The provider's published kits. Archive and tree digest are of a kit's tests alone, with paths
+/// relative to the manifest's `test_dir` ([`mas_vocab::TestFiles`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct DemoKits {
     /// `inventory-v1`: the old shape, `qty`.
@@ -21,23 +21,26 @@ pub struct DemoKits {
 impl DemoKits {
     /// Packs the kits below `dir`, puts the archives into `blobs` and signs the manifests.
     pub(crate) async fn publish(
+        language: Language,
         dir: &Path,
         blobs: &dyn BlobStore,
         author: &str,
         key: &KeyPair,
     ) -> Result<Self, DemoError> {
+        let files = language.tests()?;
+        let test_dir = files.dir();
         let publish = |name: &'static str, role: &'static str| async move {
-            let tests = dir.join(name).join(TEST_DIR);
+            let tests = test_dir.in_checkout(&dir.join(name));
             let archive = blobs.put(&pack_dir(&tests)?).await?;
             let manifest = KitManifest {
                 name: name.into(),
                 role: role.into(),
                 oracle: OracleClass::Provider,
                 realm: Some(PROVIDER.into()),
-                framework: FRAMEWORK.into(),
-                test_dir: TEST_DIR.into(),
+                framework: language.framework().to_string(),
+                test_dir: test_dir.to_string(),
                 tree_digest: tree_digest(&tests)?,
-                declared_tests: declared_tests(&tests)?,
+                declared_tests: declared_tests(language, &tests)?,
                 network: "none".into(),
             };
             let kit = TestKit::sign(&manifest, PROVIDER, author, archive, key)?;
@@ -56,36 +59,31 @@ impl DemoKits {
     }
 }
 
-/// The ids `python3 -m unittest discover -s <dir>` gives the kit's tests, sorted. Read from
-/// the source, because importing a kit needs a provider. Knows only the fixtures' plain
-/// style; a test holds the result against the real thing.
-fn declared_tests(dir: &Path) -> Result<Vec<String>, DemoError> {
+/// The ids of all tests of a kit, sorted. Read from the source, because it takes a provider to
+/// import or compile a kit.
+fn declared_tests(language: Language, tests: &Path) -> Result<Vec<String>, DemoError> {
     let mut ids = Vec::new();
-    for entry in std::fs::read_dir(dir).map_err(DemoError::io(dir))? {
-        let path = entry.map_err(DemoError::io(dir))?.path();
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        let Some(module) = name.strip_suffix(".py").filter(|n| n.starts_with("test")) else {
-            continue;
-        };
-        let source = std::fs::read_to_string(&path).map_err(DemoError::io(&path))?;
-        let mut class = None;
-        for line in source.lines() {
-            if let Some(rest) = line.strip_prefix("class ") {
-                class = rest
-                    .split_once("(unittest.TestCase)")
-                    .map(|(name, _)| name.to_owned());
-            } else if let (Some(class), Some(rest)) = (&class, line.strip_prefix("    def test")) {
-                let method = rest.split('(').next().unwrap_or("");
-                ids.push(format!("{module}.{class}.test{method}"));
+    let mut dirs = vec![(String::new(), tests.to_owned())];
+    while let Some((prefix, dir)) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).map_err(DemoError::io(&dir))? {
+            let path = entry.map_err(DemoError::io(&dir))?.path();
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let below = format!("{prefix}{name}");
+            if path.is_dir() {
+                dirs.push((format!("{below}/"), path));
+            } else {
+                let source = std::fs::read(&path).map_err(DemoError::io(&path))?;
+                ids.extend(language.tests_in(&below, &String::from_utf8_lossy(&source)));
             }
         }
     }
     if ids.is_empty() {
         return Err(DemoError::Fixtures(format!(
             "no tests in {}",
-            dir.display()
+            tests.display()
         )));
     }
+    ids.extend(language.implied_tests().iter().map(|id| id.to_string()));
     ids.sort();
     Ok(ids)
 }

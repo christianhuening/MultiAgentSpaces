@@ -45,6 +45,7 @@ pub fn pace() -> Pace {
 
 pub async fn world(dir: &TempDir) -> WorldDir {
     let options = WorldOptions {
+        language: Default::default(),
         fixtures: repo_fixtures_dir(),
         listen: free_port(),
         pace: Some(pace()),

@@ -435,7 +435,7 @@ impl<'a> Owner<'a> {
             owner: entry.owner.clone(),
             repo_url: entry.repo_url()?,
             branch: entry.branch.clone(),
-            test_dir: entry.test_dir.clone(),
+            test_dir: entry.tests()?.dir().clone(),
             framework: entry.framework.clone(),
             provides: entry.provides.clone(),
         };
@@ -486,7 +486,7 @@ impl<'a> Owner<'a> {
         if let Some((current, tuple)) = newest {
             let verified = tuple.verify(&self.verifier).ok();
             let policy = verified.as_ref().and_then(|v| v.get::<mas_trust::Policy>());
-            if policy == Some(&self.manifest.policy(entry, current)) {
+            if policy == Some(&self.manifest.policy(entry, current)?) {
                 let what = format!("policy of {name}, version {current}");
                 self.note(applied, what, false);
                 return Ok(());
@@ -496,7 +496,7 @@ impl<'a> Owner<'a> {
         let key = self.p.key()?;
         // Others can take up versions with policies that nobody follows.
         for version in version..version.saturating_add(VERSIONS) {
-            let policy = Policy::sign(&self.manifest.policy(entry, version), &key)?;
+            let policy = Policy::sign(&self.manifest.policy(entry, version)?, &key)?;
             if out_kind(space, &self.p.profile.space, &policy)
                 .await?
                 .created

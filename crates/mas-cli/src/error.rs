@@ -48,6 +48,9 @@ pub enum Error {
     /// The runner cannot be set up.
     #[error(transparent)]
     Runner(#[from] mas_runner::RunnerError),
+    /// It is not known what some tests do.
+    #[error(transparent)]
+    Trial(#[from] mas_runner::TrialError),
     /// The agent's harness cannot be set up.
     #[error(transparent)]
     Harness(#[from] mas_harness::HarnessError),

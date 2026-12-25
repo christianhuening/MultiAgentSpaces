@@ -2,58 +2,67 @@
 //! of a run.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use mas_trust::{OnOff, TestExecution};
-use mas_vocab::RelPath;
+use mas_go::{Go, GoError, Mode};
+use mas_trust::{Digest, OnOff, TestExecution};
+use mas_vocab::{Framework, TestFiles};
 use serde::Deserialize;
 use tokio::process::Command;
+use tokio::sync::Mutex;
 
 use crate::process::{self, Captured};
 
 const REPORT_LIMIT: usize = 16 * 1024 * 1024;
 
-/// The Python program that lists and runs `unittest` tests for the runner, for others who
-/// want to see what the runner will see. How to talk to it is said at its beginning.
-pub fn python_unittest() -> &'static str {
-    include_str!("python_unittest.py")
-}
-
-/// A test framework the runner has an adapter for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Framework {
-    PythonUnittest,
-}
-
-impl Framework {
-    pub(crate) fn named(name: &str) -> Option<Self> {
-        (name == "python-unittest").then_some(Framework::PythonUnittest)
-    }
-}
+/// The program that lists and runs `unittest` tests. How to talk to it is said at its
+/// beginning.
+const PYTHON_UNITTEST: &str = include_str!("python_unittest.py");
 
 /// How to start test processes.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct Sandbox {
-    pub(crate) python: PathBuf,
+    /// The interpreter, or what was looked for if there is none, which only matters to tests in
+    /// Python.
+    pub(crate) python: Result<PathBuf, PathBuf>,
+    /// The go command, looked for when it is needed.
+    pub(crate) go: PathBuf,
+    /// Variables for fetching modules, besides those of this process.
+    pub(crate) go_env: BTreeMap<String, String>,
     pub(crate) path: OsString,
+    /// Variables for the tests besides those that every run has.
+    pub(crate) env: BTreeMap<String, String>,
     pub(crate) work_dir: PathBuf,
+    /// For one run.
     pub(crate) timeout: Duration,
     pub(crate) log_limit: usize,
+    pub(crate) go_adapter: Mutex<Option<GoAdapter>>,
+}
+
+/// The program that runs Go's tests, built with the Go that was found.
+#[derive(Debug)]
+pub(crate) struct GoAdapter {
+    go: Go,
+    program: PathBuf,
+    /// Of the program, which earlier tests may have changed.
+    digest: Digest,
+    _dir: tempfile::TempDir,
 }
 
 /// A checkout under test.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Target<'a> {
-    pub(crate) framework: Framework,
+    pub(crate) tests: &'a TestFiles,
     /// The checkout: a directory used for this one process only.
     pub(crate) subject: &'a Path,
-    pub(crate) test_dir: &'a RelPath,
     /// The provider; the subject itself if it is its own.
     pub(crate) fixture: &'a Path,
     pub(crate) old_path: OnOff,
+    /// Whether to see if the subject also builds without the provider's checkout.
+    pub(crate) own_go_mod: bool,
 }
 
 /// Why no report could be had at all, through no fault of the tests.
@@ -61,6 +70,18 @@ pub(crate) struct Target<'a> {
 pub(crate) enum AdapterError {
     #[error("cannot run the test adapter: {0}")]
     Io(#[from] io::Error),
+    #[error("no program {} found, which tests in Python need", .0.display())]
+    NoPython(PathBuf),
+    #[error("no tests in Go can be run here: {0}")]
+    Go(#[from] GoError),
+    /// The output is not shown to everybody: it is by programs that have the credentials of
+    /// whoever runs this.
+    #[error(
+        "the modules that the tests need could not be fetched within {} s; the log of whoever \
+         tried says more",
+        .limit.as_secs()
+    )]
+    Fetching { limit: Duration, output: String },
     #[error("the test adapter did not start ({status}): {output}")]
     NotStarted { status: String, output: String },
     #[error("the tests cannot be listed ({why}): {output}")]
@@ -103,16 +124,19 @@ enum Event {
     Replaced {
         what: String,
     },
+    /// The framework gave up waiting for a test, shortly before this process would have.
+    Timeout,
     Done,
 }
 
 /// What the adapter reported.
 #[derive(Debug, Default)]
-struct Report {
+pub(crate) struct Report {
     ready: bool,
-    discovered: Option<BTreeSet<String>>,
+    pub(crate) discovered: Option<BTreeSet<String>>,
     outcomes: BTreeMap<String, Outcome>,
     started: BTreeSet<String>,
+    timeout: bool,
     done: bool,
     /// The report is not one the adapter writes, so somebody else did.
     violation: Option<String>,
@@ -138,7 +162,7 @@ impl Report {
         if line.token != token {
             return Err("a line has the wrong token".into());
         }
-        if self.done {
+        if self.done || self.timeout {
             return Err("there are lines after the end".into());
         }
         let known = |test: &String| match &self.discovered {
@@ -169,6 +193,7 @@ impl Report {
                     .or_insert(outcome);
             }
             Event::Replaced { what } => return Err(format!("the tested code replaced {what}")),
+            Event::Timeout => self.timeout = true,
             Event::Done if self.discovered.is_some() => self.done = true,
             _ => return Err("the events are out of order".into()),
         }
@@ -231,7 +256,7 @@ pub(crate) fn interrupted(test: &str) -> String {
 }
 
 /// How `unittest` names the test that stands for a module it could not import.
-const FAILED_IMPORT: &str = "unittest.loader._FailedTest.";
+pub(crate) const FAILED_IMPORT: &str = "unittest.loader._FailedTest.";
 
 impl Report {
     /// If a module could not be imported, everything declared in it failed, as with a
@@ -266,10 +291,29 @@ impl Report {
             }
         }
     }
+
+    /// If all is known but whether the module builds with its own go.mod, because this machine
+    /// cannot tell, that has failed. Only for people: in a `control` run it would look like
+    /// something that a patch can mend.
+    pub(crate) fn settle_own_go_mod(&mut self) {
+        let missing = |t: &&String| !self.outcomes.contains_key(*t);
+        let mut missing = self.discovered.iter().flatten().filter(missing);
+        let own = mas_go::OWN_GO_MOD;
+        let only = missing.next().is_some_and(|t| t == own) && missing.next().is_none();
+        if only && !self.done && !self.timeout && self.violation.is_none() {
+            self.outcomes.insert(own.into(), Outcome::Failed);
+            self.done = true;
+        }
+    }
 }
 
 impl Run {
-    fn judge(mut report: Report, exit: Option<String>, declared: &BTreeSet<String>) -> Self {
+    /// `exit` is the exit status, `None` after a timeout.
+    pub(crate) fn judge(
+        mut report: Report,
+        exit: Option<String>,
+        declared: &BTreeSet<String>,
+    ) -> Self {
         report.attribute_failed_imports(declared);
         let mut outcomes = report.outcomes;
         let problem = if let Some(why) = report.violation {
@@ -282,6 +326,7 @@ impl Run {
                     outcomes.insert(interrupted(&test), Outcome::Failed);
                 }
             }
+            let exit = exit.filter(|_| !report.timeout);
             Some(exit.map_or(Problem::Timeout, Problem::Exited))
         } else if report
             .discovered
@@ -337,21 +382,55 @@ impl Run {
 }
 
 impl Sandbox {
-    /// The ids of the tests in the target, sorted.
-    pub(crate) async fn list(&self, target: Target<'_>) -> Result<Vec<String>, AdapterError> {
-        let (report, exit, output) = self.start("list", target).await?;
+    /// Downloads what the target's tests need, for frameworks whose tests need something. None
+    /// of the target's code is run. What cannot be had shows when the tests are run.
+    ///
+    /// Returns what was said about it, which is not for everybody; see
+    /// [`AdapterError::Fetching`].
+    pub(crate) async fn fetch(
+        &self,
+        target: Target<'_>,
+        limit: Duration,
+    ) -> Result<String, AdapterError> {
+        if target.tests.framework() == Framework::PythonUnittest {
+            return Ok(String::new());
+        }
+        let (_, exit, output) = self.start(Mode::Fetch, target, limit).await?;
+        let output = String::from_utf8_lossy(&output.bytes);
+        let lines = output.lines().filter(|l| {
+            // What went well.
+            !l.starts_with("go: downloading ") && !l.starts_with("go: finding ")
+        });
+        let output = end_of(&lines.collect::<Vec<_>>().join("\n"), 4_000);
+        match exit {
+            Some(_) => Ok(output),
+            None => Err(AdapterError::Fetching { limit, output }),
+        }
+    }
+
+    /// The ids of the tests in the target, sorted. `limit` is for frameworks that build them for
+    /// that; otherwise it takes no longer than a run may.
+    pub(crate) async fn list(
+        &self,
+        target: Target<'_>,
+        limit: Duration,
+    ) -> Result<Vec<String>, AdapterError> {
+        let limit = match target.tests.framework() {
+            Framework::PythonUnittest => self.timeout,
+            Framework::GoTest => limit,
+        };
+        let (report, exit, output) = self.start(Mode::List, target, limit).await?;
+        let output = tail(&output);
         let why = match (report.violation, report.done, exit) {
             (None, true, _) => {
-                return Ok(report.discovered.unwrap_or_default().into_iter().collect())
+                tracing::debug!("the tests were listed: {output}");
+                return Ok(report.discovered.unwrap_or_default().into_iter().collect());
             }
             (Some(why), ..) => why,
             (None, false, Some(status)) => status,
-            (None, false, None) => "timeout".into(),
+            (None, false, None) => format!("not done after {} s", limit.as_secs()),
         };
-        Err(AdapterError::Listing {
-            why,
-            output: tail(&output),
-        })
+        Err(AdapterError::Listing { why, output })
     }
 
     /// Runs the target's tests once.
@@ -360,7 +439,7 @@ impl Sandbox {
         target: Target<'_>,
         declared: &BTreeSet<String>,
     ) -> Result<Run, AdapterError> {
-        let (report, exit, output) = self.start("run", target).await?;
+        let (report, exit, output) = self.start(Mode::Run, target, self.timeout).await?;
         Ok(Run {
             output,
             ..Run::judge(report, exit, declared)
@@ -368,37 +447,30 @@ impl Sandbox {
     }
 
     /// Runs the adapter. The second value is the exit status, `None` after a timeout.
-    async fn start(
+    pub(crate) async fn start(
         &self,
-        mode: &str,
+        mode: Mode,
         target: Target<'_>,
+        limit: Duration,
     ) -> Result<(Report, Option<String>, Captured), AdapterError> {
-        let Framework::PythonUnittest = target.framework;
-        // Written afresh each time, as earlier tests may have changed an old copy.
         let private = tempfile::Builder::new()
             .prefix("mas-adapter-")
             .tempdir_in(&self.work_dir)?;
-        let script = private.path().join("python_unittest.py");
-        std::fs::write(&script, python_unittest())?;
+        let mut command = match target.tests.framework() {
+            Framework::PythonUnittest => self.python_command(mode, target, private.path())?,
+            Framework::GoTest => self.go_command(mode, target, private.path(), limit).await?,
+        };
         let mut token = [0u8; 16];
         getrandom::getrandom(&mut token).map_err(io::Error::other)?;
         let token = hex::encode(token);
-
-        let mut command = Command::new(&self.python);
         command
-            .args(["-I", "-B"])
-            .arg(&script)
-            .args([mode, target.test_dir.as_str()])
             .current_dir(target.subject)
-            .env_clear()
-            .env("MAS_OLD_PATH", on_off(target.old_path))
-            .env("PYTHONDONTWRITEBYTECODE", "1")
-            .env("PATH", &self.path);
+            .env("MAS_OLD_PATH", on_off(target.old_path));
         let finished = process::run(
             &mut command,
             ("MAS_FIXTURE_DIR", target.fixture.into()),
             format!("{token}\n").as_bytes(),
-            self.timeout,
+            limit,
             REPORT_LIMIT,
             self.log_limit,
         )
@@ -416,6 +488,87 @@ impl Sandbox {
         }
         Ok((report, exit, finished.stderr))
     }
+
+    fn python_command(
+        &self,
+        mode: Mode,
+        target: Target<'_>,
+        private: &Path,
+    ) -> Result<Command, AdapterError> {
+        let missing = |name: &PathBuf| AdapterError::NoPython(name.clone());
+        let python = self.python.as_ref().map_err(missing)?;
+        // Written afresh each time, as earlier tests may have changed an old copy.
+        let script = private.join("python_unittest.py");
+        std::fs::write(&script, PYTHON_UNITTEST)?;
+        let mut command = Command::new(python);
+        command
+            .args(["-I", "-B"])
+            .arg(&script)
+            .arg(if mode == Mode::Run { "run" } else { "list" })
+            .arg(target.tests.dir().as_str())
+            .env_clear()
+            .envs(&self.env)
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .env("PATH", &self.path);
+        Ok(command)
+    }
+
+    async fn go_command(
+        &self,
+        mode: Mode,
+        target: Target<'_>,
+        private: &Path,
+        limit: Duration,
+    ) -> Result<Command, AdapterError> {
+        let mut adapter = self.go_adapter.lock().await;
+        let changed = |a: &GoAdapter| {
+            !std::fs::read(&a.program).is_ok_and(|now| Digest::of_bytes(now) == a.digest)
+        };
+        if adapter.as_ref().map_or(true, changed) {
+            let go = Go::find(&self.go, &self.work_dir).await?;
+            let dir = tempfile::Builder::new()
+                .prefix("mas-go-adapter-")
+                .tempdir_in(&self.work_dir)?;
+            let program = go.build_adapter(dir.path()).await?;
+            *adapter = Some(GoAdapter {
+                digest: Digest::of_bytes(std::fs::read(&program)?),
+                go,
+                program,
+                _dir: dir,
+            });
+        }
+        let Some(adapter) = adapter.as_ref() else {
+            return Err(io::Error::other("there is no adapter for Go").into());
+        };
+        let mut command = Command::new(&adapter.program);
+        command.args(adapter.go.arguments(
+            mode,
+            target.tests.dir().as_str(),
+            limit,
+            target.own_go_mod,
+        ));
+        match mode {
+            // It runs programs like git with what they need to get at private modules, but no
+            // code of a repository. What decides which modules are needed is as for the tests.
+            Mode::Fetch => {
+                let ours = std::env::vars_os().filter(|(name, _)| is_ours(name));
+                for (name, _) in ours {
+                    command.env_remove(name);
+                }
+                command.envs(&self.env).envs(&self.go_env);
+            }
+            Mode::List | Mode::Run => {
+                command.env_clear().envs(&self.env);
+            }
+        }
+        command.envs(adapter.go.environment(mode, &self.path, private)?);
+        Ok(command)
+    }
+}
+
+/// Settings of MultiAgentSpaces, which may be secret.
+fn is_ours(name: &OsStr) -> bool {
+    name.as_encoded_bytes().starts_with(b"MAS_")
 }
 
 fn on_off(v: OnOff) -> &'static str {
@@ -427,9 +580,13 @@ fn on_off(v: OnOff) -> &'static str {
 
 /// The end of the output, short enough for a reason.
 fn tail(output: &Captured) -> String {
-    let text = String::from_utf8_lossy(&output.bytes);
+    end_of(&String::from_utf8_lossy(&output.bytes), 600)
+}
+
+/// The last characters of a text, at most `most`.
+pub(crate) fn end_of(text: &str, most: usize) -> String {
     let text = text.trim_end();
-    let skip = text.chars().count().saturating_sub(600);
+    let skip = text.chars().count().saturating_sub(most);
     text.chars().skip(skip).collect()
 }
 
@@ -504,6 +661,14 @@ mod tests {
     }
 
     #[test]
+    fn a_timeout_that_the_framework_noticed_is_one() {
+        let run = judge(&[READY, FOUND, A_STARTS, r#""event":"timeout""#]);
+        assert_eq!(run.problem, Some(Problem::Timeout));
+        assert!(run.outcomes.contains_key(&interrupted("a")));
+        assert_eq!(run.outcomes["mas-runner:timeout"], Outcome::Failed);
+    }
+
+    #[test]
     fn incomplete_and_impossible_reports_never_pass() {
         let run = judge(&[READY, FOUND, A_STARTS]);
         assert_eq!(run.outcomes[&interrupted("a")], Outcome::Failed);
@@ -522,6 +687,7 @@ mod tests {
             vec![READY, FOUND, A_STARTS, A_STARTS, A_OK, B_OK, DONE],
             vec![READY, DONE],
             vec![READY, r#""event":"discovered","tests":["a"]"#, A_OK, DONE],
+            vec![READY, FOUND, A_OK, B_OK, r#""event":"timeout""#, DONE],
         ] {
             let run = judge(&bad);
             assert!(!run.passed(), "{bad:?}");

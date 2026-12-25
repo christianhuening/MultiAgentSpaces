@@ -1,7 +1,10 @@
 //! The scenario's writes against a real kernel under default-deny rules.
 
+#[macro_use]
+mod common;
+
 use mas_core::{Space, SpaceError, Verb};
-use mas_demo::{names, repo_fixtures_dir, DemoError, DemoOptions, DemoWorld, CONTRACT};
+use mas_demo::{names, repo_fixtures_dir, DemoError, DemoOptions, DemoWorld, Language, CONTRACT};
 use mas_kernel::{Handle, Kernel};
 use mas_trust::{is_patch_author_admitted, Admission, DelegationRefusal, TaskRole, Verifier};
 use mas_vocab::kinds::*;
@@ -17,7 +20,8 @@ struct Setup {
 impl Setup {
     async fn new(options: DemoOptions) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let world = DemoWorld::create(&repo_fixtures_dir(), dir.path(), options)
+        let fixtures = options.language.fixtures_dir();
+        let world = DemoWorld::create(&fixtures, dir.path(), options)
             .await
             .unwrap();
         let config = world.kernel_config();
@@ -56,9 +60,22 @@ impl Setup {
     }
 }
 
-#[tokio::test]
-async fn seeding_writes_the_starting_state_as_the_right_principals() {
-    let s = Setup::new(DemoOptions::default()).await;
+fn written_in(language: Language) -> DemoOptions {
+    DemoOptions {
+        language,
+        ..DemoOptions::default()
+    }
+}
+
+in_each_language! {
+    seeding_writes_the_starting_state_as_the_right_principals,
+    a_change_is_proposed_once,
+    an_opened_world_takes_part_in_the_scenario,
+    alice_may_patch_realm_d_outside_its_tests,
+}
+
+async fn seeding_writes_the_starting_state_as_the_right_principals(language: Language) {
+    let s = Setup::new(written_in(language)).await;
     let realms = s.all::<Realm>().await;
     let names: Vec<_> = realms.iter().map(|r| r.realm.as_str()).collect();
     assert_eq!(names, ["a", "b", "c", "d"]);
@@ -158,9 +175,8 @@ async fn an_agent_may_write_neither_policy_nor_evidence() {
     ));
 }
 
-#[tokio::test]
-async fn a_change_is_proposed_once() {
-    let s = Setup::new(DemoOptions::default()).await;
+async fn a_change_is_proposed_once(language: Language) {
+    let s = Setup::new(written_in(language)).await;
     let alice = s.owner("alice");
     let commit = s.world.propose_change(&alice).await.unwrap().unwrap();
     assert!(commit.outs.iter().all(|o| o.created));
@@ -180,14 +196,24 @@ async fn a_change_is_proposed_once() {
         format!("a/expand/{CONTRACT}/{}/1", s.world.d1())
     );
     assert_eq!(tasks[0].base_hint.as_ref(), Some(&s.world.provider().head));
+    // The provider's agent and everybody else are told about the switch.
+    let switch = match language {
+        Language::Python => "MAS_OLD_PATH",
+        Language::Go => mas_go::OLD_PATH_OFF_TAG,
+    };
+    assert!(tasks[0].brief.objective.contains(switch));
+    assert!(changes[0].description.contains(switch));
+    assert!(tasks[0]
+        .brief
+        .expected_output
+        .contains(language.contract_file()));
 }
 
 /// One process sets the space up, another one plays.
-#[tokio::test]
-async fn an_opened_world_takes_part_in_the_scenario() {
+async fn an_opened_world_takes_part_in_the_scenario(language: Language) {
     let dir = tempfile::tempdir().unwrap();
-    let options = DemoOptions::default();
-    let made = DemoWorld::create(&repo_fixtures_dir(), dir.path(), options)
+    let options = written_in(language);
+    let made = DemoWorld::create(&language.fixtures_dir(), dir.path(), options)
         .await
         .unwrap();
     let kernel = Kernel::in_memory(made.kernel_config()).unwrap();
@@ -214,9 +240,8 @@ async fn an_opened_world_takes_part_in_the_scenario() {
     s.verify_all::<TestKit>(3).await;
 }
 
-#[tokio::test]
-async fn alice_may_patch_realm_d_outside_its_tests() {
-    let s = Setup::new(DemoOptions::default()).await;
+async fn alice_may_patch_realm_d_outside_its_tests(language: Language) {
+    let s = Setup::new(written_in(language)).await;
     let policy = &s.world.realm("d").unwrap().policy;
     let dave = s.owner("dave");
     let out = s.world.delegate(&dave, "d", "alice").await.unwrap();
@@ -230,20 +255,30 @@ async fn alice_may_patch_realm_d_outside_its_tests() {
     let admit = |author, touched: &[&str]| {
         is_patch_author_admitted(policy, author, &verified, now, CONTRACT, touched)
     };
-    let source = "label_printer/__init__.py";
-    assert!(matches!(admit("alice", &[source]), Admission::Delegated(_)));
-    let test = "tests/test_label_printer.py";
-    let Admission::Refused(why) = admit("alice", &[source, test]) else {
+    let (sources, test): (&[&str], _) = match language {
+        Language::Python => (
+            &["label_printer/__init__.py"],
+            "tests/test_label_printer.py",
+        ),
+        Language::Go => (
+            &["labelprinter/labelprinter.go", "cmd/label-printer/main.go"],
+            "labelprinter/labelprinter_test.go",
+        ),
+    };
+    assert!(matches!(admit("alice", sources), Admission::Delegated(_)));
+    let Admission::Refused(why) = admit("alice", &[sources[0], test]) else {
         panic!("a patch to the tests was admitted");
     };
     assert_eq!(
         why[0].1,
         DelegationRefusal::PathsOutsideAllowlist(vec![test.into()])
     );
-    assert!(!admit("bob", &[source]).is_admitted());
+    assert!(!admit("bob", sources).is_admitted());
     // The paths meant are paths that exist.
-    let service = repo_fixtures_dir().join("service-d");
-    assert!(service.join(source).is_file() && service.join(test).is_file());
+    let service = language.fixtures_dir().join("service-d");
+    for path in sources.iter().chain([&test]) {
+        assert!(service.join(path).is_file(), "{path}");
+    }
 }
 
 #[tokio::test]

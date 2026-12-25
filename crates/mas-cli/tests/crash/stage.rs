@@ -188,6 +188,7 @@ impl Stage {
         let dir = temp.path().canonicalize().unwrap().join("world");
         let span = |ms| Span(Duration::from_millis(ms));
         let options = WorldOptions {
+            language: Default::default(),
             fixtures: repo_fixtures_dir(),
             listen: port(),
             pace: Some(Pace {

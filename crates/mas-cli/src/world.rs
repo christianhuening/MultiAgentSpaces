@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use mas_core::Principal;
-use mas_demo::{names, DemoOptions, DemoWorld};
+use mas_demo::{names, DemoOptions, DemoWorld, Language};
 use mas_server::{ServerConfig, TokenEntry};
 use mas_vocab::{roles, DEFAULT_SPACE};
 
@@ -33,7 +33,9 @@ pub struct Pace {
 /// What `mas world create` can be told.
 #[derive(Debug, Clone)]
 pub struct WorldOptions {
-    /// Directory with the services, kits and scripted agents.
+    /// What the services are written in.
+    pub language: Language,
+    /// Directory with the services, kits and scripted agents, in that language.
     pub fixtures: PathBuf,
     /// Address of the hub. The profiles contain it, so port 0 makes no sense.
     pub listen: SocketAddr,
@@ -65,9 +67,13 @@ impl WorldDir {
             return Err(Error::new("the hub of a world needs a fixed port"));
         }
         if !options.fixtures.is_dir() {
+            let name = match options.language {
+                Language::Python => "demo/fixtures",
+                Language::Go => "demo/fixtures-go",
+            };
             return Err(Error::new(format!(
                 "the four services are not at {}. They are part of the source code; name the \
-                 directory demo/fixtures of a checkout with --fixtures",
+                 directory {name} of a checkout with --fixtures",
                 options.fixtures.display()
             )));
         }
@@ -77,7 +83,11 @@ impl WorldDir {
             }
         }
         create_private_dir(dir)?;
-        let world = DemoWorld::create(&options.fixtures, dir, DemoOptions::default()).await?;
+        let scenario = DemoOptions {
+            language: options.language,
+            ..DemoOptions::default()
+        };
+        let world = DemoWorld::create(&options.fixtures, dir, scenario).await?;
         let this = WorldDir { world };
 
         let mut kernel = this.world.kernel_config();

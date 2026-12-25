@@ -23,8 +23,8 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
 use crate::ident::check_name;
-use crate::tree::{is_ignored, prepare_empty_dir, write_new};
-use crate::{BranchName, CommitId, RelPath, RepoUrl};
+use crate::tree::{prepare_empty_dir, write_new};
+use crate::{BranchName, CommitId, RelPath, RepoDir, RepoUrl, TestFiles};
 
 /// Candidates are published as `refs/mas/candidates/<commit>`.
 pub const CANDIDATE_REF_PREFIX: &str = "refs/mas/candidates/";
@@ -68,7 +68,7 @@ pub enum GitError {
         /// The commit.
         commit: CommitId,
         /// The directory.
-        path: RelPath,
+        path: RepoDir,
     },
     /// The tree holds something v0.1 does not handle: a symbolic link, a submodule or an
     /// unusable path.
@@ -560,18 +560,13 @@ impl Git {
         path: &RelPath,
     ) -> Result<bool, GitError> {
         let scratch = self.fetch(url, commit, true).await?;
-        self.has_dir(&scratch, commit, path).await
+        self.is_dir(&scratch, &format!("{commit}:{path}")).await
     }
 
-    async fn has_dir(
-        &self,
-        scratch: &Scratch,
-        commit: &CommitId,
-        path: &RelPath,
-    ) -> Result<bool, GitError> {
+    async fn is_dir(&self, scratch: &Scratch, object: &str) -> Result<bool, GitError> {
         let kind = scratch
             .command("cat-file")
-            .args(["-t".to_owned(), format!("{commit}:{path}")])
+            .args(["-t", object])
             .try_run()
             .await?;
         Ok(kind.is_ok_and(|k| k.trim_ascii_end() == b"tree"))
@@ -593,57 +588,35 @@ impl Git {
         self.write_blobs(&scratch, blobs, dest).await
     }
 
-    /// Replaces the directory `dir` inside `root`, an export of any commit, by the one of
-    /// the given commit, as for "tests from base". Files the original had in addition
-    /// disappear. Python bytecode is left out, so that everything there is covered by
-    /// [`crate::tree_digest`].
-    pub async fn overlay_dir(
+    /// Writes the tests that a remote commit has into `dest`, which must be empty or not
+    /// exist, with paths relative to their directory. [`TestFiles::replace`] puts them into a
+    /// checkout, as for "tests from base". Python bytecode is left out, so that everything
+    /// there is covered by [`crate::tree_digest`].
+    pub async fn export_tests(
         &self,
         url: &RepoUrl,
         commit: &CommitId,
-        dir: &RelPath,
-        root: &Path,
+        tests: &TestFiles,
+        dest: &Path,
     ) -> Result<(), GitError> {
         let scratch = self.fetch(url, commit, true).await?;
-        if !self.has_dir(&scratch, commit, dir).await? {
-            return Err(GitError::DirNotFound {
-                commit: commit.clone(),
-                path: dir.clone(),
-            });
-        }
-        let mut blobs = self
-            .list_tree(&scratch, &scratch.git_dir(), &format!("{commit}:{dir}"))
-            .await?;
-        blobs.retain(|b| !is_ignored(&b.path));
-
-        // Nothing above the target may lead elsewhere.
-        let mut parent = root.to_owned();
-        let components: Vec<&str> = dir.as_str().split('/').collect();
-        for c in &components[..components.len() - 1] {
-            parent.push(c);
-            match fs::symlink_metadata(&parent) {
-                Ok(m) if m.is_dir() => {}
-                Ok(_) => {
-                    return Err(GitError::Unsupported {
-                        path: parent.display().to_string(),
-                        why: "is in the way of the directory to overlay",
-                    })
+        let tree = match tests.dir().below_root() {
+            None => commit.to_string(),
+            Some(dir) => {
+                let tree = format!("{commit}:{dir}");
+                if !self.is_dir(&scratch, &tree).await? {
+                    return Err(GitError::DirNotFound {
+                        commit: commit.clone(),
+                        path: tests.dir().clone(),
+                    });
                 }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => break,
-                Err(e) => return Err(io_error(parent.display().to_string())(e)),
+                tree
             }
-        }
-        let dest = root.join(dir.as_str());
-        let removed = match fs::symlink_metadata(&dest) {
-            Ok(m) if m.is_dir() => fs::remove_dir_all(&dest),
-            Ok(_) => fs::remove_file(&dest),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e),
         };
-        removed
-            .and_then(|()| fs::create_dir_all(&dest))
-            .map_err(io_error(dest.display().to_string()))?;
-        self.write_blobs(&scratch, blobs, &dest).await
+        let mut blobs = self.list_tree(&scratch, &scratch.git_dir(), &tree).await?;
+        blobs.retain(|b| tests.takes(&b.path));
+        prepare_empty_dir(dest).map_err(io_error(dest.display().to_string()))?;
+        self.write_blobs(&scratch, blobs, dest).await
     }
 
     /// Lists the files of a tree, given as an object id or `<commit>:<path>`.

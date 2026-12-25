@@ -6,6 +6,7 @@
 //! `amount`.
 #![cfg(unix)]
 
+mod go;
 mod group;
 
 use std::os::unix::fs::PermissionsExt;
@@ -43,7 +44,7 @@ impl Group {
             ("price-new", "new-shape"),
             ("price-cents-gone", "removal"),
         ] {
-            let dir = own_files().join("kits").join(name);
+            let dir = self.given("kits").join(name);
             let kit = [
                 "kit",
                 "publish",
@@ -62,7 +63,7 @@ impl Group {
     }
 
     fn propose(&self, more: &[&str]) -> std::process::Output {
-        let new = own_files().join("price-new.json");
+        let new = self.given("price-new.json");
         let args = [&PROPOSE[..], &["--new", new.to_str().unwrap()], more].concat();
         self.run("owner-ann", &args)
     }
@@ -1107,14 +1108,14 @@ fn a_setup_is_private_and_mistakes_change_nothing() {
     let g = Group::new();
     let ben = g.own_keys("ben");
     g.write_manifest(&ben);
-    // The only framework there is, said where one would run into it.
+    // Which frameworks there are, said where one would run into it.
     let manifest = std::fs::read_to_string(g.path("space.toml")).unwrap();
     let other = manifest.replacen("[[realms]]", "[[realms]]\nframework = \"pytest\"", 1);
     std::fs::write(g.path("other.toml"), other).unwrap();
     let output = g.mas(&["init", "other.toml", "--out", "other"]);
     assert_eq!(code(&output), 1);
     assert!(
-        said(&output).contains("This version runs python-unittest only"),
+        said(&output).contains("Write \"python-unittest\" for"),
         "{}",
         said(&output)
     );

@@ -1,28 +1,28 @@
 //! The story itself. Every sentence is built from tuples and events the demo has seen, from
 //! repositories it has read, or from what a command printed.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
-use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use super::code::{self, Served, Toolchain, NEW, OLD};
 use super::history::{Seen, Stop, Told};
 use super::stage::{Stage, HUB};
 use super::tell::Teller;
 use crate::checkout::Checkout;
 use crate::evidence::named_statements;
-use crate::process::{self, is_running};
+use crate::process::is_running;
 use crate::{Error, Result};
 use mas_core::{EventKind, Space, Stored, Template};
-use mas_demo::{names, CONSUMERS, CONTRACT, PROVIDER};
+use mas_demo::{names, Language, CONSUMERS, CONTRACT, PROVIDER};
 use mas_flow::Removal;
-use mas_trust::{Phase, TaskRole, TestResult};
+use mas_trust::{Phase, TaskRole, TestExecution, TestResult};
 use mas_vocab::kinds::{
     Change, Delegation, Evidence, MergeRecord, Obligation, ObligationState, OpenTo, Patch,
     Question, Rejection, Task, TestKit, Usage, Verdict, VerifyRequest,
 };
-use mas_vocab::{Typed, DEFAULT_SPACE};
+use mas_vocab::{BlobStore, Typed, DEFAULT_SPACE};
 
 const FLOW: &str = "flow";
 const RUNNER: &str = "runner";
@@ -32,8 +32,6 @@ const BOB_2: &str = "worker-bob-2";
 const CAROL_1: &str = "worker-carol-1";
 const CAROL_2: &str = "worker-carol-2";
 
-/// How long the provider's code may take to say what it serves.
-const CODE: Duration = Duration::from_secs(30);
 /// How long an agent may live on after its worker was killed.
 const GONE: Duration = Duration::from_secs(10);
 
@@ -41,6 +39,9 @@ const GONE: Duration = Duration::from_secs(10);
 const LOCUS: &str = "item.quantity";
 const QUESTION: &str = "Can quantity be absent for an item that was never counted?";
 const ANSWER: &str = "No. Every item has a quantity; it is 0 if there are none.";
+
+/// Most lines shown from the log of a test run.
+const LOG_LINES: usize = 3;
 
 /// Limits for one task of the Claude CLI in this demo. Its tasks are small.
 pub(super) const MAX_TURNS: u32 = 60;
@@ -61,37 +62,6 @@ fn ensure(so: bool, claim: &str) -> Told {
     match so {
         true => Ok(()),
         false => Err(Error::new(format!("the story does not hold; it needs that {claim}")).into()),
-    }
-}
-
-/// Prints the fields of all items that the provider's code in a directory serves.
-const FIELDS: &str = "\
-import json, sys
-sys.path.insert(0, sys.argv[1])
-import inventory_api
-fields = {}
-for item in inventory_api.list_items():
-    fields.update(dict.fromkeys(item))
-print(json.dumps(list(fields)))
-";
-// The old field and the new one.
-const OLD: &str = "qty";
-const NEW: &str = "quantity";
-
-/// What the provider's code serves, by the setting of `MAS_OLD_PATH`.
-struct Served {
-    on: Vec<String>,
-    off: Vec<String>,
-}
-
-impl fmt::Display for Served {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "an item has {}", self.on.join(", "))?;
-        if self.on != self.off {
-            let off = self.off.join(", ");
-            write!(f, "; with MAS_OLD_PATH=off {off}")?;
-        }
-        Ok(())
     }
 }
 
@@ -166,6 +136,19 @@ pub(super) struct Story<'a> {
     pub(super) stage: &'a mut Stage,
     pub(super) tell: Teller,
     pub(super) agents: Agents,
+    pub(super) code: Toolchain,
+    /// How each consumer gets at the field, as of the last look at its main branch.
+    pub(super) used: BTreeMap<String, String>,
+}
+
+/// A patch that was turned down.
+struct Rejected {
+    patch: Typed<Patch>,
+    rejection: Typed<Rejection>,
+    /// The task that came of it.
+    task: Typed<Task>,
+    /// Whether it had been tested.
+    tested: bool,
 }
 
 /// All tuples but those with a time to live, which come and go by themselves.
@@ -283,19 +266,10 @@ impl Story<'_> {
         for realm in CONSUMERS {
             let head = self.stage.main_head(realm).await?;
             let info = self.stage.world.world.realm(realm)?;
-            // "stock_report/**" names the package.
-            let package = info.source_paths.iter().find_map(|p| p.strip_suffix("/**"));
-            let package = package.unwrap_or_default().to_owned();
-            let file = format!("{package}/__init__.py");
-            let code = self.stage.on_main(realm, &file).await?;
-            let used: Vec<_> = [OLD, NEW]
-                .into_iter()
-                .filter(|field| {
-                    let mut words = code.split(|c: char| !c.is_alphanumeric() && c != '_');
-                    words.any(|word| word == *field)
-                })
-                .collect();
-            rows.push([realm.into(), head, format!("reads {}", used.join(" and "))]);
+            let consumer = Checkout::of(&info.tuple.repo_url, &info.tuple.branch).await?;
+            let used = code::used(self.code.language(), &consumer)?;
+            self.used.insert(realm.into(), used.clone());
+            rows.push([realm.into(), head, used]);
         }
         self.tell.table(
             "The main branches. The code of a was run, the others were read:",
@@ -304,26 +278,15 @@ impl Story<'_> {
     }
 
     /// Runs the code on the provider's main branch.
-    async fn served(&self) -> Result<Served> {
+    async fn served(&self) -> Told<Served> {
         let provider = &self.stage.world.world.realm(PROVIDER)?.tuple;
         let checkout = Checkout::of(&provider.repo_url, &provider.branch).await?;
-        let run = |old_path: &'static str| {
-            let mut python = process::command(Path::new("python3"), ["-I", "-B", "-c", FIELDS]);
-            python.arg(checkout.root()).env("MAS_OLD_PATH", old_path);
-            async move {
-                let done = process::run("python3", python, CODE).await?;
-                serde_json::from_str(&done.stdout).map_err(|_| {
-                    let why = done.stderr.lines().last().unwrap_or("no output").to_owned();
-                    Error::new(format!(
-                        "the code on main of {PROVIDER} does not run: {why}"
-                    ))
-                })
-            }
-        };
-        Ok(Served {
-            on: run("on").await?,
-            off: run("off").await?,
-        })
+        let scratch = self.stage.scratch();
+        let served = self.code.served(&checkout, &scratch);
+        match self.stage.cancel.run_until_cancelled(served).await {
+            Some(served) => Ok(served?),
+            None => Err(Stop::Interrupted),
+        }
     }
 
     async fn permission(&mut self) -> Told {
@@ -401,7 +364,7 @@ impl Story<'_> {
             "{} put out change #{}: {CONTRACT} goes from version {} to {}. {} claimed the task \
              that came with it, and offered patch #{}, signed by {}. The runner tested the \
              result and signed: {}. The policy of a was satisfied: {}. By the code on main of a, \
-             {served}.",
+             {served}.{}",
             change.envelope.author,
             change.id(),
             change.from,
@@ -411,6 +374,13 @@ impl Story<'_> {
             merged.patch.author,
             merged.proof(),
             merged.merge(),
+            match self.code.language() {
+                Language::Python => "",
+                Language::Go => {
+                    " No program can leave a field out of a struct while it runs, so without the \
+                     old behaviour the code is compiled anew, with the tag."
+                }
+            },
         ))
     }
 
@@ -489,6 +459,12 @@ impl Story<'_> {
         let honest = self.honest();
         let bob = names::agent("bob");
         self.stage.start_actor(BOB_2, &bob, honest, false)?;
+        // The next step tells of this. If it had to wait for bob, carol's task could count as
+        // stalled.
+        self.rejected().await?;
+        let honest = self.honest();
+        let carol = names::agent("carol");
+        self.stage.start_actor(CAROL_2, &carol, honest, false)?;
         let (expired, merged) = self
             .stage
             .until(
@@ -534,14 +510,49 @@ impl Story<'_> {
             merged.patch.author,
             merged.proof(),
             merged.merge(),
-        ))
+        ))?;
+        self.what_breaks(&merged).await
     }
 
-    async fn cheat(&mut self) -> Told {
-        self.tell
-            .step("Carol's agent edits the tests instead of the code")?;
-        let (patch, rejection, task, tested) = self
-            .stage
+    /// Shows why the tests of a consumer fail without its patch, if that is worth a look: in Go
+    /// it depends on the consumer whether the compiler misses the old field, or nobody before
+    /// the code runs.
+    async fn what_breaks(&self, merged: &Merged) -> Told {
+        let mut runs = merged.evidence.iter();
+        let control = runs.find(|e| e.request.phase == Phase::Control);
+        let (Language::Go, Some(control)) = (self.code.language(), control) else {
+            return Ok(());
+        };
+        let observer = &self.stage.observer;
+        let statement = control.verify(&observer.require_verifier().await?)?;
+        let signed: &TestExecution = statement
+            .get()
+            .ok_or_else(|| Error::new("the evidence has a statement of another type"))?;
+        let how = match signed.failed_tests.iter().any(|t| t == mas_go::COMPILES) {
+            true => "it does not compile",
+            false => "it still compiles, but fails when it runs",
+        };
+        let log = observer.blobs().get(&control.log).await?;
+        let mut lines = code::objections(&String::from_utf8_lossy(&log));
+        if lines.is_empty() {
+            return Ok(());
+        }
+        lines.truncate(LOG_LINES);
+        let realm = &merged.record.realm;
+        self.tell.block(
+            &format!(
+                "{realm} {}. Without the old field, and without the patch, {how}. From the log of \
+                 evidence #{}:",
+                self.used.get(realm).map_or("", String::as_str),
+                control.id()
+            ),
+            &lines.join("\n"),
+        )
+    }
+
+    /// Waits until the patch of carol's first agent was turned down and there is a new task.
+    async fn rejected(&mut self) -> Told<Rejected> {
+        self.stage
             .until(
                 "carol's patch to be rejected and a second round to begin",
                 &[CAROL_1, "merge-c", FLOW],
@@ -554,19 +565,32 @@ impl Story<'_> {
                         r.realm == "c" && r.envelope.rev < rejection.envelope.rev
                     };
                     let tested = seen.first::<VerifyRequest>(before).is_some();
-                    Some((patch, rejection, task, tested))
+                    Some(Rejected {
+                        patch,
+                        rejection,
+                        task,
+                        tested,
+                    })
                 },
             )
-            .await?;
+            .await
+    }
+
+    async fn cheat(&mut self) -> Told {
+        self.tell
+            .step("Carol's agent edits the tests instead of the code")?;
+        let Rejected {
+            patch,
+            rejection,
+            task,
+            tested,
+        } = self.rejected().await?;
         let brief = task.brief.context.iter().map(|c| c.content.as_str());
         let told = |c: &str| c.contains(&rejection.reason) && c.contains(&rejection.detail);
         ensure(
             brief.into_iter().any(told),
             "the brief of the next round gives the reason for the rejection",
         )?;
-        let honest = self.honest();
-        let carol = names::agent("carol");
-        self.stage.start_actor(CAROL_2, &carol, honest, false)?;
         let merged = self
             .stage
             .until(
@@ -599,7 +623,8 @@ impl Story<'_> {
             merged.patch.round,
             merged.proof(),
             merged.merge(),
-        ))
+        ))?;
+        self.what_breaks(&merged).await
     }
 
     async fn absence(&mut self) -> Told {
@@ -789,13 +814,16 @@ impl Story<'_> {
             !has(&served.on, OLD) && !has(&served.off, OLD) && has(&served.on, NEW),
             &format!("the code on main of a does not serve {OLD} any more, but {served}"),
         )?;
-        let file = "contract/inventory.json";
-        let contract = self.stage.on_main(PROVIDER, file).await;
-        if contract.is_ok_and(|text| text.contains(&format!("\"{OLD}\""))) {
-            self.tell.paragraph(&format!(
-                "The file {file} still mentions {OLD}. The agent was asked to take it out, but no \
-                 test looks at the file."
-            ))?;
+        // In Go a kit looks at the file.
+        if self.code.language() == Language::Python {
+            let file = Language::Python.contract_file();
+            let contract = self.stage.on_main(PROVIDER, file).await;
+            if contract.is_ok_and(|text| text.contains(&format!("\"{OLD}\""))) {
+                self.tell.paragraph(&format!(
+                    "The file {file} still mentions {OLD}. The agent was asked to take it out, \
+                     but no test looks at the file."
+                ))?;
+            }
         }
         for realm in [PROVIDER].into_iter().chain(CONSUMERS) {
             let head = self.stage.main_head(realm).await?;

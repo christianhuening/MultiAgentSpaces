@@ -6,7 +6,7 @@ use mas_core::{Envelope, Stored, Template, Tuple, Value};
 use mas_trust::*;
 use mas_vocab::kinds::{self, *};
 use mas_vocab::{
-    pack_dir, tree_digest, unpack_archive, BranchName, CommitId, Kind, KitSelector, RelPath,
+    pack_dir, tree_digest, unpack_archive, BranchName, CommitId, Kind, KitSelector, RepoDir,
     RepoUrl, SignedKind, TemplateOf, Typed, VocabError,
 };
 use serde_json::json;
@@ -384,7 +384,7 @@ fn realm_kinds() {
             owner: "bea".into(),
             repo_url: RepoUrl::new("/srv/b.git").unwrap(),
             branch: BranchName::new("main").unwrap(),
-            test_dir: RelPath::new("tests").unwrap(),
+            test_dir: RepoDir::new("tests").unwrap(),
             framework: "python-unittest".into(),
             provides: vec!["labels".into()],
         },

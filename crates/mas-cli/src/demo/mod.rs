@@ -1,17 +1,19 @@
 //! `mas demo`: the reference scenario of the specification's section 6, with a process for
 //! every actor.
 
+mod code;
 mod history;
 mod stage;
 mod story;
 mod tell;
 
+use std::collections::BTreeMap;
 use std::io::IsTerminal;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::Path;
 use std::time::Duration;
 
-use mas_demo::{names, CONTRACT};
+use mas_demo::{names, Language, CONTRACT};
 use tokio_util::sync::CancellationToken;
 
 use crate::actors::WorkDir;
@@ -20,6 +22,7 @@ use crate::cli::End;
 use crate::profile::WorkerTuning;
 use crate::world::{Pace, WorldDir, WorldOptions};
 use crate::{process, Error, Result, Span};
+use code::Toolchain;
 use history::{Stop, Told};
 use stage::Stage;
 use story::{describe_agents, Agents, Story, MAX_TURNS, MAX_WALL_CLOCK};
@@ -64,29 +67,19 @@ async fn check_claude(program: &Path) -> Result<()> {
     )))
 }
 
-/// Fails unless the programs are there that the demo runs whatever its agents are.
-async fn check_programs() -> Result<()> {
-    for program in ["git", "python3"] {
-        let command = process::command(Path::new(program), ["--version"]);
-        let started = process::run(program, command, Duration::from_secs(30)).await;
-        started.map_err(|e| Error::new(format!("the demo needs {program}, but {e}")))?;
-    }
-    Ok(())
-}
-
 /// Runs the demo. Fails if anything in the story does not come true.
 pub async fn run(args: Demo, verbose: bool) -> Result<End> {
     let cancel = crate::stop_token(false)?;
-    check_programs().await?;
     // For everything temporary, so that it is found after a crash. The world is in there as
     // well unless it was given a place.
     let scratch = WorkDir::open(None, "demo")?;
     let _ = tempfile::env::override_temp_dir(scratch.path());
+    let code = Toolchain::find(args.language.into(), scratch.path()).await?;
     let (given, keep) = (args.dir.clone(), args.keep);
     let world = given.clone().unwrap_or(scratch.path().join("world"));
 
     // When this returns, every process has ended or was killed.
-    let ended = play(args, &world, verbose, &cancel).await;
+    let ended = play(args, code, &world, verbose, &cancel).await;
     let keep = given.is_none()
         && match &ended {
             Ok(_) => keep,
@@ -108,6 +101,7 @@ pub async fn run(args: Demo, verbose: bool) -> Result<End> {
 
 async fn play(
     args: Demo,
+    code: Toolchain,
     world: &Path,
     verbose: bool,
     cancel: &CancellationToken,
@@ -122,7 +116,13 @@ async fn play(
                 poll: Span(Duration::from_millis(500)),
                 backoff_ms: 200,
             };
-            (Agents::Scripted, Duration::from_secs(60), pace)
+            // For one step of the story, not for a request of the actors.
+            let patience = match code.language() {
+                Language::Python => Duration::from_secs(60),
+                // Much of the standard library may have to be built, on one slow processor.
+                Language::Go => Duration::from_secs(5 * 60),
+            };
+            (Agents::Scripted, patience, pace)
         }
         DemoHarness::Claude => {
             check_claude(&args.claude_bin).await?;
@@ -145,12 +145,15 @@ async fn play(
     let mut tell = Teller::new(verbose);
     let port = args.port.map_or_else(free_port, Ok)?;
     let options = WorldOptions {
-        fixtures: args.fixtures.unwrap_or_else(mas_demo::repo_fixtures_dir),
+        language: code.language(),
+        fixtures: args
+            .fixtures
+            .unwrap_or_else(|| code.language().fixtures_dir()),
         listen: SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
         pace: Some(pace),
         worker,
     };
-    if let Err(stop) = introduce(&tell, &agents, cancel).await {
+    if let Err(stop) = introduce(&tell, code.language(), &agents, cancel).await {
         return Err(report(&tell, None, stop).await.into());
     }
 
@@ -174,6 +177,8 @@ async fn play(
         stage: &mut stage,
         tell,
         agents,
+        code,
+        used: BTreeMap::new(),
     };
     let told = story.tell().await;
     tell = story.tell;
@@ -221,13 +226,37 @@ fn into_error(stop: Stop) -> Error {
     }
 }
 
-async fn introduce(tell: &Teller, agents: &Agents, cancel: &CancellationToken) -> Told {
+async fn introduce(
+    tell: &Teller,
+    language: Language,
+    agents: &Agents,
+    cancel: &CancellationToken,
+) -> Told {
     tell.title("A breaking change travels through four services of four people\n")?;
-    tell.paragraph(
-        "Service a belongs to alice and provides the contract \"inventory\". Services b (bob), c \
-         (carol) and d (dave) consume it. Each has its own repository and its own policy, signed \
-         by its owner, for what may be merged. Alice wants to rename the field qty to quantity.",
-    )?;
+    match language {
+        Language::Python => tell.paragraph(
+            "Service a belongs to alice and provides the contract \"inventory\". Services b \
+             (bob), c (carol) and d (dave) consume it. Each has its own repository and its own \
+             policy, signed by its owner, for what may be merged. Alice wants to rename the \
+             field qty to quantity.",
+        )?,
+        Language::Go => {
+            tell.paragraph(
+                "Service a is a Kubernetes operator in Go. It belongs to alice and owns the \
+                 custom resource Item, whose definition is the contract \"inventory\". Services \
+                 b (bob), c (carol) and d (dave) are controllers that read items: b and d with \
+                 the operator's Go types, c as JSON. Each has its own repository and its own \
+                 policy, signed by its owner, for what may be merged. Alice wants to rename the \
+                 field qty in the spec of an item to quantity.",
+            )?;
+            tell.paragraph(
+                "Of operator and controllers there is only what the change touches, so no \
+                 cluster is needed, and nothing is downloaded. If little has been built with Go \
+                 on this machine so far, the first steps take longer: its standard library is \
+                 built along with them.",
+            )?;
+        }
+    }
     tell.paragraph(&describe_agents(agents))?;
     if matches!(agents, Agents::Claude { .. }) && std::io::stdout().is_terminal() {
         let seconds = SECOND_THOUGHTS.as_secs();

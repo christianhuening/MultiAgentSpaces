@@ -41,19 +41,26 @@
 //!
 //! (`CliHarness` strips `MAS_*` variables; it needs `env_keep` for the two as well.) The
 //! brief names the fixture's absolute path in any case. If the realm's tests are of a kind
-//! the worker knows and the harness lets its agent run programs, `check.py` lies beside the
-//! workspace as well, and the brief tells the agent to run the tests with it: an agent that
-//! may only start certain programs can neither set variables for one nor be expected to guess
-//! how the tests will be run. The run's directory holds nothing else: no keys, no
-//! credentials. It is removed when the run ends, however it ends, unless the process is
-//! killed.
+//! the worker knows and the harness lets its agent run programs, a program lies beside the
+//! workspace as well, `check.py` for Python and `check/run` for Go, and the brief tells the
+//! agent to run the tests with it: an agent that may only start certain programs can neither
+//! set variables for one nor be expected to guess how the tests will be run. The one for Go is
+//! built for each run, with [`WorkerConfig::go`]. The run's directory holds nothing else: no
+//! keys, no credentials. It is removed when the run ends, however it ends, unless the process
+//! is killed.
+//!
+//! An agent in a Go repository is told as well how the old behaviour of a provider is left out
+//! when things are compiled, and, if go.mod requires the provider's module, to raise the
+//! version there.
 //!
 //! # What becomes part of the patch
 //!
 //! Every difference from the base commit, untracked files included, except what agents and
 //! tools leave behind: `.git` anywhere, `__pycache__` directories, `*.pyc` files, and editor
-//! swap files (vim's `.*.sw?`, emacs' `.#*` and `#*#`). Files with such names that are
-//! already in the base commit are not junk.
+//! swap files (vim's `.*.sw?`, emacs' `.#*` and `#*#`). Of what Go leaves behind, these are
+//! recognised by their content, whatever their names: programs that it has built, records of
+//! test coverage, and a `go.work` that uses something outside of the repository, such as the
+//! provider's checkout. Files that are already in the base commit are not junk.
 //!
 //! A diff is not published if it adds the worker's own signing key or any other key file,
 //! or the value of an environment variable whose name looks like a credential's, or one of
@@ -69,7 +76,7 @@
 //! | patch | consumed in the step that outs `patch` and `usage` | |
 //! | the agent ran, but there is no patch: it failed, changed nothing, reached the wall-clock limit or added a secret | failed with the reason: **counts as an attempt** | `usage` |
 //! | the agent changed nothing, and the realm's tests show why: they pass as they are, with the provider's old behaviour and without | released with the reason; this person's workers leave the task alone while the problem is open | `usage`, `problem` |
-//! | failure before the agent's model did anything: no repository, provider out of reach, login expired ([`HarnessEvent::Unavailable`](mas_harness::HarnessEvent::Unavailable)) | released with the reason | |
+//! | failure before the agent's model did anything: no repository, no Go for a realm that needs it, provider out of reach, login expired ([`HarnessEvent::Unavailable`](mas_harness::HarnessEvent::Unavailable)) | released with the reason | |
 //! | limit hit, refusal | released | `usage`, `capacity{state: limit}` |
 //! | lease lost | not touched | `usage` |
 //! | worker cancelled | released: whoever stops a worker neither blocks the task nor uses up its attempts | `usage` |
@@ -88,13 +95,16 @@
 use mas_trust::TaskRole;
 
 mod config;
+mod framework;
+mod go_mod;
 mod job;
 mod secrets;
 mod worker;
 mod workspace;
 
 /// How the reason starts for which a worker releases a task when its agent could not even
-/// begin: the program is missing or not logged in, the provider out of reach.
+/// begin: the program is missing or not logged in, the provider out of reach, or the realm's
+/// tests cannot be run on this machine.
 pub const COULD_NOT_WORK: &str = "the agent could not work";
 
 pub use config::WorkerConfig;

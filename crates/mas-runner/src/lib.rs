@@ -3,13 +3,13 @@
 //! A [`Runner`] claims `verify-request` tuples of any realm, executes the tests they name
 //! and outs signed `evidence`. For each request it
 //!
-//! 1. exports the subject commit into a fresh directory and replaces its test directory:
-//!    by the one of the `tests_from` commit for a `pre-existing` kit, or by the unpacked
-//!    archive of the published kit the request names, once the kit's signature, authority
-//!    and tree digest are verified;
+//! 1. exports the subject commit into a fresh directory and replaces its test files
+//!    ([`mas_vocab::TestFiles`]): by those of the `tests_from` commit for a `pre-existing` kit,
+//!    or by the unpacked archive of the published kit the request names, once the kit's
+//!    signature, authority and tree digest are verified;
 //! 2. exports the provider commit beside it, if the request names a fixture;
-//! 3. runs the tests `runs` times through its own framework adapter, each time in a fresh
-//!    copy and with a scrubbed environment;
+//! 3. runs the tests `runs` times through its own adapter for their framework, each time in a
+//!    fresh copy and with a scrubbed environment;
 //! 4. signs a test-execution statement and, in one step, consumes the request and outs the
 //!    evidence, together with the `test-kit` of a `pre-existing` kit if it is not there yet.
 //!
@@ -25,11 +25,39 @@
 //! releases the request with a reason, publishes nothing signed and leaves the request
 //! alone for a while.
 //!
+//! [`Trial`] runs tests once in the same way for people who want to know beforehand what a
+//! runner will see.
+//!
+//! # Python
+//!
+//! The adapter, `python_unittest.py`, discovers and runs `unittest` tests in one process, that
+//! of the code under test. If a module cannot be imported, the tests declared in it have
+//! failed, as when a class or module fixture fails.
+//!
+//! # Go
+//!
+//! The adapter is a program of [`mas_go`], built when the first request needs it. It runs
+//! `go test ./...` and is no part of the process under test. What is different:
+//!
+//! - The provider takes effect when the tests are compiled: its checkout replaces its modules
+//!   in a copy of the subject's `go.mod`. Without its old behaviour the build tag
+//!   [`mas_go::OLD_PATH_OFF_TAG`] is set as well.
+//! - That everything compiles is a test, [`mas_go::COMPILES`]. Tests in a package that does not
+//!   compile have failed. Listing builds everything with the old behaviour, and a repository
+//!   that does not compile then is no evidence but a reason to give the request back. So if
+//!   `control` does not compile, that is due to what the provider removed.
+//! - If a consumer builds with its own `go.mod` before the change, without the provider's
+//!   checkout, that it still does is a test, too: [`mas_go::OWN_GO_MOD`]. Otherwise its branch
+//!   would be broken once the patch is merged.
+//! - Modules are downloaded beforehand, by programs that see this process's environment and
+//!   [`RunnerConfig::go_env`] but run no code of a repository. The tests are built and run
+//!   with `GOPROXY=off`. If a module is missing, the run breaks off, which proves nothing. Why it
+//!   could not be had is only logged, as such messages could contain credentials.
+//!
 //! # What the statement lists
 //!
 //! `passed_tests` has the tests that passed in every run, `failed_tests` those that failed
-//! in one or that one did not complete. If a module cannot be imported, the tests declared
-//! in it have failed, as when a class or module fixture fails.
+//! in one or that one did not complete.
 //!
 //! When a run ends other than by its tests failing, `failed_tests` also has a pseudo-test
 //! that says why: `mas-runner:timeout`, `mas-runner:exited`, `mas-runner:report`,
@@ -39,7 +67,7 @@
 //!
 //! # `pre-existing` kits
 //!
-//! The declared tests are those discovered in a plain checkout of the commit the tests come
+//! The declared tests are those found in a plain checkout of the commit the tests come
 //! from, next to the request's fixture with the old path on. The manifest hence does not
 //! depend on the subject: `control`, `green` and `regression` share it, and a patch cannot
 //! influence what it is expected to run. (Tests whose ids differ from one listing to the
@@ -58,16 +86,18 @@
 //!
 //! There is no sandbox in v0.1. Code under test is not confused with the adapter by
 //! accident: its output goes to the log only, the report travels through a pipe it is not
-//! told about, every line carries a random token, and the ids must be the declared ones.
-//! But it runs in the adapter's process as the runner's user, so code that sets out to
-//! cheat can
+//! told about, every line carries a random token, and the ids must be the declared ones. The
+//! results of tests in Go are taken from marked lines that the framework writes and ordinary
+//! output has not. But it runs as the runner's user, in Python even in the adapter's process,
+//! so code that sets out to cheat can
 //!
-//! * replace parts of `unittest`, or find descriptor and token in memory, and report
-//!   whatever it likes;
+//! * replace parts of `unittest`, or find descriptor and token in memory, or print what Go's
+//!   framework would, and report whatever it likes;
 //! * read the runner's key file, if it is stored where this user can read it, and sign
 //!   evidence itself (the runner's memory is closed to it on Linux unless it runs as root);
-//! * use the network, fill the disk, change other checkouts, and leave processes behind
-//!   that clear their environment and leave their process group.
+//! * use the network, fill the disk, change other checkouts and Go's caches, which are those
+//!   of the runner's user, and leave processes behind that clear their environment and leave
+//!   their process group.
 //!
 //! The `git` programs that the runner starts do not inherit its environment (see
 //! [`mas_vocab::Git`]), but where the runner's own memory is open to code under test, so is
@@ -82,6 +112,7 @@ mod files;
 mod guard;
 mod process;
 mod runner;
+mod trial;
 
-pub use adapter::python_unittest;
 pub use runner::{interpreter, Outcome, Processed, Runner, RunnerConfig, RunnerError};
+pub use trial::{Trial, TrialConfig, TrialError, Tried};

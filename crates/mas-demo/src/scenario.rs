@@ -11,8 +11,7 @@ use mas_vocab::kinds::{
 };
 use mas_vocab::{out_kind, rd_kind, transition, Kind, StepExt, DEFAULT_SPACE, FIRST_ROUND};
 
-use crate::world::CONTRACT_FILE;
-use crate::{names, policies, DemoError, DemoWorld, CONSUMERS, CONTRACT, PERSONS};
+use crate::{names, policies, DemoError, DemoWorld, Language, CONSUMERS, CONTRACT, PERSONS};
 
 /// 2100-01-01T00:00:00Z: fixed, so that delegations are reproducible.
 const DELEGATIONS_EXPIRE: i64 = 4_102_444_800;
@@ -61,6 +60,21 @@ impl DemoWorld {
 
     /// The breaking change d0 -> d1, with the kits the provider's own patches must pass.
     pub fn change(&self) -> Change {
+        let description = match self.language() {
+            Language::Python => {
+                "The item field \"qty\" is renamed to \"quantity\"; type and meaning \
+                 stay the same. For a while the provider serves both fields and \
+                 leaves \"qty\" out when the environment variable MAS_OLD_PATH is \
+                 \"off\"; then \"qty\" is removed."
+            }
+            Language::Go => {
+                "In the custom resource Item, the field \"qty\" of the spec is renamed to \
+                 \"quantity\"; type and meaning stay the same. In Go, ItemSpec.Qty becomes \
+                 ItemSpec.Quantity. For a while the provider serves both fields and leaves \
+                 \"qty\" out when it is compiled with the build tag mas_old_path_off; then \
+                 \"qty\" is removed."
+            }
+        };
         Change {
             contract: CONTRACT.into(),
             from: self.d0().into(),
@@ -68,11 +82,7 @@ impl DemoWorld {
             realm: self.provider().tuple.realm.clone(),
             breaking: true,
             require: policies::change_require(self.kits()),
-            description: "The item field \"qty\" is renamed to \"quantity\"; type and meaning \
-                          stay the same. For a while the provider serves both fields and \
-                          leaves \"qty\" out when the environment variable MAS_OLD_PATH is \
-                          \"off\"; then \"qty\" is removed."
-                .into(),
+            description: description.into(),
             context: vec![self.new_contract_doc()],
         }
     }
@@ -80,6 +90,36 @@ impl DemoWorld {
     /// The provider's first task, which goes with [`Self::change`].
     pub fn expand_task(&self) -> Task {
         let provider = self.provider();
+        let contract_file = self.language().contract_file();
+        let (objective, constraints, result) = match self.language() {
+            Language::Python => (
+                "Serve every inventory item with the new field \"quantity\" in \
+                 addition to the old field \"qty\", both with the same value. \
+                 When the environment variable MAS_OLD_PATH is \"off\" at the time \
+                 of a call, leave \"qty\" out; otherwise serve both.",
+                [
+                    "Do not touch anything below tests/.",
+                    "Python standard library only.",
+                ],
+                "inventory_api serves both fields",
+            ),
+            Language::Go => (
+                "Give the spec of the custom resource Item the new field \"quantity\", in Go \
+                 ItemSpec.Quantity, in addition to the old field \"qty\", ItemSpec.Qty, both \
+                 with the same value in every item. When compiled with the build tag \
+                 mas_old_path_off, ItemSpec must not have the old field; otherwise it has both. \
+                 So put the type and whatever sets the old field into two files: one with \
+                 \"//go:build !mas_old_path_off\" for both fields, and one with \
+                 \"//go:build mas_old_path_off\" for the new one alone.",
+                [
+                    "Do not add, change or delete any *_test.go file, nor anything in a testdata \
+                     directory.",
+                    "Go standard library only.",
+                ],
+                "The module compiles with the build tag and without, and has the fields as \
+                 described",
+            ),
+        };
         Task {
             realm: provider.tuple.realm.clone(),
             contract: CONTRACT.into(),
@@ -89,19 +129,11 @@ impl DemoWorld {
             open_to: OpenTo::Owner,
             obligation: None,
             brief: TaskBrief {
-                objective: "Serve every inventory item with the new field \"quantity\" in \
-                            addition to the old field \"qty\", both with the same value. \
-                            When the environment variable MAS_OLD_PATH is \"off\" at the time \
-                            of a call, leave \"qty\" out; otherwise serve both."
-                    .into(),
+                objective: objective.into(),
                 context: vec![self.new_contract_doc()],
-                constraints: vec![
-                    "Do not touch anything below tests/.".into(),
-                    "Python standard library only.".into(),
-                ],
+                constraints: constraints.map(String::from).to_vec(),
                 expected_output: format!(
-                    "inventory_api serves both fields, and {CONTRACT_FILE} has exactly the \
-                     content given in the context."
+                    "{result}, and {contract_file} has exactly the content given in the context."
                 ),
             },
             base_hint: Some(provider.head.clone()),
@@ -111,7 +143,7 @@ impl DemoWorld {
 
     fn new_contract_doc(&self) -> ContextDoc {
         ContextDoc {
-            name: CONTRACT_FILE.into(),
+            name: self.language().contract_file().into(),
             content: self.new_contract.clone(),
         }
     }

@@ -23,15 +23,29 @@ case " $* " in
 *) echo "fake-claude: may not read the provider's code beside the workspace" >&2; exit 2 ;;
 esac
 
-agents=$(cd "$(dirname "$0")/../../../../demo/fixtures/agents" && pwd)
+# With the program that runs the tests, as the real one is told to do.
+if [ -f go.mod ]; then
+    fixtures=fixtures-go provider=api/v1/item_spec.go new=Quantity check=../check/run
+    may="Bash(../check/run:*)"
+else
+    fixtures=fixtures provider=inventory_api/__init__.py new='"quantity"' check="python3 ../check.py"
+    may="Bash(python3:*)"
+fi
+case " $* " in
+*"$may"*) ;;
+*) echo "fake-claude: may not run the tests" >&2; exit 2 ;;
+esac
+
+agents=$(cd "$(dirname "$0")/../../../../demo/$fixtures/agents" && pwd)
 echo '{"type":"system","subtype":"init","session_id":"fake","apiKeySource":"none","model":"fake"}'
-if [ ! -f inventory_api/__init__.py ]; then
+if [ ! -f "$provider" ]; then
     agent=adapt
-elif grep -q '"quantity"' inventory_api/__init__.py; then
+elif grep -q "$new" "$provider"; then
     agent=a-contract
 else
     agent=a-expand
 fi
 "$agents/$agent.sh" >&2
+$check >&2
 echo '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Done."}],"usage":{"input_tokens":1000,"output_tokens":200}},"session_id":"fake"}'
 echo '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"Changed the field.","session_id":"fake","total_cost_usd":0.25,"usage":{"input_tokens":1000,"output_tokens":200}}'

@@ -18,15 +18,19 @@ pub const DEFAULT_API_URL: &str = "https://api.anthropic.com";
 
 /// Arguments for the Claude CLI unless others are given: it may look at the run directory,
 /// which holds the provider's code beside the checkout, edit files without asking, since
-/// nobody is there to answer, and run Python for the tests. Everything else its permission
-/// mode would ask for is denied.
+/// nobody is there to answer, and run what tests take: Python, or for Go the program that the
+/// worker has left in the run directory, the go command, which also changes go.mod, and gofmt.
+/// Everything else its permission mode would ask for is denied.
+///
+/// This keeps an agent to its task and does not confine it: Python, `go run` and tests in Go
+/// start any program with the rights of whoever runs the worker, and `go get` uses the network.
 pub const DEFAULT_CLAUDE_ARGS: [&str; 6] = [
     "--add-dir",
     "..",
     "--permission-mode",
     "acceptEdits",
     "--allowedTools",
-    "Bash(python3:*)",
+    "Bash(python3:*),Bash(../check/run:*),Bash(go:*),Bash(gofmt:*)",
 ];
 
 /// Every task would fail that sets a budget for the API harness.

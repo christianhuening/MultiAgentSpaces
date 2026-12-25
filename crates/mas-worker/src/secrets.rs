@@ -239,7 +239,7 @@ fn first(range: Range<usize>, holds: impl Fn(usize) -> bool) -> usize {
     low
 }
 
-fn contains(bytes: &[u8], value: &[u8]) -> bool {
+pub(crate) fn contains(bytes: &[u8], value: &[u8]) -> bool {
     bytes.windows(value.len()).any(|w| w == value)
 }
 
@@ -269,7 +269,7 @@ fn has_key_file(bytes: &[u8]) -> bool {
 }
 
 /// Whether a variable probably holds a credential. The same words as in `mas-harness`.
-fn looks_secret(name: &str) -> bool {
+pub(crate) fn looks_secret(name: &str) -> bool {
     let name = name.to_ascii_uppercase();
     [
         "TOKEN",

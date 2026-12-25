@@ -3,16 +3,19 @@
 use std::path::{Path, PathBuf};
 
 use mas_trust::{KitManifest, OracleClass, Verifier};
-use mas_vocab::kinds::{Realm, TestKit};
-use mas_vocab::{out_kind, pack_dir, scan_pages, tree_digest, BlobStore, Kind, KitSelector, Typed};
+use mas_vocab::kinds::TestKit;
+use mas_vocab::{
+    out_kind, pack_dir, scan_pages, tree_digest, BlobStore, Framework, Kind, KitSelector,
+    TestFiles, TreeError, Typed,
+};
 use serde::Serialize;
 
-use crate::checkout::Checkout;
+use crate::checkout::{files_below, Checkout};
 use crate::files::private_temp_dir;
 use crate::moves::OwnRealm;
 use crate::participant::Participant;
 use crate::rehearsal::{rehearse, Rehearsal};
-use crate::setup::check_framework;
+use crate::setup::test_files;
 use crate::{Error, Result};
 
 /// Tuples read in one go.
@@ -44,7 +47,8 @@ impl KitRole {
 /// What to publish.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KitSource {
-    /// The directory with the test files themselves.
+    /// The directory whose content takes the place of the provider's own tests: in Python of
+    /// its `test_dir`, in Go of all test files below that.
     pub dir: PathBuf,
     /// The realm of the provider.
     pub realm: String,
@@ -72,25 +76,42 @@ pub struct Published {
 }
 
 /// Tries a kit, signs its manifest and publishes it. Takes the owner of the realm.
+///
+/// In Go, a kit that names what the change is to add does not compile yet. For the role
+/// `new-shape` that is as good as failing. A kit that has to compile where it was tried, and
+/// does not, could never pass and is refused.
 pub async fn publish(p: &Participant, source: &KitSource) -> Result<Published> {
     let own = OwnRealm::enter(p, &source.realm).await?;
     let realm = &own.realm;
-    check_framework(&realm.framework)
+    let tests = test_files(&realm.framework, Some(&realm.test_dir))
         .map_err(|why| Error::new(format!("realm {}: {why}", realm.realm)))?;
-    check_directory(&source.dir, realm)?;
+    check_directory(&source.dir, &tests)?;
 
-    let rehearsal = match &source.against {
+    // Both are removed when dropped.
+    let (scratch, head);
+    let checkout = match &source.against {
         Some(dir) => {
-            let scratch = private_temp_dir(None, "mas-checkout-")?;
+            scratch = private_temp_dir(None, "mas-checkout-")?;
             let checkout = scratch.path().join("checkout");
             copy_checkout(dir, &checkout)?;
-            rehearse(&source.dir, &checkout, &realm.test_dir).await?
+            checkout
         }
         None => {
-            let head = Checkout::of(&realm.repo_url, &realm.branch).await?;
-            rehearse(&source.dir, head.root(), &realm.test_dir).await?
+            head = Checkout::of(&realm.repo_url, &realm.branch).await?;
+            head.root().to_owned()
         }
     };
+    let hint = meant_instead(&source.dir, &tests, &checkout)?;
+    let hint = hint.map_or(String::new(), |dir| {
+        format!(" Did you mean {}?", dir.display())
+    });
+    let rehearsal = rehearse(&source.dir, &checkout, &tests, &p.profile.runner).await?;
+    if let (Some(messages), Some(why)) = (&rehearsal.does_not_compile, why_broken(source)) {
+        return Err(Error::new(format!(
+            "{} does not compile {why}.{hint} The compiler says:\n{messages}",
+            source.name
+        )));
+    }
 
     let tree = |e: mas_vocab::TreeError| Error::new(e.to_string());
     let archive = pack_dir(&source.dir).map_err(tree)?;
@@ -100,8 +121,8 @@ pub async fn publish(p: &Participant, source: &KitSource) -> Result<Published> {
         role: source.role.name().into(),
         oracle: OracleClass::Provider,
         realm: Some(source.realm.clone()),
-        framework: realm.framework.clone(),
-        test_dir: realm.test_dir.to_string(),
+        framework: tests.framework().to_string(),
+        test_dir: tests.dir().to_string(),
         tree_digest: tree_digest(&source.dir).map_err(tree)?,
         declared_tests: rehearsal.tests.clone(),
         network: "none".into(),
@@ -119,9 +140,27 @@ pub async fn publish(p: &Participant, source: &KitSource) -> Result<Published> {
         }
     }
 
+    Ok(Published {
+        digest: kit.digest.to_string(),
+        id,
+        created: out.created,
+        warnings: unlikely(source, &rehearsal, &hint),
+        rehearsal,
+    })
+}
+
+/// What a kit should not have done in rehearsal. `hint` says which directory may be meant.
+fn unlikely(source: &KitSource, rehearsal: &Rehearsal, hint: &str) -> Vec<String> {
     let mut warnings = Vec::new();
     let (name, passed) = (&source.name, rehearsal.passed());
+    let compiles = rehearsal.does_not_compile.is_none();
     let unexpected = match source.role {
+        KitRole::Removal if !compiles => Some(format!(
+            "{name} does not compile on the provider as it is now, so that it fails says nothing \
+             about whether it notices the old behaviour. Have it compile while only the old is \
+             there, for example by looking for fields with package reflect, or try it with \
+             --against on a checkout that has both.{hint}"
+        )),
         // Also on a checkout of the caller's: it would be one that has both behaviours.
         KitRole::Removal if passed => Some(format!(
             "{name} passes although the old behaviour is still there, so it cannot tell a \
@@ -130,6 +169,10 @@ pub async fn publish(p: &Participant, source: &KitSource) -> Result<Published> {
         KitRole::NewShape if passed && source.against.is_none() => Some(format!(
             "{name} passes on the provider as it is now, so it cannot tell whether the new \
              behaviour was added"
+        )),
+        KitRole::NewShape if !compiles && !hint.is_empty() => Some(format!(
+            "{name} does not compile, perhaps only because its directories are not those of the \
+             provider's module.{hint}"
         )),
         KitRole::OldShape if !passed => Some(format!(
             "{name} does not pass, so it does not describe the old behaviour: {}",
@@ -147,13 +190,7 @@ pub async fn publish(p: &Participant, source: &KitSource) -> Result<Published> {
             source.realm
         ));
     }
-    Ok(Published {
-        digest: kit.digest.to_string(),
-        id,
-        created: out.created,
-        rehearsal,
-        warnings,
-    })
+    warnings
 }
 
 /// The kit that a name or a digest stands for, with its signed manifest: of several with the
@@ -184,7 +221,46 @@ pub async fn find(
     })
 }
 
-fn check_directory(dir: &Path, realm: &Realm) -> Result<()> {
+/// Why a kit that does not compile where it was tried can never pass, or `None` if it can.
+fn why_broken(source: &KitSource) -> Option<String> {
+    let place = match &source.against {
+        Some(dir) => format!("on {}", dir.display()),
+        None => "on the provider as it is now".into(),
+    };
+    match (source.role, &source.against) {
+        (KitRole::OldShape, _) => Some(format!(
+            "{place}, although it is to describe the behaviour that is there"
+        )),
+        (KitRole::NewShape, Some(_)) => Some(format!(
+            "{place}. Name a checkout that has the change with --against, or leave that out"
+        )),
+        (KitRole::Removal, Some(_)) => Some(format!(
+            "{place}. Name a checkout that has both behaviours with --against, or leave that out"
+        )),
+        (KitRole::NewShape | KitRole::Removal, None) => None,
+    }
+}
+
+/// Refuses a directory that is no kit.
+fn check_directory(dir: &Path, tests: &TestFiles) -> Result<()> {
+    let shown = dir.display();
+    if tests.framework() == Framework::GoTest {
+        let layout = format!(
+            "A kit has nothing but *_test.go files and testdata directories, at the places that \
+             they have in the provider's module: what is to be prices/price_test.go there is \
+             {shown}/prices/price_test.go"
+        );
+        tests.check(dir).map_err(|e| match e {
+            TreeError::BadPath { path, .. } => {
+                Error::new(format!("{shown}/{path} is no test file. {layout}"))
+            }
+            other => Error::new(other.to_string()),
+        })?;
+        return match files_below(dir)?.iter().any(|f| f.ends_with("_test.go")) {
+            true => Ok(()),
+            false => Err(Error::new(format!("{shown} has no *_test.go. {layout}"))),
+        };
+    }
     let is_test = |entry: &std::fs::DirEntry| {
         let name = entry.file_name();
         let name = name.to_string_lossy();
@@ -194,17 +270,50 @@ fn check_directory(dir: &Path, realm: &Realm) -> Result<()> {
     if entries.flatten().any(|e| is_test(&e)) {
         return Ok(());
     }
-    let inner = dir.join(realm.test_dir.as_str());
+    let inner = tests.dir().in_checkout(dir);
     let hint = match inner.is_dir() {
         true => format!(". Did you mean {}?", inner.display()),
         false => String::new(),
     };
     Err(Error::new(format!(
-        "{} has no test*.py. Give the directory with the test files themselves; its content \
+        "{shown} has no test*.py. Give the directory with the test files themselves; its content \
          takes the place of {}/ in the provider's checkout{hint}",
-        dir.display(),
-        realm.test_dir
+        tests.dir()
     )))
+}
+
+/// The directory that is probably meant if the directories in a kit for Go are not those of the
+/// provider's module, but those of one next to it are. A guess: a kit may well have directories
+/// of its own.
+fn meant_instead(kit: &Path, tests: &TestFiles, checkout: &Path) -> Result<Option<PathBuf>> {
+    if tests.framework() != Framework::GoTest {
+        return Ok(None);
+    }
+    let module = tests.dir().in_checkout(checkout);
+    let absolute = std::path::absolute(kit).map_err(Error::io(kit))?;
+    for file in files_below(kit)? {
+        match file.rsplit_once('/').map(|(dir, _)| dir) {
+            _ if !file.ends_with("_test.go") => {}
+            Some(dir) if module.join(dir).is_dir() => {}
+            // One too high.
+            Some(dir) => {
+                if let Some((first, rest)) = dir.split_once('/') {
+                    if module.join(rest).is_dir() {
+                        return Ok(Some(kit.join(first)));
+                    }
+                }
+            }
+            // One too deep.
+            None => {
+                if let (Some(above), Some(name)) = (absolute.parent(), absolute.file_name()) {
+                    if module.join(name).is_dir() {
+                        return Ok(Some(above.to_owned()));
+                    }
+                }
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Copies a working tree without its repository.

@@ -17,7 +17,5 @@ mod manifest;
 pub use apply::{apply, Applied, Change, Source};
 pub use identity::Identity;
 pub use issue::{init, reissue, Issued, Revoke, TRUST_POLICY_FILE};
-pub(crate) use manifest::{check_framework, is_loopback};
-pub use manifest::{
-    ContractSource, Hub, KeySource, Manifest, Person, PolicySettings, RealmEntry, FRAMEWORKS,
-};
+pub(crate) use manifest::{is_loopback, test_files};
+pub use manifest::{ContractSource, Hub, KeySource, Manifest, Person, PolicySettings, RealmEntry};

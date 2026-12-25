@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::{DemoError, DemoOptions};
 
 /// Changes with every change to [`WorldFile`].
-pub(crate) const FORMAT: u32 = 1;
+pub(crate) const FORMAT: u32 = 2;
 
 /// The file `world.json`. Contains no secrets.
 #[derive(Serialize, Deserialize)]

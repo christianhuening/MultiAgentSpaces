@@ -2,15 +2,17 @@
 #![cfg(unix)]
 
 use std::collections::BTreeMap;
+use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use mas_cli::evidence::{self, Bundle};
 use mas_cli::world::WorldDir;
 use mas_cli::{ledger, Participant};
 use mas_core::{EventKind, Space, Template};
-use mas_demo::{names, CONTRACT};
+use mas_demo::{names, Language, CONTRACT};
 use mas_server::ServerConfig;
 use mas_trust::{Phase, TaskRole};
 use mas_vocab::kinds::{Evidence, MergeRecord, Patch, Question, Rejection, Task};
@@ -26,6 +28,27 @@ fn mas() -> Command {
 
 fn fake_claude() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-claude.sh")
+}
+
+/// Whether tests that need Go are to be left out, which has to be asked for. Fails if there is
+/// none otherwise.
+fn without_go() -> bool {
+    if std::env::var_os("MAS_TEST_WITHOUT_GO").is_some() {
+        eprintln!("left out: MAS_TEST_WITHOUT_GO is set");
+        return true;
+    }
+    let found = Command::new("go").arg("version").output();
+    assert!(
+        found.is_ok_and(|o| o.status.success()),
+        "there is no go command. These tests need Go; set MAS_TEST_WITHOUT_GO to leave them out"
+    );
+    false
+}
+
+/// A text as if its lines were not broken.
+fn unwrapped(text: &[u8]) -> String {
+    let text = String::from_utf8_lossy(text);
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Processes that have `dir` in their command line.
@@ -200,8 +223,14 @@ async fn check_outcome(dir: &Path, output: &Output, provider: &str) {
         let last = merges.iter().rfind(|m| m.0 == realm).unwrap();
         assert_eq!(git(dir, realm, "rev-parse", "main"), last.4.as_str());
     }
-    let contract = git(dir, "a", "show", "main:contract/inventory.json");
-    assert!(contract.contains("\"quantity\"") && !contract.contains("\"qty\""));
+    let language = world.world.language();
+    let contract = format!("main:{}", language.contract_file());
+    let contract = git(dir, "a", "show", &contract);
+    let [old, new] = match language {
+        Language::Python => ["\"qty\"", "\"quantity\""],
+        Language::Go => ["qty:", "quantity:"],
+    };
+    assert!(contract.contains(new) && !contract.contains(old));
 
     // The exported evidence holds, and nobody else's root key will do.
     let bundle = Bundle::load(&dir.join("evidence.json")).unwrap();
@@ -260,6 +289,54 @@ async fn the_story_comes_true() {
     check_outcome(&dir, &output, "mock").await;
 }
 
+/// The same with services in Go. What it needs Python for otherwise, it does with Go.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_story_comes_true_in_go() {
+    if without_go() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let (dir, shadow) = (temp.path().join("demo"), temp.path().join("bin"));
+    // Found before the real one. The runner asks it where the real one is, and no more.
+    std::fs::create_dir(&shadow).unwrap();
+    let (python, used) = (shadow.join("python3"), temp.path().join("used"));
+    let script = format!("#!/bin/sh\necho \"$*\" >> '{}'\nexit 1\n", used.display());
+    std::fs::write(&python, script).unwrap();
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    std::fs::set_permissions(&python, mode).unwrap();
+    let path = std::env::var_os("PATH").unwrap();
+    let path = std::iter::once(shadow).chain(std::env::split_paths(&path));
+
+    let mut demo = mas();
+    demo.env("PATH", std::env::join_paths(path).unwrap());
+    demo.args(["demo", "--language", "go", "--dir"]).arg(&dir);
+    let output = demo.output().unwrap();
+    succeeded(&output);
+    assert_eq!(processes(&dir), Vec::<String>::new());
+    let used = std::fs::read_to_string(used).unwrap_or_default();
+    assert!(used.lines().all(|l| l.contains("sys.executable")), "{used}");
+    check_outcome(&dir, &output, "mock").await;
+
+    let told = unwrapped(&output.stdout);
+    for part in [
+        "the spec of an item has displayName, qty, quantity; with the build tag mas_old_path_off \
+         displayName, quantity.",
+        // What the compiler says, and what the tests say.
+        "b uses ItemSpec.Qty. Without the old field, and without the patch, it does not compile.",
+        "stockreport/stockreport.go:15:22: item.Spec.Qty undefined",
+        "c reads \"qty\" in the JSON. Without the old field, and without the patch, it still \
+         compiles, but fails when it runs.",
+        "item bolt has no number in spec.qty",
+        "changed reordercheck/reordercheck_test.go.",
+        // In the end.
+        "the spec of an item has displayName, quantity b ",
+        "uses ItemSpec.Quantity c ",
+        "reads \"quantity\" in the JSON d ",
+    ] {
+        assert!(told.contains(part), "{part}: {told}");
+    }
+}
+
 fn copy(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
     for entry in std::fs::read_dir(from).unwrap() {
@@ -294,9 +371,7 @@ fn the_story_is_told_by_what_the_code_does() {
     demo.args(["demo", "--dir"]).arg(&dir);
     let output = demo.arg("--fixtures").arg(&fixtures).output().unwrap();
     succeeded(&output);
-    let told = String::from_utf8_lossy(&output.stdout);
-    // As if its lines were not broken.
-    let told = told.split_whitespace().collect::<Vec<_>>().join(" ");
+    let told = unwrapped(&output.stdout);
     for part in [
         "By the code on main of a, an item has id, name, quantity, qty; with MAS_OLD_PATH=off \
          id, name, quantity.",
@@ -322,12 +397,11 @@ async fn the_story_comes_true_with_a_cli_agent() {
     let output = output.unwrap();
     succeeded(&output);
     assert_eq!(processes(&dir), Vec::<String>::new());
-    let told = String::from_utf8_lossy(&output.stdout);
+    let told = unwrapped(&output.stdout);
     assert!(
         told.contains("SUBSCRIPTION"),
         "it must be said what it costs"
     );
-    let told = told.split_whitespace().collect::<Vec<_>>().join(" ");
     let limits = "each with at most 60 turns and 15 minutes";
     assert!(told.contains(limits), "{told}");
     let alice = WorldDir::open(&dir).unwrap();
@@ -336,6 +410,47 @@ async fn the_story_comes_true_with_a_cli_agent() {
     let quarter = Duration::from_secs(15 * 60);
     assert_eq!(alice.max_wall_clock.map(|s| s.0), Some(quarter));
     check_outcome(&dir, &output, "anthropic").await;
+}
+
+/// Interrupts a demo when it has told up to some step.
+fn interrupted_at(mut demo: std::process::Child, step: &'static str) -> Output {
+    let told = std::io::BufReader::new(demo.stdout.take().unwrap());
+    let (reached, wait) = mpsc::channel();
+    // Reads on until the end, or the demo could not go on telling.
+    let reader = std::thread::spawn(move || {
+        for line in told.lines() {
+            if line.unwrap().starts_with(step) {
+                let _ = reached.send(());
+            }
+        }
+    });
+    let reached = wait.recv_timeout(Duration::from_secs(180));
+    kill(Pid::from_raw(demo.id().try_into().unwrap()), Signal::SIGINT).unwrap();
+    let output = demo.wait_with_output().unwrap();
+    reader.join().unwrap();
+    let why = String::from_utf8_lossy(&output.stderr);
+    assert!(reached.is_ok(), "{step} was not reached: {why}");
+    output
+}
+
+/// In Go it is another program that runs the tests, and the CLI has to be allowed to use it. The
+/// rest of the story depends neither on the agent nor on that.
+#[test]
+fn a_cli_agent_can_run_the_tests_in_go() {
+    if without_go() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let mut demo = mas();
+    demo.args(["demo", "--language", "go", "--harness", "claude"]);
+    demo.arg("--claude-bin").arg(fake_claude());
+    demo.env("TMPDIR", temp.path());
+    demo.stdout(Stdio::piped()).stderr(Stdio::piped());
+    // The agent's patch is merged by then. The consumers' tests are being built.
+    let output = interrupted_at(demo.spawn().unwrap(), "3. ");
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+    no_processes(temp.path());
 }
 
 /// Nobody has to wait for an agent that will not work, and to look for the reason in a log.
@@ -379,6 +494,23 @@ fn a_demo_says_which_program_is_missing() {
     let told = String::from_utf8_lossy(&output.stderr);
     assert!(told.contains("the demo needs git"), "{told}");
     assert!(!dir.exists());
+
+    // Only one of the languages is needed.
+    let path = std::env::var_os("PATH").unwrap();
+    let git = std::env::split_paths(&path).map(|dir| dir.join("git"));
+    let git = git.into_iter().find(|git| git.is_file()).unwrap();
+    std::os::unix::fs::symlink(git, temp.path().join("git")).unwrap();
+    for (language, program) in [("python", "python3"), ("go", "go")] {
+        let mut demo = mas();
+        demo.env("PATH", temp.path());
+        demo.args(["demo", "--language", language, "--dir"]);
+        let output = demo.arg(&dir).output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let told = String::from_utf8_lossy(&output.stderr);
+        let part = format!("the demo needs {program}, but");
+        assert!(told.contains(&part), "{told}");
+        assert!(!dir.exists());
+    }
 }
 
 /// Starts a demo and waits until its actors are running.

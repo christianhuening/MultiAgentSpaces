@@ -25,7 +25,7 @@ use crate::field::{enum_field, Field};
 use crate::ident::check_name;
 use crate::{
     obligation_key, task_key, BranchName, CommitId, FieldArg, FieldReader, Kind, KitSelector,
-    RelPath, RepoUrl, SignedKind, TemplateOf, VocabError,
+    RepoDir, RepoUrl, SignedKind, TemplateOf, VocabError,
 };
 
 /// The names of all kinds, in the order of the specification.
@@ -281,8 +281,8 @@ kind! {
         repo_url: RepoUrl,
         /// The branch patches land on.
         branch: BranchName,
-        /// Where its own tests are.
-        test_dir: RelPath,
+        /// Where its own tests are; [`crate::TestFiles`] says which files that means.
+        test_dir: RepoDir,
         /// Test framework, which selects the runner's adapter.
         framework: String,
     }

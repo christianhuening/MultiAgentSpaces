@@ -1178,6 +1178,7 @@ dependencies = [
  "mas-core",
  "mas-demo",
  "mas-flow",
+ "mas-go",
  "mas-harness",
  "mas-kernel",
  "mas-merge",
@@ -1232,6 +1233,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "mas-core",
+ "mas-go",
  "mas-kernel",
  "mas-trust",
  "mas-vocab",
@@ -1252,6 +1254,7 @@ dependencies = [
  "mas-client",
  "mas-core",
  "mas-demo",
+ "mas-go",
  "mas-kernel",
  "mas-server",
  "mas-trust",
@@ -1262,6 +1265,17 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+]
+
+[[package]]
+name = "mas-go"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]
@@ -1329,6 +1343,7 @@ dependencies = [
  "mas-client",
  "mas-core",
  "mas-demo",
+ "mas-go",
  "mas-kernel",
  "mas-server",
  "mas-trust",
@@ -1414,6 +1429,7 @@ dependencies = [
  "mas-client",
  "mas-core",
  "mas-demo",
+ "mas-go",
  "mas-harness",
  "mas-kernel",
  "mas-server",

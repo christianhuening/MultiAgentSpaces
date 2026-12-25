@@ -1,0 +1,2 @@
+{"price": {"sku": "string", "currency": "string", "amount": "decimal string",
+           "cents": "integer, deprecated"}}

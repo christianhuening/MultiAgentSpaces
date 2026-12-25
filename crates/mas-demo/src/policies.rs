@@ -5,8 +5,9 @@ use mas_trust::{
     RequireLine, SignerRule, SubjectSelector, TaskRole, TestResult,
 };
 use mas_vocab::kinds::ChangeRequire;
+use mas_vocab::TestFiles;
 
-use crate::{DemoKits, TEST_DIR};
+use crate::DemoKits;
 
 fn line(
     phase: Phase,
@@ -26,7 +27,13 @@ fn line(
     }
 }
 
-fn policy(space_id: &str, realm: &str, owner: &str, require: Vec<RequireLine>) -> Policy {
+fn policy(
+    space_id: &str,
+    realm: &str,
+    owner: &str,
+    tests: &TestFiles,
+    require: Vec<RequireLine>,
+) -> Policy {
     Policy {
         audience: Audience::new(space_id),
         realm: realm.into(),
@@ -36,13 +43,13 @@ fn policy(space_id: &str, realm: &str, owner: &str, require: Vec<RequireLine>) -
         non_vacuity: NonVacuity::default(),
         independence: Independence::default(),
         patch_from: vec![owner.into()],
-        forbid_paths: vec![format!("{TEST_DIR}/**")],
+        forbid_paths: tests.globs(),
         human_approval: HumanApproval::None,
     }
 }
 
 /// The policy of section 4.4.
-pub(crate) fn consumer(space_id: &str, realm: &str, owner: &str) -> Policy {
+pub(crate) fn consumer(space_id: &str, realm: &str, owner: &str, tests: &TestFiles) -> Policy {
     use SubjectSelector::{Base, Candidate};
     let (on, off) = (Some(OnOff::On), Some(OnOff::Off));
     let green = RequireLine {
@@ -54,11 +61,11 @@ pub(crate) fn consumer(space_id: &str, realm: &str, owner: &str) -> Policy {
         green,
         line(Phase::Regression, Candidate, on, TestResult::Passed),
     ];
-    policy(space_id, realm, owner, require)
+    policy(space_id, realm, owner, tests, require)
 }
 
 /// The provider's own tests for every patch, and its consumers' for the removal.
-pub(crate) fn provider(space_id: &str, realm: &str, owner: &str) -> Policy {
+pub(crate) fn provider(space_id: &str, realm: &str, owner: &str, tests: &TestFiles) -> Policy {
     use SubjectSelector::Candidate;
     let consumers = RequireLine {
         applies_to: Some(vec![TaskRole::Contract]),
@@ -75,11 +82,11 @@ pub(crate) fn provider(space_id: &str, realm: &str, owner: &str) -> Policy {
             kit_author_ne_patch_author: false,
             ..Independence::default()
         },
-        ..policy(space_id, realm, owner, require)
+        ..policy(space_id, realm, owner, tests, require)
     }
 }
 
-/// Which provider kits the provider's own two patches must pass (demo/fixtures/README.md).
+/// Which provider kits the provider's own two patches must pass (README.md of the fixtures).
 pub(crate) fn change_require(kits: &DemoKits) -> ChangeRequire {
     let pinned = |kit: &Digest, old_path| RequireLine {
         oracle: vec![OracleClass::Provider],

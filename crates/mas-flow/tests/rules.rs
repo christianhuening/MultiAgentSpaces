@@ -16,7 +16,8 @@ use mas_trust::TaskRole::{Adapt, Contract, Expand};
 use mas_trust::{KeyPair, Revocation, Role, TrustedKey};
 use mas_vocab::kinds::{Change, *};
 use mas_vocab::{
-    out_kind, scan_kind, transition, Kind, StepExt, Typed, DEFAULT_SPACE, FIRST_ROUND,
+    out_kind, scan_kind, transition, Framework, Kind, RepoDir, StepExt, Typed, DEFAULT_SPACE,
+    FIRST_ROUND,
 };
 
 #[tokio::test]
@@ -62,6 +63,50 @@ async fn fan_out_waits_for_the_expand_merge_and_covers_every_consumer() {
         assert!(brief.constraints[2].contains("removes it"));
         assert!(brief.expected_output.contains(commit(0xa).as_str()));
     }
+}
+
+/// In Go, tests are not in a directory of their own, and what the compiler decides has a switch
+/// of its own.
+#[tokio::test]
+async fn briefs_say_what_is_right_for_go() {
+    let s = Setup::new().await;
+    for (realm, person, dir) in [("a", "alice", "."), ("b", "bob", "op")] {
+        let go = Realm {
+            framework: Framework::GoTest.name().into(),
+            test_dir: RepoDir::new(dir).unwrap(),
+            ..s.world.realm(realm).unwrap().tuple.clone()
+        };
+        let moved = Step::new()
+            .take(Realm::template().realm(realm).into())
+            .out(go.to_tuple(DEFAULT_SPACE).unwrap());
+        s.owner(person).step(&moved, NOW).await.unwrap().unwrap();
+    }
+    s.expand().await;
+    s.tick().await;
+    let tag = format!("the build tag {}", mas_go::OLD_PATH_OFF_TAG);
+    for task in s.tasks(Adapt).await {
+        let is_go = task.realm == "b";
+        let tests = match is_go {
+            true => "delete any *_test.go file below op/, nor anything in a testdata directory",
+            false => "delete anything below tests/: a patch",
+        };
+        assert!(task.brief.constraints[0].contains(tests), "{task:?}");
+        let expected = &task.brief.expected_output;
+        assert!(expected.contains("(MAS_OLD_PATH=off"), "{expected}");
+        assert_eq!(expected.contains(&tag), is_go, "{expected}");
+        assert_eq!(expected.contains("Everything compiles"), is_go);
+    }
+
+    s.prove_all().await;
+    s.tick().await;
+    let brief = &s.tasks(Contract).await[0].brief;
+    let tests = "delete any *_test.go file, nor anything in a testdata directory: a patch";
+    assert!(brief.constraints[0].contains(tests), "{brief:?}");
+    let switches = format!("(the environment variable MAS_OLD_PATH and {tag})");
+    assert!(brief.objective.contains(&switches), "{brief:?}");
+    assert!(brief
+        .expected_output
+        .contains("with the build tag and without"));
 }
 
 fn ids(unverified: &[mas_flow::Unverified]) -> Vec<u64> {

@@ -6,15 +6,12 @@ use mas_trust::{
     Audience, HumanApproval, Independence, NonVacuity, OnOff, OracleClass, Phase, Policy,
     Predicate, PublicKey, RequireLine, SignerRule, SubjectSelector, TaskRole, TestResult,
 };
-use mas_vocab::{BranchName, RelPath, RepoUrl};
+use mas_vocab::{BranchName, Framework, RelPath, RepoDir, RepoUrl, TestFiles};
 use serde::Deserialize;
 
 use super::Identity;
 use crate::profile::without_values;
 use crate::{Error, Result};
-
-/// The test frameworks that this version's runner has an adapter for.
-pub const FRAMEWORKS: [&str; 1] = ["python-unittest"];
 
 /// Longest name of a person, realm or contract. They are parts of file names and keys.
 const MAX_NAME: usize = 64;
@@ -102,10 +99,12 @@ pub struct RealmEntry {
     /// The branch that patches are merged into.
     #[serde(default = "default_branch")]
     pub branch: BranchName,
-    /// The directory of its tests. No patch may touch it.
-    #[serde(default = "default_test_dir")]
-    pub test_dir: RelPath,
-    /// One of [`FRAMEWORKS`].
+    /// Where its tests are, which no patch may touch: for `python-unittest` the directory
+    /// that has nothing but tests, `tests` if absent, for `go-test` that of `go.mod`, the root
+    /// if absent. See [`Self::tests`].
+    #[serde(default)]
+    pub test_dir: Option<RepoDir>,
+    /// The name of a [`Framework`].
     #[serde(default = "default_framework")]
     pub framework: String,
     /// Contracts it provides.
@@ -130,13 +129,8 @@ fn default_branch() -> BranchName {
     BranchName::new("main").unwrap_or_else(|_| unreachable!())
 }
 
-fn default_test_dir() -> RelPath {
-    // A constant that satisfies the rules for paths.
-    RelPath::new("tests").unwrap_or_else(|_| unreachable!())
-}
-
 fn default_framework() -> String {
-    FRAMEWORKS[0].into()
+    Framework::ALL[0].name().into()
 }
 
 /// What an owner can vary about the policy of a realm. What every policy demands is in
@@ -202,6 +196,11 @@ impl RealmEntry {
         // Without the value: it may be refused for carrying a password.
         RepoUrl::new(self.repo.as_str())
             .map_err(|e| Error::new(format!("realm {}: repo: {}", self.name, e.why)))
+    }
+
+    /// Its tests. Fails if nobody could run them.
+    pub fn tests(&self) -> Result<TestFiles> {
+        test_files(&self.framework, self.test_dir.as_ref())
     }
 
     /// Everybody who may offer patches without a delegation, the owner first.
@@ -309,9 +308,6 @@ impl Manifest {
         if let Err(e) = RepoUrl::new(realm.repo.as_str()) {
             bad.push(format!("repo: {}", e.why));
         }
-        if let Err(why) = check_framework(&realm.framework) {
-            bad.push(why);
-        }
         if !(1..=MAX_RUNS).contains(&realm.policy.min_green_runs) {
             bad.push(format!("min_green_runs must be from 1 to {MAX_RUNS}"));
         }
@@ -353,8 +349,10 @@ impl Manifest {
                     .into(),
             );
         }
-        if let Err(e) = self.policy(realm, 1).validate() {
-            bad.push(format!("forbid_paths: {e}"));
+        match self.policy(realm, 1).map(|policy| policy.validate()) {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => bad.push(format!("forbid_paths: {e}")),
+            Err(e) => bad.push(e.to_string()),
         }
         if let Err(e) = check_globs(&realm.source_paths) {
             bad.push(format!("source_paths: {e}"));
@@ -405,8 +403,10 @@ impl Manifest {
         }
         for realm in &self.realms {
             let name = &realm.name;
-            if realm.consumes.len() > 1 || !(realm.consumes.is_empty() || realm.provides.is_empty())
-            {
+            // In Go the others are there as well, in the versions that go.mod names.
+            let one_at_a_time = realm.framework == Framework::PythonUnittest.name();
+            let provides_too = !(realm.consumes.is_empty() || realm.provides.is_empty());
+            if one_at_a_time && (realm.consumes.len() > 1 || provides_too) {
                 warnings.push(format!(
                     "realm {name}: its tests see one provider at a time in MAS_FIXTURE_DIR, the \
                      one whose contract changes, or its own checkout if it is its own. Tests \
@@ -506,7 +506,9 @@ impl Manifest {
     /// - of the provider's own patches: its own tests pass;
     /// - of a removal, besides: the tests of all consumers pass;
     /// - of all: the tests are not touched.
-    pub fn policy(&self, realm: &RealmEntry, version: u64) -> Policy {
+    ///
+    /// Fails if nobody could run the tests.
+    pub fn policy(&self, realm: &RealmEntry, version: u64) -> Result<Policy> {
         use SubjectSelector::{Base, Candidate};
         use TestResult::{Failed, Passed};
         let line = |phase, subject, old_path, expect, roles: &[TaskRole]| RequireLine {
@@ -522,9 +524,9 @@ impl Manifest {
         let adapt = [TaskRole::Adapt];
         let own = [TaskRole::Expand, TaskRole::Contract];
         let (on, off) = (Some(OnOff::On), Some(OnOff::Off));
-        let mut forbid_paths = vec![format!("{}/**", realm.test_dir)];
+        let mut forbid_paths = realm.tests()?.globs();
         forbid_paths.extend(realm.policy.forbid_paths.iter().cloned());
-        Policy {
+        Ok(Policy {
             audience: Audience::new(&self.space_id),
             realm: realm.name.clone(),
             version,
@@ -557,20 +559,32 @@ impl Manifest {
             patch_from: realm.patch_from(),
             forbid_paths,
             human_approval: HumanApproval::None,
-        }
+        })
     }
 }
 
-/// Refuses frameworks nobody could run.
-pub(crate) fn check_framework(name: &str) -> Result<(), String> {
-    if FRAMEWORKS.contains(&name) {
-        return Ok(());
-    }
-    Err(format!(
-        "framework {name:?} is not supported. This version runs {} only: the tests that \
-         \"python3 -m unittest discover -s TEST_DIR\" finds",
-        FRAMEWORKS.join(", ")
-    ))
+/// The tests of a realm with the framework of this name, in `dir` or where they usually are.
+/// Refuses what nobody could run.
+pub(crate) fn test_files(framework: &str, dir: Option<&RepoDir>) -> Result<TestFiles> {
+    let known = Framework::named(framework).ok_or_else(|| {
+        Error::new(format!(
+            "framework {framework:?} is not supported. Write {:?} for the tests that \"python3 -m \
+             unittest discover -s TEST_DIR\" finds, or {:?} for those that \"go test ./...\" \
+             runs in TEST_DIR, where go.mod is",
+            Framework::PythonUnittest.name(),
+            Framework::GoTest.name(),
+        ))
+    })?;
+    // The default is a constant that satisfies the rules for directories.
+    let usual = || RepoDir::new(known.default_test_dir()).unwrap_or_else(|_| unreachable!());
+    TestFiles::new(known, dir.cloned().unwrap_or_else(usual)).map_err(|why| {
+        Error::new(format!(
+            "{why}. Write its name, such as test_dir = {:?}, or framework = {:?} if the tests \
+             are in Go",
+            known.default_test_dir(),
+            Framework::GoTest.name(),
+        ))
+    })
 }
 
 /// Refuses globs that a delegation could not have.
@@ -704,7 +718,7 @@ file = "contract/price.json"
         assert_eq!(part("merge-shop").unwrap().speaks_for, ["shop"]);
 
         let shop = manifest.realm("shop").unwrap();
-        let policy = manifest.policy(shop, 4);
+        let policy = manifest.policy(shop, 4).unwrap();
         policy.validate().unwrap();
         assert_eq!(policy.version, 4);
         assert_eq!(policy.patch_from, ["ben", "ann"]);
@@ -712,7 +726,7 @@ file = "contract/price.json"
         assert_eq!(policy.require[1].min_runs, 3);
         assert!(policy.independence.kit_author_ne_patch_author);
         let catalog = manifest.realm("catalog").unwrap();
-        let policy = manifest.policy(catalog, 1);
+        let policy = manifest.policy(catalog, 1).unwrap();
         assert!(!policy.independence.kit_author_ne_patch_author);
     }
 
@@ -747,7 +761,17 @@ file = "contract/price.json"
             (
                 "branch = \"trunk\"",
                 "framework = \"pytest\"",
-                "\"pytest\" is not supported. This version runs python-unittest only",
+                "\"pytest\" is not supported. Write \"python-unittest\" for",
+            ),
+            (
+                "\nconsumes",
+                "\ntest_dir = \".\"\nconsumes",
+                "test_dir = \"tests\"",
+            ),
+            (
+                "\nconsumes",
+                "\ntest_dir = \"../tests\"\nconsumes",
+                "invalid directory",
             ),
             (
                 "provides = [\"price\"]",
@@ -762,6 +786,40 @@ file = "contract/price.json"
         let text = SPACE.replace("owner = ", "framework = \"jest\"\nowner = ");
         let error = Manifest::parse(&text).unwrap_err().to_string();
         assert_eq!(error.matches("\"jest\"").count(), 3, "{error}");
+    }
+
+    #[test]
+    fn where_the_tests_are_depends_on_the_framework() {
+        let forbidden = |settings: &str| {
+            let text = SPACE.replacen("consumes", &format!("{settings}\nconsumes"), 1);
+            let manifest = Manifest::parse(&text).unwrap();
+            let invoice = manifest.realm("invoice").unwrap();
+            let dir = invoice.tests().unwrap().dir().to_string();
+            (dir, manifest.policy(invoice, 1).unwrap().forbid_paths)
+        };
+        for (settings, dir, globs) in [
+            ("", "tests", &["tests/**"][..]),
+            ("framework = \"python-unittest\"", "tests", &["tests/**"]),
+            (
+                "test_dir = \"src/checks\"",
+                "src/checks",
+                &["src/checks/**"],
+            ),
+            (
+                "framework = \"go-test\"",
+                ".",
+                &["**/*_test.go", "**/testdata/**"],
+            ),
+            (
+                "framework = \"go-test\"\ntest_dir = \"op\"",
+                "op",
+                &["op/**/*_test.go", "op/**/testdata/**"],
+            ),
+        ] {
+            let (found, forbidden) = forbidden(settings);
+            assert_eq!(found, dir, "{settings}");
+            assert_eq!(forbidden, globs, "{settings}");
+        }
     }
 
     #[test]

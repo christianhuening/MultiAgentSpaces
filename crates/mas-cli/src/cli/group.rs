@@ -2,6 +2,7 @@
 
 use std::path::Path;
 
+use mas_go::COMPILES;
 use mas_trust::KeyPair;
 use serde_json::json;
 
@@ -86,13 +87,28 @@ pub(super) async fn run(global: &Global, command: Command, out: &Output) -> Resu
                     None => "the provider as it is now".into(),
                 };
                 let tests = &kit.rehearsal;
+                // That everything compiles is a test for the runner, but not for people.
+                let count = |tests: &[String]| tests.iter().filter(|t| *t != COMPILES).count();
                 let mut text = format!(
                     "kit {} {done}: {}\ntests: {}; failed on {place}: {}",
                     source.name,
                     kit.digest,
-                    tests.tests.len(),
-                    tests.failed.len()
+                    count(&tests.tests),
+                    count(&tests.failed)
                 );
+                if let Some(messages) = &tests.does_not_compile {
+                    text.push_str(&format!(
+                        "\nIt does not compile there:\n{}",
+                        indented(messages, "  ")
+                    ));
+                    if source.role == KitRole::NewShape {
+                        text.push_str(
+                            "\nThat is as it should be, if nothing is missing but what the change \
+                             is to add. Once there is a checkout that has it, try the kit on that \
+                             with --against",
+                        );
+                    }
+                }
                 if source.role == KitRole::Removal && source.against.is_none() {
                     text.push_str(
                         "\nIt has to fail on a provider that has both behaviours, too. If there \

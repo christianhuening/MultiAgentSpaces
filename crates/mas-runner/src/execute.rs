@@ -6,6 +6,7 @@ use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use mas_core::SpaceError;
@@ -16,12 +17,14 @@ use mas_trust::{
 };
 use mas_vocab::kinds::{Evidence, MergeRecord, Realm, TestKit, VerifyRequest};
 use mas_vocab::{
-    pack_dir, realm_by_owner, scan_pages, tree_digest, unpack_archive, BlobError, CommitId, Git,
-    GitError, Kind, KitSelector, Merges, RelPath, TreeError, Typed, VocabError, PRE_EXISTING,
+    pack_dir, realm_by_owner, scan_pages, tree_digest, unpack_archive, BlobError, CommitId,
+    Framework, Git, GitError, Kind, KitSelector, Merges, RepoDir, TestFiles, TreeError, Typed,
+    VocabError, PRE_EXISTING,
 };
 use tempfile::TempDir;
+use tokio::time::Instant;
 
-use crate::adapter::{interrupted, AdapterError, Framework, Outcome, Problem, Run, Target};
+use crate::adapter::{interrupted, AdapterError, Outcome, Problem, Run, Target};
 use crate::files::{self, Contents};
 use crate::runner::{Runner, CALL_TIMEOUT};
 
@@ -65,8 +68,7 @@ pub(crate) struct Product {
 /// The kit to run, established and unpacked.
 struct Kit {
     reference: KitRef,
-    framework: Framework,
-    test_dir: RelPath,
+    tests: TestFiles,
     tree: mas_trust::Digest,
     /// What `tree` stands for, file by file.
     contents: Arc<Contents>,
@@ -76,10 +78,15 @@ struct Kit {
 }
 
 impl Kit {
+    /// Whether one of its tests is that the subject builds without the provider's checkout.
+    fn checks_own_go_mod(&self) -> bool {
+        self.declared.contains(mas_go::OWN_GO_MOD)
+    }
+
     /// Whether the workspace has the kit's tests.
     async fn is_intact(&self, workspace: &Workspace) -> io::Result<bool> {
         let contents = self.contents.clone();
-        let tests = workspace.subject.join(self.test_dir.as_str());
+        let tests = self.tests.dir().in_checkout(&workspace.subject);
         blocking(move || Ok(contents.are_in(&tests))).await
     }
 }
@@ -97,6 +104,28 @@ impl Pristine {
     }
     fn fixture(&self) -> PathBuf {
         self.dir.path().join("fixture")
+    }
+    /// For a tree of tests, before it is put into a checkout.
+    fn staging(&self) -> io::Result<TempDir> {
+        temp_dir(self.dir.path(), "tests-")
+    }
+    fn target<'a>(&self, places: &'a (PathBuf, PathBuf), kit: &'a Kit) -> Target<'a> {
+        Target {
+            tests: &kit.tests,
+            subject: &places.0,
+            fixture: &places.1,
+            old_path: OnOff::On,
+            own_go_mod: kit.checks_own_go_mod(),
+        }
+    }
+    /// The checkouts of the subject and of its provider.
+    fn places(&self) -> (PathBuf, PathBuf) {
+        let subject = self.subject();
+        let provider = match self.has_fixture {
+            true => self.fixture(),
+            false => subject.clone(),
+        };
+        (subject, provider)
     }
 }
 
@@ -130,18 +159,13 @@ impl Workspace {
         .await
     }
 
-    fn target<'a>(
-        &'a self,
-        framework: Framework,
-        test_dir: &'a RelPath,
-        old_path: OnOff,
-    ) -> Target<'a> {
+    fn target<'a>(&'a self, tests: &'a TestFiles, old_path: OnOff, own_go_mod: bool) -> Target<'a> {
         Target {
-            framework,
+            tests,
             subject: &self.subject,
-            test_dir,
             fixture: &self.fixture,
             old_path,
+            own_go_mod,
         }
     }
 }
@@ -158,8 +182,16 @@ async fn blocking<T: Send + 'static, E: From<io::Error> + Send + 'static>(
         .map_err(io::Error::other)?
 }
 
-fn framework(name: &str) -> Result<Framework, Trouble> {
-    Framework::named(name).ok_or_else(|| refused(format!("no adapter for framework {name:?}")))
+/// How long a step may take that has to end before `until`. A little less than there is, so
+/// that it can still be said what took too long.
+fn time_left(until: Instant) -> Duration {
+    until.saturating_duration_since(Instant::now()).mul_f32(0.9)
+}
+
+fn test_files(framework: &str, dir: RepoDir) -> Result<TestFiles, Trouble> {
+    let known = Framework::named(framework)
+        .ok_or_else(|| refused(format!("no adapter for framework {framework:?}")))?;
+    TestFiles::new(known, dir).map_err(refused)
 }
 
 impl Runner {
@@ -189,8 +221,9 @@ impl Runner {
             )));
         }
         self.check_key(self.refresh_trust().await?)?;
+        let until = Instant::now() + self.config.prepare_timeout;
         let (pristine, kit, rev) = self
-            .bounded("preparing the checkouts", self.prepare(request))
+            .bounded("preparing the checkouts", self.prepare(request, until))
             .await?;
         // Without a fixture the setting has no meaning, except to a provider's switch.
         let old_path = request.fixture.as_ref().map_or(OnOff::On, |f| f.old_path);
@@ -203,7 +236,7 @@ impl Runner {
                 Workspace::new(&self.config.work_dir, pristine.subject(), fixture).await?;
             // Before the run as well: an earlier one may have changed what was copied.
             let mut intact = kit.is_intact(&workspace).await?;
-            let target = workspace.target(kit.framework, &kit.test_dir, old_path);
+            let target = workspace.target(&kit.tests, old_path, kit.checks_own_go_mod());
             let mut run = self.sandbox.run(target, &kit.declared).await?;
             intact &= kit.is_intact(&workspace).await?;
             if !intact {
@@ -262,7 +295,28 @@ impl Runner {
         }
     }
 
-    async fn prepare(&self, request: &VerifyRequest) -> Result<(Pristine, Kit, u64), Trouble> {
+    /// Downloads what a target's tests need. What is said about it is for this runner's
+    /// operator: the space must not learn it from a runner that has credentials.
+    async fn fetch(&self, target: Target<'_>, until: Instant) -> Result<(), AdapterError> {
+        let said = match self.sandbox.fetch(target, time_left(until)).await {
+            Ok(said) => said,
+            Err(AdapterError::Fetching { limit, output }) => {
+                tracing::warn!("fetching modules took more than {limit:?}: {output}");
+                return Err(AdapterError::Fetching { limit, output });
+            }
+            Err(other) => return Err(other),
+        };
+        if !said.is_empty() {
+            tracing::warn!("not everything that the tests need could be fetched: {said}");
+        }
+        Ok(())
+    }
+
+    async fn prepare(
+        &self,
+        request: &VerifyRequest,
+        until: Instant,
+    ) -> Result<(Pristine, Kit, u64), Trouble> {
         let git = Git::new();
         let (realm, mut rev) = self.realm(&request.realm).await?;
         let mut pristine = Pristine {
@@ -286,13 +340,17 @@ impl Runner {
             pristine.has_fixture = true;
         }
         let kit = match &request.kit {
-            KitSelector::PreExisting => self.pre_existing(request, &realm, &pristine).await?,
+            KitSelector::PreExisting => {
+                self.pre_existing(request, &realm, &pristine, until).await?
+            }
             KitSelector::Manifest(digest) => {
                 let (kit, seen) = self.published(request, digest, &pristine).await?;
                 rev = rev.max(seen);
                 kit
             }
         };
+        let places = pristine.places();
+        self.fetch(pristine.target(&places, &kit), until).await?;
         Ok((pristine, kit, rev))
     }
 
@@ -324,28 +382,32 @@ impl Runner {
         request: &VerifyRequest,
         realm: &Realm,
         pristine: &Pristine,
+        until: Instant,
     ) -> Result<Kit, Trouble> {
         let git = Git::new();
-        let framework = framework(&realm.framework)?;
+        let tests = test_files(&realm.framework, realm.test_dir.clone())?;
         // A merged consumer is judged by the tests it was merged with.
         let source = match request.phase {
             Phase::ProviderVerify => &request.subject,
             Phase::Control | Phase::Green | Phase::Regression => &request.tests_from,
         };
-        let (url, test_dir) = (&realm.repo_url, &realm.test_dir);
-        git.overlay_dir(url, source, test_dir, &pristine.subject())
-            .await?;
-        let tests = pristine.subject().join(test_dir.as_str());
-        let (tree, archive, contents) = blocking(move || {
-            let contents = Contents::of(&tests)?;
-            Ok::<_, Trouble>((tree_digest(&tests)?, pack_dir(&tests)?, contents))
-        })
-        .await?;
-
-        // The listing executes code, hence in a checkout of its own.
+        let url = &realm.repo_url;
+        let staging = pristine.staging()?;
+        let staged = staging.path().to_owned();
+        git.export_tests(url, source, &tests, &staged).await?;
+        // The listing may execute code, hence in a checkout of its own.
         let plain = pristine.dir.path().join("listing");
         git.export_commit(url, source, &plain).await?;
-        git.overlay_dir(url, source, test_dir, &plain).await?;
+        let (tree, archive, contents) = blocking({
+            let (tests, subject, plain) = (tests.clone(), pristine.subject(), plain.clone());
+            move || {
+                tests.replace(&subject, &staged)?;
+                tests.replace(&plain, &staged)?;
+                let contents = Contents::of(&staged)?;
+                Ok::<_, Trouble>((tree_digest(&staged)?, pack_dir(&staged)?, contents))
+            }
+        })
+        .await?;
         let fixture = match (&request.fixture, request.phase) {
             // Here the fixture is what is being judged. It must not have a say in which tests
             // there are, nor keep them from being listed.
@@ -358,9 +420,12 @@ impl Runner {
             }
             _ => pristine.has_fixture.then(|| pristine.fixture()),
         };
+        // Only where the subject is what is being judged.
+        let own_go_mod = fixture.is_some() && request.phase != Phase::ProviderVerify;
         let workspace = Workspace::new(&self.config.work_dir, plain, fixture).await?;
-        let target = workspace.target(framework, test_dir, OnOff::On);
-        let declared = self.sandbox.list(target).await?;
+        let target = workspace.target(&tests, OnOff::On, own_go_mod);
+        self.fetch(target, until).await?;
+        let declared = self.sandbox.list(target, time_left(until)).await?;
 
         let manifest = KitManifest {
             name: format!("{PRE_EXISTING}:{}", realm.realm),
@@ -368,7 +433,7 @@ impl Runner {
             oracle: OracleClass::PreExisting,
             realm: None,
             framework: realm.framework.clone(),
-            test_dir: test_dir.to_string(),
+            test_dir: realm.test_dir.to_string(),
             tree_digest: tree.clone(),
             declared_tests: declared.clone(),
             network: "none".into(),
@@ -382,8 +447,7 @@ impl Runner {
                 oracle: kit.oracle,
                 author: kit.author.clone(),
             },
-            framework,
-            test_dir: test_dir.clone(),
+            tests,
             tree,
             contents: Arc::new(contents),
             declared: declared.into_iter().collect(),
@@ -447,15 +511,15 @@ impl Runner {
                 request.contract
             )));
         }
-        let framework = framework(&manifest.framework)?;
-        let test_dir = RelPath::new(manifest.test_dir.as_str())
+        let test_dir = RepoDir::new(manifest.test_dir.as_str())
             .map_err(|e| refused(format!("the kit's test directory: {e}")))?;
+        let tests = test_files(&manifest.framework, test_dir)?;
         let archive = self.blobs.get(&kit.archive).await?;
-        let dest = pristine.subject().join(test_dir.as_str());
+        let staging = pristine.staging()?;
+        let staged = staging.path().to_owned();
         let (tree, contents) = blocking(move || {
-            files::remove(&dest)?;
-            unpack_archive(&archive, &dest)?;
-            Ok::<_, Trouble>((tree_digest(&dest)?, Contents::of(&dest)?))
+            unpack_archive(&archive, &staged)?;
+            Ok::<_, Trouble>((tree_digest(&staged)?, Contents::of(&staged)?))
         })
         .await?;
         if tree != manifest.tree_digest {
@@ -464,6 +528,11 @@ impl Runner {
                 manifest.tree_digest
             )));
         }
+        blocking({
+            let (tests, subject) = (tests.clone(), pristine.subject());
+            move || Ok::<_, Trouble>(tests.replace(&subject, staging.path())?)
+        })
+        .await?;
         let kit = Kit {
             reference: KitRef {
                 manifest_digest: digest.clone(),
@@ -471,8 +540,7 @@ impl Runner {
                 oracle: manifest.oracle,
                 author: kit.author.clone(),
             },
-            framework,
-            test_dir,
+            tests,
             tree,
             contents: Arc::new(contents),
             declared: manifest.declared_tests.iter().cloned().collect(),

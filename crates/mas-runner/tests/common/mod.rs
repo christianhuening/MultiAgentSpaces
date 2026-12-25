@@ -1,12 +1,14 @@
 //! A seeded demo world over an in-memory kernel, with the merge actor played by hand.
 #![allow(dead_code)]
 
+use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
-use mas_core::{Space, Timestamp};
+use mas_core::{Space, Step, Timestamp};
 use mas_demo::{names, repo_fixtures_dir, DemoOptions, DemoWorld, CONTRACT, PROVIDER};
 use mas_kernel::{Clock, Handle, Kernel, Location, SystemClock};
 use mas_runner::{Outcome, Processed, Runner, RunnerConfig};
@@ -14,9 +16,10 @@ use mas_trust::{
     sign_statement, Audience, Digest, DsseEnvelope, FixtureRun, Lineage, OnOff, Phase, Statement,
     TaskRole, TestExecution, TestResult, TrustPolicy, VerifiedStatement,
 };
-use mas_vocab::kinds::{Evidence, MergeRecord, TestKit, VerifyRequest};
+use mas_vocab::kinds::{Evidence, MergeRecord, Realm, TestKit, VerifyRequest};
 use mas_vocab::{
-    obligation_key, out_kind, scan_kind, CommitId, Git, Kind, KitSelector, Typed, DEFAULT_SPACE,
+    obligation_key, out_kind, scan_kind, CommitId, Framework, Git, Kind, KitSelector, RepoDir,
+    RepoUrl, StepExt, Typed, DEFAULT_SPACE,
 };
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
@@ -25,6 +28,38 @@ pub struct Setup {
     pub dir: TempDir,
     pub world: DemoWorld,
     pub kernel: Kernel,
+    /// The realms that have moved to another repository, with its first commit.
+    moved: BTreeMap<String, (Realm, CommitId)>,
+}
+
+/// Whether tests that need Go are to be left out, which has to be asked for. Fails if there is
+/// none otherwise.
+pub fn without_go() -> bool {
+    if std::env::var_os("MAS_TEST_WITHOUT_GO").is_some() {
+        eprintln!("left out: MAS_TEST_WITHOUT_GO is set");
+        return true;
+    }
+    let found = Command::new("go").arg("version").output();
+    assert!(
+        found.is_ok_and(|o| o.status.success()),
+        "there is no go command. These tests need Go; set MAS_TEST_WITHOUT_GO to leave them out"
+    );
+    false
+}
+
+/// Writes files given in one text, each after a line `-- its/path --`.
+pub fn write(root: &Path, files: &str) {
+    let mut open: Option<std::fs::File> = None;
+    for line in files.lines() {
+        let name = line.strip_prefix("-- ").and_then(|l| l.strip_suffix(" --"));
+        if let Some(name) = name {
+            let path = root.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            open = Some(std::fs::File::create(path).unwrap());
+        } else if let Some(open) = &mut open {
+            writeln!(open, "{line}").unwrap();
+        }
+    }
 }
 
 /// Evidence as a merge actor sees it: read from the space and verified.
@@ -60,7 +95,37 @@ impl Setup {
         let config = world.kernel_config();
         let kernel = Kernel::open_with_clock(&Location::Memory, config, clock).unwrap();
         world.seed(|p| kernel.handle(p)).await.unwrap();
-        Setup { dir, world, kernel }
+        Setup {
+            dir,
+            world,
+            kernel,
+            moved: BTreeMap::new(),
+        }
+    }
+
+    /// Has the owner of a realm declare that it is a repository with a Go module in `dir`,
+    /// made of `files` as [`write`] takes them.
+    pub async fn move_to_go(&mut self, realm: &str, owner: &str, dir: &str, files: &str) {
+        let source = tempfile::tempdir().unwrap();
+        write(source.path(), files);
+        let bare = self.dir.path().join(format!("{realm}-go.git"));
+        let old = self.world.realm(realm).unwrap().tuple.clone();
+        let git = Git::new();
+        let head = git.init_bare_from_dir(source.path(), &bare, &old.branch);
+        let head = head.await.unwrap();
+        let new = Realm {
+            repo_url: RepoUrl::new(bare.to_str().unwrap()).unwrap(),
+            framework: Framework::GoTest.to_string(),
+            test_dir: RepoDir::new(dir).unwrap(),
+            ..old
+        };
+        let owner = self.handle(&names::owner(owner));
+        let declared = Realm::template_in(DEFAULT_SPACE).realm(realm);
+        let declared = scan_kind(&owner, &declared, 10).await.unwrap().items;
+        let step = Step::new().replace(&declared[0], &new).unwrap();
+        let done = owner.step(&step, Duration::ZERO).await.unwrap();
+        assert!(done.is_some());
+        self.moved.insert(realm.into(), (new, head));
     }
 
     pub fn handle(&self, name: &str) -> Handle {
@@ -93,13 +158,23 @@ impl Setup {
     }
 
     pub fn head(&self, realm: &str) -> CommitId {
-        self.world.realm(realm).unwrap().head.clone()
+        match self.moved.get(realm) {
+            Some((_, head)) => head.clone(),
+            None => self.world.realm(realm).unwrap().head.clone(),
+        }
+    }
+
+    fn url(&self, realm: &str) -> &RepoUrl {
+        match self.moved.get(realm) {
+            Some((moved, _)) => &moved.repo_url,
+            None => &self.world.realm(realm).unwrap().tuple.repo_url,
+        }
     }
 
     /// Commits what `edit` does to a workspace, as a merge actor would, without moving the
     /// branch.
     pub async fn commit(&self, realm: &str, base: &CommitId, edit: impl FnOnce(&Path)) -> CommitId {
-        let url = &self.world.realm(realm).unwrap().tuple.repo_url;
+        let url = self.url(realm);
         let dir = tempfile::tempdir().unwrap();
         let ws = dir.path().join("ws");
         let git = Git::new();
@@ -311,9 +386,11 @@ impl Setup {
         let tuple = found.remove(0);
         assert_eq!((tuple.result, &tuple.statement), (result, &statement));
         let verified = tuple.verify(self.world.verifier()).unwrap();
-        // Nothing of the checkouts is left behind.
+        // Nothing of the checkouts is left behind. A runner keeps its adapter for Go.
         let left = std::fs::read_dir(self.dir.path().join("work")).unwrap();
-        assert_eq!(left.count(), 0);
+        let left = left.map(|e| e.unwrap().file_name().into_string().unwrap());
+        let left: Vec<_> = left.filter(|n| !n.starts_with("mas-go-adapter-")).collect();
+        assert_eq!(left, [""; 0]);
         Seen { tuple, verified }
     }
 

@@ -65,6 +65,8 @@ impl Drop for Running {
 }
 
 pub struct Group {
+    /// Has their repositories, kits and scripted agents.
+    files: PathBuf,
     // Before the directory they work in.
     actors: Vec<Running>,
     hub: Option<Running>,
@@ -76,7 +78,13 @@ pub struct Group {
 impl Group {
     /// The people's repositories, and nothing of MAS.
     pub fn new() -> Self {
+        Self::with(own_files())
+    }
+
+    /// The same with other files than those beside this one.
+    pub fn with(files: PathBuf) -> Self {
         let g = Group {
+            files,
             actors: Vec::new(),
             hub: None,
             printed: RefCell::default(),
@@ -86,6 +94,11 @@ impl Group {
             g.repository(realm, realm);
         }
         g
+    }
+
+    /// One of the files that the group was made with.
+    pub fn given(&self, path: &str) -> PathBuf {
+        self.files.join(path)
     }
 
     /// Without symbolic links, as the commands print it.
@@ -116,7 +129,7 @@ impl Group {
 
     /// Makes the bare repository `git/NAME.git` with one commit from the files of `like`.
     pub fn repository(&self, like: &str, name: &str) {
-        let (from, to) = (own_files().join("repos").join(like), format!("src/{name}"));
+        let (from, to) = (self.given("repos").join(like), format!("src/{name}"));
         copy(&from, &self.path(&to));
         self.git(&["-c", "init.defaultBranch=main", "init", "-q", &to]);
         self.git(&["-C", &to, "add", "-A"]);
@@ -240,6 +253,8 @@ file = "contract/price.json"
             .current_dir(self.root())
             .env_remove("MAS_PROFILE")
             .env("ANTHROPIC_API_KEY", "must-not-be-passed-on")
+            // No test may need the network.
+            .env("GOPROXY", "off")
             .stdin(Stdio::null())
             .args(args);
         command
@@ -372,7 +387,7 @@ file = "contract/price.json"
         // By relative paths, though they start in a checkout elsewhere.
         let link = self.path("agents");
         if !link.exists() {
-            std::os::unix::fs::symlink(own_files().join("agents"), &link).unwrap();
+            std::os::unix::fs::symlink(self.given("agents"), &link).unwrap();
         }
         let mut args = vec!["worker".to_owned(), "--harness".into(), "command".into()];
         for (role, program) in programs {

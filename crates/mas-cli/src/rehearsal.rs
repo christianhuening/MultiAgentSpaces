@@ -1,33 +1,30 @@
-//! Runs tests once on somebody's own machine: those of a kit before it is published, and for
-//! `mas doctor` those that the repositories have already.
+//! Tries the tests of a kit on their provider before anybody relies on them.
 //!
 //! The runner refuses a kit whose tests are not exactly the declared ones, so they are
-//! listed here by the very program that the runner lists them with.
+//! listed here by the very adapter that the runner lists them with.
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::process::Stdio;
 use std::time::Duration;
 
-use mas_runner::{interpreter, python_unittest};
+use mas_go::{COMPILES, OLD_PATH_OFF_TAG};
+use mas_runner::{Trial, TrialConfig, TrialError, Tried};
 use mas_trust::OnOff;
-use mas_vocab::{pack_dir, unpack_archive, RelPath};
-use nix::sys::signal::Signal;
-use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use mas_vocab::{Framework, TestFiles};
+use serde::Serialize;
 
-use crate::files::{private_temp_dir, random_token};
-use crate::process::{command, signal_group};
+use crate::checkout::files_below;
+use crate::profile::RunnerTuning;
 use crate::text::block;
 use crate::{Error, Result};
 
+/// Longest time for tests in Python: what a runner takes unless told otherwise.
 const LIMIT: Duration = Duration::from_secs(300);
-/// Most bytes read from the report and from the log.
-const MOST: u64 = 16 * 1024 * 1024;
-/// How `unittest` names the test that stands for a module it could not import.
-const FAILED_IMPORT: &str = "unittest.loader._FailedTest.";
+/// The same for Go, where everything may have to be built for the first time.
+const LIMIT_WITH_BUILD: Duration = Duration::from_secs(900);
+/// Lines shown of what the compiler says.
+const LINES: usize = 20;
 
-/// What the tests did.
+/// What the tests of a kit did.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Rehearsal {
     /// All tests, sorted.
@@ -36,6 +33,10 @@ pub struct Rehearsal {
     pub failed: Vec<String>,
     /// Those that were skipped.
     pub skipped: Vec<String>,
+    /// What the compiler says, if the kit and its provider do not compile together. The tests
+    /// that this keeps from running have failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub does_not_compile: Option<String>,
 }
 
 impl Rehearsal {
@@ -45,206 +46,125 @@ impl Rehearsal {
     }
 }
 
-#[derive(Deserialize)]
-struct Line {
-    token: String,
-    #[serde(flatten)]
-    event: Event,
+/// Runs tests like a runner with these settings does, except that there is time enough to build
+/// everything in Go for the first time. Later runs do not need it.
+pub(crate) fn trial(tuning: &RunnerTuning, framework: Framework) -> Result<Trial> {
+    let usual = TrialConfig::default();
+    let limit = tuning.run_timeout.map_or(LIMIT, Duration::from);
+    let test_path = tuning.test_path.as_ref();
+    Ok(Trial::new(TrialConfig {
+        python: tuning.python.clone().unwrap_or(usual.python),
+        go: tuning.go.clone().unwrap_or(usual.go),
+        go_env: tuning.go_env.clone().unwrap_or_default(),
+        test_env: tuning.test_env.clone().unwrap_or_default(),
+        test_path: test_path.map_or(usual.test_path, |path| path.into()),
+        limit: match framework {
+            Framework::PythonUnittest => limit,
+            Framework::GoTest => limit.max(LIMIT_WITH_BUILD),
+        },
+    })?)
 }
 
-#[derive(Deserialize)]
-#[serde(tag = "event", rename_all = "lowercase")]
-enum Event {
-    Ready,
-    Discovered { tests: Vec<String> },
-    Start {},
-    Result { test: String, outcome: String },
-    Done,
+/// What the compiler said about code that does not compile: the lines with a position in a file,
+/// or if there are none, the last ones.
+pub(crate) fn compiler_messages(tried: &Tried) -> Option<String> {
+    if !tried.failed.iter().any(|test| test == COMPILES) {
+        return None;
+    }
+    // What tests say about a line of theirs is indented.
+    let is_message = |line: &&str| line.contains(".go:") && !line.starts_with([' ', '\t']);
+    let mut lines: Vec<&str> = tried.log.lines().filter(is_message).take(LINES).collect();
+    if lines.is_empty() {
+        lines = tried.log.trim().lines().collect();
+        lines = lines.split_off(lines.len().saturating_sub(LINES));
+    }
+    Some(block(&lines.join("\n")))
 }
 
 /// Puts the tests in `kit` into the checkout of a provider, in place of its own, and runs
 /// them with the old behaviour switched on.
-pub async fn rehearse(kit: &Path, checkout: &Path, test_dir: &RelPath) -> Result<Rehearsal> {
-    let place = checkout.join(test_dir.as_str());
-    if place.exists() {
-        std::fs::remove_dir_all(&place).map_err(Error::io(&place))?;
-    }
-    let archive = pack_dir(kit).map_err(|e| Error::new(e.to_string()))?;
-    unpack_archive(&archive, &place).map_err(|e| Error::new(e.to_string()))?;
-    let hint = " A kit is published before the change exists: import the provider's module at \
-                the top of the file, but look for what is new in it only within the tests. Or \
-                name a checkout that has the change already with --against.";
-    run(Path::new("python3"), checkout, test_dir, checkout, hint).await
-}
-
-/// Runs the tests that a checkout has itself, with the code in `provider` as the provider's,
-/// like the runner does for a patch that changes nothing.
-pub async fn own_tests(
-    python: &Path,
+pub async fn rehearse(
+    kit: &Path,
     checkout: &Path,
-    test_dir: &RelPath,
-    provider: &Path,
+    tests: &TestFiles,
+    tuning: &RunnerTuning,
 ) -> Result<Rehearsal> {
-    run(python, checkout, test_dir, provider, "").await
-}
-
-/// `if_not_importable` is added to the message about test files that cannot be loaded.
-async fn run(
-    python: &Path,
-    checkout: &Path,
-    test_dir: &RelPath,
-    provider: &Path,
-    if_not_importable: &str,
-) -> Result<Rehearsal> {
-    let private = private_temp_dir(None, "mas-tests-")?;
-    let script = private.path().join("python_unittest.py");
-    std::fs::write(&script, python_unittest()).map_err(Error::io(&script))?;
-    let token = random_token()?;
-    let python = interpreter(python).unwrap_or_else(|| python.to_owned());
-    let mut run = command(&python, ["-I", "-B"]);
-    run.arg(&script)
-        .args(["run", test_dir.as_str()])
-        .current_dir(checkout)
-        .env_clear()
-        .env("MAS_OLD_PATH", on_off(OnOff::On))
-        .env("MAS_FIXTURE_DIR", provider)
-        .env("PYTHONDONTWRITEBYTECODE", "1")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    if let Some(path) = std::env::var_os("PATH") {
-        run.env("PATH", path);
-    }
-    let mut child = run.spawn().map_err(|e| {
-        Error::new(format!(
-            "cannot run {}, which tests need: {e}",
-            python.display()
-        ))
+    let tree = |e: mas_vocab::TreeError| Error::new(e.to_string());
+    tests.replace(checkout, kit).map_err(tree)?;
+    let trial = trial(tuning, tests.framework())?;
+    let run = |old_path| trial.run(tests, checkout, checkout, old_path, false);
+    let tried = run(OnOff::On).await.map_err(|e| match e {
+        TrialError::NotImportable { modules, output } => Error::new(format!(
+            "{} cannot be imported, so nobody can tell which tests are in there. A kit is \
+             published before the change exists: import the provider's module at the top of the \
+             file, but look for what is new in it only within the tests. Or name a checkout that \
+             has the change already with --against. The output ends with:\n{output}",
+            modules.join(", "),
+        )),
+        other => other.into(),
     })?;
-    let leader = child.id();
-    let (Some(mut stdin), Some(stdout), Some(stderr)) =
-        (child.stdin.take(), child.stdout.take(), child.stderr.take())
-    else {
-        return Err(Error::new("cannot talk to python3"));
-    };
-    let (mut report, mut log) = (Vec::new(), Vec::new());
-    let talk = async {
-        // If it stops early, its report says so.
-        let _ = stdin.write_all(format!("{token}\n").as_bytes()).await;
-        drop(stdin);
-        let (mut report_pipe, mut log_pipe) = (stdout.take(MOST), stderr.take(MOST));
-        let read = tokio::join!(
-            report_pipe.read_to_end(&mut report),
-            log_pipe.read_to_end(&mut log)
-        );
-        read.0.and(read.1)?;
-        child.wait().await
-    };
-    let ended = tokio::time::timeout(LIMIT, talk).await;
-    // Also what the tests have started and left behind.
-    if let Some(leader) = leader.filter(|_| !matches!(ended, Ok(Ok(_)))) {
-        signal_group(leader, Signal::SIGKILL);
+    let does_not_compile = compiler_messages(&tried);
+    if tried.tests == [COMPILES] {
+        let why = does_not_compile.map_or(String::new(), |said| {
+            format!(". It does not compile, which may be the reason:\n{said}")
+        });
+        return Err(Error::new(format!(
+            "there are no tests: functions such as TestPrice(t *testing.T) in *_test.go files \
+             count{why}"
+        )));
     }
-    let log = String::from_utf8_lossy(&log);
-    match ended {
-        Err(_) => Err(Error::new(format!(
-            "the tests did not finish within {} s; their output ends with:\n{}",
-            LIMIT.as_secs(),
-            tail(&log)
-        ))),
-        Ok(Err(e)) => Err(Error::new(format!("the tests could not be run: {e}"))),
-        Ok(Ok(_)) => read_report(&report, &token)
-            .ok_or_else(|| {
-                Error::new(format!(
-                    "the tests ended before their report was complete; their output ends with:\n{}",
-                    tail(&log)
-                ))
-            })?
-            .judge(&log, if_not_importable),
+    if has_tagged_files(kit)? {
+        same_tests(&tried, &run(OnOff::Off).await?)?;
     }
+    Ok(Rehearsal {
+        does_not_compile,
+        tests: tried.tests,
+        failed: tried.failed,
+        skipped: tried.skipped,
+    })
 }
 
-/// `None` if it breaks off or is not one the adapter writes.
-fn read_report(bytes: &[u8], token: &str) -> Option<Report> {
-    let mut report = Report::default();
-    for line in bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
-        let line: Line = serde_json::from_slice(line).ok()?;
-        if line.token != token {
-            return None;
-        }
-        match line.event {
-            Event::Ready | Event::Start {} => {}
-            Event::Discovered { tests } => report.tests = tests.into_iter().collect(),
-            Event::Result { test, outcome } => {
-                // Can come repeatedly for a test; the worst counts.
-                let rank = |o: &str| ["passed", "skipped", "failed"].iter().position(|r| *r == o);
-                let known = report
-                    .outcomes
-                    .entry(test)
-                    .or_insert_with(|| outcome.clone());
-                if rank(&outcome) > rank(known) {
-                    *known = outcome;
-                }
+/// Whether some files of a kit are only there with the old behaviour, or without.
+fn has_tagged_files(kit: &Path) -> Result<bool> {
+    for file in files_below(kit)? {
+        let path = kit.join(&file);
+        if file.ends_with("_test.go") {
+            let text = std::fs::read(&path).map_err(Error::io(&path))?;
+            let text = String::from_utf8_lossy(&text);
+            let mut constraints = text.lines().filter(|l| l.starts_with("//go:build"));
+            if constraints.any(|line| line.contains(OLD_PATH_OFF_TAG)) {
+                return Ok(true);
             }
-            Event::Done => return Some(report),
         }
     }
-    None
+    Ok(false)
 }
 
-#[derive(Default)]
-struct Report {
-    tests: BTreeSet<String>,
-    outcomes: BTreeMap<String, String>,
-}
-
-impl Report {
-    fn judge(self, log: &str, if_not_importable: &str) -> Result<Rehearsal> {
-        let stand_ins = self.tests.iter();
-        let stand_ins: Vec<&str> = stand_ins
-            .filter_map(|t| t.strip_prefix(FAILED_IMPORT))
-            .collect();
-        if !stand_ins.is_empty() {
+/// The runner takes a kit only if it finds the declared tests, whatever the old behaviour is
+/// set to.
+fn same_tests(on: &Tried, off: &Tried) -> Result<()> {
+    let less = |a: &Tried, b: &Tried| -> Vec<String> {
+        let missing = a.tests.iter().filter(|test| !b.tests.contains(test));
+        missing.cloned().collect()
+    };
+    for (tests, only) in [(less(on, off), "without"), (less(off, on), "with")] {
+        if !tests.is_empty() {
             return Err(Error::new(format!(
-                "{} cannot be imported, so nobody can tell which tests are in \
-                 there.{if_not_importable} The output ends with:\n{}",
-                stand_ins.join(", "),
-                tail(log)
+                "{} exist only {only} the build tag {OLD_PATH_OFF_TAG}, but a kit must have the \
+                 same tests either way, or no run of it counts. Keep the tests in files without \
+                 the tag, and let them call functions that the files with and without it define \
+                 differently, or look at MAS_OLD_PATH",
+                tests.join(", ")
             )));
         }
-        if self.tests.is_empty() {
-            return Err(Error::new(
-                "there are no tests. Those in test*.py files with unittest.TestCase classes \
-                 count",
-            ));
-        }
-        let with = |outcome: &str| -> Vec<String> {
-            let all = self.tests.iter();
-            let found = all.filter(|t| self.outcomes.get(*t).map(String::as_str) == Some(outcome));
-            found.cloned().collect()
-        };
-        Ok(Rehearsal {
-            failed: with("failed"),
-            skipped: with("skipped"),
-            tests: self.tests.into_iter().collect(),
-        })
     }
-}
-
-fn on_off(v: OnOff) -> &'static str {
-    match v {
-        OnOff::On => "on",
-        OnOff::Off => "off",
-    }
-}
-
-fn tail(log: &str) -> String {
-    let lines: Vec<&str> = log.lines().collect();
-    block(&lines[lines.len().saturating_sub(20)..].join("\n"))
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use mas_vocab::RepoDir;
+
     use super::*;
 
     async fn try_kit(test: &str) -> Result<Rehearsal> {
@@ -259,7 +179,9 @@ mod tests {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, text).unwrap();
         }
-        rehearse(&kit, &checkout, &RelPath::new("tests").unwrap()).await
+        let dir = RepoDir::new("tests").unwrap();
+        let tests = TestFiles::new(Framework::PythonUnittest, dir).unwrap();
+        rehearse(&kit, &checkout, &tests, &RunnerTuning::default()).await
     }
 
     const HEAD: &str = "import os, sys, unittest\n\
@@ -281,21 +203,8 @@ mod tests {
         assert_eq!(done.tests.len(), 4);
         assert_eq!(done.failed, ["test_it.T.test_new"]);
         assert_eq!(done.skipped, ["test_it.T.test_skipped"]);
+        assert_eq!(done.does_not_compile, None);
         assert!(!done.passed());
-    }
-
-    /// Where the program is, there are also checkouts.
-    #[tokio::test]
-    async fn others_cannot_look_into_temporary_directories() {
-        let done = try_kit(&format!(
-            "{HEAD}\
-             class T(unittest.TestCase):\n\
-             \x20   def test_mode(self):\n\
-             \x20       place = os.path.dirname(sys.modules['__main__'].__file__)\n\
-             \x20       self.assertEqual(os.stat(place).st_mode & 0o777, 0o700)\n"
-        ))
-        .await;
-        assert!(done.unwrap().passed());
     }
 
     #[tokio::test]
@@ -303,13 +212,47 @@ mod tests {
         for (test, says) in [
             (
                 format!("{HEAD}from prices import AMOUNT\n"),
-                "test_it cannot be imported",
+                "test_it cannot be imported, so nobody can tell which tests are in there. A kit",
             ),
             (HEAD.to_owned(), "there are no tests"),
             ("import os\nos._exit(0)\n".to_owned(), "before their report"),
         ] {
             let error = try_kit(&test).await.unwrap_err().to_string();
             assert!(error.contains(says), "{error}");
+        }
+    }
+
+    #[test]
+    fn the_compiler_is_told_from_the_tests() {
+        let tried = |log: &str, failed: &[&str]| Tried {
+            tests: Vec::new(),
+            failed: failed.iter().map(|t| (*t).to_owned()).collect(),
+            skipped: Vec::new(),
+            log: log.into(),
+        };
+        let log = "    a_test.go:3: no amount\n# example.com/a\na/a.go:1:2: undefined: b\nFAIL\n";
+        assert_eq!(compiler_messages(&tried(log, &["a.TestA"])), None);
+        let messages = compiler_messages(&tried(log, &["a.TestA", COMPILES]));
+        assert_eq!(messages.unwrap(), "a/a.go:1:2: undefined: b");
+        let messages = compiler_messages(&tried("import cycle\u{1b}\n", &[COMPILES]));
+        assert_eq!(messages.unwrap(), "import cycle\\u{1b}");
+    }
+
+    #[test]
+    fn a_kit_has_the_same_tests_with_the_tag_and_without() {
+        let tried = |tests: &[&str]| Tried {
+            tests: tests.iter().map(|t| (*t).to_owned()).collect(),
+            failed: Vec::new(),
+            skipped: Vec::new(),
+            log: String::new(),
+        };
+        let both = tried(&["a.TestA", COMPILES]);
+        let more = tried(&["a.TestA", "a.TestB", COMPILES]);
+        same_tests(&both, &both).unwrap();
+        for (on, off, only) in [(&both, &more, "with"), (&more, &both, "without")] {
+            let error = same_tests(on, off).unwrap_err().to_string();
+            let says = format!("a.TestB exist only {only} the build tag");
+            assert!(error.starts_with(&says), "{error}");
         }
     }
 }

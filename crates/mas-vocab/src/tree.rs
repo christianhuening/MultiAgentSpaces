@@ -62,7 +62,7 @@ pub enum TreeError {
     Archive(String),
 }
 
-fn io_error(path: &Path) -> impl FnOnce(io::Error) -> TreeError + '_ {
+pub(crate) fn io_error(path: &Path) -> impl FnOnce(io::Error) -> TreeError + '_ {
     move |source| TreeError::Io {
         path: path.display().to_string(),
         source,
@@ -77,7 +77,7 @@ pub(crate) fn is_ignored(path: &str) -> bool {
 }
 
 /// The files of a tree with their relative paths, sorted.
-fn list(root: &Path) -> Result<Vec<(String, PathBuf)>, TreeError> {
+pub(crate) fn list(root: &Path) -> Result<Vec<(String, PathBuf)>, TreeError> {
     let mut files = Vec::new();
     let mut dirs = vec![(String::new(), root.to_owned())];
     while let Some((prefix, dir)) = dirs.pop() {

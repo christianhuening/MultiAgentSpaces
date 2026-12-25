@@ -35,8 +35,8 @@ const MANIFEST: &str = r#"A manifest, usually called space.toml:
   owner = "ann"
   repo = "ssh://git@git.acme.example/catalog.git"
   branch = "main"                  # default
-  test_dir = "tests"               # default
-  framework = "python-unittest"    # default, and the only one there is
+  framework = "python-unittest"    # default; or "go-test"
+  test_dir = "tests"               # default; for go-test the directory of go.mod, by default "."
   source_paths = ["catalog/**"]    # what "mas delegate --manifest" opens
   provides = ["price"]
   [[realms]]
@@ -53,6 +53,30 @@ const MANIFEST: &str = r#"A manifest, usually called space.toml:
   [contracts.price]
   file = "contract/price.json"     # its SHA-256 names the version; or: version = "v1"
 "#;
+
+const WORKER: &str = "\
+What follows -- depends on the harness. command: the program with its arguments, for all tasks \
+without a program of their own. claude: arguments for the CLI, instead of --add-dir .. \
+--permission-mode acceptEdits --allowedTools \
+'Bash(python3:*),Bash(../check/run:*),Bash(go:*),Bash(gofmt:*)', which lets it run the tests. That \
+is no confinement: python3 and go can start any program, with all your rights.
+
+Limits for each task go into the table [worker] of the profile: max_wall_clock (60m unless set), \
+max_turns (unless set, 100 with api and no limit with claude) and max_budget_usd (claude only; no \
+limit unless set).";
+
+const KIT: &str = "\
+Python: DIR has the test*.py files themselves. Its content takes the place of test_dir in the \
+provider's repository.
+
+Go: DIR has *_test.go files and testdata directories only, at the places they have in the module: \
+what is to be prices/price_test.go there is DIR/prices/price_test.go. They take the place of all \
+test files of the provider. A new-shape kit that uses what the change is to add does not compile \
+yet, which counts as failing. A removal kit should compile while only the old behaviour is there, \
+or its failing says nothing: look for a field with package reflect, for example.
+
+The settings python, go, go_env, test_env, test_path and run_timeout in the table [runner] of your \
+profile hold for this, too.";
 
 const EXIT: &str = "\
 Exit status: 0 on success, 1 on failure, 2 for a wrong command line, 3 if nothing matched in \
@@ -115,6 +139,9 @@ pub enum Command {
     Apply(Apply),
     /// Check your setup before an agent spends anything: hub, token, key, repositories,
     /// programs.
+    ///
+    /// For the runner, this also runs the tests of all repositories once. If they are in Go,
+    /// building everything for the first time can take minutes.
     Doctor(Doctor),
 
     /// Test kits that go with a change of your contract.
@@ -299,7 +326,10 @@ pub enum World {
         /// Address of the hub.
         #[arg(long, default_value_t = SocketAddr::from((Ipv4Addr::LOCALHOST, 7_300)))]
         listen: SocketAddr,
-        /// Directory with the demo's services, kits and scripted agents.
+        /// What the services are written in.
+        #[arg(long, value_enum, default_value_t = DemoLanguage::Python)]
+        language: DemoLanguage,
+        /// Directory with the demo's services, kits and scripted agents in that language.
         #[arg(long, value_name = "DIR")]
         fixtures: Option<PathBuf>,
         /// Seconds instead of minutes for leases and deadlines.
@@ -311,6 +341,25 @@ pub enum World {
         /// The world's directory.
         dir: PathBuf,
     },
+}
+
+/// What the demo's services are written in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum DemoLanguage {
+    /// Packages that import each other. Needs python3.
+    Python,
+    /// A Kubernetes operator with a custom resource, and controllers that read it, reduced to
+    /// what the change touches. Needs Go, and no cluster.
+    Go,
+}
+
+impl From<DemoLanguage> for mas_demo::Language {
+    fn from(language: DemoLanguage) -> Self {
+        match language {
+            DemoLanguage::Python => mas_demo::Language::Python,
+            DemoLanguage::Go => mas_demo::Language::Go,
+        }
+    }
 }
 
 /// Which agent the demo's honest workers drive.
@@ -332,6 +381,9 @@ pub struct Demo {
     /// Keep the temporary directory.
     #[arg(long)]
     pub keep: bool,
+    /// What the four services are written in. The story is the same.
+    #[arg(long, value_enum, default_value_t = DemoLanguage::Python)]
+    pub language: DemoLanguage,
     /// Who does the work of the honest agents.
     #[arg(long, value_enum, default_value_t = DemoHarness::Scripted)]
     pub harness: DemoHarness,
@@ -344,7 +396,7 @@ pub struct Demo {
     /// Port of the hub on this machine. A free one if omitted.
     #[arg(long)]
     pub port: Option<u16>,
-    /// Directory with the demo's services, kits and scripted agents.
+    /// Directory with the demo's services, kits and scripted agents in that language.
     #[arg(long, value_name = "DIR")]
     pub fixtures: Option<PathBuf>,
 }
@@ -393,14 +445,7 @@ pub enum HarnessKind {
 
 #[allow(missing_docs)]
 #[derive(Debug, Args)]
-#[command(after_help = "\
-What follows -- depends on the harness. command: the program with its arguments, for all tasks \
-without a program of their own. claude: arguments for the CLI, instead of --add-dir .. \
---permission-mode acceptEdits --allowedTools 'Bash(python3:*)'.
-
-Limits for each task go into the table [worker] of the profile: max_wall_clock (60m unless set), \
-max_turns (unless set, 100 with api and no limit with claude) and max_budget_usd (claude only; no \
-limit unless set).")]
+#[command(after_help = WORKER)]
 pub struct Worker {
     #[command(flatten)]
     pub length: Length,
@@ -537,9 +582,10 @@ pub enum KitRole {
 #[derive(Debug, Subcommand)]
 pub enum Kit {
     /// Run the tests in a directory once on your provider as it is, sign them and publish
-    /// them. Runs the code in both on this machine. python-unittest only.
+    /// them. Runs the code in both on this machine.
+    #[command(after_help = KIT)]
     Publish {
-        /// The directory with the test*.py files themselves.
+        /// The directory that has the tests and nothing else; see below.
         dir: PathBuf,
         /// Your realm, which provides the contract.
         #[arg(long)]
@@ -750,6 +796,17 @@ mod tests {
         let manifest = Manifest::parse(&example).unwrap();
         assert_eq!(manifest.realms.len(), 2);
         assert_eq!(manifest.warnings(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_help_says_what_an_agent_may_do_and_it_can_run_the_tests() {
+        let args = crate::actors::DEFAULT_CLAUDE_ARGS;
+        for option in args.iter().filter(|arg| arg.starts_with("--")) {
+            assert!(super::WORKER.contains(option), "{option}");
+        }
+        let tools = args[args.len() - 1];
+        assert!(super::WORKER.contains(tools), "{tools}");
+        assert!(tools.contains(&format!("Bash(../{}:*)", mas_go::CHECK)));
     }
 
     #[test]

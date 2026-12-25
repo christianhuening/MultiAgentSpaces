@@ -2,10 +2,12 @@
 
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
-use std::io;
-use std::path::{Path, PathBuf};
+use std::io::{self, BufRead, Read};
+use std::path::{Component, Path, PathBuf};
 
 use tempfile::TempDir;
+
+use crate::secrets::contains;
 
 /// Editor swap files: vim's `.name.swp` (`.swo`, ... down to `.swa`), emacs' lock `.#name`
 /// and auto-save `#name#`.
@@ -17,6 +19,62 @@ fn is_swap(name: &str) -> bool {
     let emacs =
         name.starts_with(".#") || (name.len() > 2 && name.starts_with('#') && name.ends_with('#'));
     vim || emacs
+}
+
+/// Whether a file is what the go command leaves where it is run: a program it has built, or a
+/// record of what the tests cover. Such files have any name, so the content decides.
+fn is_go_output(path: &Path) -> io::Result<bool> {
+    // Opening something else could take for ever.
+    if !fs::symlink_metadata(path)?.is_file() {
+        return Ok(false);
+    }
+    let mut file = io::BufReader::new(fs::File::open(path)?);
+    let head = file.fill_buf()?;
+    if !is_program(head) {
+        return Ok(is_coverage(head));
+    }
+    let mut content = Vec::new();
+    file.read_to_end(&mut content)?;
+    // In front of what "go version" tells about a program.
+    Ok(contains(&content, b"\xff Go buildinf:"))
+}
+
+/// Of Linux and most others, of macOS, or of Windows.
+fn is_program(head: &[u8]) -> bool {
+    let magic: [&[u8]; 4] = [b"\x7fELF", b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"MZ"];
+    magic.iter().any(|m| head.starts_with(m))
+}
+
+/// `mode: set` or the like, and then lines like `example.com/x/y.go:12.3,14.5 2 1`.
+fn is_coverage(head: &[u8]) -> bool {
+    let mut lines = head.split(|b| *b == b'\n').map(String::from_utf8_lossy);
+    let mode = lines.next().unwrap_or_default();
+    let block = lines.next().unwrap_or_default();
+    let is_block = block.rsplit_once(".go:").is_some_and(|(_, at)| {
+        let numbers: Vec<&str> = at.split(['.', ',', ' ']).collect();
+        numbers.len() == 6 && numbers.iter().all(|n| n.parse::<u32>().is_ok())
+    });
+    is_block && ["mode: set", "mode: count", "mode: atomic"].contains(&&*mode)
+}
+
+/// Whether a go.work in the directory `dir` of the workspace uses something outside, such as
+/// the provider's checkout. Nobody else could build a repository that has it, and the tests
+/// would not show that, since they are run without it.
+fn leads_out(go_work: &str, dir: &Path) -> bool {
+    let code = go_work.lines().map(|l| l.split("//").next().unwrap_or(l));
+    let mut words = code.flat_map(str::split_whitespace);
+    words.any(|word| {
+        let path = dir.join(word.trim_matches(['"', '`']));
+        let depth = path
+            .components()
+            .try_fold(0usize, |depth, part| match part {
+                Component::Normal(_) => Some(depth + 1),
+                Component::CurDir => Some(depth),
+                Component::ParentDir => depth.checked_sub(1),
+                Component::RootDir | Component::Prefix(_) => None,
+            });
+        depth.is_none()
+    })
 }
 
 /// What is in a workspace.
@@ -75,16 +133,37 @@ pub(crate) fn contents(workspace: &Path) -> io::Result<Contents> {
     Ok(found)
 }
 
-/// Deletes the junk that was not there at the beginning.
+/// Deletes the junk that was not there at the beginning. Of what Go leaves behind, that is
+/// only what cannot be meant for others: anything else that is new stays.
 pub(crate) fn remove_junk(workspace: &Path, before: &Contents) -> io::Result<()> {
     if !fs::symlink_metadata(workspace)?.is_dir() {
         return Err(io::Error::other("the workspace is no directory any more"));
     }
-    for path in contents(workspace)?.junk.difference(&before.junk) {
+    let now = contents(workspace)?;
+    for path in now.junk.difference(&before.junk) {
         if fs::symlink_metadata(path)?.is_dir() {
             fs::remove_dir_all(path)?;
         } else {
             fs::remove_file(path)?;
+        }
+    }
+    let is_new = |path: &str| now.paths.contains(path) && !before.paths.contains(path);
+    for relative in now.paths.iter().filter(|p| is_new(p)) {
+        let path = workspace.join(relative);
+        // What cannot be read stays, for git to complain about.
+        if is_go_output(&path).unwrap_or(false) {
+            fs::remove_file(&path)?;
+        }
+        let (dir, name) = relative.rsplit_once('/').unwrap_or(("", relative));
+        if name == "go.work" {
+            let text = fs::read_to_string(&path).unwrap_or_default();
+            if leads_out(&text, Path::new(dir)) {
+                fs::remove_file(&path)?;
+                let sum = format!("{relative}.sum");
+                if is_new(&sum) {
+                    fs::remove_file(workspace.join(sum))?;
+                }
+            }
         }
     }
     Ok(())
@@ -147,6 +226,55 @@ mod tests {
         assert_eq!(contents(dir.path()).unwrap().junk, before.junk);
         assert!(path(".git").exists() && path("sub/file").exists());
         assert!(!path("sub/.git").exists());
+    }
+
+    /// Whatever the names say. The programs themselves are made by the tests with an agent.
+    #[test]
+    fn knows_what_go_leaves_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |path: &str, content: &[u8]| {
+            let path = dir.path().join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        };
+        let program = b"\x7fELF...\xff Go buildinf:\x08\x02...";
+        let coverage = b"mode: set\nexample.com/x/y.go:3.24,5.2 1 0\n";
+        let outside = b"go 1.24\n\nuse (\n\t.\n\t../../fixture\n)\n";
+        let old: [(&str, &[u8]); 3] = [
+            ("old", program),
+            ("old.out", coverage),
+            ("go.work", b"use ../x"),
+        ];
+        for (path, content) in old {
+            write(path, content);
+        }
+        let before = contents(dir.path()).unwrap();
+        let junk: [(&str, &[u8]); 5] = [
+            ("main", program),
+            ("bin/main.exe", b"MZ...\xff Go buildinf:"),
+            ("c.txt", coverage),
+            ("op/go.work", outside),
+            ("op/go.work.sum", b"example.com/x v1.0.0 h1:x=\n"),
+        ];
+        let kept: [(&str, &[u8]); 7] = [
+            ("tool", b"\x7fELF from C"),
+            ("notes", b"\xff Go buildinf: is what programs contain"),
+            ("mode.yaml", b"mode: set\n"),
+            ("list", b"mode: set\nx.go:1\n"),
+            ("a/go.work", b"use (\n\t.\n\t./x/../y // not ../../z\n)\n"),
+            ("a/b/go.work", b"use ..\n"),
+            ("a/go.work.sum", b""),
+        ];
+        for (path, content) in junk.iter().chain(&kept) {
+            write(path, content);
+        }
+        remove_junk(dir.path(), &before).unwrap();
+        for (path, _) in junk {
+            assert!(!dir.path().join(path).exists(), "{path}");
+        }
+        for (path, _) in old.into_iter().chain(kept) {
+            assert!(dir.path().join(path).exists(), "{path}");
+        }
     }
 
     #[test]
