@@ -205,7 +205,9 @@ fn fits_the_packages(kit: &Path, tried: &Tried) -> Result<()> {
     // The directory is one that is gone by now, and the message would seem to be about that.
     let in_copy = |line: &str| -> Option<String> {
         let (said, dir) = line.rsplit_once(" in /")?;
-        let (_, dir) = dir.rsplit_once("/subject/")?;
+        // Its name has a mark at the end: subject-6e8412.
+        let (_, dir) = dir.rsplit_once("/subject-")?;
+        let (_, dir) = dir.split_once('/')?;
         Some(format!("{said} in {dir}"))
     };
     match clash.map(|line| in_copy(line).unwrap_or(line.into())) {

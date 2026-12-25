@@ -257,6 +257,10 @@ pub struct World {
     private: Option<PathBuf>,
     /// On top of the environment of the runner, and of that for the tests.
     env: BTreeMap<String, OsString>,
+    /// Where the module is in the consumer's checkout.
+    module: String,
+    /// Its tests change the checkout.
+    leaves_traces: bool,
 }
 
 impl World {
@@ -274,6 +278,8 @@ impl World {
             ask_alone: false,
             private: None,
             env: BTreeMap::from([("GOPROXY".into(), "off".into())]),
+            module: ".".into(),
+            leaves_traces: false,
         };
         std::fs::create_dir(world.provider()).unwrap();
         write(
@@ -302,6 +308,18 @@ impl World {
         let above = self.path("").as_os_str().len();
         assert!(above < length, "TMPDIR is too long for this test");
         self.private = Some(self.path(&"p".repeat(length - above)));
+        self
+    }
+
+    pub fn module_in(mut self, dir: &str) -> Self {
+        std::fs::remove_file(self.consumer().join("go.mod")).unwrap();
+        self.module = dir.into();
+        self
+    }
+
+    /// Nobody minds if there is something else in the checkout after a run.
+    pub fn leaves_traces(mut self) -> Self {
+        self.leaves_traces = true;
         self
     }
 
@@ -398,13 +416,13 @@ with zipfile.ZipFile(target, 'w') as z:
     }
 
     pub fn fetch(&self) -> Report {
-        self.start(Mode::Fetch, "on", ".")
+        self.start(Mode::Fetch, "on", &self.module)
     }
     pub fn list(&self) -> Report {
-        self.start(Mode::List, "on", ".")
+        self.start(Mode::List, "on", &self.module)
     }
     pub fn run(&self, old_path: &str) -> Report {
-        self.start(Mode::Run, old_path, ".")
+        self.start(Mode::Run, old_path, &self.module)
     }
 
     /// The ids of the tests, without the consumer's name.
@@ -418,7 +436,8 @@ with zipfile.ZipFile(target, 'w') as z:
 
     /// Runs the adapter for the module in `dir`, and sees that it changes no checkout.
     pub fn start(&self, mode: Mode, old_path: &str, dir: &str) -> Report {
-        let before = files(&self.consumer());
+        let changes = mode == Mode::Run && self.leaves_traces;
+        let before = (!changes).then(|| files(&self.consumer()));
         let fixture = match self.provider().is_dir() {
             true => self.provider(),
             false => self.consumer(),
@@ -458,7 +477,14 @@ with zipfile.ZipFile(target, 'w') as z:
         let mut stdin = child.stdin.take().unwrap();
         writeln!(stdin, "{TOKEN}").unwrap();
         let output = child.wait_with_output().unwrap();
-        assert_eq!(before, files(&self.consumer()), "the consumer was changed");
+        if let Some(before) = before {
+            assert_eq!(before, files(&self.consumer()), "the consumer was changed");
+        }
+        // That is what the adapter calls a directory that it needs beside the checkout for a while.
+        for entry in std::fs::read_dir(self.dir.path()).unwrap() {
+            let name = entry.unwrap().file_name().into_string().unwrap();
+            assert!(name.parse::<u64>().is_err(), "{name} was left");
+        }
         assert_eq!(provided, files(&fixture), "the provider was changed");
         // The go command keeps no accounts there either, which it would do after its end.
         let left: Vec<_> = files(&private).into_keys().collect();
@@ -466,7 +492,17 @@ with zipfile.ZipFile(target, 'w') as z:
             Mode::Fetch => &[],
             Mode::List | Mode::Run => &["home/.config/go/telemetry/mode"],
         };
-        assert_eq!(left, expected.iter().map(Path::new).collect::<Vec<_>>());
+        if !changes {
+            assert_eq!(left, expected.iter().map(Path::new).collect::<Vec<_>>());
+        } else {
+            // So that they can be removed.
+            let mut chmod = Command::new("chmod");
+            chmod
+                .args(["-R", "u+rwX"])
+                .arg(&private)
+                .arg(self.consumer());
+            assert!(chmod.status().unwrap().success());
+        }
 
         let mut report = Report {
             success: output.status.success(),

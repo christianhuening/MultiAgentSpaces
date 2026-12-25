@@ -1043,7 +1043,8 @@ fn a_trust_policy_of_another_space_is_told_apart() {
 }
 
 /// The rules of a hub are written once, by `mas init`. What a later version needs besides, such as
-/// that a merge actor may close its own problems, has to get there without starting anew.
+/// that a merge actor may close its own problems and take back its requests, has to get there without
+/// starting anew.
 #[test]
 fn a_hub_set_up_by_an_older_version_gets_the_new_permissions() {
     let g = Group::new();
@@ -1057,12 +1058,13 @@ fn a_hub_set_up_by_an_older_version_gets_the_new_permissions() {
     let rules = |config: &toml::Table| config["kernel"]["rules"].as_array().unwrap().clone();
     let is_new = |rule: &toml::Value| {
         let of = |field: &str| rule.get(field).map(ToString::to_string);
-        let is = |field: &str, value: &str| of(field).as_deref() == Some(value);
-        is("role", "\"merge-actor\"") && is("kind", "\"problem\"") && is("verbs", "[\"take\"]")
+        let of = ["role", "kind", "verbs"].map(|field| of(field).unwrap_or_default());
+        let kinds = ["\"problem\"", "\"verify-request\""];
+        of[0] == "\"merge-actor\"" && kinds.contains(&of[1].as_str()) && of[2] == "[\"take\"]"
     };
     let now = rules(&config());
     let new: Vec<_> = now.iter().filter(|rule| is_new(rule)).collect();
-    assert_eq!(new.len(), 1, "{now:?}");
+    assert_eq!(new.len(), 2, "{now:?}");
     // One of the group's own is kept.
     let mut old = config();
     let mut own = new[0].clone();

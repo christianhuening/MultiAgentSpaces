@@ -47,7 +47,11 @@ type source struct {
 	TestGoFiles, XTestGoFiles []string
 }
 
-// sources are the packages that match a pattern.
+// matchedNone is what the go command says if a pattern has no package.
+const matchedNone = "matched no packages"
+
+// sources are the packages that match a pattern. If there are none, that is not an error either, as
+// long as it is the go command that says so.
 func (s *suite) sources(pattern string) (found []source, err error) {
 	flags, err := s.buildFlags(s.off)
 	if err != nil {
@@ -71,6 +75,9 @@ func (s *suite) sources(pattern string) (found []source, err error) {
 	for decoder := json.NewDecoder(bytes.NewReader(out)); ; {
 		var one source
 		if err := decoder.Decode(&one); errors.Is(err, io.EOF) {
+			if len(found) == 0 && !strings.Contains(said, matchedNone) {
+				return nil, fmt.Errorf("go list tells nothing of %s", pattern)
+			}
 			return found, nil
 		} else if err != nil {
 			return nil, fmt.Errorf("go list: %w", err)
@@ -87,6 +94,11 @@ func (s *suite) discover() (packs []*pack, err error) {
 		return nil, err
 	}
 	s.dirs, s.tested, s.untested = map[string]string{}, []string{"./..."}, nil
+	if len(all) == 0 {
+		s.tested = nil
+		fmt.Fprintln(s.log, "There is no Go package here that go.mod belongs to, so there is nothing "+
+			"to test, or to compile, until somebody adds one.")
+	}
 	for _, one := range all {
 		s.dirs[one.ImportPath] = one.Dir
 	}

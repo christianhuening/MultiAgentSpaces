@@ -3,7 +3,9 @@
 
 mod common;
 
-use std::time::Duration;
+use std::fs::{File, Permissions};
+use std::os::unix::fs::PermissionsExt;
+use std::time::{Duration, SystemTime};
 
 use common::{adapter, write, Adapter, Report, World};
 use mas_go::{Answer, NOT_ALONE, OWN_GO_MOD, TESTS_NOT_ALONE};
@@ -195,7 +197,23 @@ async fn an_adapted_branch_must_pass_its_own_tests() {
     off.is(OWN_GO_MOD, "passed");
     assert_eq!(counted(&world), [1, 1]);
 
+    // A replace decides, whatever is required.
+    let pin = |to: &str| world.go(&["mod", "edit", &format!("-replace=example.com/prov={to}")]);
+    pin("example.com/prov@v1.0.0");
     world.go(&["get", "example.com/prov@v1.1.0"]);
+    let on = world.run("on");
+    on.is(OWN_GO_MOD, "failed");
+    let why = on.why(OWN_GO_MOD);
+    for said in [
+        "but not with example.com/prov v1.0.0, which go.mod names:\n",
+        "\ngo.mod requires example.com/prov v1.1.0, but its line \"replace example.com/prov => \
+         example.com/prov v1.0.0\" is in the way.\n",
+    ] {
+        assert!(why.contains(said), "{said}\n{why}");
+    }
+    assert!(!why.contains("has to require"), "{why}");
+    world.go(&["mod", "edit", "-dropreplace=example.com/prov"]);
+    world.go(&["mod", "tidy"]);
     assert!(world.fetch().done);
     world.run("on").all("passed");
 
@@ -207,6 +225,192 @@ async fn an_adapted_branch_must_pass_its_own_tests() {
     let on = world.run("on");
     on.is(OWN_GO_MOD, "failed");
     assert!(on.why(OWN_GO_MOD).contains("the amount is 0"), "{on}");
+}
+
+/// It looks whether everything is as in a new clone, and leaves nothing like that.
+const TRACES: &str = r#"
+-- link --
+-- notes/seed.txt --
+0
+-- notes/gone.txt --
+-- svc/go.mod --
+module example.com/cons
+
+go 1.24
+
+require example.com/prov v1.0.0
+-- svc/bill/data/seed.txt --
+0
+-- svc/bill/data/gone.txt --
+-- svc/bill/bill_test.go --
+package bill
+
+import (
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"syscall"
+	"testing"
+	"time"
+
+	"example.com/prov"
+)
+
+func TestTraces(t *testing.T) {
+	prov.Get()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Error(err)
+		}
+	}
+	count, err := os.OpenFile(os.Getenv("COUNT"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	must(err)
+	count.WriteString("TestAmount\n")
+	count.Close()
+
+	// Somebody writes on after the tests have ended.
+	here, err := filepath.Abs(".")
+	must(err)
+	for _, name := range []string{"late.txt", here + "/later.txt"} {
+		if _, err := os.Lstat(name); err == nil {
+			t.Error(name + " is there")
+		}
+		writes := exec.Command("sh", "-c", "for i in $(seq 1000); do echo x > '"+name+"'; sleep 0.01; done")
+		must(writes.Start())
+	}
+
+	info, err := os.Stat("data")
+	must(err)
+	if info.Mode().Perm() != 0o555 {
+		t.Error("data has another mode: ", info.Mode())
+	}
+	must(os.Chmod("data", 0o700))
+	for _, dir := range []string{"data", "../../notes"} {
+		seed := filepath.Join(dir, "seed.txt")
+		text, err := os.ReadFile(seed)
+		must(err)
+		if string(text) != "0\n" {
+			t.Errorf("%s has %q", seed, text)
+		}
+		// Nobody can tell that by its size and time.
+		info, err := os.Stat(seed)
+		must(err)
+		if age := time.Since(info.ModTime()); age < time.Hour {
+			t.Errorf("%s was changed %s ago", seed, age)
+		}
+		must(os.WriteFile(seed, []byte("1\n"), 0o600))
+		must(os.Chtimes(seed, info.ModTime(), info.ModTime()))
+		must(os.Remove(filepath.Join(dir, "gone.txt")))
+	}
+	leadsTo, err := os.Readlink("../../link")
+	must(err)
+	if leadsTo != "notes" {
+		t.Error("the link leads to " + leadsTo)
+	}
+	must(os.Remove("../../link"))
+	must(os.Symlink("nowhere", "../../link"))
+
+	must(os.MkdirAll("made/below", 0o700))
+	db, err := os.OpenFile("made/below/test.db", os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o400)
+	must(err)
+	db.Close()
+	must(os.Chmod("made/below", 0o500))
+	must(os.Chmod("made", 0o500))
+	must(syscall.Mkfifo("fifo", 0o600))
+	l, err := net.Listen("unix", "socket")
+	must(err)
+	if err == nil {
+		l.(*net.UnixListener).SetUnlinkOnClose(false)
+		l.Close()
+	}
+	home, err := os.UserHomeDir()
+	must(err)
+	for _, dir := range []string{home, os.TempDir(), os.Getenv("GOTMPDIR")} {
+		state := filepath.Join(dir, "state")
+		must(os.Mkdir(state, 0o700))
+		must(os.WriteFile(filepath.Join(state, "a"), nil, 0o400))
+		must(os.Chmod(state, 0o500))
+	}
+	must(os.Chmod(home, 0o500))
+}
+"#;
+
+/// In a new clone of the branch such tests pass, and one run more is nobody else's concern.
+#[tokio::test]
+async fn the_second_run_begins_like_the_first() {
+    let Some(adapter) = adapter().await else {
+        return;
+    };
+    let world = World::new(adapter, TRACES, PROVIDER).with_proxy();
+    let version =
+        "-- go.mod --\nmodule example.com/prov\n\ngo 1.24\n-- get.go --\npackage prov\n\n\
+                   func Get() string { return \"\" }\n";
+    world.publish("example.com/prov", "v1.0.0", version);
+    let (count, temp) = (world.path("count"), world.path("tmp"));
+    std::fs::create_dir(&temp).unwrap();
+    let mut world = world
+        .module_in("svc")
+        .leaves_traces()
+        .env("COUNT", count)
+        .env("TMPDIR", &temp);
+    world.go(&["-C", "svc", "mod", "tidy"]);
+    let link = world.consumer().join("link");
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink("notes", &link).unwrap();
+    let old = SystemTime::now() - Duration::from_secs(100_000);
+    for seed in ["svc/bill/data/seed.txt", "notes/seed.txt"] {
+        let file = File::options()
+            .append(true)
+            .open(world.consumer().join(seed));
+        file.unwrap().set_modified(old).unwrap();
+    }
+    let data = world.consumer().join("svc/bill/data");
+    let mode = |mode| std::fs::set_permissions(&data, Permissions::from_mode(mode));
+    mode(0o555).unwrap();
+    world.is_the_base();
+    let on = world.run("on");
+    on.all("passed");
+    on.is(OWN_GO_MOD, "passed");
+    assert_eq!(counted(&world)[0], 2, "{on}");
+    // Whoever looks afterwards whether the tests have changed something sees that.
+    let seed = std::fs::read_to_string(data.join("seed.txt")).unwrap();
+    assert_eq!(seed, "1\n");
+}
+
+/// The runner sees to it that no test is changed while others run. A second run must not hide it.
+#[tokio::test]
+async fn changed_tests_are_still_changed_after_the_second_run() {
+    let Some(adapter) = adapter().await else {
+        return;
+    };
+    let mut world = world(adapter).leaves_traces();
+    world.is_the_base();
+    let golden = world.consumer().join("bill/testdata/golden");
+    let other = world.consumer().join("bill/other");
+    for (run, expected) in [(1, "x"), (2, "x"), (3, "0")] {
+        std::fs::create_dir_all(golden.parent().unwrap()).unwrap();
+        for file in [&golden, &other] {
+            std::fs::write(file, "0").unwrap();
+        }
+        counted(&world);
+        write(
+            &world.consumer(),
+            &format!(
+                "-- bill/a_test.go --\npackage bill\n\nimport (\n\t\"os\"\n\t\"strings\"\n\
+                 \t\"testing\"\n)\n\nfunc TestChanges(t *testing.T) {{\n\tcount(t)\n\
+                 \ttext, _ := os.ReadFile(os.Getenv(\"COUNT\"))\n\
+                 \tif strings.Count(string(text), \"TestChanges\") == {run} {{\n\
+                 \t\tos.WriteFile(\"testdata/golden\", []byte(\"x\"), 0o600)\n\t}}\n\
+                 \tos.WriteFile(\"other\", []byte(\"x\"), 0o600)\n}}\n"
+            ),
+        );
+        world.run("on").all("passed");
+        assert_eq!(counted(&world)[0], 2);
+        assert_eq!(std::fs::read_to_string(&golden).unwrap(), expected, "{run}");
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "x");
+    }
 }
 
 /// It is about what go.mod names, not about tests that fail anyway, and not about realms of which
@@ -320,7 +524,9 @@ fn run_out_of_time(adapter: &'static Adapter, adapted: bool) -> Report {
             adapt(&world);
         }
         let on = world.limit(Duration::from_secs(seconds)).run("on");
-        if on.done || seconds >= 80 {
+        // On a busy machine there may have been no time for the quick one either.
+        let is_quick = !adapted || on.log.contains("FAILED go build -mod=readonly");
+        if on.done && is_quick || seconds >= 80 {
             // What was found out before counts.
             assert!(on.done && !on.timeout, "{on}");
             on.is("/bill.TestAmount", "passed");

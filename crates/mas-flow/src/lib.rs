@@ -43,6 +43,10 @@
 //! withdraws the dependency is let go: its obligation is withdrawn with its task, unless it is
 //! proven already or a patch is being judged.
 //!
+//! A realm that declares a contract, for the first time or again, after the removal for a change
+//! has merged has no part in that change: it gets neither an obligation nor its former one, and
+//! the next change is its first.
+//!
 //! What does not count triggers nothing and blocks nothing beyond that, and is listed in
 //! [`Tick::unverified`] and [`Status::unverified`].
 //!
@@ -57,9 +61,9 @@
 //!
 //! - Those in charge of an obligation only replace it, by a successor in the same step, and
 //!   by one for a later change only after the removal has merged; it is withdrawn only when
-//!   the consumer has withdrawn its dependency. If somebody else took it, the merge actor of the
-//!   provider still waits for that consumer: it goes by the dependencies in force and demands
-//!   a signed merge record for each.
+//!   the consumer has withdrawn its dependency, or the change is finished. If somebody else took
+//!   it, the merge actor of the provider still waits for that consumer: it goes by the
+//!   dependencies in force and demands a signed merge record for each.
 //! - Tuple ids only grow. If the newest dependency on the contract in a scan has id `n`,
 //!   then `absent(dependency{contract, id > n})` says that no dependency has been added
 //!   since.

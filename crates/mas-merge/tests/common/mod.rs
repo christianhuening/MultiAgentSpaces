@@ -17,8 +17,8 @@ use mas_vocab::kinds::{
     TaskBrief, TestKit, VerifyRequest,
 };
 use mas_vocab::{
-    out_kind, scan_kind, transition, BlobStore, CommitId, FsBlobStore, Git, Kind, KitSelector,
-    StepExt, Typed, DEFAULT_SPACE as DEV,
+    out_kind, scan_kind, transition, BlobStore, CommitId, Framework, FsBlobStore, Git, Kind,
+    KitSelector, StepExt, Typed, DEFAULT_SPACE as DEV,
 };
 use tempfile::TempDir;
 use tokio::task::JoinHandle;
@@ -539,14 +539,21 @@ pub fn crash_at(actor: Actor, at: Checkpoint) -> Actor {
     actor.with_checkpoints(move |c| if c == at { Break(()) } else { Continue(()) })
 }
 
+/// The list of tests of a realm in Go, see [`own_tests`].
+pub const IN_GO: &str = "in go";
+
 /// A realm's own tests as the runner publishes them. One test is only on this list.
 pub fn own_tests(world: &DemoWorld, realm: &str, list: &str) -> TestKit {
+    let framework = match list {
+        IN_GO => Framework::GoTest,
+        _ => Framework::PythonUnittest,
+    };
     let manifest = KitManifest {
         name: format!("pre-existing:{realm}"),
         role: "pre-existing".into(),
         oracle: OracleClass::PreExisting,
         realm: None,
-        framework: "python-unittest".into(),
+        framework: framework.name().into(),
         test_dir: "tests".into(),
         tree_digest: Digest::of_bytes(realm),
         declared_tests: ["a", "b", &format!("only_{list}")]

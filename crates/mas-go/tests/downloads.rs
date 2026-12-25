@@ -6,9 +6,13 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::path::Path;
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use common::{adapter, write, World};
-use mas_go::{Absence, Answer, Missing, COMPILES, NOT_DOWNLOADED, OWN_GO_MOD, TESTS_COMPILE};
+use mas_go::{Absence, Answer, Missing, Mode, COMPILES, NOT_DOWNLOADED, OWN_GO_MOD, TESTS_COMPILE};
+
+/// Half of it is kept for telling what is missing.
+const LIMIT: Duration = Duration::from_secs(12);
 
 const DEP: &str = "-- go.mod --\nmodule example.com/dep\n-- dep.go --\npackage dep\n";
 
@@ -203,6 +207,132 @@ async fn a_repository_without_the_version_is_told_from_one_that_nobody_may_read(
     requiring_what_is_there(&world, module, "v1.0.0");
     assert_eq!(world.fetch().missing, []);
     world.run("on").all("passed");
+}
+
+/// Whoever waits in vain has to know for what. Nobody says so when they are ended.
+#[tokio::test]
+async fn what_did_not_come_in_time_is_named() {
+    let Some(adapter) = adapter().await else {
+        return;
+    };
+    let hang = || loop {
+        std::thread::sleep(Duration::from_secs(60));
+    };
+    let late = |world: &World, module: &str| {
+        let begun = Instant::now();
+        let report = world.fetch();
+        assert!(begun.elapsed() < LIMIT, "{report}");
+        assert!(
+            report.timeout && !report.done && !report.success,
+            "{report}"
+        );
+        let missing = Missing {
+            module: module.into(),
+            version: "v1.9.0".into(),
+            reason: Some(Absence::Unavailable),
+        };
+        assert_eq!(report.missing, [(None, vec![missing])], "{report}");
+        let said =
+            format!("Downloading modules was not done after 6s. Still missing: {module} v1.9.0\n");
+        assert!(report.log.contains(&said), "{report}");
+        report
+    };
+    let world = World::new(adapter, &requiring("example.com/dep", "v1.9.0", ""), "")
+        .with_proxy()
+        .limit(LIMIT)
+        .env("GOPROXY", proxy(move |_| hang()));
+    late(&world, "example.com/dep");
+    // Then nobody says whether there is another version.
+    let world = world.env(
+        "GOPROXY",
+        proxy(move |path| match path.contains("v1.9.0") {
+            true => (404, "not found".into()),
+            false => hang(),
+        }),
+    );
+    late(&world, "example.com/dep");
+
+    // It is the same with a host of private modules, which are not looked up by way of a proxy.
+    let module = "github.com/acme/dep";
+    write(&world.consumer(), &requiring(module, "v1.9.0", ""));
+    let config = world.path("gitconfig");
+    let instead = format!(
+        "[url \"{}/\"]\n\tinsteadOf = https://github.com/\n",
+        proxy(move |_| hang())
+    );
+    std::fs::write(&config, instead).unwrap();
+    let world = world
+        .env("GOPRIVATE", "github.com/acme")
+        .env("GIT_CONFIG_GLOBAL", &config)
+        .env("GIT_ALLOW_PROTOCOL", "http:https")
+        .env("no_proxy", "127.0.0.1");
+    late(&world, module);
+}
+
+/// No access to a host helps then, as nobody publishes such a module by itself.
+#[tokio::test]
+async fn a_module_of_the_workspace_that_cannot_be_had_is_no_matter_of_access() {
+    let Some(adapter) = adapter().await else {
+        return;
+    };
+    let files = "-- go.work --\ngo 1.24\n\nuse (\n\t./svc\n\t./api\n)\n\
+        -- api/go.mod --\nmodule example.com/api\n\ngo 1.24\n-- api/a.go --\npackage api\n\
+        -- svc/go.mod --\nmodule example.com/cons\n\ngo 1.24\n\nrequire example.com/api v0.1.0\n\
+        -- svc/a.go --\npackage cons\n\nimport _ \"example.com/api\"\n";
+    let hint = "go.work is not used here, as others who use this module have none. go.mod needs a \
+                line \"replace example.com/api => ../api\"";
+    let sums = "-- svc/go.sum --\n\
+        example.com/api v0.1.0 h1:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=\n\
+        example.com/api v0.1.0/go.mod h1:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=\n";
+    // Nobody listens there.
+    let world = World::alone(adapter, files).env("GOPROXY", "http://127.0.0.1:1");
+    let says = |world: &World| {
+        let log = world.start(Mode::Fetch, "on", "svc").log;
+        let lines: Vec<_> = log.lines().filter(|line| *line == hint).collect();
+        assert_eq!(lines.len(), 1, "{log}");
+        log
+    };
+    says(&world);
+    write(&world.consumer(), sums);
+    says(&world);
+    let listed = world.start(Mode::List, "on", "svc");
+    listed.broke_off("could not be downloaded");
+    let (before, _) = listed
+        .log
+        .split_once("whoever runs this needs access")
+        .unwrap();
+    assert!(
+        before.ends_with(&format!("{hint}. If it is another module: ")),
+        "{before}"
+    );
+    // It need not be required.
+    write(
+        &world.consumer(),
+        "-- svc/go.mod --\nmodule example.com/cons\n\ngo 1.24\n",
+    );
+    says(&world);
+    // Nor does it matter whether anybody answers.
+    write(&world.consumer(), files);
+    let world = world.limit(LIMIT).env(
+        "GOPROXY",
+        proxy(|_| loop {
+            std::thread::sleep(Duration::from_secs(60));
+        }),
+    );
+    let log = says(&world);
+    assert!(
+        log.contains("Still missing: example.com/api v0.1.0"),
+        "{log}"
+    );
+
+    // It has nothing to do with what cannot be had otherwise.
+    let world =
+        World::alone(adapter, &files.replace("\t./api\n", "")).env("GOPROXY", "http://127.0.0.1:1");
+    let log = world.start(Mode::Fetch, "on", "svc").log;
+    assert!(
+        log.contains("example.com/api") && !log.contains("go.work"),
+        "{log}"
+    );
 }
 
 const CONSUMER: &str = "-- go.mod --\nmodule example.com/cons\n\ngo 1.24\n\n\

@@ -7,7 +7,7 @@ use mas_core::{Space, Step};
 use mas_demo::{names, CONTRACT};
 use mas_flow::{FlowConfig, Rules};
 use mas_merge::{MergeConfig, Next, Outcome};
-use mas_trust::{Phase, TestExecution, TestResult};
+use mas_trust::{Phase, TaskRole, TestExecution, TestResult};
 use mas_vocab::kinds::{Dependency, IssueState, Obligation, ObligationState, Problem, Rejection};
 use mas_vocab::{holds_back, transition, BlobStore, Kind};
 use tokio_util::sync::CancellationToken;
@@ -117,6 +117,81 @@ async fn a_patch_where_nothing_was_to_adapt_costs_no_round() {
     }
 }
 
+/// While the owner is still to look at it, something else can use up the round. It is the same
+/// cause all the same, and one problem.
+#[tokio::test]
+async fn that_nothing_is_to_adapt_is_one_problem_in_all_rounds() {
+    let b = Bench::expanded().await;
+    let runner = b.runner(|r| match r.phase {
+        Phase::Control => all_passed(),
+        _ => Answer::Silence,
+    });
+    b.offer("bob", "b", PATCH).await;
+    rejected(one(&b.actor("b")).await, "nothing-to-adapt");
+    let problem = b.problems().await.remove(0);
+    let first = b.tasks("b").await.remove(0);
+
+    b.offer("bob", "b", "tests/test_stock_report.py").await;
+    let outcome = one(&b.actor("b")).await;
+    assert_eq!(next(&outcome), Next::Reopened { round: 2 });
+    let second = b.tasks("b").await.remove(0);
+    let verifier = b.verifier().await;
+    for task in [&first, &second] {
+        assert!(holds_back(&problem, task, "bob", Some(&verifier)));
+    }
+
+    b.offer("bob", "b", PATCH).await;
+    let detail = rejected(one(&b.actor("b")).await, "nothing-to-adapt");
+    let open = b.problems().await;
+    assert_eq!(open.len(), 1, "{open:?}");
+    assert_eq!(open[0].id(), problem.id());
+    assert!(detail.contains(&problem.key), "{detail}");
+    drop(runner);
+
+    close_by(&b, "bob", &problem).await;
+    let _runner = b.runner(truth);
+    b.offer("bob", "b", PATCH).await;
+    b.expect_merge("b").await;
+}
+
+/// Nothing leaves out what the provider has forgotten to leave out. Its first patch is mended by
+/// another one for the same change, and then the consumer has something to adapt.
+#[tokio::test]
+async fn the_provider_may_be_why_nothing_is_to_adapt() {
+    let b = Bench::expanded().await;
+    let forgetful = b.head("a").await.to_string();
+    let provider = forgetful.clone();
+    let _runner = b.runner(move |r| {
+        let commit = r.fixture.as_ref().map(|f| f.commit.clone());
+        match r.phase {
+            Phase::Control if commit.as_ref() == Some(&provider) => all_passed(),
+            _ => truth(r),
+        }
+    });
+    b.offer("bob", "b", PATCH).await;
+    rejected(one(&b.actor("b")).await, "nothing-to-adapt");
+    let problem = b.problems().await.remove(0);
+    for part in [
+        "\"alice\"",
+        &forgetful,
+        "MAS_OLD_PATH=off",
+        mas_go::OLD_PATH_OFF_TAG,
+    ] {
+        assert!(problem.text.contains(part), "{part}: {}", problem.text);
+    }
+    // First whether it uses that at all, then whether a test shows it.
+    let at = |part: &str| problem.text.find(part).expect(part);
+    let order = [at("--withdraw"), at("fails without"), at("MAS_OLD_PATH")];
+    assert!(order.is_sorted(), "{}", problem.text);
+
+    b.task("a", TaskRole::Expand, None).await;
+    b.offer("alice", "a", "inventory_api/mended.py").await;
+    assert!(matches!(one(&b.actor("a")).await, Outcome::Merged { .. }));
+    close_by(&b, "bob", &problem).await;
+    b.offer("bob", "b", PATCH).await;
+    b.expect_merge("b").await;
+}
+
 /// Only the tests keep the realm from compiling without the old behaviour, or its code does as
 /// well. What the patch does with the old behaviour there says nothing about that.
 #[tokio::test]
@@ -203,44 +278,6 @@ async fn what_does_not_compile_is_told_to_the_next_round() {
     assert!(detail.contains("e.Cents undefined"), "{detail}");
     assert!(detail.contains(SUM), "{detail}");
     assert!(b.all::<Problem>().await.is_empty());
-}
-
-/// Why a patch does not fit its own go.mod is in no test's name, and whoever reads the rejection, or
-/// the problem after the last round, may not think of fetching the log.
-#[tokio::test]
-async fn what_is_wrong_with_go_mod_is_in_the_rejection() {
-    const OWN: &str = mas_go::OWN_GO_MOD;
-    let lacks = "example.com/dep v1.9.9: the version does not exist";
-    let old = "a/a.go:3:1: p.Amount undefined";
-    let sum = "TestSum fails with v1.0.0";
-    let logs = [
-        (
-            format!("FAILED {OWN}\n{lacks}. It has not turned up.\n"),
-            lacks,
-        ),
-        (format!("{}{old}\nmore\n", mas_go::NOT_ALONE), old),
-        (format!("{}\n{sum}\n", mas_go::TESTS_NOT_ALONE), sum),
-    ];
-    for (log, says) in logs {
-        let b = Bench::expanded().await;
-        let base = b.head("b").await;
-        // What a test prints may look like it, and is not what is meant if that did not fail.
-        let log = format!("== run 1 of 1: 4 passed, 1 failed, 0 skipped\nother\n{log}");
-        let log = b.world.blobs().put(log.as_bytes()).await.unwrap();
-        let _runner = b.runner_with_log(log, move |r| match r.phase {
-            Phase::Control => ran(&[], &[COMPILES, TESTS_COMPILE, SUM]),
-            _ if r.subject == base => all_passed(),
-            Phase::Green => ran(&[COMPILES, TESTS_COMPILE, SUM], &[OWN]),
-            _ => ran(&[COMPILES, TESTS_COMPILE], &[SUM]),
-        });
-        b.offer("bob", "b", PATCH).await;
-        let detail = rejected(
-            one(&b.actor("b")).await,
-            mas_merge::reason::POLICY_UNSATISFIED,
-        );
-        assert_eq!(detail.matches(says).count(), 1, "{detail}");
-        assert!(!detail.contains("other"), "{detail}");
-    }
 }
 
 /// Fails these tests with the patch, in both runs with it.

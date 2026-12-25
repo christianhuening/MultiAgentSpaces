@@ -103,16 +103,6 @@ func checked(switches []string) (int, error) {
 		return 0, err
 	}
 	defer remove(temp)
-	accounts := filepath.Join(temp, "home", filepath.FromSlash(".config/go/telemetry"))
-	for _, dir := range []string{accounts, filepath.Join(temp, "tmp")} {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			return 0, err
-		}
-	}
-	// The go command keeps no accounts of its use there, which it would do after its end.
-	if err := os.WriteFile(filepath.Join(accounts, "mode"), []byte("off"), 0o600); err != nil {
-		return 0, err
-	}
 	above := filepath.Dir(dir)
 	// The worker reads it if its agent has changed nothing (USES_GONE).
 	gone := filepath.Join(dir, "uses-gone")
@@ -154,6 +144,38 @@ type checking struct {
 	base    string
 	noBase  error
 	hasBase bool
+	// before is a copy of the workspace, if there will be several runs.
+	before *copied
+}
+
+// renew makes new directories for the tests, as each run of a runner has them.
+func (c *checking) renew() error {
+	home, tmp := filepath.Join(c.temp, "home"), filepath.Join(c.temp, "tmp")
+	remove(home)
+	remove(tmp)
+	return errors.Join(noAccounts(home), os.Mkdir(tmp, 0o700))
+}
+
+// changed is what has changed in the workspace since the beginning. It can be the tests that have done
+// that, or the agent.
+func (c *checking) changed() ([]string, error) {
+	if c.before == nil {
+		return nil, nil
+	}
+	return c.before.changes(c.workspace)
+}
+
+// place is a checkout with what the workspace had at the beginning: the workspace itself as long as
+// nothing has changed there. A runner has a new one for each run, too.
+func (c *checking) place() (string, error) {
+	if changed, err := c.changed(); err != nil || len(changed) == 0 {
+		return c.workspace, err
+	}
+	dir, err := newDir(c.temp)
+	if err == nil {
+		_, err = copyOf(untilStopped, c.before.dir, dir, false)
+	}
+	return dir, err
 }
 
 func (c *checking) testEnv() (env []string) {
@@ -167,28 +189,28 @@ func (c *checking) testEnv() (env []string) {
 // the environment of whoever this runs for: it has the way to their clusters and accounts. Only
 // what downloads modules needs that.
 func (c *checking) suite(root, old string, log io.Writer) suite {
+	provider := c.provider
+	if c.workspace == provider {
+		provider = root
+	}
 	private := []string{"GOCACHE=" + c.Cache, "GOMODCACHE=" + c.Modules}
 	temp := "TMPDIR=" + filepath.Join(c.temp, "tmp")
-	s := suite{
+	return suite{
 		options:  options{settings: c.settings, OwnModules: c.OwnModules},
 		command:  c.Go,
 		root:     root,
 		module:   filepath.Join(root, c.Module),
-		provider: c.provider,
+		provider: provider,
 		off:      old == "off",
 		limit:    time.Duration(c.Seconds) * time.Second,
 		temp:     c.temp,
 		env: slices.Concat([]string{temp}, c.testEnv(), private, []string{
 			"HOME=" + filepath.Join(c.temp, "home"), "PATH=" + c.Path,
-			"MAS_FIXTURE_DIR=" + c.provider, "MAS_OLD_PATH=" + old,
+			"MAS_FIXTURE_DIR=" + provider, "MAS_OLD_PATH=" + old,
 		}),
 		online: slices.Concat(os.Environ(), []string{temp}, private),
 		log:    log,
 	}
-	if c.workspace == c.provider {
-		s.provider = root
-	}
-	return s
 }
 
 func (c *checking) run(switches []string) (int, error) {
@@ -197,15 +219,31 @@ func (c *checking) run(switches []string) (int, error) {
 	if err != nil {
 		before = nil // There was none.
 	}
+	if len(switches) > 1 || c.workspace != c.provider {
+		dir, err := newDir(c.temp)
+		if err == nil {
+			c.before, err = copyOf(untilStopped, c.workspace, dir, true)
+		}
+		if err != nil {
+			return someFailed, fmt.Errorf("the workspace cannot be copied: %w", err)
+		}
+	}
 	bad, tested := false, 0
 	// did is what the tests did with the old behaviour, if that was looked at.
 	var did *ran
 	for at, old := range switches {
 		fmt.Printf("== tests with MAS_OLD_PATH=%s\n", old)
 		r := &textReport{counts: map[string]int{}}
-		said, err := c.fetch(c.suite(c.workspace, old, nil))
+		if err := c.renew(); err != nil {
+			return someFailed, err
+		}
+		root, err := c.place()
+		var said []byte
 		if err == nil {
-			s := c.suite(c.workspace, old, os.Stdout)
+			said, err = c.fetch(c.suite(root, old, nil))
+		}
+		if err == nil {
+			s := c.suite(root, old, os.Stdout)
 			s.before, s.usedBefore = before, func() (string, error) { return c.usedBefore(old) }
 			s.ran = &ran{}
 			if err = s.judge(false, r); err == nil && old == "on" {
@@ -244,6 +282,15 @@ func (c *checking) run(switches []string) (int, error) {
 		}
 		bad = bad || err != nil || r.counts[failed] > 0
 		tested += r.counts[passed]
+	}
+	if changed, err := c.changed(); err == nil && len(changed) > 0 {
+		const most = 5
+		names := strings.Join(changed[:min(most, len(changed))], ", ")
+		if more := len(changed) - most; more > 0 {
+			names += fmt.Sprintf(" and %d more", more)
+		}
+		fmt.Printf("In your workspace this has changed while the tests ran: %s. If it is they that did "+
+			"it, undo it before you run them again: a runner begins with a new checkout.\n", names)
 	}
 	switch {
 	case bad:
@@ -284,11 +331,15 @@ func (c *checking) checkAlone(r *textReport, did *ran) ([]byte, error) {
 	if c.workspace == c.provider {
 		return nil, nil
 	}
-	now, said, err := c.alone(c.workspace)
+	root, err := c.place()
+	if err != nil {
+		return nil, err
+	}
+	now, said, err := c.alone(root)
 	if err != nil {
 		return said, err
 	}
-	s := c.suite(c.workspace, "on", os.Stdout)
+	s := c.suite(root, "on", os.Stdout)
 	var tests string
 	failing := func(s *suite) error {
 		if did == nil {

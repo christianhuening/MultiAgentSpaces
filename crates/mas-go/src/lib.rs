@@ -31,8 +31,10 @@
 //!   does if one of the other modes says so, too. There `test` is what cannot be told for lack of
 //!   them. If that is [`OWN_GO_MOD`], there is no result for it, and the report is complete otherwise.
 //!   In any other case nothing follows, not even `done`; there may have been no `discovered` before.
-//!   The list is empty if nobody knows which modules it is about.
-//! - `timeout` says that there is no time left. Nothing follows.
+//!   The list is empty if nobody knows which modules it is about. If a `go.mod` asks for a newer Go
+//!   than there is, it is in the list as the module [`GO`].
+//! - `timeout` says that there is no time left. Nothing follows. In [`Mode::Fetch`] there is a
+//!   `missing` before it for each version that had not come by then, as far as anybody knows.
 //! - `done` is at the end of a complete report.
 //!
 //! For [`Mode::List`] there are also these, between `discovered` and `done`:
@@ -72,7 +74,8 @@ pub const OLD_PATH_OFF_TAG: &str = "mas_old_path_off";
 /// Id of the test that all packages compile, without their tests.
 pub const COMPILES: &str = "go build ./...";
 /// Id of the test that all tests compile, too, and that `go vet` has no objection, as far as
-/// `go test` asks it. A package that does not compile itself fails both.
+/// `go test` asks it. A package that does not compile itself fails both. While a module has no
+/// package at all, this is no test of it, and [`COMPILES`] passes.
 pub const TESTS_COMPILE: &str = "go vet ./...";
 /// How the id of the test begins that the provider's checkout is what is used of it. The paths of
 /// the modules that this is about follow, sorted and separated by `", "`. If the code of the module
@@ -86,13 +89,16 @@ pub const FOR_NOTHING: &str = " (not used)";
 /// Id of the test that everything compiles with the versions `go.mod` names itself, that is
 /// without the provider's checkout, as it will for everybody else. With the provider's old
 /// behaviour, it is also about the tests that use the provider and have passed: they must not fail
-/// without the checkout, nor go on without end. It is in no listing, as only a machine that has
+/// without the checkout, nor go on without end. For that they run again, with the checkout under test
+/// as it was before, a new home directory and new ones for temporary files. It is in no listing, as only a machine that has
 /// these versions can tell: a run has it if [`OwnGoMod::Compare`] says so.
 pub const OWN_GO_MOD: &str = "go build -mod=readonly ./...";
 /// What the log says before the reason why [`OWN_GO_MOD`] failed.
 pub const NOT_ALONE: &str = "It does not build with its own go.mod: ";
 /// The same if it is built, but tests fail that pass with the provider's checkout.
 pub const TESTS_NOT_ALONE: &str = "Its tests do not pass with its own go.mod: ";
+/// What [`Missing::module`] has if it is Go itself that is too old here. No module can be called that.
+pub const GO: &str = "go";
 /// What the log, or [`Alone::text`], says of a module that is not on this machine.
 pub const NOT_DOWNLOADED: &str = "could not be downloaded";
 /// What a message says of a package that is imported although `go.mod` names no module that has
@@ -112,7 +118,7 @@ pub const CHECK: &str = "check/run";
 /// `uses_gone` of the adapter. After the next run without such tests it is not there any more.
 pub const USES_GONE: &str = "check/uses-gone";
 
-const SOURCES: [(&str, &str); 12] = [
+const SOURCES: [(&str, &str); 13] = [
     ("go.mod", include_str!("../driver/go.mod")),
     ("main.go", include_str!("../driver/main.go")),
     ("suite.go", include_str!("../driver/suite.go")),
@@ -120,6 +126,7 @@ const SOURCES: [(&str, &str); 12] = [
     ("gone.go", include_str!("../driver/gone.go")),
     ("modules.go", include_str!("../driver/modules.go")),
     ("own.go", include_str!("../driver/own.go")),
+    ("again.go", include_str!("../driver/again.go")),
     ("listing.go", include_str!("../driver/listing.go")),
     ("build.go", include_str!("../driver/build.go")),
     ("results.go", include_str!("../driver/results.go")),
@@ -233,7 +240,7 @@ pub enum OwnGoMod<'a> {
     /// [`Mode::Run`] sees that it is not worse than before the change, of which a listing said
     /// this. If that built, there is a result for [`OWN_GO_MOD`], or the event `missing` because
     /// this machine cannot tell. Otherwise there is one only if the change adds one of the
-    /// replacements that [`Alone::outside`] is about, which fails it; if it does not, the log says
+    /// lines that [`Alone::outside`] is about, which fails it; if it does not, the log says
     /// why nothing was checked. It passes, and the log says so, if it builds and there is no time
     /// left for the tests. [`Mode::Fetch`] downloads what it needs.
     Compare(&'a Alone),
@@ -247,8 +254,10 @@ pub struct Alone {
     /// Why, if it is not yes. If it is, this is empty, or says why nobody can tell on this machine
     /// whether the tests can be built as well. Then it is no fault of a change if they cannot.
     pub text: String,
-    /// The `replace` directives in `go.mod` by which others do not get what the tests get: those
-    /// that lead out of the repository, and all of the provider's modules. A change may add none.
+    /// The lines of `go.mod` by which others do not get what the tests get: each `replace` that leads
+    /// out of the repository or is about a module of the provider's, and a `toolchain` that is newer
+    /// than the Go on this machine. A change may add none. A `replace` by another version of the same
+    /// module is not among them, as that is the version that others get.
     pub outside: Vec<String>,
     /// There is a vendor directory, and it is not known to be what `go mod vendor` makes.
     pub vendor_differs: bool,
@@ -270,11 +279,11 @@ pub enum Answer {
 /// of what was said about it: that is by programs that have the credentials of whoever runs them.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Missing {
-    /// The path of the module.
+    /// The path of the module, or [`GO`] if a `go.mod` asks for a newer Go than there is.
     pub module: String,
-    /// The version.
+    /// The version. That of Go is like `1.27.0`.
     pub version: String,
-    /// Why. Only [`Mode::Fetch`] finds out.
+    /// Why. Only [`Mode::Fetch`] finds out, but for Go it is always there.
     pub reason: Option<Absence>,
 }
 
@@ -306,7 +315,8 @@ impl Missing {
     /// Takes the reason from what [`Mode::Fetch`] has said, if it has said anything of this version.
     pub fn explained_by(mut self, fetched: &[Missing]) -> Self {
         let same = |m: &&Missing| m.module == self.module && m.version == self.version;
-        self.reason = fetched.iter().find(same).and_then(|m| m.reason);
+        let known = fetched.iter().find(same).and_then(|m| m.reason);
+        self.reason = known.or(self.reason);
         self
     }
 }
@@ -314,6 +324,9 @@ impl Missing {
 impl std::fmt::Display for Missing {
     /// Without a reason it is the one that says the least.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.module == GO {
+            return write!(f, "Go {}: the one on this machine is older", self.version);
+        }
         let reason = self.reason.unwrap_or(Absence::Unavailable);
         write!(f, "{} {}: {reason}", self.module, self.version)
     }
@@ -478,8 +491,9 @@ impl Go {
     }
 
     /// The arguments with which the adapter works on the module in `dir`, relative to its
-    /// working directory. It ends by itself shortly before `limit` has passed since its start,
-    /// and tells which tests were running, except for [`Mode::Fetch`].
+    /// working directory. It ends by itself before `limit` has passed since its start, and tells
+    /// which tests were running. [`Mode::Fetch`] tells what it was waiting for, and keeps more of the
+    /// time for that: a tenth, but at least 15 s, and at most half of it.
     pub fn arguments(
         &self,
         mode: Mode,
@@ -720,6 +734,7 @@ mod tests {
             OWN_GO_MOD,
             NOT_ALONE,
             TESTS_NOT_ALONE,
+            GO,
             NOT_DOWNLOADED,
             NOT_IN_GO_MOD,
             FOR_TESTS,

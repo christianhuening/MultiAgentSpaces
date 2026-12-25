@@ -24,6 +24,21 @@ impl Problem {
         Problem::key_for(&task.contract, &format!("{NOTHING_TO_ADAPT}{}", task.key()))
     }
 
+    /// The same key up to the round: what is found out in one round is so in the next.
+    pub fn nothing_to_adapt_in_any_round(task: &Task) -> String {
+        let mut key = Problem::nothing_to_adapt(task);
+        key.truncate(key.rfind('/').map_or(key.len(), |at| at + 1));
+        key
+    }
+
+    /// Whether it says, open or not, that there is nothing to adapt for a task, whichever round it
+    /// was raised in.
+    pub fn is_nothing_to_adapt(&self, task: &Task) -> bool {
+        let before_round = Problem::nothing_to_adapt_in_any_round(task);
+        let round = self.key.strip_prefix(&before_round);
+        round.is_some_and(|round| round.parse::<u32>().is_ok())
+    }
+
     /// Key of the problem that tests use the old behaviour, see [`TestsUseWhatIsGone`]. It is
     /// the same in every round, as the tests are.
     pub fn tests_use_what_is_gone(contract: &str, realm: &str, target: &str) -> String {
@@ -58,17 +73,14 @@ pub fn holds_back(
     person: &str,
     verifier: Option<&Verifier>,
 ) -> bool {
-    let keys = [
-        Problem::nothing_to_adapt(task),
-        Problem::tests_use_what_is_gone(&task.contract, &task.realm, &task.target),
-    ];
+    let tests_use = Problem::tests_use_what_is_gone(&task.contract, &task.realm, &task.target);
     let envelope = &problem.envelope;
     let merge_actor = || match verifier {
         Some(verifier) => written_by_merge_actor(verifier, envelope, &task.realm),
         None => envelope.role == roles::MERGE_ACTOR,
     };
     problem.state == IssueState::Open
-        && keys.contains(&problem.key)
+        && (problem.key == tests_use || problem.is_nothing_to_adapt(task))
         && (envelope.owner.as_deref() == Some(person) || merge_actor())
 }
 
@@ -117,24 +129,33 @@ impl NothingToAdapt<'_> {
         let found = match self.tested {
             true => format!(
                 "The tests of realm {realm:?} pass with version {target} of {contract:?} already, \
-                 without the old behaviour ({commits}). So there is nothing for an agent to adapt, \
-                 and no patch could show that it adapted anything"
+                 without the old behaviour ({commits}). So they show nothing for an agent to \
+                 adapt"
             ),
             false => format!(
                 "No test of realm {realm:?} shows whether it works with version {target} of \
                  {contract:?}: there are none, or all were skipped ({commits}). So an agent cannot \
-                 find out what to adapt, and no patch could show that it adapted anything"
+                 find out what to adapt"
             ),
         };
         format!(
-            "{found}: for that, tests have to fail before it. Running an agent again changes \
-             nothing about that. If {realm:?} uses what changes, see to it that a test in its \
-             repository runs and fails without the old behaviour, then close this problem. If it \
-             does not, take {contract:?} out of what it consumes and publish that with mas apply \
-             --withdraw, then close this problem; the removal of the old behaviour is then not \
-             tested with {realm:?}. If no other realm depends on {contract:?}, nothing is left \
-             that could prove the removal, so the old behaviour stays and the change is not \
-             finished: then only the test helps."
+            "{found}, and no patch could show that it adapted anything: for that, tests have to \
+             fail before it. Running an agent again changes nothing about that. The cause is one of \
+             these. Look for it in this order, see to it, and then close this problem.\n\
+             1. {realm:?} does not use what changes. Then take {contract:?} out of what it \
+             consumes and publish that with mas apply --withdraw; the removal of the old \
+             behaviour is then not tested with {realm:?}. If no other realm depends on \
+             {contract:?}, nothing is left that could prove the removal, so the old behaviour \
+             stays and the change is not finished.\n\
+             2. {realm:?} uses it, and no test shows that. Then see to it that a test in its \
+             repository runs and fails without the old behaviour.\n\
+             3. There is such a test, and it passes all the same. Then commit {provider_commit} \
+             of realm {provider:?} may still have the old behaviour with MAS_OLD_PATH=off (in Go: \
+             with the build tag mas_old_path_off). The owner of {provider:?} has to have that \
+             mended by another patch for the same change; a commit made by hand is not looked at. \
+             For that, the task of the provider's first patch is put out again with mas out task: \
+             mas --json watch task role=expand --from 0 shows it as it was. Close this problem \
+             when that patch is merged. From then on {realm:?} is tested with it."
         )
     }
 }

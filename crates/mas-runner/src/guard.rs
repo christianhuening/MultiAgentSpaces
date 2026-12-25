@@ -109,7 +109,7 @@ sleep 60; sleep 60";
             let mut tests = tokio::process::Command::new("sh");
             tests.args(["-c", TESTS]).current_dir(&dir);
             let hour = Duration::from_secs(3_600);
-            let run = crate::process::run(&mut tests, ("MARK", dir), b"", hour, 0, 0);
+            let run = crate::process::run(&mut tests, b"", hour, 0, 0);
             run.await.unwrap();
             return;
         }

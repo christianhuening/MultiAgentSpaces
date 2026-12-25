@@ -3,7 +3,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,12 +14,10 @@ use mas_vocab::{block, unpack_archive, Framework, TestFiles, TreeError};
 use tempfile::TempDir;
 use tokio::time::Instant;
 
-use crate::adapter::{
-    end_of, short_name, text, AdapterError, Outcome, Problem, Sandbox, FAILED_IMPORT,
-};
+use crate::adapter::{end_of, text, AdapterError, Outcome, Problem, Sandbox, FAILED_IMPORT};
 use crate::files::{copy_dir, Contents};
 use crate::runner::{interpreter, GO, PREPARE_TIMEOUT, PYTHON, RUN_TIMEOUT};
-use crate::suite::{self, blocking, temp_dir, time_left, Files, Suite, Workspace};
+use crate::suite::{self, blocking, same_dir, temp_dir, time_left, Files, Suite, Workspace};
 
 /// Most bytes kept of what the tests print.
 const LOG_LIMIT: usize = 16 * 1024 * 1024;
@@ -104,8 +101,8 @@ pub struct TrialRun<'a> {
 /// What the tests did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Tried {
-    /// All tests, sorted. In Go [`mas_go::COMPILES`] and [`mas_go::TESTS_COMPILE`] are always
-    /// among them. [`mas_go::OWN_GO_MOD`] is there if [`Self::alone`] says yes, as it will be for
+    /// All tests, sorted. In Go [`mas_go::COMPILES`] is always among them, and
+    /// [`mas_go::TESTS_COMPILE`] if there is any package. [`mas_go::OWN_GO_MOD`] is there if [`Self::alone`] says yes, as it will be for
     /// each patch then, although no kit declares it.
     pub tests: Vec<String>,
     /// Those that failed.
@@ -178,8 +175,8 @@ pub enum Step {
     Fetch,
     /// Finding out which tests there are. In Go everything is built for that.
     List,
-    /// Running the tests. In Go the packages under test are built again, as a runner has a new
-    /// checkout for every run.
+    /// Running the tests. In Go this is about what a runner's run takes: what has not changed is not
+    /// built again.
     Run,
 }
 
@@ -266,10 +263,8 @@ impl Trial {
     /// shows when tests need it. The adapter for Go is built once, so for several runs one of
     /// these should do.
     pub fn new(config: TrialConfig) -> Result<Self, TrialError> {
-        let work_dir = short_name("mas")
-            .permissions(PermissionsExt::from_mode(0o700))
-            .tempdir_in(&config.work_dir)
-            .and_then(|dir| Ok((dir.path().canonicalize()?, dir)));
+        let work_dir =
+            same_dir(&config.work_dir, "mas").and_then(|dir| Ok((dir.path().canonicalize()?, dir)));
         let (path, work_dir) = work_dir.map_err(|e| {
             let parent = config.work_dir.display();
             TrialError::NotRun(format!("no directory in {parent}: {e}"))

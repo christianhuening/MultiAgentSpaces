@@ -1,9 +1,7 @@
 //! Running one child to the end, or killing it with everything it started, even if this
 //! process is itself killed.
 
-use std::ffi::{OsStr, OsString};
 use std::io;
-use std::os::unix::ffi::OsStrExt;
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
@@ -17,6 +15,10 @@ use crate::guard::Guard;
 /// How long to read on after the process group is dead. Only matters if a process that
 /// could not be found still holds a pipe.
 const DRAIN: Duration = Duration::from_secs(1);
+
+/// A variable that all processes of a run have, with a value that no other run has. Where a run works
+/// would not do for that, as the next one may be there.
+const MARK: &str = "MAS_RUN";
 
 /// What became of a child.
 #[derive(Debug)]
@@ -99,22 +101,22 @@ impl Drop for Group {
 
 /// Runs `command` in its own process group, gives it `input` and waits for it to exit, at
 /// most for `timeout`. Then, or if the future is dropped, its descendants are killed.
-/// `mark` must be in the command's environment with a value no other process has.
 pub(crate) async fn run(
     command: &mut Command,
-    mark: (&str, OsString),
     input: &[u8],
     timeout: Duration,
     stdout_limit: usize,
     stderr_limit: usize,
 ) -> io::Result<Finished> {
-    let mut variable = format!("{}=", mark.0).into_bytes();
-    variable.extend_from_slice(mark.1.as_bytes());
-    let guard = Guard::spawn(OsStr::from_bytes(&variable))?;
+    let mut unique = [0u8; 8];
+    getrandom::getrandom(&mut unique).map_err(io::Error::other)?;
+    let unique = hex::encode(unique);
+    let mark = format!("{MARK}={unique}");
+    let guard = Guard::spawn(&mark)?;
     let gone = || io::Error::other("the guard of the process group has ended");
     let leader = guard.group().ok_or_else(gone)?;
     command
-        .env(mark.0, &mark.1)
+        .env(MARK, unique)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -125,7 +127,7 @@ pub(crate) async fn run(
     let mut group = Group {
         leader: Some(leader),
         guard,
-        mark: variable,
+        mark: mark.into_bytes(),
     };
     if let Some(mut stdin) = child.stdin.take() {
         // Fits into the pipe. If the child is gone, its status says so.
@@ -193,6 +195,25 @@ mod tests {
         output.status.success()
     }
 
+    /// A run can have the place of one that was killed with its runner a moment ago, whose guard is
+    /// still busy.
+    #[tokio::test]
+    async fn runs_in_the_same_place_leave_each_other_alone() {
+        let place = std::env::temp_dir();
+        let run = |script: &'static str| {
+            let place = place.clone();
+            async move {
+                let mut command = tokio::process::Command::new("sh");
+                command.args(["-c", script]).current_dir(&place);
+                command.env("MAS_FIXTURE_DIR", &place);
+                let done = run(&mut command, b"", Duration::from_secs(60), 99, 99);
+                done.await.unwrap().stdout.bytes
+            }
+        };
+        let (long, short) = tokio::join!(run("sleep 1; echo long"), run("echo short"));
+        assert_eq!((&long[..], &short[..]), (&b"long\n"[..], &b"short\n"[..]));
+    }
+
     /// Runs itself again as another user, since nothing is hidden from root.
     #[test]
     fn an_unprivileged_process_can_hide_its_memory() {
@@ -207,7 +228,11 @@ mod tests {
         let open = std::fs::Permissions::from_mode(0o755);
         std::fs::set_permissions(dir.path(), open).unwrap();
         let program = dir.path().join("probe");
-        std::fs::copy(std::env::current_exe().unwrap(), &program).unwrap();
+        // By another process: what this one has open for writing while another test starts something
+        // cannot be executed.
+        let mut copy = Command::new("cp");
+        let copy = copy.arg(std::env::current_exe().unwrap()).arg(&program);
+        assert!(copy.status().unwrap().success());
         let mut command = Command::new(program);
         command
             .args([

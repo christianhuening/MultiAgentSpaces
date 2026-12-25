@@ -2,11 +2,12 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -32,6 +33,10 @@ const (
 	mostLookedUp = 50
 )
 
+// goItself stands for Go itself among the modules that are not on this machine. No other is called
+// that.
+const goItself = "go"
+
 // lacking is the error if something cannot be told without modules that are not on this machine.
 type lacking struct {
 	// what needs them.
@@ -39,24 +44,45 @@ type lacking struct {
 	modules []missing
 	// hint is what else there is to say.
 	hint string
+	// text is what there is to say instead, if it is Go itself.
+	text string
+}
+
+// lacksGo is the error if a go.mod asks for a newer Go than there is.
+func lacksGo(whose, wanted, have string) *lacking {
+	return &lacking{
+		modules: []missing{{goItself, wanted, unavailable}},
+		text: fmt.Sprintf("%s asks for Go %s, but this machine has Go %s. Install Go %s or newer",
+			whose, wanted, have, wanted),
+	}
 }
 
 func (l *lacking) Error() string {
-	const most = 5
-	var names []string
-	for _, m := range l.modules[:min(most, len(l.modules))] {
-		names = append(names, m.String())
+	if l.text != "" {
+		return l.text
 	}
 	text := l.what + " needs a module that " + notDownloaded
-	if len(names) > 0 {
-		text += ": " + strings.Join(names, ", ")
+	if len(l.modules) > 0 {
+		text += ": " + named(l.modules)
 	}
-	if more := len(l.modules) - most; more > 0 {
-		text += fmt.Sprintf(" and %d more", more)
-	}
-	text += ". Whoever runs this needs access to it, and for a private one GOPRIVATE"
+	const access = "needs access to it, and for a private one GOPRIVATE"
 	if l.hint != "" {
-		text += ". " + l.hint
+		// No access helps with a module that nobody publishes.
+		return text + ". " + l.hint + ". If it is another module: whoever runs this " + access
+	}
+	return text + ". Whoever runs this " + access
+}
+
+// named are the first of some modules.
+func named(modules []missing) string {
+	const most = 5
+	var names []string
+	for _, m := range modules[:min(most, len(modules))] {
+		names = append(names, m.String())
+	}
+	text := strings.Join(names, ", ")
+	if more := len(modules) - most; more > 0 {
+		text += fmt.Sprintf(" and %d more", more)
 	}
 	return text
 }
@@ -128,6 +154,7 @@ func notHere(output string) (found []missing) {
 //
 // Each version that cannot be had is given to found with the reason, if there is a found.
 func (s *suite) fetch(found func(missing)) {
+	s.workspace = s.workspaceModules() // While there is time.
 	for _, off := range []bool{false, true} {
 		flags, err := s.buildFlags(off)
 		if err != nil {
@@ -139,14 +166,58 @@ func (s *suite) fetch(found func(missing)) {
 
 func (s *suite) download(flags []string, found func(missing)) {
 	args := []string{"list", "-e", "-deps", "-f={{with .Error}}{{.}}{{end}}"}
-	cmd := s.downloading(append(append(args, flags...), "./...")...)
-	var said bytes.Buffer
-	cmd.Stdout = io.MultiWriter(s.log, &said)
-	cmd.Stderr = cmd.Stdout
-	if err := cmd.Run(); err != nil {
+	args = append(append(args, flags...), "./...")
+	out, err := s.downloading(args...).CombinedOutput()
+	said := ""
+	for line := range strings.Lines(string(out)) {
+		if !strings.Contains(line, matchedNone) {
+			said += line // Else there is nothing that needs a module.
+		}
+	}
+	fmt.Fprint(s.log, said)
+	s.tellOfWorkspace(downloading.ReplaceAllString(said, ""))
+	if s.ctx.Err() != nil {
+		s.stillMissing(found, func(command func(...string) *exec.Cmd) string {
+			out, _ := command(args...).CombinedOutput()
+			return string(out)
+		})
+		return
+	}
+	if err != nil {
 		fmt.Fprintln(s.log, "go list:", err)
 	}
-	s.lookUp(said.String(), found)
+	s.lookUp(said, found)
+}
+
+// stillMissing gives what has not come in time to found. The go command does not say what it is
+// waiting for, but what it must not download. So ask makes a command that was ended once more, and
+// returns what is said then.
+func (s *suite) stillMissing(found func(missing), ask func(command func(...string) *exec.Cmd) string) {
+	if found == nil || untilStopped.Err() != nil {
+		return
+	}
+	ctx, cancel := context.WithDeadline(untilStopped, s.deadline.Add(s.toTell))
+	defer cancel()
+	s.waitFor(notHere(ask(func(args ...string) *exec.Cmd {
+		cmd := s.offline(ctx, args)
+		// Private modules are not affected by GOPROXY.
+		cmd.Env = append(cmd.Env, "GONOPROXY=none")
+		return cmd
+	})), found)
+}
+
+// waitFor gives those modules to found that were waited for in vain, unless that has them already.
+func (s *suite) waitFor(modules []missing, found func(missing)) {
+	for _, m := range modules {
+		if s.lookedUp[m] {
+			continue
+		}
+		s.lookedUp[m] = true
+		s.waitedFor = append(s.waitedFor, m)
+		s.tellOfWorkspace(m.module)
+		m.reason = unavailable
+		found(m)
+	}
 }
 
 // fetchAlone downloads what the module and its tests need without the provider's checkout.
@@ -156,11 +227,18 @@ func (s *suite) fetchAlone(found func(missing)) {
 	}
 	if s.hasVendor() {
 		said, err := s.vendor(s.downloading)
-		if err != nil {
+		if s.ctx.Err() != nil {
+			s.stillMissing(found, func(command func(...string) *exec.Cmd) string {
+				said, _ := s.vendor(command)
+				return said
+			})
+			return
+		} else if err != nil {
 			said = err.Error()
 		}
 		if said != "" {
 			fmt.Fprintln(s.log, said)
+			s.tellOfWorkspace(downloading.ReplaceAllString(said, ""))
 			s.lookUp(said, found)
 		}
 	}
@@ -189,6 +267,13 @@ func (s *suite) lookUp(said string, found func(missing)) {
 	}
 	// This says it of each of them. It fails if one cannot be had.
 	out, _ := s.elsewhere(s.downloading(args...)).Output()
+	if s.ctx.Err() != nil {
+		for _, m := range all {
+			delete(s.lookedUp, m)
+		}
+		s.waitFor(complained, found)
+		return
+	}
 	for decoder := json.NewDecoder(bytes.NewReader(out)); ; {
 		var one struct{ Path, Version, Error string }
 		if decoder.Decode(&one) != nil {
@@ -212,6 +297,9 @@ func (s *suite) lookUp(said string, found func(missing)) {
 			noSuchVersion: "the version does not exist, as far as the module proxy or repository says",
 			unavailable:   "it cannot be downloaded",
 		}[m.reason])
+		if s.ctx.Err() != nil {
+			s.waitedFor = append(s.waitedFor, m)
+		}
 		found(m)
 	}
 }
@@ -305,6 +393,12 @@ func (s *suite) hint(messages string) string {
 	if !lacksSomething.MatchString(messages) {
 		return ""
 	}
+	return s.ofWorkspace(messages)
+}
+
+// ofWorkspace is what to say if the modules that go.mod lacks, or that cannot be had, are in the
+// workspace.
+func (s *suite) ofWorkspace(messages string) string {
 	if s.workspace == nil {
 		s.workspace = s.workspaceModules()
 	}
@@ -319,6 +413,14 @@ func (s *suite) hint(messages string) string {
 	}
 	return "go.work is not used here, as others who use this module have none. go.mod needs a line " +
 		strings.Join(needed, " and a line ")
+}
+
+// tellOfWorkspace logs that once, for messages about modules that cannot be had.
+func (s *suite) tellOfWorkspace(messages string) {
+	if hint := s.ofWorkspace(messages); hint != "" && !s.said[hint] {
+		s.said[hint] = true
+		fmt.Fprintln(s.log, hint)
+	}
 }
 
 // explain bounds a text for people, and adds what there is to say about it.

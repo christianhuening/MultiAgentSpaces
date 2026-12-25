@@ -13,8 +13,7 @@ use mas_vocab::kinds::{
 };
 use mas_vocab::{
     adopt, check_change, in_charge, is_passing, roles, scan_kind, written_by_merge_actor,
-    written_by_owner, Announced, CommitId, Dependencies, Kind, Merges, TemplateOf, Typed,
-    VocabError,
+    written_by_owner, Announced, Dependencies, Kind, Merges, TemplateOf, Typed, VocabError,
 };
 use serde::Serialize;
 use tracing::debug;
@@ -505,6 +504,43 @@ impl World {
             .filter(move |d| d.contract == contract)
     }
 
+    /// The revision at which the removal for a change was first on record, if it is. A merge
+    /// recorded again, because the key that signed it was revoked, was there all the time.
+    fn removed_at(&self, change: &Change) -> Option<u64> {
+        let role = TaskRole::Contract;
+        let stands = self.provider_merge(change, role)?;
+        let mut before = self.merged_before(&change.realm, role, change);
+        let earlier = before.find(|m| m.candidate == stands.candidate);
+        Some(earlier.map_or(stands.envelope.rev, |m| {
+            m.envelope.rev.min(stands.envelope.rev)
+        }))
+    }
+
+    /// Whether the realm has come to depend on the contract only after the removal for a change
+    /// had merged. It never had the old behaviour, or had withdrawn while that was there, and
+    /// has no part in the change. If it uses the old all the same, the next change finds that
+    /// out: its tests fail then with the patch and without.
+    pub fn came_after(&self, change: &Change, dependency: &Typed<Dependency>) -> bool {
+        // Its owner may have declared it again since, without having withdrawn it.
+        let since = self.dependencies.since.get(&dependency.id());
+        let since = since.copied().unwrap_or(dependency.envelope.rev);
+        self.removed_at(change)
+            .is_some_and(|removed| since > removed)
+    }
+
+    /// Whether the realm of an obligation still has to do with the change that it is about: its
+    /// owner has not withdrawn the dependency, nor declared it only after the change was
+    /// finished.
+    pub fn still_concerns(&self, obligation: &Obligation) -> bool {
+        let mut own = self.consumers(&obligation.contract);
+        let own = own.find(|d| d.realm == obligation.realm);
+        own.is_some_and(|d| {
+            let mut changes = self.changes.iter();
+            let change = changes.find(|c| is_for(obligation, c));
+            !change.is_some_and(|c| self.came_after(c, d))
+        })
+    }
+
     /// Whether the tuple of a dependency in force is still there.
     pub fn is_there(&self, dependency: &Typed<Dependency>) -> bool {
         !self.dependencies.taken.contains_key(&dependency.id())
@@ -880,23 +916,21 @@ impl World {
         first.map(|c| &c.item).collect()
     }
 
-    /// The candidates that the realm's merge actor has recorded for this kind of work with a
-    /// key that was revoked since.
+    /// The merges that the realm's merge actor has recorded for this kind of work with a key that
+    /// was revoked since, the oldest first.
     fn merged_before<'a>(
         &'a self,
         realm: &'a str,
         role: TaskRole,
         change: &'a Change,
-    ) -> impl Iterator<Item = &'a CommitId> {
+    ) -> impl Iterator<Item = &'a Typed<MergeRecord>> {
         let before = self.verifier.without_revocations();
         let records = self.merges.rejected.iter().map(|(m, _)| m);
-        records
-            .filter(move |m| {
-                (m.realm.as_str(), m.role, &m.contract, &m.target)
-                    == (realm, role, &change.contract, &change.to)
-                    && m.verify(&before).is_ok()
-            })
-            .map(|m| &m.candidate)
+        records.filter(move |m| {
+            (m.realm.as_str(), m.role, &m.contract, &m.target)
+                == (realm, role, &change.contract, &change.to)
+                && m.verify(&before).is_ok()
+        })
     }
 
     /// Whether the realm once had adapted to a change by a merge that counts no more.
@@ -913,9 +947,9 @@ impl World {
         let recorded = self.merged(realm, role, &change.contract, &change.to);
         let mut merged = self.merged_before(realm, role, change);
         recorded.is_none()
-            && merged.any(|commit| {
+            && merged.any(|m| {
                 let mut intents = self.intents.iter();
-                intents.any(|i| i.realm == realm && i.candidate == *commit)
+                intents.any(|i| i.realm == realm && i.candidate == m.candidate)
             })
     }
 

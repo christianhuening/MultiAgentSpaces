@@ -93,8 +93,10 @@ mas init --help        # shows an example of space.toml
    `doctor` on the runner's machine runs the tests of all repositories once, as the runner will;
    building Go repositories for the first time can take minutes. The tests get no variables of
    your shell. What they need, such as `KUBEBUILDER_ASSETS`, goes into `test_env` in the table
-   `[runner]` of `runner.toml`, and `run_timeout` there limits a run. If a version of a Go module
-   does not exist yet, the runner waits `version_patience` for it, 30 minutes unless set. Keep
+   `[runner]` of `runner.toml`, and `run_timeout` there limits a run. If a patch brings in a Go module
+   that the runner cannot get, or needs a newer Go than the runner has, the runner waits
+   `version_patience`, 30 minutes unless set, and then the patch is rejected. Give the runner access
+   to your private modules before that. Keep
    `work_dir` or `TMPDIR` short: tests that put a Unix socket into `t.TempDir()` fail below a long
    path, and `doctor` warns.
    Owners whose files are not in `setup` run `mas --profile owner.toml apply space.toml`.
@@ -147,8 +149,9 @@ mas init --help        # shows an example of space.toml
    to allow `go.mod`, `go.sum` and, if there is one, `vendor/**` as well.
 
    No agent may change tests or their data. In Go a consumer's test that names what is to go stops
-   compiling, so its owner best changes it before the proposal. Otherwise the problem
-   `tests-use-what-is-gone` names the lines after the provider's first patch has merged: raise the
+   compiling. If the test can do without that name, its owner best changes it before the proposal.
+   For a renamed field that is not possible, as the new one is not there yet: wait for the provider's
+   first patch to merge. The problem `tests-use-what-is-gone` then names the lines: raise the
    provider's version in `go.mod` to the commit it says, change the test, push, and close it. If
    nothing but tests used the old, there is no work left for an agent; the problem then says how to
    withdraw the dependency until the change is finished. Old test data in YAML or JSON is only
@@ -157,6 +160,10 @@ mas init --help        # shows an example of space.toml
    A consumer's `go.mod` has to end up with a version of the provider that its code *and* its tests
    work with. The agent raises it to the commit of the provider's first patch, so whoever runs
    agents or the runner must be able to download that commit as a module version.
+
+   Another repository can join later: enter it in `space.toml`, run `mas reissue`, start the hub again
+   with the new `server.toml`, and run `mas apply`. If the removal of a change has merged by then, it
+   takes part from the next change on.
 
 6. Show others what was verified. They compare the name of the space in the report with the
    one they expect.
@@ -207,7 +214,7 @@ What a repository must do to take part is listed in
 - **No TLS.** Put the hub behind a proxy that terminates it, or use a tunnel.
 - A consumer that does not declare its dependency is not noticed. One whose tests pass with the
   new version as they are cannot be proven: it costs one agent run, and then a person has to
-  decide. A breaking change without any consumer cannot be finished.
+  find out which of three causes it has, which the problem lists. A breaking change without any consumer cannot be finished.
 - One hub on one SQLite file; no replication.
 - Whether a subscription may be used for unattended work is up to each provider's terms.
   API keys are the safe choice for that.

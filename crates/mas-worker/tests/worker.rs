@@ -1123,6 +1123,26 @@ async fn the_agent_is_told_how_to_test_and_can() {
     assert!(matches!(outcome, Outcome::Patched { .. }), "{outcome:?}");
 }
 
+/// Go's build cache does not notice that a C header in another directory has changed, and would give
+/// the next task what it has compiled for this one.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_run_is_where_another_was() {
+    let s = Setup::new().await;
+    s.out_task_after_expand("b").await;
+    let places = s.dir.path().join("places");
+    let agent = format!("pwd >> '{}'", places.display());
+    for _ in 0..2 {
+        let worker = s.worker("bob", shell(&agent));
+        let outcome = worker.work_one(Duration::from_secs(10), &token()).await;
+        let outcome = outcome.unwrap();
+        assert!(matches!(outcome, Outcome::Failed { .. }), "{outcome:?}");
+    }
+    let places = std::fs::read_to_string(&places).unwrap();
+    let places: Vec<_> = places.lines().collect();
+    assert_eq!(places.len(), 2);
+    assert_ne!(places[0], places[1]);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn owned_realms_come_first() {
     let s = Setup::new().await;

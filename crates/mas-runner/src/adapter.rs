@@ -9,8 +9,8 @@ use std::sync::PoisonError;
 use std::time::Duration;
 
 use mas_go::{
-    Absence, Alone, Answer, Go, GoError, Missing, Mode, Options, OwnGoMod, COMPILES, OWN_GO_MOD,
-    TESTS_COMPILE,
+    Absence, Alone, Answer, Go, GoError, Missing, Mode, Options, OwnGoMod, COMPILES, GO,
+    OWN_GO_MOD, TESTS_COMPILE,
 };
 use mas_trust::{Digest, OnOff, TestExecution};
 use mas_vocab::{Framework, TestFiles};
@@ -144,27 +144,42 @@ impl Lack {
 
     /// The first modules, with the reasons. Fit to be shown to anybody.
     pub(crate) fn named(&self) -> String {
-        let cut = |m: &Missing| {
-            let short = |text: &str| text.chars().take(NAME).collect::<String>();
-            let (module, version) = (short(&m.module), short(&m.version));
-            let reason = m.reason;
-            mas_vocab::one_line(
-                &Missing {
-                    module,
-                    version,
-                    reason,
-                }
-                .to_string(),
-            )
-        };
-        let named: Vec<String> = self.modules.iter().take(NAMED).map(cut).collect();
-        match self.modules.len() {
-            0 => "nobody can tell here which".into(),
-            n if n > NAMED => format!("{} and {} more", named.join("; "), n - NAMED),
-            _ => named.join("; "),
+        match self.modules.is_empty() {
+            true => "nobody can tell here which".into(),
+            false => first(&self.modules, "; ", Missing::to_string),
         }
     }
+
+    /// Whether what is lacking is a newer Go.
+    pub(crate) fn is_of_go(&self) -> bool {
+        self.modules.iter().any(|m| m.module == GO)
+    }
 }
+
+/// The first of some modules, in short. Whoever wrote `go.mod` wrote their names.
+fn first(modules: &[Missing], between: &str, say: impl Fn(&Missing) -> String) -> String {
+    let short = |text: &str| text.chars().take(NAME).collect::<String>();
+    let named = modules.iter().take(NAMED).map(|m| {
+        let m = Missing {
+            module: short(&m.module),
+            version: short(&m.version),
+            reason: m.reason,
+        };
+        mas_vocab::one_line(&say(&m))
+    });
+    let named = named.collect::<Vec<_>>().join(between);
+    match modules.len().saturating_sub(NAMED) {
+        0 => named,
+        more => format!("{named} and {more} more"),
+    }
+}
+
+/// What go says of a module that it would have to download while tests are run.
+const OFFLINE: &[u8] = b"module lookup disabled by GOPROXY=off";
+
+/// What whoever runs a runner has to do about modules that it cannot get.
+pub(crate) const GIVE_ACCESS: &str = "Whoever runs it has to give it access: for private ones \
+     GOPRIVATE, in its environment or in go_env, and what git or the proxy asks for. Its log says more.";
 
 impl std::fmt::Display for Lack {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -174,14 +189,18 @@ impl std::fmt::Display for Lack {
             _ => "the code needs",
         };
         let named = self.named();
-        write!(f, "{what} modules that this runner does not have: {named}.")?;
-        if !self.is_nowhere() {
-            f.write_str(
-                " Whoever runs it has to give it access: for private ones GOPRIVATE, in its \
-                 environment or in go_env, and what git or the proxy asks for. Its log says more.",
-            )?;
+        if self.is_of_go() {
+            return write!(
+                f,
+                "{what} a newer Go than this runner has. {named}. Whoever runs it has to install a \
+                 newer one."
+            );
         }
-        Ok(())
+        write!(f, "{what} modules that this runner does not have: {named}.")?;
+        match self.is_nowhere() {
+            true => Ok(()),
+            false => write!(f, " {GIVE_ACCESS}"),
+        }
     }
 }
 
@@ -212,11 +231,16 @@ pub(crate) enum AdapterError {
     /// The output is not shown to everybody: it is by programs that have the credentials of
     /// whoever runs this.
     #[error(
-        "the modules that the tests need could not be fetched within {} s; the log of whoever \
+        "the modules that the tests need could not be fetched within {} s; {}the log of whoever \
          tried says more",
-        .limit.as_secs()
+        .limit.as_secs(), still_missing(.missing)
     )]
-    Fetching { limit: Duration, output: String },
+    Fetching {
+        limit: Duration,
+        /// What was still missing then, as far as that is known.
+        missing: Vec<Missing>,
+        output: String,
+    },
     #[error("the test adapter did not start ({status}): {}", end_of(.output, TAIL))]
     NotStarted {
         status: String,
@@ -235,6 +259,15 @@ pub(crate) enum AdapterError {
         late: bool,
         output: String,
     },
+}
+
+/// Which modules were waited for, in the middle of a sentence.
+pub(crate) fn still_missing(modules: &[Missing]) -> String {
+    let named = first(modules, ", ", |m| format!("{} {}", m.module, m.version));
+    match modules.is_empty() {
+        true => String::new(),
+        false => format!("still missing: {named}; "),
+    }
 }
 
 /// Outcome of a test within one run, best first.
@@ -440,6 +473,9 @@ pub(crate) struct Run {
     /// Whether it also had to see that the subject builds with its own go.mod, which is not
     /// among the declared tests.
     pub(crate) own_go_mod: bool,
+    /// Whether the subject has the first package of all. Without any, there is nothing for `go vet`,
+    /// so that this is not among the declared tests either.
+    pub(crate) first_package: bool,
     /// What the compiler says if only tests keep it from compiling, as they use what the provider
     /// has no longer. No patch can mend that.
     pub(crate) uses_gone: Option<String>,
@@ -556,6 +592,7 @@ impl Run {
             outcomes: BTreeMap::new(),
             why: Vec::new(),
             own_go_mod: false,
+            first_package: false,
             uses_gone: None,
             lack: None,
             problem: None,
@@ -601,7 +638,12 @@ impl Run {
             }
             OwnGoMod::Skip | OwnGoMod::Ask => false,
         };
-        let is_expected = |t: &String| declared.contains(t) || own_go_mod && t == OWN_GO_MOD;
+        let first_package = declared.iter().eq([COMPILES]) && discovered.contains(TESTS_COMPILE);
+        let is_expected = |t: &String| {
+            declared.contains(t)
+                || own_go_mod && t == OWN_GO_MOD
+                || first_package && t == TESTS_COMPILE
+        };
         let mut outcomes = report.outcomes;
         let is_sound = report.violation.is_none();
         let lack = report.lack.filter(|_| is_sound);
@@ -626,7 +668,8 @@ impl Run {
         {
             Some(Problem::Report("a test has no result".into()))
         } else if !discovered.iter().all(is_expected)
-            || discovered.len() != declared.len() + usize::from(own_go_mod)
+            || discovered.len()
+                != declared.len() + usize::from(own_go_mod) + usize::from(first_package)
         {
             Some(Problem::DeclaredTests)
         } else {
@@ -636,6 +679,7 @@ impl Run {
             outcomes,
             why: report.why,
             own_go_mod,
+            first_package,
             uses_gone: report.uses_gone.filter(|_| is_sound),
             lack,
             problem: None,
@@ -670,8 +714,13 @@ impl Run {
     pub(crate) fn lacks(&mut self, lack: &Lack, more: &str) {
         self.lack = None;
         self.outcomes.insert(lack.test.clone(), Outcome::Failed);
+        // go says at the import that it must not download anything. That is how tests are run and
+        // nobody's mistake, but people would be shown it as the reason.
+        let lines = self.output.bytes.split_inclusive(|b| *b == b'\n');
+        let lines = lines.filter(|line| !line.windows(OFFLINE.len()).any(|w| w == OFFLINE));
+        self.output.bytes = lines.flatten().copied().collect();
         self.remarks
-            .push(format!("FAILED {}\n{}. {more}", lack.test, lack.named()));
+            .push(format!("FAILED {}\n{}.\n{more}", lack.test, lack.named()));
     }
 
     /// Leaves open whether the subject builds with its own go.mod. The rest is as good as ever.
@@ -706,7 +755,6 @@ impl Run {
 impl Sandbox {
     /// Downloads what the target's tests need, for frameworks whose tests need something. None
     /// of the target's code is run. What cannot be had shows when the tests are run.
-    ///
     pub(crate) async fn fetch(
         &self,
         target: Target<'_>,
@@ -722,12 +770,17 @@ impl Sandbox {
             !l.starts_with("go: downloading ") && !l.starts_with("go: finding ")
         });
         let output = end_of(&lines.collect::<Vec<_>>().join("\n"), 4_000);
+        let missing = report.missing;
         match exit {
-            Some(_) => Ok(Fetched {
-                missing: report.missing,
+            Some(_) if !report.timeout => Ok(Fetched {
+                missing,
                 said: output,
             }),
-            None => Err(AdapterError::Fetching { limit, output }),
+            _ => Err(AdapterError::Fetching {
+                limit,
+                missing,
+                output,
+            }),
         }
     }
 
@@ -809,10 +862,10 @@ impl Sandbox {
         let token = hex::encode(token);
         command
             .current_dir(target.subject)
+            .env("MAS_FIXTURE_DIR", target.fixture)
             .env("MAS_OLD_PATH", on_off(target.old_path));
         let finished = process::run(
             &mut command,
-            ("MAS_FIXTURE_DIR", target.fixture.into()),
             format!("{token}\n").as_bytes(),
             limit,
             REPORT_LIMIT,
@@ -1043,6 +1096,36 @@ mod tests {
         assert_eq!(run.problem, Some(Problem::DeclaredTests));
         let run = judge(&[import], import, "failed");
         assert_eq!((run.problem, run.outcomes[import]), (None, Outcome::Failed));
+    }
+
+    /// A module without packages has nothing for `go vet`. One that has lost them has to miss it.
+    #[test]
+    fn only_the_first_package_brings_a_test_that_is_not_declared() {
+        let judge = |declared: &[&str], found: &[&str]| {
+            let result = |t: &&str| format!(r#""event":"result","test":"{t}","outcome":"passed""#);
+            let results: Vec<_> = found.iter().map(result).collect();
+            let found = format!(r#""event":"discovered","tests":{found:?}"#);
+            let mut lines = vec![READY, &found];
+            lines.extend(results.iter().map(String::as_str));
+            lines.push(DONE);
+            let declared = declared.iter().map(|t| (*t).to_owned()).collect();
+            let exit = Some("exit status: 0".into());
+            Run::judge(report(&lines), exit, &declared, OwnGoMod::Skip)
+        };
+        for (declared, found, is_fine) in [
+            (&[COMPILES][..], &[COMPILES][..], true),
+            (&[COMPILES], &[COMPILES, TESTS_COMPILE], true),
+            (&[COMPILES], &[COMPILES, TESTS_COMPILE, "a"], false),
+            (&[COMPILES], &[TESTS_COMPILE], false),
+            (&[COMPILES, TESTS_COMPILE], &[COMPILES], false),
+            (&[COMPILES, "a"], &[COMPILES, TESTS_COMPILE, "a"], false),
+            (&["a"], &["a", TESTS_COMPILE], false),
+        ] {
+            let run = judge(declared, found);
+            assert_eq!(run.passed(), is_fine, "{declared:?} {found:?}");
+            let problem = (!is_fine).then_some(Problem::DeclaredTests);
+            assert_eq!(run.problem, problem, "{declared:?} {found:?}");
+        }
     }
 
     /// The check that no kit declares has to be there if the base has passed it, may be there if

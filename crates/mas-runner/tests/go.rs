@@ -8,7 +8,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::{served_in, without_go, write, Seen, Setup, SERVES};
+use common::{served_in, without_go, write, Log, Seen, Setup, SERVES};
 use mas_core::Space;
 use mas_demo::{names, PROVIDER};
 use mas_go::{COMPILES, OWN_GO_MOD, TESTS_COMPILE};
@@ -350,16 +350,11 @@ async fn consumers_judge_what_their_provider_removes() {
     );
     s.merge_expand(&expanded).await;
     // It is asked for again once its time has come.
-    tokio::time::sleep(Duration::from_millis(400)).await;
-    let done = runner.run_once(&CancellationToken::new()).await.unwrap();
-    let Some(Processed {
-        outcome: Outcome::Evidence { result, .. },
-        ..
-    }) = done
-    else {
-        panic!("no evidence: {done:?}");
-    };
-    assert_eq!(result, Passed);
+    let done = again(&runner).await;
+    assert!(
+        matches!(done, Outcome::Evidence { result: Passed, .. }),
+        "{done:?}"
+    );
     let behind = s.verify_with(&runner, &verify(&s.head("b"))).await;
     assert_eq!(behind.result(), Failed);
     let run = behind.run();
@@ -916,7 +911,7 @@ async fn what_cannot_be_built_here_is_no_evidence() {
         retry_base: Duration::from_secs(600),
         // Nobody listens there. What Go says about it is not for everybody.
         go_env: BTreeMap::from([("GOPROXY".into(), "http://bob:secret@127.0.0.1:1".into())]),
-        // That is only for what does not exist.
+        // That is only for what a patch brings in.
         version_patience: Duration::ZERO,
         ..config(&s)
     };
@@ -951,10 +946,244 @@ async fn what_cannot_be_built_here_is_no_evidence() {
         is_told(&reason);
     }
 
-    // If it is a patch that wants it, nobody can tell from here whether it is any good.
-    let request = s.request("b", &lacks, Phase::Regression, fixture);
+    // Nor is it if nobody can tell where that comes from.
+    let request = VerifyRequest {
+        base: CommitId::new("1".repeat(40)).unwrap(),
+        ..s.request("b", &lacks, Phase::Regression, fixture)
+    };
     is_told(&released(&s, &runner, &request).await);
     s.assert_nothing_signed().await;
+}
+
+/// Has the consumer need a module that is nowhere.
+const DECIMAL: &str = r#"
+-- go.mod --
+module example.com/cons
+
+go 1.24
+
+require (
+	example.com/prov v1.0.0
+	example.com/decimal v1.3.1
+)
+-- go.sum --
+example.com/decimal v1.3.1 h1:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=
+example.com/decimal v1.3.1/go.mod h1:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=
+-- other/other.go --
+package other
+
+import _ "example.com/decimal"
+"#;
+
+/// Agents make modules up, and nobody can tell those from private ones that the runner may not see. So
+/// people get some time to give it access.
+#[tokio::test]
+async fn a_module_that_only_a_patch_names_counts_against_it_after_a_while() {
+    let Some(s) = setup().await else { return };
+    let modules = Modules::new(&s);
+    let patience = Duration::from_secs(1);
+    let config = RunnerConfig {
+        version_patience: patience,
+        ..modules.config(&s)
+    };
+    let runner = runner_with(&s, config);
+    let expanded = patch(&s, PROVIDER, &s.head(PROVIDER), EXPAND).await;
+    let made_up = patch(&s, "b", &s.head("b"), &format!("{ADAPT}{DECIMAL}")).await;
+    let named = "example.com/decimal v1.3.1: it could not be downloaded here";
+
+    let request = s.request("b", &made_up, Phase::Green, Some((&expanded, Off)));
+    let reason = released(&s, &runner, &request).await;
+    for text in [named, "the patch brings in", "within 1 s", "GOPRIVATE"] {
+        assert!(reason.contains(text), "{text}: {reason}");
+    }
+    tokio::time::sleep(patience).await;
+    let done = again(&runner).await;
+    assert!(
+        matches!(done, Outcome::Evidence { result: Failed, .. }),
+        "{done:?}"
+    );
+    let seen = signed(&s, &request).await;
+    let told = told(&s, &seen).await;
+    assert_eq!(seen.run().failed_tests, [COMPILES], "{told}");
+    assert!(!seen.run().leaves_open(Passed), "{told}");
+    // People get the lines below that one, if they are not long.
+    let (_, below) = told
+        .split_once(&format!("\n\nFAILED {COMPILES}\n"))
+        .expect(&told);
+    assert!(below.starts_with(named), "{told}");
+    // They are not told of the setting under which tests run instead.
+    assert!(!told.contains("GOPROXY=off"), "{told}");
+    assert!(
+        below.contains("If it does not exist, take it out"),
+        "{told}"
+    );
+    assert!(below.lines().count() <= 4 && below.lines().all(|l| l.len() < 300));
+
+    // Once the branch has it, or the provider, it is not for a patch to mend.
+    let theirs = "-- go.mod --\nmodule example.com/prov\n\ngo 1.24\n\n\
+                  require example.com/decimal v1.2.0 // indirect\n";
+    let names_it = patch(&s, PROVIDER, &expanded, theirs).await;
+    let head = s.head("b");
+    for (base, provider, phase) in [
+        (&made_up, &expanded, Phase::Regression),
+        (&head, &names_it, Phase::Green),
+        // Whoever made it, a run without the patch is not about it.
+        (&head, &expanded, Phase::Control),
+    ] {
+        let request = VerifyRequest {
+            base: base.clone(),
+            ..s.request("b", &made_up, phase, Some((provider, Off)))
+        };
+        let reason = released(&s, &runner, &request).await;
+        assert!(reason.contains(named), "{reason}");
+        assert!(!reason.contains("the patch"), "{reason}");
+        tokio::time::sleep(patience).await;
+        let done = again(&runner).await;
+        assert!(matches!(done, Outcome::Released { .. }), "{done:?}");
+        forget(&s).await;
+    }
+}
+
+/// A host that does not answer is the usual thing without a VPN.
+#[tokio::test]
+async fn what_fetching_waited_for_is_named() {
+    let Some(s) = setup().await else { return };
+    let modules = Modules::new(&s);
+    // The system accepts connections for it, and nobody reads what is said.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy = format!("http://{}/secret", silent.local_addr().unwrap());
+    let mut config = RunnerConfig {
+        prepare_timeout: Duration::from_secs(20),
+        version_patience: Duration::ZERO,
+        ..modules.config(&s)
+    };
+    config.go_env.insert("GOPROXY".into(), proxy);
+    let runner = runner_with(&s, config);
+    let expanded = patch(&s, PROVIDER, &s.head(PROVIDER), EXPAND).await;
+    let made_up = patch(&s, "b", &s.head("b"), &format!("{ADAPT}{DECIMAL}")).await;
+    let log = Log::default();
+    let _guard = log.catch();
+
+    let on_top = patch(&s, "b", &made_up, "-- NEWS --\nx\n").await;
+    let request = VerifyRequest {
+        tests_from: made_up.clone(),
+        base: made_up.clone(),
+        ..s.request("b", &on_top, Phase::Regression, Some((&expanded, On)))
+    };
+    let reason = released(&s, &runner, &request).await;
+    let said = log.said();
+    for text in [&reason, &said] {
+        assert!(text.contains("example.com/decimal v1.3.1"), "{text}");
+    }
+    assert!(!reason.contains("secret"), "{reason}");
+    assert!(reason.contains("could not be fetched within"), "{reason}");
+    assert!(said.contains("fetching modules was not done"), "{said}");
+    forget(&s).await;
+
+    // If a patch has brought it in, it is as with any other answer.
+    let request = s.request("b", &made_up, Phase::Green, Some((&expanded, Off)));
+    s.ask(&request).await;
+    let done = again(&runner).await;
+    assert!(
+        matches!(done, Outcome::Evidence { result: Failed, .. }),
+        "{done:?}"
+    );
+    let seen = signed(&s, &request).await;
+    let told = told(&s, &seen).await;
+    assert_eq!(seen.run().failed_tests, [COMPILES], "{told}");
+    assert!(
+        told.contains(&format!("FAILED {COMPILES}\nexample.com/decimal v1.3.1: ")),
+        "{told}"
+    );
+}
+
+/// Has somebody else take the request that is there.
+async fn forget(s: &Setup) {
+    let any = VerifyRequest::template_in(DEFAULT_SPACE).into();
+    let other = s.handle(names::RUNNER);
+    let taken = other.claim(&any, Duration::from_secs(600), Duration::ZERO);
+    assert!(taken.await.unwrap().is_some());
+}
+
+/// The same for Go itself, which people install and agents do not.
+#[tokio::test]
+async fn a_newer_go_counts_against_a_patch_only_if_nobody_else_asks_for_it() {
+    let Some(s) = setup().await else { return };
+    let patience = Duration::from_secs(1);
+    let config = RunnerConfig {
+        version_patience: patience,
+        ..config(&s)
+    };
+    let runner = runner_with(&s, config);
+    let asks = |module: &str, more: &str| {
+        format!("-- go.mod --\nmodule example.com/{module}\n\ngo 1.99.0\n\n{more}")
+    };
+    let requires = "require example.com/prov v1.0.0\n";
+    let expanded = patch(&s, PROVIDER, &s.head(PROVIDER), EXPAND).await;
+    let head = s.head("b");
+    let newer = patch(
+        &s,
+        "b",
+        &head,
+        &format!("{}{ADAPT}", asks("cons", requires)),
+    )
+    .await;
+    let named = "Go 1.99.0: the one on this machine is older";
+
+    let request = s.request("b", &newer, Phase::Green, Some((&expanded, Off)));
+    let reason = released(&s, &runner, &request).await;
+    for text in [named, "the patch needs a newer Go", "within 1 s"] {
+        assert!(reason.contains(text), "{text}: {reason}");
+    }
+    tokio::time::sleep(patience).await;
+    let done = again(&runner).await;
+    assert!(
+        matches!(done, Outcome::Evidence { result: Failed, .. }),
+        "{done:?}"
+    );
+    let seen = signed(&s, &request).await;
+    let told = told(&s, &seen).await;
+    assert_eq!(seen.run().failed_tests, [COMPILES], "{told}");
+    assert!(!seen.run().leaves_open(Passed), "{told}");
+    for text in [
+        named,
+        "go directive",
+        "asks for Go 1.99.0, but this machine has",
+    ] {
+        assert!(told.contains(text), "{text}: {told}");
+    }
+
+    // The branch asks for it, or the provider does: with a patch and without, also in a kit's run.
+    let files = "-- api/new_test.go --\npackage api\n\nimport \"testing\"\n\n\
+                 func TestNew(t *testing.T) { Get() }\n";
+    let new = "example.com/prov/api.TestNew";
+    let kit = publish(&s, "new", &[COMPILES, TESTS_COMPILE, new], files).await;
+    let provider = patch(&s, PROVIDER, &expanded, &asks("prov", "")).await;
+    let on_top = patch(&s, "b", &newer, "-- NEWS --\nx\n").await;
+    let own = |phase, subject: &CommitId, base: &CommitId| VerifyRequest {
+        tests_from: base.clone(),
+        base: base.clone(),
+        ..s.request("b", subject, phase, Some((&expanded, On)))
+    };
+    let kit_run = VerifyRequest {
+        base: provider.clone(),
+        ..s.kit_request(&kit.digest, &provider, Some(On))
+    };
+    for request in [
+        own(Phase::Regression, &on_top, &newer),
+        own(Phase::Control, &newer, &newer),
+        s.request("b", &newer, Phase::Regression, Some((&provider, On))),
+        kit_run,
+    ] {
+        let reason = released(&s, &runner, &request).await;
+        assert!(reason.contains(named), "{reason}");
+        assert!(reason.contains("has to install"), "{reason}");
+        assert!(!reason.contains("the patch"), "{reason}");
+        tokio::time::sleep(patience).await;
+        let done = again(&runner).await;
+        assert!(matches!(done, Outcome::Released { .. }), "{done:?}");
+        forget(&s).await;
+    }
 }
 
 /// What becomes of a request that has been given back before, once its time has come.
@@ -1115,11 +1344,7 @@ async fn code_that_needs_a_version_that_does_not_exist_does_not_compile() {
     let done = again(&runner).await;
     assert!(matches!(done, Outcome::Released { .. }), "{done:?}");
     s.assert_nothing_signed().await;
-    // Somebody else takes it.
-    let any = VerifyRequest::template_in(DEFAULT_SPACE).into();
-    let other = s.handle(names::RUNNER);
-    let taken = other.claim(&any, Duration::from_secs(600), Duration::ZERO);
-    assert!(taken.await.unwrap().is_some());
+    forget(&s).await;
 
     let request = s.request("b", &needs, Phase::Green, fixture);
     let reason = released(&s, &runner, &request).await;
@@ -1146,9 +1371,10 @@ async fn code_that_needs_a_version_that_does_not_exist_does_not_compile() {
 async fn tests_can_listen_on_a_socket_in_their_directory() {
     let Some(s) = setup().await else { return };
     let base = patch(&s, "b", &s.head("b"), SERVES).await;
-    // Like that of an actor.
+    // The path is as long as that of an actor. Under the same name the next actor to start would remove
+    // it, as nobody has locked it.
     let work_dir = tempfile::Builder::new()
-        .prefix("mas-actor-runner-")
+        .prefix("mas-tests-")
         .tempdir()
         .unwrap();
     let seen_in = s.dir.path().join("served");
@@ -1433,6 +1659,40 @@ with zipfile.ZipFile(target, 'w') as z:
     }
 }
 
+/// `go vet` has nothing to look at before, so its test is not among the declared ones.
+#[tokio::test]
+async fn a_patch_can_add_the_first_package() {
+    let Some(mut s) = setup().await else { return };
+    let runner = runner(&s);
+    let empty = "-- go.mod --\nmodule example.com/shapes\n\ngo 1.24\n-- contract.json --\n{}\n";
+    s.move_to_go("d", "dave", ".", empty).await;
+    let head = s.head("d");
+    let first = |body: &str| {
+        format!("-- api/api.go --\npackage api\n\nimport \"fmt\"\n\nfunc Get() string {{ return {body} }}\n")
+    };
+    let good = patch(&s, "d", &head, &first("fmt.Sprintf(\"%d\", 5)")).await;
+    let odd = patch(&s, "d", &head, &first("fmt.Sprintf(\"%d\", \"5\")")).await;
+    let broken = patch(&s, "d", &head, &first("nothing")).await;
+    let both = [COMPILES, TESTS_COMPILE];
+    for (subject, passed, failed) in [
+        (&head, &both[..1], &both[..0]),
+        (&good, &both, &[]),
+        (&odd, &both[..1], &both[1..]),
+        (&broken, &[], &both),
+    ] {
+        let request = s.request("d", subject, Phase::Regression, None);
+        let seen = s.verify_with(&runner, &request).await;
+        let told = told(&s, &seen).await;
+        let run = seen.run();
+        assert_eq!(run.passed_tests, passed, "{told}");
+        assert_eq!(run.failed_tests, failed, "{told}");
+        let all = u32::try_from(passed.len() + failed.len()).unwrap();
+        let counts = &run.non_vacuity;
+        assert_eq!((counts.declared, counts.executed), (all, all), "{told}");
+        assert!(!run.leaves_open(Passed), "{told}");
+    }
+}
+
 /// Once a patch is merged, nobody replaces the provider by its checkout any more.
 #[tokio::test]
 async fn an_adapted_consumer_has_to_name_the_version_it_needs() {
@@ -1633,5 +1893,97 @@ async fn a_go_command_that_was_asked_for_must_be_there() {
         Err(RunnerError::NoGo(path)) => assert_eq!(path, Path::new("/no/such/go")),
         Err(other) => panic!("{other}"),
         Ok(_) => panic!("a runner without Go"),
+    }
+}
+
+/// The packages of a vendor directory are in the checkout, and Go's build cache knows a package by its
+/// path. Each run has its own copy, but that must not mean that gigabytes are compiled each time.
+#[tokio::test]
+async fn what_is_vendored_is_compiled_only_once() {
+    if without_go() {
+        return;
+    }
+    let mut s = Setup::new().await;
+    let vendored = "-- vendor/modules.txt --\n# example.com/dep v1.0.0\n## explicit; go 1.24\n\
+                    example.com/dep\n-- vendor/example.com/dep/a.go --\npackage dep\n\n\
+                    func Five() int { return 5 }\n";
+    let files = "-- go.mod --\nmodule example.com/cons\n\ngo 1.24\n\n\
+                 require example.com/dep v1.0.0\n-- a.go --\npackage cons\n\n\
+                 import \"example.com/dep\"\n\nfunc Six() int { return dep.Five() + 1 }\n\
+                 -- a_test.go --\npackage cons\n\nimport \"testing\"\n\n\
+                 func TestSix(t *testing.T) {\n\tif Six() != 6 {\n\t\tt.Fail()\n\t}\n}\n";
+    s.move_to_go("b", "bob", ".", &format!("{files}{vendored}"))
+        .await;
+    // A cache of its own shows what a run adds.
+    let dir = s.dir.path();
+    let cache = dir.join("build-cache");
+    let script = format!("#!/bin/sh\nGOCACHE='{}' exec go \"$@\"\n", cache.display());
+    std::fs::write(dir.join("script"), script).unwrap();
+    // By another process, for the reason given at `Modules`.
+    let mut install = Command::new("install");
+    let install = install.args(["-m", "755", "script", "go"]);
+    assert!(install.current_dir(dir).status().unwrap().success());
+    let config = RunnerConfig {
+        go: dir.join("go"),
+        ..config(&s)
+    };
+    let compiled = || {
+        let mut archives = 0;
+        for part in std::fs::read_dir(&cache).unwrap() {
+            for file in std::fs::read_dir(part.unwrap().path())
+                .into_iter()
+                .flatten()
+            {
+                let content = std::fs::read(file.unwrap().path()).unwrap();
+                archives += usize::from(content.starts_with(b"!<arch>\n"));
+            }
+        }
+        archives
+    };
+    let head = s.head("b");
+    let mut before = 0;
+    for runs in [1, 2] {
+        // Like one that was started again.
+        let runner = runner_with(&s, config.clone());
+        let request = VerifyRequest {
+            runs,
+            ..s.request("b", &head, Phase::Regression, None)
+        };
+        let seen = s.verify_with(&runner, &request).await;
+        assert_eq!(seen.result(), Passed, "{}", told(&s, &seen).await);
+        let now = compiled();
+        assert!(runs == 1 || now == before, "{before} {now}");
+        before = now;
+    }
+}
+
+/// What C takes from other directories is not looked at by Go's build cache. If a run could get what
+/// was compiled for another commit, its evidence would be about that one.
+#[tokio::test]
+async fn a_header_in_another_directory_counts_as_it_is() {
+    let Some(s) = setup().await else { return };
+    if Command::new("gcc").arg("--version").output().is_err() {
+        eprintln!("left out: there is no gcc");
+        return;
+    }
+    let files = "-- native/include/value.h --\n#define VALUE 5\n-- native/c/c.go --\npackage c\n\n\
+                 // #cgo CFLAGS: -I${SRCDIR}/../include\n// #include <value.h>\nimport \"C\"\n\n\
+                 func Value() int { return C.VALUE }\n-- native/c/c_test.go --\npackage c\n\n\
+                 import \"testing\"\n\nfunc TestValue(t *testing.T) {\n\tif Value() != 5 {\n\
+                 \t\tt.Fatal(Value())\n\t}\n}\n";
+    let base = patch(&s, "b", &s.head("b"), files).await;
+    let header = "-- native/include/value.h --\n#define VALUE 6\n";
+    let changed = patch(&s, "b", &base, header).await;
+    let provider = s.head(PROVIDER);
+    let runner = runner(&s);
+    let test = "example.com/cons/native/c.TestValue";
+    for (subject, failed) in [(&base, &[][..]), (&changed, &[test])] {
+        let request = VerifyRequest {
+            tests_from: base.clone(),
+            base: base.clone(),
+            ..s.request("b", subject, Phase::Regression, Some((&provider, On)))
+        };
+        let seen = s.verify_with(&runner, &request).await;
+        assert_eq!(seen.run().failed_tests, failed, "{}", told(&s, &seen).await);
     }
 }

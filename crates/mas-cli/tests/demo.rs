@@ -621,11 +621,13 @@ fn what_a_killed_demo_leaves_goes_with_the_next() {
     let mode = std::fs::metadata(&rubbish[0]).unwrap().permissions();
     let mode = std::os::unix::fs::PermissionsExt::mode(&mode);
     assert_eq!(mode & 0o777, 0o700);
+    // The next has the same path, and nothing of this.
+    std::fs::write(rubbish[0].join("rest"), "").unwrap();
 
     let kept = demo(&["--keep"]).wait_with_output().unwrap();
     succeeded(&kept);
     let kept = left();
-    assert!(kept.len() == 1 && kept != rubbish);
+    assert!(kept.len() == 1 && !kept[0].join("rest").exists());
     let next = demo(&["--fixtures", "/does-not-exist"]);
     assert!(!next.wait_with_output().unwrap().status.success());
     assert_eq!(left(), kept);

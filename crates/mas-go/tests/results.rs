@@ -4,8 +4,8 @@ mod common;
 
 use std::time::Duration;
 
-use common::{adapter, served_in, World, SERVES};
-use mas_go::{COMPILES, NO_TIME_LEFT, TESTS_COMPILE};
+use common::{adapter, served_in, write, World, SERVES};
+use mas_go::{Answer, Mode, COMPILES, FROM_PROVIDER, NO_TIME_LEFT, OWN_GO_MOD, TESTS_COMPILE};
 
 #[tokio::test]
 async fn every_test_has_the_outcome_that_go_gives_it() {
@@ -314,10 +314,66 @@ async fn a_module_without_tests_still_has_to_compile() {
     let world = World::alone(adapter, "-- a.go --\npackage cons\n");
     assert_eq!(world.listed(), [COMPILES, TESTS_COMPILE]);
     world.run("on").all("passed");
-    // Nor is a module without packages one that compiles.
-    let world = World::alone(adapter, "");
-    world.list().broke_off("no packages");
-    world.run("on").broke_off("no packages");
+}
+
+/// A new repository has nothing to test yet. Whoever adds the first package must not be stuck.
+#[tokio::test]
+async fn without_any_package_there_is_nothing_but_the_build() {
+    let Some(adapter) = adapter().await else {
+        return;
+    };
+    // A tool of the module's is no package of it, whatever go.mod requires.
+    let tools = "-- hack/gen.go --\n//go:build ignore\n\npackage main\n\nfunc main() {}\n\
+                 -- go.mod --\nmodule example.com/cons\n\ngo 1.24\n\n\
+                 require example.com/prov v1.0.0\n";
+    for (files, more) in [("", None), (tools, Some(" (not used)"))] {
+        let mut world = World::new(
+            adapter,
+            files,
+            "-- go.mod --\nmodule example.com/prov\n\ngo 1.24\n-- a.go --\npackage prov\n",
+        );
+        let uses = more.map(|more| format!("{FROM_PROVIDER}example.com/prov{more}"));
+        let empty = [vec![COMPILES], uses.iter().map(|uses| &**uses).collect()].concat();
+        // That is no complaint about downloading.
+        assert_eq!(world.fetch().log, "");
+        let base = world.is_the_base();
+        assert_eq!(base.discovered, empty, "{base}");
+        assert_eq!((&base.broken, base.done), (&None, true), "{base}");
+        assert_eq!(base.alone.as_ref().unwrap().answer, Answer::Yes, "{base}");
+        for old in ["on", "off"] {
+            let report = world.run(old);
+            report.all("passed");
+            let outcomes: Vec<_> = report.outcomes.keys().map(|test| &**test).collect();
+            let mut expected = [&empty[..], &[OWN_GO_MOD]].concat();
+            expected.sort();
+            assert_eq!(outcomes, expected, "{report}");
+            assert!(report.log.contains("There is no Go package"), "{report}");
+        }
+        // With one it is like any other.
+        write(&world.consumer(), "-- a_test.go --\npackage cons\n");
+        let report = world.run("on");
+        report.all("passed");
+        report.is(TESTS_COMPILE, "passed");
+        // Then all of that has to be there.
+        assert!(world.listed().contains(&TESTS_COMPILE.to_owned()));
+        std::fs::remove_file(world.consumer().join("a_test.go")).unwrap();
+        let report = world.run("on");
+        assert_eq!(report.outcomes.get(TESTS_COMPILE), None, "{report}");
+        assert!(!report.discovered.iter().any(|test| test == TESTS_COMPILE));
+    }
+
+    // It is something else if a package is there, or no module.
+    let mut world = World::alone(adapter, "-- a.go --\npackage cons\n");
+    world.settings.skip_packages = vec!["./...".into()];
+    assert_eq!(world.listed(), [COMPILES, TESTS_COMPILE]);
+    let world = World::alone(adapter, "-- docs/a.md --\n");
+    for mode in [Mode::List, Mode::Run] {
+        let report = world.start(mode, "on", "docs");
+        assert!(
+            !report.done || report.broken.is_some() || !report.why(COMPILES).is_empty(),
+            "{report}"
+        );
+    }
 }
 
 /// Go's own limit counts from the start of each package, and not before `m.Run`. So somebody else

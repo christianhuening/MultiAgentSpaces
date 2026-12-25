@@ -10,6 +10,7 @@ import (
 	"go/build/constraint"
 	"go/parser"
 	"go/token"
+	"go/version"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -25,8 +26,7 @@ type alone struct {
 	// Text says why, if the answer is not yes, and otherwise why nobody can tell here whether its
 	// tests can be built as well, if so.
 	Text string `json:"text"`
-	// Outside are the replacements in go.mod that lead out of the repository, and those of the
-	// provider's modules.
+	// Outside are the lines of go.mod by which others do not get what is tested (outside).
 	Outside []string `json:"outside"`
 	// VendorDiffers says that there is a vendor directory, but it is not known to be what
 	// "go mod vendor" makes.
@@ -228,7 +228,7 @@ func (s *suite) aloneAsItIs() alone {
 	return found
 }
 
-// added are the replacements by which others do not get what is tested, and that were not there
+// added are the lines of go.mod by which others do not get what is tested, and that were not there
 // before.
 func (s *suite) added(before []string) []string {
 	return slices.DeleteFunc(s.outside(), func(r string) bool { return slices.Contains(before, r) })
@@ -250,12 +250,17 @@ func (s *suite) notAlone(added []string) (string, error) {
 	return s.vendorDiffers()
 }
 
-// outside are the replacements in go.mod by which others do not get what is tested: where one leads
+// outside are the lines of go.mod by which others do not get what is tested: where a replace leads
 // out of the repository they have nothing or something else, and one of a module of the provider's
-// is not used for the tests.
+// is not used for the tests. If it only names another version, that is judged like the one that is
+// required. A toolchain that is newer than this one they have to download, if it exists.
 func (s *suite) outside() (found []string) {
+	if s.mod.Toolchain != "" && version.Compare(s.mod.Toolchain, s.goVersion()) > 0 {
+		found = append(found, toolchainLine+s.mod.Toolchain)
+	}
 	for _, r := range s.mod.Replace {
-		if s.leadsOut(r) || s.modules[r.Old.Path] != nil || slices.Contains(s.named(), r.Old.Path) {
+		providers := s.modules[r.Old.Path] != nil || slices.Contains(s.named(), r.Old.Path)
+		if s.leadsOut(r) || providers && !r.isVersion() {
 			found = append(found, r.String())
 		}
 	}
@@ -281,15 +286,32 @@ func (s *suite) leadsInside(replaced string) bool {
 	})
 }
 
-// notForOthers says what is wrong with replacements.
+// toolchainLine begins one in go.mod.
+const toolchainLine = "toolchain "
+
+// notForOthers says what is wrong with lines of go.mod. Only the beginning of each line of this is
+// shown to people in the end, so what to do about it has one of its own.
 func (s *suite) notForOthers(replaced []string) string {
-	out := slices.DeleteFunc(slices.Clone(replaced), s.leadsInside)
-	if len(out) > 0 {
-		return "go.mod has a replace that leads out of this repository: " + strings.Join(out, ", ")
+	if strings.HasPrefix(replaced[0], toolchainLine) {
+		return fmt.Sprintf("go.mod has the line %q, but this machine has %s. So others would not run "+
+			"this with the Go that it was tested with, if they can have that one at all.\nTake the line "+
+			"out, or have whoever runs this install that version", replaced[0], s.goVersion())
 	}
-	return "go.mod has a replace for a module of the provider's: " + strings.Join(replaced, ", ") +
-		". The tests do not use it, as they take that module from the provider's checkout. go.mod has " +
-		"to require a version of it that others can have, too"
+	begins := "go.mod has a replace for a module of the provider's: "
+	why := "\nThe tests do not use it, as they take that module from the provider's checkout."
+	if out := slices.DeleteFunc(slices.Clone(replaced), s.leadsInside); len(out) > 0 {
+		replaced, begins, why = out, "go.mod has a replace that leads out of this repository: ", ""
+	}
+	var modules []string
+	for _, r := range replaced {
+		module, _, _ := strings.Cut(r, " ")
+		modules = merged(modules, []string{module})
+	}
+	mend := "\nTake this replace out of go.mod, or have it name a published version of "
+	if len(replaced) > 1 {
+		mend = "\nTake these out of go.mod, or have them name published versions of "
+	}
+	return begins + strings.Join(replaced, ", ") + "." + why + mend + strings.Join(modules, ", ")
 }
 
 // buildAlone builds the module with go.mod as it is. If that fails because of what is in the
@@ -314,7 +336,7 @@ func (s *suite) wrongAlone(said string) (why string, err error) {
 		s.tell(said)
 		return "", s.machine("the module with its own go.mod", said, nil)
 	}
-	return strings.Join(messages(said), "\n"), nil
+	return s.pinned() + strings.Join(messages(said), "\n"), nil
 }
 
 // hasVendor says whether there is a vendor directory. The go command also uses one that is a link.
@@ -533,12 +555,30 @@ func (s *suite) isGoFile(file, root string) bool {
 
 // whereGoIs is the directory with Go, or empty if that cannot be found out.
 func (s *suite) whereGoIs() string {
-	if s.goroot == nil {
-		out, _ := s.elsewhere(s.goCommand("env", "GOROOT")).Output()
-		root := strings.TrimSpace(string(out))
-		s.goroot = &root
+	root, _ := s.installed()
+	return root
+}
+
+// goVersion is that of the go command, like go1.27.5. As for that itself it is go1.28 while 1.28 is
+// being developed.
+func (s *suite) goVersion() string {
+	_, is := s.installed()
+	for word := range strings.FieldsSeq(is) {
+		if number, _, _ := strings.Cut(word, "-"); version.IsValid(number) {
+			return number
+		}
 	}
-	return *s.goroot
+	return is
+}
+
+// installed says where Go is, and which.
+func (s *suite) installed() (root, is string) {
+	if s.goIs == nil {
+		out, _ := s.elsewhere(s.goCommand("env", "GOROOT", "GOVERSION")).Output()
+		root, is, _ := strings.Cut(strings.TrimSpace(string(out)), "\n")
+		s.goIs = &[2]string{root, strings.TrimSpace(is)}
+	}
+	return s.goIs[0], s.goIs[1]
 }
 
 func isInLayout(output string) bool {
@@ -551,8 +591,7 @@ func isInLayout(output string) bool {
 // could not be built. The output belongs to it and has been logged, unless there is an err.
 func (s *suite) machine(what, output string, err error) error {
 	if m := tooNew.FindStringSubmatch(output); m != nil {
-		return fmt.Errorf("%s asks for Go %s, but this machine has Go %s. Install Go %s or newer",
-			s.known(m[1]), m[2], m[3], m[2])
+		return lacksGo(s.known(m[1]), m[2], m[3])
 	}
 	if err != nil && output != "" {
 		err = errors.New(output)

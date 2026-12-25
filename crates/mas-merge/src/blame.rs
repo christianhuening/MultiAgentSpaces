@@ -11,14 +11,17 @@ use mas_trust::{
 use mas_vocab::kinds::{
     ContextDoc, Evidence, IssueState, MergeIntent, Patch, Problem, TestKit, VerifyRequest,
 };
-use mas_vocab::{BlobStore, Kind, KitSelector, NothingToAdapt, TestsUseWhatIsGone, Typed, NONE};
+use mas_vocab::{
+    BlobStore, Framework, Kind, KitSelector, NothingToAdapt, TestsUseWhatIsGone, Typed, NONE,
+};
 
 use crate::config::{reason, Halt, Refusal};
 use crate::evidence::{
     is_test, problem_prefix, verified, Answer, Gathered, BY_RUNNER, COMPILES, DISAGREE,
-    NOT_VOUCHED, OWN_GO_MOD, OWN_GO_MOD_LOG, UNUSABLE,
+    NOT_VOUCHED, UNUSABLE,
 };
 use crate::plan::Plan;
+use crate::reasons::{last_lines, reasons};
 use crate::rules::{newer_than, Rules};
 use crate::settle::{by, cut, out_undeduped};
 use crate::{MergeActor, MergeError};
@@ -28,11 +31,6 @@ const LOGS: usize = 3;
 const LOG_TAIL: usize = 4 * 1024;
 /// Most tests named in one place.
 const NAMED: usize = 20;
-/// Most lines of a log shown in a problem, and most of each.
-const LINES: usize = 10;
-const LINE: usize = 300;
-/// Most lines about go.mod in a rejection.
-const ABOUT_GO_MOD: usize = 4;
 
 /// Says in the text of a problem that patches have failed a test kit that the change names, which
 /// nobody can exchange. Doing the same again helps only if the kit is right.
@@ -73,45 +71,6 @@ fn wanted(request: &VerifyRequest) -> TestResult {
         Phase::Control => TestResult::Failed,
         _ => TestResult::Passed,
     }
-}
-
-/// The lines of a log in which Go's compiler or vet complains about a place in the code, each
-/// once.
-fn complaints(log: &str) -> Vec<&str> {
-    let mut found = Vec::new();
-    for line in log.lines() {
-        let line = line.strip_prefix("vet: ").unwrap_or(line);
-        // What tests print about a place is indented, or has no column.
-        let Some((path, rest)) = line.split_once(".go:") else {
-            continue;
-        };
-        let mut rest = rest.splitn(3, ':');
-        let mut number = || {
-            rest.next()
-                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-        };
-        // Nor does it matter what the adapter has not checked.
-        let has_place = !path.contains(": ") && number() && number() && rest.next().is_some();
-        if has_place && !path.starts_with(char::is_whitespace) && !found.contains(&line) {
-            found.push(line);
-            if found.len() == LINES {
-                break;
-            }
-        }
-    }
-    found
-}
-
-/// What a log says about why a module does not fit its own go.mod, if that is what failed.
-fn about_go_mod(log: &str) -> Vec<&str> {
-    let failed = format!("FAILED {OWN_GO_MOD}");
-    let begins = |line: &str| line == failed || OWN_GO_MOD_LOG.iter().any(|b| line.starts_with(b));
-    let lines: Vec<&str> = log.lines().collect();
-    // Comes after all that the tests have printed.
-    let from = lines.iter().rposition(|line| begins(line));
-    let said = from.map_or(&[][..], |from| &lines[from..]);
-    let said = said.iter().filter(|line| !line.trim().is_empty());
-    said.take(ABOUT_GO_MOD).copied().collect()
 }
 
 /// Whether tests are run without the old behaviour of a provider other than the realm.
@@ -174,15 +133,10 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             }
             detail.push('\n');
             let log = self.log(answer).await;
-            let mut lines = Vec::new();
-            if !answer.compiled() {
-                lines.extend(log.as_deref().map(complaints).unwrap_or_default());
-            }
-            if answer.failed(OWN_GO_MOD) {
-                lines.extend(log.as_deref().map(about_go_mod).unwrap_or_default());
-            }
-            for line in lines {
-                detail.push_str(&format!("  {}\n", cut(line.to_owned(), LINE)));
+            if let Some(log) = &log {
+                for line in reasons(answer, log, self.framework(rules, answer).await?) {
+                    detail.push_str(&format!("  {line}\n"));
+                }
             }
             if let Some(log) = log.filter(|_| context.len() < LOGS) {
                 context.push(for_the_next(&run, &log));
@@ -431,9 +385,13 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             ),
         );
         let owner = self.owner(rules, &request.realm).await?;
+        let provider = match self.realm(&rules.verifier, provider).await? {
+            Some(realm) => format!(" The owner of realm {provider:?} is {:?}.", realm.owner),
+            None => String::new(),
+        };
         refusal.until_closed = Some(format!(
-            "{} {owner} decides which of the two it is. The patch was turned down for that, \
-             which has used up no round, and the task waits. Log: blob {}.",
+            "{}\n\n{owner} finds out which of them it is.{provider} The patch was turned down for \
+             that, which has used up no round, and the task waits. Log: blob {}.",
             nothing.text(),
             answer.log
         ));
@@ -656,12 +614,10 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         more: Option<&str>,
     ) -> Result<Halt, MergeError> {
         let log = self.log(answer).await.unwrap_or_default();
-        let mut lines = complaints(&log);
+        let mut lines = reasons(answer, &log, self.framework(rules, answer).await?);
         if lines.is_empty() && answer.was_broken() {
             // Then it is something else, and what is said last is the likeliest to tell.
-            let last = log.lines().rev().filter(|line| !line.trim().is_empty());
-            lines = last.take(LINES).collect();
-            lines.reverse();
+            lines = last_lines(&log);
         }
         let mut text = format!("{text} Log: blob {}.", answer.log);
         if !lines.is_empty() {
@@ -669,7 +625,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         }
         for line in lines {
             text.push('\n');
-            text.push_str(&cut(line.to_owned(), LINE));
+            text.push_str(&line);
         }
         let problem = Problem {
             key,
@@ -757,19 +713,42 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         rules: &Rules,
         answer: &Answer,
     ) -> Result<BTreeSet<String>, MergeError> {
-        let Some(run) = answer.run() else {
-            return Ok(BTreeSet::new());
-        };
-        let list = TestKit::template_in(&self.config.space).digest(&run.kit.manifest_digest);
-        for kit in self.all(&list).await? {
-            let kit = kit.verify(&rules.verifier).ok();
-            if let Some(manifest) = kit.as_ref().and_then(|kit| kit.get::<KitManifest>()) {
-                let tests = manifest.declared_tests.iter();
-                return Ok(tests.filter(|test| is_test(test)).cloned().collect());
+        let tests = match (self.manifest(rules, answer).await?, answer.run()) {
+            (Some(manifest), _) => manifest.declared_tests,
+            (None, Some(run)) => {
+                let tests = run.passed_tests.iter().chain(&run.failed_tests);
+                tests.cloned().collect()
             }
-        }
-        let tests = run.passed_tests.iter().chain(&run.failed_tests);
-        Ok(tests.filter(|test| is_test(test)).cloned().collect())
+            (None, None) => Vec::new(),
+        };
+        Ok(tests.into_iter().filter(|test| is_test(test)).collect())
+    }
+
+    /// The kit that a run was about, if whoever published it is to be believed.
+    async fn manifest(
+        &self,
+        rules: &Rules,
+        answer: &Answer,
+    ) -> Result<Option<KitManifest>, MergeError> {
+        let Some(run) = answer.run() else {
+            return Ok(None);
+        };
+        let kits = TestKit::template_in(&self.config.space).digest(&run.kit.manifest_digest);
+        let kits = self.all(&kits).await?;
+        let mut kits = kits
+            .iter()
+            .filter_map(|kit| kit.verify(&rules.verifier).ok());
+        Ok(kits.find_map(|kit| kit.get::<KitManifest>().cloned()))
+    }
+
+    /// What has run the tests, if that is known.
+    async fn framework(
+        &self,
+        rules: &Rules,
+        answer: &Answer,
+    ) -> Result<Option<Framework>, MergeError> {
+        let manifest = self.manifest(rules, answer).await?;
+        Ok(manifest.and_then(|manifest| Framework::named(&manifest.framework)))
     }
 
     /// Raises the problem that the evidence there is now does not vouch for a merge that is in

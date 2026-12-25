@@ -309,7 +309,8 @@ impl<S: Space> Rules<S> {
     /// Takes away what counts for nothing, but would be in the way: the hub keeps one live
     /// obligation or task per key, whoever wrote it. Then the tasks for work that has merged
     /// since they were written, and the unproven obligations of realms whose owner has
-    /// withdrawn the dependency, with their tasks.
+    /// withdrawn the dependency, or declared it again only when the change was finished, with
+    /// their tasks.
     async fn tidy(&self, world: &World, tick: &mut Tick) -> Result<(), VocabError> {
         // Nobody takes what somebody else holds. Whether a task still rests after a failed
         // attempt is for the hub to say: then it refuses the step, and a later pass comes back.
@@ -332,12 +333,11 @@ impl<S: Space> Rules<S> {
             }
         }
         for o in &world.obligations {
-            let depends = world.consumers(&o.contract).any(|d| d.realm == o.realm);
             let judged = world.patches.iter().any(|p| {
                 (&p.realm, &p.contract, &p.target, p.role)
                     == (&o.realm, &o.contract, &o.target, TaskRole::Adapt)
             });
-            if depends || judged || !ObligationState::BLOCKING.contains(&o.state) {
+            if judged || !ObligationState::BLOCKING.contains(&o.state) || world.still_concerns(o) {
                 continue;
             }
             let tasks: Vec<_> = world
@@ -430,6 +430,10 @@ impl<S: Space> Rules<S> {
     ) -> Result<(), VocabError> {
         let space = self.config.space.as_str();
         let (contract, realm) = (&change.contract, &dependency.realm);
+        if world.came_after(change, dependency) {
+            // The next change is its first, also if it had to do with this one before.
+            return Ok(());
+        }
         let previous = match world.duty(change, realm) {
             Duty::Assigned | Duty::Busy => return Ok(()),
             Duty::Missing => None,

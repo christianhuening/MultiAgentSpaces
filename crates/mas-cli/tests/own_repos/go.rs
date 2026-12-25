@@ -807,6 +807,22 @@ fn doctor_looks_beyond_the_module_and_at_what_go_says_of_go_mod() {
     assert_eq!(says.matches("settings of Go").count(), 1, "{says}");
     assert_eq!(says.matches("other modules of").count(), 1, "{says}");
 
+    // Whoever has required it gets nowhere with access to a host, as nobody publishes it.
+    let go_mod = g.file_on_main("invoice", "go.mod");
+    let required = format!("{go_mod}\nrequire example.com/lib v0.0.1\n");
+    g.commit("invoice", "go.mod", &required);
+    let says = said(&g.run("runner", &["doctor"]));
+    let line = "FAILED   tests of invoice with price: a module could not be downloaded: ";
+    let found = says.lines().find(|l| l.starts_with(line));
+    let found = found.unwrap_or_else(|| panic!("{says}"));
+    let at = |text: &str| {
+        found
+            .find(text)
+            .unwrap_or_else(|| panic!("{text}: {found}"))
+    };
+    let hint = "go.mod needs a line \"replace example.com/lib => ./lib\". ";
+    assert!(at(hint) < at("GOPRIVATE"), "{found}");
+
     // Tests that listen on sockets would fail wherever they are run, and nobody would know why.
     let long = g.path("somewhere-below-a-path-that-is-long");
     for (who, table) in [("owner-ann", "runner"), ("agent-ann", "worker")] {
@@ -889,11 +905,25 @@ fn what_keeps_tests_in_go_from_running_is_found_out_before() {
     // Go that this machine cannot have at hand, as no other version is downloaded.
     let go_mod = at_first("invoice", "go.mod");
     g.commit("invoice", "go.mod", &go_mod.replace("go 1.24", "go 1.999"));
-    let newer =
-        "FAILED   tests of invoice with price: they cannot be run here: go.mod asks for Go \
-                 1.999, but this machine has Go";
-    assert_eq!(doctor("runner", &[newer]), 1);
+    let newer = |realm: &str, whose: &str| {
+        format!(
+            "FAILED   tests of {realm} with price: they cannot be run here: {whose}go.mod asks for \
+             Go 1.999, but this machine has Go"
+        )
+    };
+    let install = "Install Go 1.999 or newer";
+    assert_eq!(doctor("runner", &[&newer("invoice", ""), install]), 1);
     g.commit("invoice", "go.mod", &go_mod);
+    let provider = at_first("catalog", "go.mod");
+    let asks = provider.replace("go 1.24", "go 1.999");
+    g.commit("catalog", "go.mod", &asks);
+    let (of_provider, of_consumer) = (newer("catalog", ""), newer("shop", "the provider's "));
+    let output = said(&g.run("runner", &["doctor"]));
+    for says in [&*of_provider, &of_consumer, install] {
+        assert!(output.contains(says), "{says}: {output}");
+    }
+    assert!(!output.contains("GOPRIVATE"), "{output}");
+    g.commit("catalog", "go.mod", &provider);
     // Somebody has forgotten to say that a repository is in Go.
     let manifest = std::fs::read_to_string(g.path("space.toml")).unwrap();
     let invoice = "name = \"invoice\"\n";

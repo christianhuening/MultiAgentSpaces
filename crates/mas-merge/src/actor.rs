@@ -220,11 +220,16 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         }))
     }
 
-    /// Once a patch is decided on, nobody waits for what was still to be run for it.
+    /// Once a patch is decided on, nobody waits for what was still to be run for it, unless
+    /// another one needs the same.
     pub(crate) async fn decided(&self, patch: u64, outcome: &Outcome, cancel: &CancellationToken) {
         if matches!(outcome, Outcome::Merged { .. } | Outcome::Rejected { .. }) {
-            if let Some(Err(e)) = hurry(cancel, self.waits_no_more(patch)).await {
-                tracing::debug!(patch, "the next pass closes what is over: {e}");
+            let work = async {
+                self.waits_no_more(patch).await?;
+                self.take_leftovers(&self.rules().await?).await
+            };
+            if let Some(Err(e)) = hurry(cancel, work).await {
+                tracing::debug!(patch, "the next pass ends what is over: {e}");
             }
         }
     }
@@ -432,6 +437,8 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             .verify(&first.verifier)
             .map_err(|e| Halt::reject(reason::BAD_SIGNATURE, e))?;
         let candidate = self.candidate(first, &patch).await?;
+        let commit = candidate.commit.clone();
+        self.waiting().candidates.insert(patch.id(), commit);
         let mut looked = Instant::now();
 
         let deadline = Instant::now() + patience;

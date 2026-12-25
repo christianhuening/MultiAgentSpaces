@@ -50,9 +50,10 @@
 //!   the build tag [`mas_go::OLD_PATH_OFF_TAG`]. A consumer's own files never are: they are
 //!   built as they are for everybody else. The tag itself is only set where a provider tests
 //!   itself.
-//! - Two tests are always declared: that all packages compile, [`mas_go::COMPILES`], and that
+//! - Two tests are declared besides: that all packages compile, [`mas_go::COMPILES`], and that
 //!   all tests do, [`mas_go::TESTS_COMPILE`]. Tests in a package that does not compile have
-//!   failed.
+//!   failed. Without any package there is only the first. If a patch then adds packages, its runs have
+//!   the second as well, as one more declared test.
 //! - If the consumer's `go.mod` requires modules that the provider has, one more test is declared:
 //!   that it goes on requiring one, and using what it used of them before the change
 //!   ([`mas_go::FROM_PROVIDER`] and their paths). So a consumer that copies them does not pass.
@@ -83,13 +84,21 @@
 //! - Modules are downloaded beforehand, by programs that see this process's environment and
 //!   [`RunnerConfig::go_env`] but run no code of a repository. The tests are built and run
 //!   with `GOPROXY=off`.
-//! - A module that this machine does not have is no verdict on anybody's code: the request is
-//!   released, for as long as that takes, with the module, its version and one of two reasons. What
-//!   was said while it was fetched is only logged, as such messages can contain credentials. But
-//!   if the version does not exist, as far as the module proxy or repository says, waiting
-//!   may be in vain. After [`RunnerConfig::version_patience`] a run of a changed commit has failed
-//!   for it, with the test that needs the module: usually [`mas_go::OWN_GO_MOD`]. If other tests
+//! - A module that this machine does not have is no verdict on anybody's code, nor is a `go.mod` that
+//!   asks for a newer Go: the request is released, for as long as that takes, with the module, its
+//!   version and one of two reasons. What was said while it was fetched is only logged, as such
+//!   messages can contain credentials. But what only a patch asks for may not exist at all, and
+//!   waiting may be in vain. After [`RunnerConfig::version_patience`] the run has failed for it,
+//!   with the test that needs it, which is [`mas_go::COMPILES`] or [`mas_go::OWN_GO_MOD`]. That is so
+//!   for a module that is neither in `go.mod` or `go.sum` of the commit before the change nor in those
+//!   of the provider's checkout, for a Go that is newer than all these ask for, and for a version
+//!   that does not exist, as far as the module proxy or repository says, and that they do not name.
+//!   A `control` run never fails for it, nor does any if that commit cannot be read. If other tests
 //!   have failed anyway, there is evidence at once, without that test.
+//! - All runs have their checkouts in the same place below [`RunnerConfig::work_dir`], one after the
+//!   other, so that what Go has compiled for one is of use to the next. Two at the same time have
+//!   different places. The names of the checkouts depend on their files besides Go code, since Go does
+//!   not see for itself if a C header in another directory has changed.
 //! - `t.TempDir()` lies in the run's own directory, whose path is kept short: tests can listen on
 //!   sockets there if that of [`RunnerConfig::work_dir`] is not long.
 //!
@@ -153,6 +162,7 @@ mod adapter;
 mod execute;
 mod files;
 mod guard;
+mod named;
 mod process;
 mod runner;
 mod suite;

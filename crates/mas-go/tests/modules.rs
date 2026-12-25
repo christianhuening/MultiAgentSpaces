@@ -932,6 +932,128 @@ async fn an_invented_provider_does_not_make_it_build_alone() {
     world.run("off").is(OWN_GO_MOD, "failed");
 }
 
+fn edit(world: &World, go_mod: &str) {
+    world.go(&["mod", "edit", go_mod]);
+}
+
+/// Many repositories pin versions like that. Others have what it leads to.
+#[tokio::test]
+async fn a_replace_by_a_version_of_the_same_module_is_like_a_requirement() {
+    let Some(adapter) = adapter().await else {
+        return;
+    };
+    let mut world = World::new(adapter, CONSUMER, PROVIDER).with_proxy();
+    publish_versions(&world);
+    edit(&world, "-replace=example.com/prov=example.com/prov@v1.0.0");
+    world.go(&["mod", "tidy"]);
+    let base = world.is_the_base().alone.unwrap();
+    assert_eq!((base.answer, base.outside.len()), (Answer::Yes, 0));
+    write(&world.consumer(), ADAPTED);
+
+    // Whoever only reads that the version is too old would raise what does not count.
+    let report = world.run("off");
+    report.is(OWN_GO_MOD, "failed");
+    let why = "go.mod has the line \"replace example.com/prov => example.com/prov v1.0.0\", and that \
+               decides which version is used, whatever it requires.\nIf this takes another one, name \
+               that there, too, or take the line out.\n";
+    assert!(report.why(OWN_GO_MOD).starts_with(why), "{report}");
+
+    // That is what people do first, and it changes only the requirement.
+    world.go(&["get", "example.com/prov@v1.1.0"]);
+    assert!(world.fetch().done);
+    let report = world.run("off");
+    report.is("/report.TestTotal", "passed");
+    report.is(OWN_GO_MOD, "failed");
+    let why = "go.mod requires example.com/prov v1.1.0, but its line \"replace example.com/prov => \
+               example.com/prov v1.0.0\" is in the way.\nThat is used instead. Name the version there, \
+               too, or take the line out.\n";
+    let said = report.why(OWN_GO_MOD);
+    assert!(said.starts_with(why), "{said}");
+    assert!(said.contains("i.Quantity undefined"), "{said}");
+    assert!(report.log.contains(&format!("{NOT_ALONE}{why}")));
+
+    edit(&world, "-replace=example.com/prov=example.com/prov@v1.1.0");
+    world.go(&["mod", "tidy"]);
+    assert!(world.fetch().done);
+    world.run("off").all("passed");
+    world.run("on").all("passed");
+    // The same for one version only.
+    edit(&world, "-dropreplace=example.com/prov");
+    edit(&world, "-require=example.com/prov@v1.0.0");
+    edit(
+        &world,
+        "-replace=example.com/prov@v1.0.0=example.com/prov@v1.1.0",
+    );
+    world.go(&["mod", "tidy"]);
+    world.run("off").all("passed");
+
+    // Anything else is told by its name, with what to do about it.
+    edit(
+        &world,
+        "-replace=example.com/prov@v1.0.0=example.com/fork@v1.1.0",
+    );
+    let report = world.run("off");
+    report.is(OWN_GO_MOD, "failed");
+    let why = "go.mod has a replace for a module of the provider's: example.com/prov v1.0.0 => \
+               example.com/fork v1.1.0.\nThe tests do not use it, as they take that module from the \
+               provider's checkout.\nTake this replace out of go.mod, or have it name a published \
+               version of example.com/prov";
+    assert_eq!(report.why(OWN_GO_MOD), why);
+    edit(&world, "-replace=example.com/prov@v1.0.0=../prov");
+    let why = "go.mod has a replace that leads out of this repository: example.com/prov v1.0.0 => \
+               ../prov.\nTake this replace out of go.mod, or have it name a published version of \
+               example.com/prov";
+    assert_eq!(world.run("off").why(OWN_GO_MOD), why);
+}
+
+/// The go command of everybody else would download that version, or fail.
+#[tokio::test]
+async fn a_change_must_not_ask_for_a_toolchain_that_it_was_not_tested_with() {
+    let Some(adapter) = adapter().await else {
+        return;
+    };
+    let mut world = World::new(adapter, CONSUMER, PROVIDER).with_proxy();
+    publish_versions(&world);
+    world.go(&["mod", "tidy"]);
+    assert_eq!(world.is_the_base().alone.unwrap().answer, Answer::Yes);
+    write(&world.consumer(), ADAPTED);
+    world.go(&["get", "example.com/prov@v1.1.0"]);
+    let file = world.consumer().join("go.mod");
+    let go_mod = std::fs::read_to_string(&file).unwrap();
+    let with = |toolchain: &str| {
+        std::fs::write(&file, format!("{go_mod}\ntoolchain {toolchain}\n")).unwrap();
+    };
+    for fine in ["go1.24.1", adapter.go.version()] {
+        with(fine);
+        world.run("off").all("passed");
+    }
+    with("go1.999.0");
+    assert!(world.fetch().done);
+    for old in ["on", "off"] {
+        let report = world.run(old);
+        for test in [COMPILES, TESTS_COMPILE, "/report.TestTotal"] {
+            report.is(test, "passed");
+        }
+        report.is(OWN_GO_MOD, "failed");
+        let why = format!(
+            "go.mod has the line \"toolchain go1.999.0\", but this machine has {}. ",
+            adapter.go.version()
+        );
+        assert!(report.why(OWN_GO_MOD).starts_with(&why), "{report}");
+        assert!(
+            report.log.contains(&format!("{NOT_ALONE}{why}")),
+            "{report}"
+        );
+    }
+    // What the owner has written there is the owner's own.
+    let base = world.is_the_base().alone.unwrap();
+    assert_eq!(base.answer, Answer::Yes);
+    assert_eq!(base.outside, ["toolchain go1.999.0"]);
+    world.run("off").all("passed");
+    with("go1.999.1");
+    world.run("off").is(OWN_GO_MOD, "failed");
+}
+
 /// A consumer that goes by JSON until now builds alone. It must not start to use a version that
 /// nobody has.
 #[tokio::test]

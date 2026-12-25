@@ -408,6 +408,87 @@ func TestAmount(t *testing.T) {
     assert_eq!(status, 0, "{said}");
 }
 
+/// A runner has a new checkout for each run, and a copy for the tests that run again in it.
+#[tokio::test]
+async fn tests_of_an_agent_do_not_find_what_others_have_left() {
+    let Some(adapter) = adapter().await else {
+        return;
+    };
+    let consumer = r#"
+-- go.mod --
+module example.com/cons
+
+go 1.24
+
+require example.com/prov v1.0.0
+-- db/seed.txt --
+0
+-- db/db_test.go --
+package db
+
+import (
+	"os"
+	"os/exec"
+	"strings"
+	"testing"
+
+	"example.com/prov"
+)
+
+func TestCreates(t *testing.T) {
+	prov.Get()
+	file, err := os.OpenFile("test.db", os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file.Close()
+	seed, err := os.ReadFile("seed.txt")
+	if err != nil || string(seed) != "0\n" {
+		t.Errorf("%q %v", seed, err)
+	}
+	os.WriteFile("seed.txt", []byte("more"), 0o600)
+	// Some look for the root of the repository.
+	root, err := exec.Command("git", "rev-parse", "--show-toplevel").Output()
+	dir, _ := os.Getwd()
+	if err != nil || strings.TrimSpace(string(root))+"/db" != dir {
+		t.Errorf("%s is the root for %s: %v", root, dir, err)
+	}
+	home, _ := os.UserHomeDir()
+	for _, dir := range []string{home, os.TempDir()} {
+		if err := os.Mkdir(dir+"/state", 0o700); err != nil {
+			t.Error(err)
+		}
+	}
+}
+"#;
+    let provider =
+        "-- go.mod --\nmodule example.com/prov\n\ngo 1.24\n-- get.go --\npackage prov\n\n\
+                    func Get() {}\n";
+    let world = World::new(adapter, consumer, provider).with_proxy();
+    world.publish("example.com/prov", "v1.0.0", provider);
+    world.go(&["mod", "tidy"]);
+    run_dir(&world, &adapter.go, &settings(&world)).await;
+    let check = || {
+        let done = program(&world, &[]).output().unwrap();
+        let said = String::from_utf8(done.stdout).unwrap();
+        (done.status.code(), said)
+    };
+    let (status, said) = check();
+    assert_eq!(status, Some(0), "{said}");
+    let once = "1 passed, 0 failed, 0 skipped\n";
+    let left = "In your workspace this has changed while the tests ran: db/seed.txt, db/test.db. \
+                If it is they that did it, undo it before you run them again";
+    says(&said, &[once, once, left, "== all passed\n"]);
+    // It is the agent's, who may have been writing there itself.
+    let seed = world.consumer().join("db/seed.txt");
+    assert_eq!(std::fs::read_to_string(&seed).unwrap(), "more");
+    std::fs::write(&seed, "0\n").unwrap();
+    std::fs::remove_file(world.consumer().join("db/test.db")).unwrap();
+    assert_eq!(check().0, Some(0));
+    let names = |dir: &str| std::fs::read_dir(world.path(dir)).unwrap().count();
+    assert_eq!(names("check"), 2);
+}
+
 /// Then the agent has done all it can, and the worker can tell whose turn it is.
 #[tokio::test]
 async fn an_agent_is_told_if_it_is_the_tests_that_use_what_is_gone() {

@@ -16,6 +16,9 @@
 //
 //   - The provider's modules are replaced by its checkout, in a copy of go.mod, if go.mod
 //     requires one of them. The checkout under test is not changed (provider.go).
+//   - Those that use the provider run once more with go.mod as it is (own.go). What the first run
+//     has left behind is not there then: a copy of the checkout is in its place, and the tests have
+//     new directories of their own (again.go).
 //   - Without the old behaviour, the files of a replaced provider are read as with the build tag
 //     mas_old_path_off. A module that is tested for itself gets the tag.
 //   - The realm's build tags are set, and packages that it leaves out are only compiled.
@@ -24,7 +27,7 @@
 //
 // Some things that are true or not of the whole module are tests as well: that its packages
 // compile, that its tests do, and that it uses the provider's checkout. Tests in a package that
-// does not compile have failed. If something cannot be built for a reason that is not in the
+// does not compile have failed. If the module has no package yet, there is only the first of them. If something cannot be built for a reason that is not in the
 // repository, such as a module that is not there, or if the tests are killed or take too long,
 // the report breaks off: that says nothing about the code (build.go). Only if it is the build
 // without the provider's checkout that lacks a module, everything else is reported (modules.go).
@@ -242,16 +245,26 @@ func adapter(args []string) {
 	}
 	limit := time.Duration(seconds) * time.Second
 	if mode == "fetch" {
-		// Whoever started this ends it if it takes too long.
-		s.limit = 0
+		// A host that does not answer must not take the time to tell what it was asked for.
+		kept := min(limit/2, max(limit/10, 15*time.Second))
+		s.limit, s.toTell = limit-kept-time.Since(begun), kept*3/4
+		waited := ""
 		err = s.prepared(func(s *suite) error {
 			found := func(m missing) { report.missing("", []missing{m}) }
 			s.fetch(found)
 			if s.AskAlone || s.Base != nil && s.Base.Answer == yes {
 				s.fetchAlone(found)
 			}
-			return nil
+			if len(s.waitedFor) > 0 {
+				waited = ". Still missing: " + named(s.waitedFor)
+			}
+			return s.ctx.Err()
 		})
+		if errors.Is(err, errLate) {
+			report.timeout()
+			err = fmt.Errorf("Downloading modules was not done after %s%s",
+				(limit - kept).Round(time.Second), waited)
+		}
 		if err == nil {
 			// Nothing was looked for, but the report is complete.
 			report.discovered(nil)

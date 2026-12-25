@@ -6,11 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/version"
 	"io"
 	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strconv"
@@ -25,8 +27,9 @@ type suite struct {
 	// root is the checkout, module the directory of go.mod in it.
 	root, module, provider string
 	off                    bool
-	// limit is the time there is for all of it; 0 if somebody else sees to that.
-	limit time.Duration
+	// limit is the time there is for all of it; 0 if somebody else sees to that. After downloading
+	// there is also toTell, for finding out what has not come in that time.
+	limit, toTell time.Duration
 	// env is the environment for what runs code of the repository or may, online that for
 	// downloading.
 	env, online []string
@@ -65,11 +68,13 @@ type suite struct {
 	packs []*pack
 	// said are the messages of the compiler that were logged.
 	said map[string]bool
-	// lookedUp are the versions of modules that were asked for by name.
-	lookedUp map[missing]bool
-	// goroot is where Go is, and workspace what there is to say of a go.work. Both are nil until
-	// somebody needs them.
-	goroot    *string
+	// lookedUp are the versions of modules that were asked for by name, and waitedFor those that had
+	// not come when there was no time left.
+	lookedUp  map[missing]bool
+	waitedFor []missing
+	// goIs is where Go is and its version, and workspace what there is to say of a go.work. Both are
+	// nil until somebody needs them.
+	goIs      *[2]string
 	workspace []workspaceModule
 	// usedBefore finds out what used the provider before the change, if there is no listing that
 	// says so in FromProvider.
@@ -80,9 +85,10 @@ type suite struct {
 
 // goMod is what "go mod edit -json" prints.
 type goMod struct {
-	Module  struct{ Path string }
-	Require []requirement
-	Replace []replacement
+	Module    struct{ Path string }
+	Toolchain string
+	Require   []requirement
+	Replace   []replacement
 	// dir is where it is.
 	dir string
 }
@@ -97,6 +103,26 @@ type replacement struct {
 func (r replacement) String() string {
 	version := func(path, version string) string { return strings.TrimSpace(path + " " + version) }
 	return version(r.Old.Path, r.Old.Version) + " => " + version(r.New.Path, r.New.Version)
+}
+
+// isVersion says that this only names another version of the module, which others can have as they can
+// have the one that is required.
+func (r replacement) isVersion() bool { return r.New.Version != "" && r.New.Path == r.Old.Path }
+
+// insteadOf is the replacement that counts for a required module, if there is one.
+func (m *goMod) insteadOf(wanted requirement) (found *replacement) {
+	for _, r := range m.Replace {
+		if r.Old.Path != wanted.Path {
+			continue
+		}
+		if r.Old.Version == wanted.Version {
+			return &r
+		}
+		if r.Old.Version == "" {
+			found = &r
+		}
+	}
+	return found
 }
 
 func (m *goMod) requires(path string) bool {
@@ -205,12 +231,20 @@ func output(cmd *exec.Cmd) ([]byte, error) {
 	return out, err
 }
 
+// asksForGo matches the line of a go.mod that says which Go it needs.
+var asksForGo = regexp.MustCompile(`(?m)^[ \t]*go[ \t]+([0-9]\S*)`)
+
 // readGoMod reads a go.mod without its surroundings. What the go command cannot read is a fault,
-// which calls the file by the name given.
+// which calls the file by the name given, unless it is for a newer one.
 func (s *suite) readGoMod(file, name string) (*goMod, error) {
 	out, err := s.elsewhere(s.goCommand("mod", "edit", "-json", file)).Output()
 	var exit *exec.ExitError
 	if errors.As(err, &exit) && exit.Exited() {
+		text, _ := os.ReadFile(file)
+		have := s.goVersion()
+		if m := asksForGo.FindSubmatch(text); m != nil && version.Compare("go"+string(m[1]), have) > 0 {
+			return nil, lacksGo(name, string(m[1]), strings.TrimPrefix(have, "go"))
+		}
 		var why []string
 		for line := range strings.Lines(string(exit.Stderr)) {
 			// The lines that follow name the file as well.
@@ -293,12 +327,17 @@ func (s *suite) buildFlags(off bool) ([]string, error) {
 // judge lists the tests or runs them, and reports what it finds.
 func (s suite) judge(listing bool, r reporter) error {
 	r = &untilTimeout{reporter: r}
+	isPrepared := false
 	err := s.prepared(func(s *suite) error {
+		isPrepared = true
 		if listing {
 			return s.list(r)
 		}
 		return s.run(r)
 	})
+	if !isPrepared {
+		err = tellMissing(r, compiles, err)
+	}
 	var wrong *fault
 	if errors.As(err, &wrong) {
 		// Which tests there are is not known then, but that nothing compiles is.
@@ -355,12 +394,14 @@ func (s *suite) list(r reporter) error {
 	if err != nil {
 		return err
 	}
-	// Builds and vets what "go test" does, and runs nothing.
-	built, err := s.goTest(flags, []string{"./..."}, nil, nil)
-	if err != nil {
-		return tellMissing(r, testsCompile, err)
+	built := &finished{}
+	ids := s.pseudoTests()
+	if len(s.dirs) > 0 {
+		// Builds and vets what "go test" does, and runs nothing.
+		if built, err = s.goTest(flags, []string{"./..."}, nil, nil); err != nil {
+			return tellMissing(r, testsCompile, err)
+		}
 	}
-	ids := []string{compiles, testsCompile}
 	if len(s.taken) > 0 {
 		used, err := s.usage()
 		if err != nil {
@@ -404,13 +445,23 @@ func (s *suite) list(r reporter) error {
 	return nil
 }
 
-func (s *suite) run(to reporter) error {
+// pseudoTests are the names under which it counts as a test that everything compiles. "go vet" fails
+// if there is no package, and "go build" does not. So whoever takes all of them away lacks one that
+// there was before.
+func (s *suite) pseudoTests() []string {
+	if len(s.dirs) == 0 {
+		return []string{compiles}
+	}
+	return []string{compiles, testsCompile}
+}
+
+func (s *suite) run(to reporter) (err error) {
 	r := recording(to)
 	packs, err := s.discover()
 	if err != nil {
 		return tellMissing(r, compiles, err)
 	}
-	ids := []string{compiles, testsCompile}
+	ids := s.pseudoTests()
 	if s.FromProvider != "" {
 		ids = append(ids, s.FromProvider)
 	}
@@ -464,7 +515,19 @@ func (s *suite) run(to reporter) error {
 		return err
 	}
 	var why []string
-	did := ran{packs: packs, dirs: s.dirs, outcomes: r.outcomes}
+	did := ran{packs: packs, root: s.root, dirs: s.dirs, outcomes: r.outcomes}
+	// Those that use the provider will run again.
+	var before *copied
+	if checksAlone && s.replaced && !s.off {
+		to, err := newDir(filepath.Dir(s.root))
+		if err != nil {
+			return err
+		}
+		defer remove(to)
+		if before, err = copyOf(s.ctx, s.root, to, false); err != nil {
+			return fmt.Errorf("the checkout cannot be copied: %w", err)
+		}
+	}
 	if len(s.tested) > 0 {
 		done, err := s.goTest(flags, s.tested, packs, r)
 		if err != nil {
@@ -479,7 +542,9 @@ func (s *suite) run(to reporter) error {
 		}
 		why = merged(why, built.why)
 	}
-	report(testsCompile, strings.Join(why, "\n"))
+	if len(s.dirs) > 0 {
+		report(testsCompile, strings.Join(why, "\n"))
+	}
 	if s.off && s.replaced && len(broken) == 0 {
 		if uses := s.usesGone(why); len(uses) > 0 {
 			r.usesGone(shorten(strings.Join(uses, "\n")))
@@ -489,6 +554,13 @@ func (s *suite) run(to reporter) error {
 		*s.ran = did
 	}
 	if checksAlone {
+		if before != nil {
+			back, wrong := before.takesPlaceOf(s.root)
+			if wrong != nil {
+				return wrong
+			}
+			defer func() { err = errors.Join(err, back()) }()
+		}
 		why, err := s.notAlone(added)
 		begins := notAlone
 		if why == "" && err == nil && !s.off {

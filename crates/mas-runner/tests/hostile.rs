@@ -444,8 +444,8 @@ async fn the_environment_is_scrubbed() {
         # Python itself may set LC_CTYPE.
         names = sorted(set(os.environ) - {{'LC_CTYPE'}})
         self.assertEqual(names, [
-            'HOME', 'KUBECONFIG', 'MAS_FIXTURE_DIR', 'MAS_OLD_PATH', 'PATH', 'PYTHONDONTWRITEBYTECODE',
-            'PYTHONUSERBASE'])
+            'HOME', 'KUBECONFIG', 'MAS_FIXTURE_DIR', 'MAS_OLD_PATH', 'MAS_RUN', 'PATH',
+            'PYTHONDONTWRITEBYTECODE', 'PYTHONUSERBASE'])
         self.assertEqual(os.environ['MAS_FIXTURE_DIR'], os.getcwd())
         self.assertTrue(os.getcwd().startswith({0:?}))
         self.assertEqual(os.environ['MAS_OLD_PATH'], 'on')

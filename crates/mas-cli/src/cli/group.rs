@@ -458,8 +458,8 @@ fn ways_out(open: &[Typed<ProblemTuple>]) -> String {
     );
     say(
         &passing,
-        "a runner lacks something. Nothing waits for this problem, and it closes by itself once the \
-         run is through. Whoever runs the runner sees to what it says",
+        "a runner could not do a run. See to what the problem says. The run is tried again by itself, \
+         and the problem closes once it is through. Merges of others do not wait for that",
     );
     let pinned: Vec<_> = retry
         .into_iter()

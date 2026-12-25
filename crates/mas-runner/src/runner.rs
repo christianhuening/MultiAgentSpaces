@@ -1,6 +1,6 @@
 //! Claiming requests, keeping their leases and completing them.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -44,8 +44,8 @@ pub struct RunnerConfig {
     /// How long [`Runner::run_once`] waits for a request.
     pub claim_wait: Duration,
     /// Wall-clock limit of one run of a kit, and of listing its tests in Python. In Go building
-    /// is part of a run: each has a new checkout, whose packages Go has to compile again. Only
-    /// what they need from elsewhere is there already.
+    /// is part of a run, but Go keeps what it has compiled: the checkouts of all runs are in the
+    /// same place.
     pub run_timeout: Duration,
     /// Limit for everything before the runs of a request: its repositories, for Go also its
     /// modules, and listing the tests. For Go all of it is built then, which takes long the
@@ -56,13 +56,15 @@ pub struct RunnerConfig {
     /// Most output kept per run, in bytes.
     pub log_limit: usize,
     /// How long a request is left alone after it could not be carried out. Doubles each
-    /// time, up to `retry_max`.
+    /// time, up to `retry_max`, but is at least as long as the last try took. After that the
+    /// requests that have failed less often still come first.
     pub retry_base: Duration,
     /// Upper bound of that time.
     pub retry_max: Duration,
-    /// How long a version of a module that does not exist may still turn up. If a patch names one,
-    /// its requests are given back for that long, and then the run counts as failed. This is
-    /// counted from when this runner has noticed, and forgotten when it stops.
+    /// How long this runner waits for what only a patch asks for: a version of a module that does
+    /// not exist, a module that it cannot get, or a newer Go than it has. The requests are given
+    /// back for that long, and then the run counts as failed. This is counted from when this runner
+    /// has noticed, and forgotten when it stops.
     pub version_patience: Duration,
     /// Python interpreter; see [`interpreter`] for the difference between a bare name and a
     /// path.
@@ -187,11 +189,20 @@ impl fmt::Display for Outcome {
 struct Retry {
     failures: u32,
     at: Instant,
-    /// Since when it is known of versions of modules that they do not exist.
+    /// Since when it is known of versions of modules, or of Go, that they are not to be had.
     absent: HashMap<(String, String), Instant>,
 }
 
 impl Retry {
+    /// After a try that took so long.
+    fn failed(&mut self, now: Instant, took: Duration, config: &RunnerConfig) {
+        let factor = 1u32.checked_shl(self.failures).unwrap_or(u32::MAX);
+        let pause = config.retry_base.saturating_mul(factor);
+        // Others are to get at least half of the time.
+        self.at = now + pause.min(config.retry_max).max(took);
+        self.failures = self.failures.saturating_add(1);
+    }
+
     fn new() -> Self {
         Retry {
             failures: 0,
@@ -200,8 +211,8 @@ impl Retry {
         }
     }
 
-    /// How long it has been known of all these versions that they do not exist, for the one that was
-    /// noticed last. `None` without any.
+    /// How long it has been known of all these versions that they are not to be had, for the one that
+    /// was noticed last. `None` without any.
     fn waited_for(&mut self, modules: &[Missing], now: Instant) -> Option<Duration> {
         let since = modules.iter().map(|m| {
             let version = (m.module.clone(), m.version.clone());
@@ -212,9 +223,18 @@ impl Retry {
             .map(|since| now.saturating_duration_since(since))
     }
 
-    /// Whether to go on keeping this after `now`: it is not over, or was so for less than `keep`.
-    fn matters(&self, now: Instant, keep: Duration) -> bool {
+    /// Whether its turn was not much longer ago than `keep`, or is still to come.
+    fn is_recent(&self, now: Instant, keep: Duration) -> bool {
         self.at > now || now.saturating_duration_since(self.at) < keep
+    }
+
+    /// The failures that count for whose turn it is. Even if there are always others that have
+    /// failed less often, nobody waits for ever.
+    fn counts(&self, now: Instant, keep: Duration) -> u32 {
+        match self.is_recent(now, keep) {
+            true => self.failures,
+            false => 0,
+        }
     }
 }
 
@@ -404,34 +424,49 @@ impl Runner {
         self.verifier.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Claims the oldest request that is not waiting for its retry.
+    /// Claims a request that is not waiting for its retry: of those that have failed least often
+    /// here, the oldest. So one that takes long and fails each time keeps nobody else waiting for
+    /// more than one try.
     async fn next(&self) -> Result<Option<Claimed>, SpaceError> {
         let any = Template::from(VerifyRequest::template_in(&self.config.space));
         let (lease, wait) = (self.config.lease, self.config.claim_wait);
-        let now = Instant::now();
-        let waiting: HashMap<u64, Instant> = {
-            let mut retries = self.lock_retries();
-            // Forget those somebody else must have dealt with. But a runner that is busy for long
-            // still has to know how long it has waited for a module.
-            let twice = self.config.retry_max.saturating_mul(2);
-            let keep = twice.max(self.config.version_patience);
-            retries.retain(|_, r| r.matters(now, keep));
-            let waiting = retries.iter().filter(|(_, r)| r.at > now);
-            waiting.map(|(id, r)| (*id, r.at)).collect()
-        };
-        let (Some(newest), Some(next)) = (waiting.keys().max(), waiting.values().min()) else {
+        if self.lock_retries().is_empty() {
             return self.space.claim(&any, lease, wait).await;
+        }
+        let found = self.space.scan(&any, SCAN_LIMIT).await?;
+        let there: HashSet<u64> = found.tuples.iter().map(|r| r.id()).collect();
+        let now = Instant::now();
+        let keep = self.config.retry_max.saturating_mul(2);
+        let keep = keep.max(self.config.version_patience);
+        let (mut turns, waiting) = {
+            let mut retries = self.lock_retries();
+            // Forget those somebody has dealt with. The others are kept however long this runner is
+            // busy: it has to know how long it has waited for a module.
+            retries.retain(|id, r| there.contains(id) || found.truncated && r.is_recent(now, keep));
+            let open = found.tuples.iter().filter(|r| r.envelope.lease.is_none());
+            let turn = |id| match retries.get(&id) {
+                Some(retry) if retry.at > now => None,
+                Some(retry) => Some((retry.counts(now, keep), id)),
+                None => Some((0, id)),
+            };
+            let turns: Vec<_> = open.filter_map(|r| turn(r.id())).collect();
+            let waiting = retries.iter().filter(|(_, r)| r.at > now);
+            let waiting: Vec<_> = waiting.map(|(id, r)| (*id, r.at)).collect();
+            (turns, waiting)
         };
-        let open = any.clone().leased(false);
-        for request in self.space.scan(&open, SCAN_LIMIT).await?.tuples {
-            if !waiting.contains_key(&request.id()) {
-                let this = any.clone().id(request.id());
-                let claimed = self.space.claim(&this, lease, Duration::ZERO).await?;
-                if claimed.is_some() {
-                    return Ok(claimed);
-                }
+        turns.sort_unstable();
+        for (_, id) in turns {
+            let this = any.clone().id(id);
+            let claimed = self.space.claim(&this, lease, Duration::ZERO).await?;
+            if claimed.is_some() {
+                return Ok(claimed);
             }
         }
+        let newest = waiting.iter().map(|(id, _)| *id).max();
+        let next = waiting.iter().map(|(_, at)| *at).min();
+        let (Some(newest), Some(next)) = (newest, next) else {
+            return self.space.claim(&any, lease, wait).await;
+        };
         // New requests have higher ids. Whatever else becomes claimable is found next time.
         let min = i64::try_from(newest.saturating_add(1)).ok();
         let newer = any.meta(MetaKey::Id, Constraint::Range(Range { min, max: None }));
@@ -442,7 +477,7 @@ impl Runner {
     /// Processes a request claimed with the runner's principal: the evidence is published,
     /// or the request released, or the lease lost.
     pub async fn process(&self, claimed: Claimed, cancel: &CancellationToken) -> Processed {
-        let id = claimed.id();
+        let (id, begun) = (claimed.id(), Instant::now());
         let attempt = claimed.tuple.envelope.attempt.saturating_add(1);
         let work = async {
             let request = Typed::<VerifyRequest>::try_from(claimed.tuple.clone())?;
@@ -473,9 +508,9 @@ impl Runner {
             }
             Some(Ok(product)) => match self.complete(&claimed, &product, cancel).await {
                 Ok(outcome) => outcome,
-                Err(trouble) => self.put_off(&claimed, trouble, cancel).await,
+                Err(trouble) => self.put_off(&claimed, trouble, begun, cancel).await,
             },
-            Some(Err(trouble)) => self.put_off(&claimed, trouble, cancel).await,
+            Some(Err(trouble)) => self.put_off(&claimed, trouble, begun, cancel).await,
         };
         if !matches!(outcome, Outcome::Released { .. }) {
             self.lock_retries().remove(&id);
@@ -550,26 +585,26 @@ impl Runner {
         }
     }
 
-    /// Releases a request that could not be carried out and leaves it alone for a while.
+    /// Releases a request that could not be carried out since `begun`, and leaves it alone for a
+    /// while.
     async fn put_off(
         &self,
         claimed: &Claimed,
         trouble: Trouble,
+        begun: Instant,
         cancel: &CancellationToken,
     ) -> Outcome {
         {
             let mut retries = self.lock_retries();
             let retry = retries.entry(claimed.id()).or_insert_with(Retry::new);
-            let factor = 1u32.checked_shl(retry.failures).unwrap_or(u32::MAX);
-            let pause = self.config.retry_base.saturating_mul(factor);
-            retry.at = Instant::now() + pause.min(self.config.retry_max);
-            retry.failures = retry.failures.saturating_add(1);
+            let now = Instant::now();
+            retry.failed(now, now.saturating_duration_since(begun), &self.config);
         }
         self.release(claimed, trouble.to_string(), cancel).await
     }
 
-    /// Whether a request needs versions that have not existed for as long as this runner waits for
-    /// that to change. Remembers since when.
+    /// Whether a request needs versions that have not been to be had for as long as this runner waits
+    /// for that to change. Remembers since when.
     pub(crate) fn has_waited_for(&self, request: u64, modules: &[Missing]) -> bool {
         let mut retries = self.lock_retries();
         let retry = retries.entry(request).or_insert_with(Retry::new);
@@ -723,16 +758,34 @@ mod tests {
         assert_eq!(waited(&[&two, &one], 9), Some(second * 3));
     }
 
+    /// While there are others that have not failed, one that has comes last, but not for ever.
     #[test]
-    fn a_request_is_forgotten_some_time_after_its_turn() {
+    fn failures_are_forgotten_some_time_after_the_turn() {
         let second = Duration::from_secs(1);
         let now = Instant::now();
         let mut retry = Retry::new();
-        retry.at = now + second;
-        for (keep, after, matters) in [(0, 0, true), (0, 1, false), (3, 3, true), (3, 4, false)] {
-            let is = retry.matters(now + second * after, second * keep);
-            assert_eq!(is, matters, "{keep} {after}");
+        (retry.failures, retry.at) = (2, now + second);
+        for (keep, after, counts) in [(0, 0, 2), (0, 1, 0), (3, 3, 2), (3, 4, 0)] {
+            let is = retry.counts(now + second * after, second * keep);
+            assert_eq!(is, counts, "{keep} {after}");
         }
+    }
+
+    #[test]
+    fn a_pause_grows_with_the_failures_and_with_the_time_they_take() {
+        let second = Duration::from_secs(1);
+        let config = RunnerConfig {
+            retry_base: second * 2,
+            retry_max: second * 5,
+            ..RunnerConfig::new("x")
+        };
+        let (mut retry, now) = (Retry::new(), Instant::now());
+        // The limit is for failures that take no time.
+        for (took, pause) in [(0, 2), (3, 4), (3, 5), (9, 9), (1, 5)] {
+            retry.failed(now, second * took, &config);
+            assert_eq!(retry.at - now, second * pause, "{took}");
+        }
+        assert_eq!(retry.failures, 5);
     }
 
     #[test]

@@ -362,11 +362,12 @@ async fn a_dependency_added_after_the_removal_was_issued_is_a_problem() {
     assert_eq!(problems[0].state, IssueState::Open);
     assert!(s.tick().await.is_idle());
 
-    // The old behaviour is gone: only the problem is left. It is raised once, also after
-    // it was closed, and also if all that is left of the removal task is history.
+    // By the time the rules look, the old behaviour is gone: only the problem is left. It is
+    // raised once, also after it was closed, and also if all that is left of the removal task is
+    // history.
     s.work_off("alice", "a", Contract).await;
-    s.merge("a", Contract, s.world.d1(), commit(2)).await;
     s.depend("dave", "d").await;
+    s.merge("a", Contract, s.world.d1(), commit(2)).await;
     let tick = s.tick().await;
     assert_eq!((tick.fanned_out.len(), tick.problems.len()), (0, 1));
     for p in s.all::<Problem>().await {
@@ -378,6 +379,126 @@ async fn a_dependency_added_after_the_removal_was_issued_is_a_problem() {
         transition(&owner, &p, &closed, NOW).await.unwrap().unwrap();
     }
     assert!(s.tick().await.is_idle());
+}
+
+/// Dave withdraws, and the change is finished without him.
+async fn finished_without_d(s: &Setup) {
+    let gone = Step::new().take(Dependency::template().realm("d").into());
+    s.owner("dave").step(&gone, NOW).await.unwrap().unwrap();
+    assert_eq!(s.tick().await.withdrawn, ["inventory/d"]);
+    s.prove("b", commit(0xb)).await;
+    s.prove("c", commit(0xc)).await;
+    assert_eq!(s.tick().await.removals.len(), 1);
+    s.work_off("alice", "a", Contract).await;
+    s.merge("a", Contract, s.world.d1(), commit(0xa3)).await;
+    assert!(s.tick().await.is_idle());
+}
+
+/// The next change of the contract, with the provider's first patch merged.
+async fn next_expanded(s: &Setup) {
+    let d1 = s.world.d1();
+    s.propose(CONTRACT, Some(d1), "d2", next_change(s, d1, "d2"))
+        .await;
+    s.merge("a", Expand, "d2", commit(0xa4)).await;
+}
+
+/// As the problem says whose owner has nothing left to adapt: withdraw, and declare the contract
+/// again when the change is finished. What was left of that change stays where it is.
+#[tokio::test]
+async fn who_declares_the_contract_again_after_the_removal_waits_for_the_next_change() {
+    for next_first in [false, true] {
+        let s = Setup::fanned_out().await;
+        finished_without_d(&s).await;
+        if next_first {
+            next_expanded(&s).await;
+            assert_eq!(s.tick().await.fanned_out.len(), 2);
+            s.depend("dave", "d").await;
+            assert_eq!(s.tick().await.fanned_out, ["inventory/d"]);
+        } else {
+            s.depend("dave", "d").await;
+            for _ in 0..2 {
+                let tick = s.tick().await;
+                assert!(tick.is_idle(), "{tick}");
+            }
+            assert_eq!(s.all::<Obligation>().await.len(), 2);
+            next_expanded(&s).await;
+            assert_eq!(s.tick().await.fanned_out.len(), 3);
+        }
+        let d = s.obligation("d").await;
+        assert_eq!((d.target.as_str(), d.state), ("d2", ObligationState::Open));
+        assert!(s.tasks(Adapt).await.iter().all(|t| t.target == "d2"));
+        assert_eq!(s.all::<Problem>().await, []);
+        assert!(s.tick().await.is_idle());
+        for realm in ["b", "c", "d"] {
+            s.prove(realm, commit(0xd)).await;
+        }
+        assert_eq!(s.tick().await.removals, ["a/contract/inventory/d2/1"]);
+    }
+}
+
+/// The same for a realm that has never been part of a change.
+#[tokio::test]
+async fn who_comes_after_the_removal_takes_part_from_the_next_change_on() {
+    let s = Setup::without(&["d"]).await;
+    s.expand().await;
+    s.tick().await;
+    s.prove("b", commit(1)).await;
+    s.prove("c", commit(2)).await;
+    assert_eq!(s.tick().await.removals.len(), 1);
+    s.work_off("alice", "a", Contract).await;
+    s.merge("a", Contract, s.world.d1(), commit(3)).await;
+    s.depend("dave", "d").await;
+    let tick = s.tick().await;
+    assert!(tick.is_idle(), "{tick}");
+    next_expanded(&s).await;
+    assert_eq!(s.tick().await.fanned_out.len(), 3);
+}
+
+/// While the change is under way, that he had withdrawn makes no difference.
+#[tokio::test]
+async fn who_declares_the_contract_again_before_the_removal_adapts_after_all() {
+    let s = Setup::fanned_out().await;
+    let gone = Step::new().take(Dependency::template().realm("d").into());
+    s.owner("dave").step(&gone, NOW).await.unwrap().unwrap();
+    assert_eq!(s.tick().await.withdrawn, ["inventory/d"]);
+    s.depend("dave", "d").await;
+    assert_eq!(s.tick().await.restored, ["inventory/d"]);
+    assert_eq!(s.obligation("d").await.state, ObligationState::Open);
+    s.tick().await;
+    assert_eq!(s.tasks(Adapt).await.len(), 3);
+}
+
+/// Earlier versions revived the obligation. That must not keep the realm busy for ever.
+#[tokio::test]
+async fn an_obligation_revived_after_the_removal_goes_again() {
+    let s = Setup::fanned_out().await;
+    let (obligation, task) = (s.obligation("d").await.item, task_of(&s, "d", Adapt).await);
+    finished_without_d(&s).await;
+    s.depend("dave", "d").await;
+    let revive = || async {
+        let step = Step::new().out_kind(DEFAULT_SPACE, &obligation).unwrap();
+        let step = step.out_kind(DEFAULT_SPACE, &task.item).unwrap();
+        s.flow().step(&step, NOW).await.unwrap().unwrap();
+    };
+    revive().await;
+    let (agent, claimed) = s.claim("dave", "d", Adapt).await;
+    assert!(s.tick().await.is_idle(), "somebody works on it");
+    agent
+        .release(claimed.id(), claimed.fence, "enough")
+        .await
+        .unwrap();
+    let tick = s.tick().await;
+    assert_eq!(tick.withdrawn, ["inventory/d"]);
+    assert_eq!(s.tasks(Adapt).await, []);
+    assert!(s.tick().await.is_idle());
+
+    // Or when the next change is under way.
+    revive().await;
+    next_expanded(&s).await;
+    let tick = s.tick().await;
+    assert_eq!(tick.withdrawn, ["inventory/d"]);
+    assert_eq!(tick.fanned_out.len(), 3);
+    assert_eq!(s.obligation("d").await.target, "d2");
 }
 
 #[tokio::test]
@@ -1843,7 +1964,8 @@ async fn work_recorded_with_a_revoked_key_is_done_again_if_it_is_not_in_the_bran
 }
 
 /// Whether the removal is merged is not known, so whoever declares a dependency now is not to
-/// adapt to anything. If it is, there is nothing left to move away from.
+/// adapt to anything. If it is, there is nothing left to move away from, and who came after it
+/// waits for the next change, whenever the merge was recorded again.
 #[tokio::test]
 async fn nobody_adapts_while_a_removal_is_in_doubt() {
     let s = Setup::without(&["d"]).await;
@@ -1864,8 +1986,7 @@ async fn nobody_adapts_while_a_removal_is_in_doubt() {
     let new = KeyPair::from_seed([9; 32]);
     s.plant("a", &s.signed_by(&new, record)).await;
     let tick = s.tick().await;
-    let late = format!("{CONTRACT}/late-dependency/d/{}", s.world.d1());
-    assert_eq!((tick.problems, tick.fanned_out.len()), (vec![late], 0));
+    assert!(tick.is_idle(), "{tick}");
 }
 
 /// With a stolen key anybody can say that something has merged, but not make the merge actor

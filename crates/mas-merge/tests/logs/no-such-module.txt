@@ -1,0 +1,9 @@
+== run 1 of 1: 0 passed, 1 failed, 0 skipped
+go: downloading example.com/decimal v1.3.1
+go: downloading example.com/decimal v1.3.1
+the module needs a module that could not be downloaded: example.com/decimal v1.3.1. Whoever runs this needs access to it, and for a private one GOPRIVATE
+
+FAILED go build ./...
+example.com/decimal v1.3.1: it could not be downloaded here, for lack of access or of a network, for example.
+Neither the realm's branch nor the provider names this, but the patch does. The runner has tried to get it for 10 s.
+If it does not exist, take it out of the code and of go.mod. If it does, whoever runs the runner has to give it access first.

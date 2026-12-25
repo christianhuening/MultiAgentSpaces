@@ -103,6 +103,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             });
         }
         self.close_what_is_over(&rules).await?;
+        self.take_leftovers(&rules).await?;
         Ok(reports)
     }
 

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -17,7 +18,8 @@ import (
 // ran is what the tests did with the provider's checkout.
 type ran struct {
 	packs []*pack
-	// dirs are those of the packages.
+	// root is the checkout, dirs are those of the packages.
+	root     string
 	dirs     map[string]string
 	outcomes map[string]string
 	// took is how long the tests of each package ran.
@@ -85,7 +87,17 @@ func (s *suite) failsAlone(before *ran) (string, error) {
 	var said bytes.Buffer
 	again, quiet := recording(silent{}), *s
 	quiet.log, quiet.said, quiet.verbose = &said, map[string]bool{}, false
-	quiet.dirs = before.dirs
+	env, err := s.renewed()
+	if err != nil {
+		return "", err
+	}
+	quiet.env, quiet.dirs = env, map[string]string{}
+	for path, dir := range before.dirs {
+		if dir, err = filepath.Rel(before.root, dir); err != nil {
+			return "", err
+		}
+		quiet.dirs[path] = filepath.Join(s.root, dir)
+	}
 	done, err := quiet.goTest(s.tags(), paths, packs, again)
 	isLate := errors.Is(err, errLate)
 	var l *lacking
@@ -129,16 +141,48 @@ func (s *suite) failsAlone(before *ran) (string, error) {
 func (s *suite) whatIsNamed() string {
 	var names []string
 	for _, r := range s.mod.Require {
-		if slices.Contains(s.taken, r.Path) {
-			names = append(names, r.Path+" "+r.Version)
+		if !slices.Contains(s.taken, r.Path) {
+			continue
 		}
+		name := r.Path + " " + r.Version
+		if instead := s.mod.insteadOf(r); instead != nil {
+			name = instead.String()
+			if instead.isVersion() {
+				name = instead.New.Path + " " + instead.New.Version
+			}
+		}
+		names = append(names, name)
 	}
 	return strings.Join(names, ", ") + ", which go.mod names"
 }
 
+// pinned tells of the lines in go.mod that decide which version of the provider is used, whatever it
+// requires. "go get" does not change them, nor does it say so. It is empty if there are none.
+func (s *suite) pinned() (text string) {
+	for _, r := range s.mod.Require {
+		instead := s.mod.insteadOf(r)
+		if !slices.Contains(s.taken, r.Path) || instead == nil {
+			continue
+		}
+		line := "replace " + instead.String()
+		if instead.New.Version == r.Version {
+			text += fmt.Sprintf("go.mod has the line %q, and that decides which version is used, "+
+				"whatever it requires.\nIf this takes another one, name that there, too, or take the "+
+				"line out.\n", line)
+			continue
+		}
+		text += fmt.Sprintf("go.mod requires %s %s, but its line %q is in the way.\nThat is used "+
+			"instead. Name the version there, too, or take the line out.\n", r.Path, r.Version, line)
+	}
+	return text
+}
+
 func (s *suite) howToMend() string {
-	return "go.mod has to require a version of the provider that has what they need. Everybody else " +
-		"tests this branch with what go.mod names."
+	const others = "Everybody else tests this branch with what go.mod names."
+	if pinned := s.pinned(); pinned != "" {
+		return pinned + others
+	}
+	return "go.mod has to require a version of the provider that has what they need. " + others
 }
 
 // usingProvider are the packages that have something of the provider's in the program with their

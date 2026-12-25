@@ -1,0 +1,17 @@
+== run 1 of 1: 0 passed, 2 failed, 0 skipped; killed at the timeout
+There is no time left after 11s.
+Still running: example.com/invoice/invoice.TestHangs
+=== RUN   TestHangs
+not the adapter
+SIGQUIT: quit
+PC=0x48e5a1 m=0 sigcode=0
+
+goroutine 0 gp=0x719880 m=0 mp=0x71a880 [idle]:
+runtime.futex(0x71a9d8, 0x80, 0x0, 0x0, 0x0, 0x0)
+	/usr/local/go/src/runtime/sys_linux_amd64.s:575 +0x21 fp=0x7fff16118128 sp=0x7fff16118120 pc=0x48e5a1
+
+rax    0xca
+gs     0x0
+FAIL	example.com/invoice/invoice	10.319s
+the tests took too long
+

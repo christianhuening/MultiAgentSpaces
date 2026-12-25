@@ -60,6 +60,7 @@ func (s *suite) goTest(flags, packages []string, packs []*pack, r reporter) (*fi
 			return nil, err
 		}
 		defer remove(notes)
+		defer s.endLeftovers()
 		instead = []string{"exec", notes, s.testing()}
 	}
 	program, err := inPlaceOfTests(instead...)

@@ -101,9 +101,18 @@ async fn a_run_that_nobody_can_do_becomes_known_and_is_done_all_the_same() {
         "times",
         names::RUNNER,
         WHY,
-        "by itself",
+        "tried again by itself",
+        // What to do depends on where the cause is.
+        "nobody has to do anything",
+        "another round",
+        "in the branch of realm \"b\"",
+        "do not wait for this problem",
     ] {
         assert!(problem.text.contains(part), "{part}: {}", problem.text);
+    }
+    // Any of these can be wrong.
+    for claim in ["nothing about the patch", "Nothing else", "nothing up"] {
+        assert!(!problem.text.contains(claim), "{}", problem.text);
     }
     // Once, however long it takes.
     tokio::time::sleep(Duration::from_millis(300)).await;

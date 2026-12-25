@@ -2,8 +2,8 @@
 
 mod common;
 
-use common::{adapter, write, World};
-use mas_go::{Answer, Mode, COMPILES, OWN_GO_MOD, TESTS_COMPILE};
+use common::{adapter, write, Report, World};
+use mas_go::{Absence, Answer, Mode, COMPILES, GO, NOT_DOWNLOADED, OWN_GO_MOD, TESTS_COMPILE};
 
 /// Every file is one that `go vet` accepts.
 #[tokio::test]
@@ -431,10 +431,40 @@ async fn a_repository_that_asks_for_a_newer_go_is_told_so() {
         "-- go.mod --\nmodule example.com/cons\n\ngo 1.999\n-- a.go --\npackage cons\n",
     )
     .env("GOTOOLCHAIN", "auto");
-    for report in [world.list(), world.run("on")] {
-        report.broke_off(&format!("go.mod {install}"));
+    // That is a lack of this machine, like a module that it cannot download.
+    let lacks = |report: &Report, what: &str| {
+        report.broke_off(&format!("{what} {install}"));
         assert!(!report.log.contains("GOTOOLCHAIN"), "{report}");
+        assert!(!report.log.contains(NOT_DOWNLOADED), "{report}");
+        assert_eq!(report.missing_for(COMPILES), ["go 1.999"]);
+        let missing = report.missing[0].1[0].clone();
+        assert_eq!(missing.module, GO);
+        assert_eq!(missing.reason, Some(Absence::Unavailable));
+        // Fetching says nothing of it, and does not take the reason away.
+        assert_eq!(missing.clone().explained_by(&[]), missing);
+        assert_eq!(
+            missing.to_string(),
+            "Go 1.999: the one on this machine is older"
+        );
+    };
+    for report in [world.list(), world.run("on")] {
+        lacks(&report, "go.mod");
     }
+    // It can have what an older one does not know.
+    write(
+        &world.consumer(),
+        "-- go.mod --\nmodule example.com/cons\n\ngo 1.999\n\nfuture ./x\n",
+    );
+    for report in [world.list(), world.run("on")] {
+        lacks(&report, "go.mod");
+    }
+    // Otherwise that is a mistake.
+    let mistake = "-- go.mod --\nmodule example.com/cons\n\ngo 1.24\n\nfuture ./x\n";
+    write(&world.consumer(), mistake);
+    let report = world.run("on");
+    report.all("failed");
+    let why = "go.mod:5: unknown directive: future";
+    assert!(report.log.contains(why), "{report}");
 
     let cons = "-- go.mod --\nmodule example.com/cons\n\ngo 1.24\n\nrequire (\n\
          \texample.com/prov/api v1.0.0\n\texample.com/dep v1.0.0\n)\n\n\
@@ -444,16 +474,16 @@ async fn a_repository_that_asks_for_a_newer_go_is_told_so() {
          -- api/go.mod --\nmodule example.com/prov/api\n\ngo 1.999\n";
     let dep = "-- dep/go.mod --\nmodule example.com/dep\n";
     let world = World::new(adapter, &format!("{cons}{dep}"), api);
-    world
-        .list()
-        .broke_off(&format!("the provider's api/go.mod {install}"));
+    for report in [world.list(), world.run("off")] {
+        lacks(&report, "the provider's api/go.mod");
+    }
     let dep = "-- dep/go.mod --\nmodule example.com/dep\n\ngo 1.999\n";
     let world = World::new(
         adapter,
         &format!("{cons}{dep}"),
         &api.replace("1.999", "1.24"),
     );
-    world.list().broke_off(&format!("./dep {install}"));
+    lacks(&world.list(), "./dep");
 }
 
 /// What the realm says about its packages.

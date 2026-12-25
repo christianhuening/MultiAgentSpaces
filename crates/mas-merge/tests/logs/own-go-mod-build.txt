@@ -1,0 +1,10 @@
+== run 1 of 2: 4 passed, 1 failed, 0 skipped
+ok     example.com/invoice/invoice.TestLine
+It does not build with its own go.mod: invoice/invoice.go:14:40: p.Amount undefined (type prices.Price has no field or method Amount)
+FAILED go build -mod=readonly ./...
+
+== run 2 of 2: 4 passed, 1 failed, 0 skipped
+ok     example.com/invoice/invoice.TestLine
+It does not build with its own go.mod: invoice/invoice.go:14:40: p.Amount undefined (type prices.Price has no field or method Amount)
+FAILED go build -mod=readonly ./...
+

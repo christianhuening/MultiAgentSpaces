@@ -139,10 +139,14 @@ func (s *suite) findModules(root string) (map[string]*goMod, error) {
 		}
 		mod, err := s.readGoMod(path, where)
 		var broken *fault
+		var l *lacking
 		if errors.As(err, &broken) && where == "go.mod" {
 			return &fault{"the provider's go.mod cannot be used: " + broken.why}
-		} else if errors.As(err, &broken) {
-			fmt.Fprintf(s.log, "The provider's %s is left out: %s\n", where, broken.why)
+		} else if errors.As(err, &l) && where == "go.mod" {
+			l.text = "the provider's " + l.text
+			return l
+		} else if errors.As(err, &broken) || errors.As(err, &l) {
+			fmt.Fprintf(s.log, "The provider's %s is left out: %v\n", where, err)
 			return nil
 		} else if err != nil {
 			return err
@@ -358,15 +362,8 @@ func (s *suite) leaveOut() error {
 	if err != nil {
 		return err
 	}
-	// A package can be imported by the path of a link. One can lead to another.
-	for range 3 {
-		for link, dir := range links {
-			for path, to := range maps.Clone(replaced) {
-				if rest, below := strings.CutPrefix(path, dir+string(filepath.Separator)); below && dir != "" {
-					replaced[filepath.Join(link, rest)] = to
-				}
-			}
-		}
+	if err := s.throughLinks(replaced, links); err != nil {
+		return err
 	}
 	text, err := json.Marshal(map[string]any{"Replace": replaced})
 	if err != nil {
@@ -377,6 +374,59 @@ func (s *suite) leaveOut() error {
 		return err
 	}
 	s.overlay = overlay
+	return nil
+}
+
+// mostLinked bounds how many files and directories there may be by way of links to directories.
+const mostLinked = 10_000
+
+// throughLinks adds the paths that files have by way of links to directories, as a package can be
+// imported by such a path, too. links has where they lead to, and that can have links in turn. None is
+// followed to where the same path has been before.
+func (s *suite) throughLinks(files, links map[string]string) error {
+	if len(files) == 0 {
+		return nil
+	}
+	below := func(sorted []string, dir string) []string {
+		dir += string(filepath.Separator)
+		at, _ := slices.BinarySearch(sorted, dir)
+		sorted = sorted[at:]
+		end := slices.IndexFunc(sorted, func(path string) bool { return !strings.HasPrefix(path, dir) })
+		if end < 0 {
+			end = len(sorted)
+		}
+		return sorted[:end]
+	}
+	all, from := slices.Sorted(maps.Keys(files)), slices.Sorted(maps.Keys(links))
+	found := 0
+	var follow func(link, as string, been []string) error
+	follow = func(link, as string, been []string) error {
+		dir := links[link]
+		if dir == "" || slices.Contains(been, dir) {
+			return nil
+		}
+		inside := below(all, dir)
+		if found += 1 + len(inside); found > mostLinked {
+			one, err := filepath.Rel(s.provider, as)
+			return errors.Join(err, &fault{fmt.Sprintf("the provider has more than %d files and "+
+				"directories by way of links to directories, as these have links to directories in turn. "+
+				"So nobody can test without its old behaviour. One such way is %s", mostLinked, one)})
+		}
+		for _, file := range inside {
+			files[as+strings.TrimPrefix(file, dir)] = files[file]
+		}
+		for _, next := range below(from, dir) {
+			if err := follow(next, as+strings.TrimPrefix(next, dir), append(been, dir)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	for _, link := range from {
+		if err := follow(link, link, nil); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

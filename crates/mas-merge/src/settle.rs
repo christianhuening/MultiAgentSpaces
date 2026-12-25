@@ -11,8 +11,8 @@ use mas_trust::{
 };
 use mas_vocab::kinds::{self, ContextDoc, IssueState, Obligation, ObligationState, Task};
 use mas_vocab::{
-    in_charge, is_passing, written_by_merge_actor, BlobStore, CommitId, GitError, Kind, StepExt,
-    TemplateOf, Typed, VocabError, EXHAUSTED, FIRST_ROUND,
+    in_charge, written_by_merge_actor, BlobStore, CommitId, GitError, Kind, StepExt, TemplateOf,
+    Typed, VocabError, EXHAUSTED, FIRST_ROUND,
 };
 
 use crate::blame::TEST_OUTPUT;
@@ -20,6 +20,7 @@ use crate::config::{reason, Checkpoint, Halt, Next, Outcome, Refusal};
 use crate::evidence::Gathered;
 use crate::plan::{provable, Plan};
 use crate::rules::{newer_than, Rules};
+use crate::waiting::lets_pass;
 use crate::{MergeActor, MergeError};
 
 /// Longest explanation put into a rejection and into the next brief.
@@ -148,7 +149,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             same,
             format!("candidate {candidate} is being merged for another patch"),
         )];
-        let problems = self.blocking_problems(contract).await?;
+        let problems = self.blocking_problems(patch).await?;
         let open = |problem| (problem, format!("a problem is open for {contract}"));
         blocking.extend(problems.into_iter().map(open));
         if let Some(last) = plan.last_dependency {
@@ -209,7 +210,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
                 };
                 // One that does not block may have come up just now.
                 let problem = Typed::<kinds::Problem>::try_from(there);
-                if !problem.is_ok_and(|problem| is_passing(&problem)) {
+                if !problem.is_ok_and(|problem| lets_pass(&problem, patch)) {
                     return Err(Halt::Defer(why));
                 }
             }
@@ -530,8 +531,18 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         rules: &Rules,
         intent: &kinds::MergeIntent,
     ) -> Result<bool, MergeError> {
+        self.is_recorded_by(&rules.identity, rules, intent).await
+    }
+
+    /// The same for an intent that the merge actor called `identity` has made.
+    pub(crate) async fn is_recorded_by(
+        &self,
+        identity: &str,
+        rules: &Rules,
+        intent: &kinds::MergeIntent,
+    ) -> Result<bool, MergeError> {
         let (records, _) = self.records(intent).await?;
-        let (identity, verifier) = (&rules.identity, &rules.verifier);
+        let verifier = &rules.verifier;
         Ok(records
             .iter()
             .any(|r| records_intent(r, intent, identity, verifier)))
@@ -562,8 +573,9 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         };
         let mut detail = cut(why.detail, MAX_DETAIL);
         if let Some(task) = task.as_ref().filter(|_| why.until_closed.is_some()) {
-            let problem = kinds::Problem::nothing_to_adapt(task);
-            detail.push_str(&format!(", see problem {problem}"));
+            let known = self.nothing_to_adapt_known(rules, task).await?.0;
+            let key = known.map_or_else(|| kinds::Problem::nothing_to_adapt(task), |p| p.item.key);
+            detail.push_str(&format!(", see problem {key}"));
         }
         let id = patch
             .map(Stored::id)
@@ -644,20 +656,38 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         task: &Task,
         text: &str,
     ) -> Result<Step, MergeError> {
-        let space = &self.config.space;
+        let (known, newer) = self.nothing_to_adapt_known(rules, task).await?;
+        if known.is_some() {
+            return Ok(step);
+        }
         let problem = kinds::Problem {
             key: kinds::Problem::nothing_to_adapt(task),
             state: IssueState::Open,
             text: text.to_owned(),
         };
-        let same = kinds::Problem::template_in(space)
-            .key(problem.key.as_str())
+        Ok(out_undeduped(
+            step.absent(newer),
+            &self.config.space,
+            &problem,
+        )?)
+    }
+
+    /// The open problem of this actor that there is nothing to adapt, whichever round it is from:
+    /// others may have used up rounds meanwhile. And what matches a newer one.
+    async fn nothing_to_adapt_known(
+        &self,
+        rules: &Rules,
+        task: &Task,
+    ) -> Result<(Option<Typed<kinds::Problem>>, Template), MergeError> {
+        let any_round = kinds::Problem::nothing_to_adapt_in_any_round(task);
+        let open = kinds::Problem::template_in(&self.config.space)
+            .key(Constraint::Prefix(any_round))
             .state(IssueState::Open);
-        let same = by(&rules.identity, same);
-        if self.space.rd(&same, Duration::ZERO).await?.is_some() {
-            return Ok(step);
-        }
-        Ok(out_undeduped(step.absent(same), space, &problem)?)
+        let (found, last) = self.all_seen(&open).await?;
+        let mut found = found.into_iter();
+        let own =
+            found.find(|p| p.envelope.author == rules.identity && p.is_nothing_to_adapt(task));
+        Ok((own, by(&rules.identity, newer_than(open, last))))
     }
 
     /// Matches the rejections of patches for the realm.

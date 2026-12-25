@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::io;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -99,7 +100,8 @@ impl Suite {
     }
 }
 
-/// A copy of a checkout and its provider for one process.
+/// A copy of a checkout and its provider for one process. The paths are the same as before if the
+/// checkouts are, so that Go compiles only what is new, see [`same_dir`].
 #[derive(Debug)]
 pub(crate) struct Workspace {
     _dir: TempDir,
@@ -114,21 +116,22 @@ impl Workspace {
         subject: PathBuf,
         fixture: Option<PathBuf>,
     ) -> io::Result<Self> {
-        let dir = temp_dir(work_dir, "mas-run-")?;
-        let to = dir.path().join("subject");
-        let other = dir.path().join("fixture");
+        let dir = same_dir(work_dir, "run")?;
         blocking(move || {
-            files::copy_dir(&subject, &to)?;
+            let copy = |from: &Path, name: &str| {
+                let to = dir
+                    .path()
+                    .join(format!("{name}-{}", files::besides_go(from)?));
+                files::copy_dir(from, &to).map(|()| to)
+            };
+            let subject = copy(&subject, "subject")?;
             let fixture = match fixture {
-                Some(from) => {
-                    files::copy_dir(&from, &other)?;
-                    other
-                }
-                None => to.clone(),
+                Some(from) => copy(&from, "fixture")?,
+                None => subject.clone(),
             };
             Ok(Workspace {
                 _dir: dir,
-                subject: to,
+                subject,
                 fixture,
             })
         })
@@ -170,6 +173,29 @@ pub(crate) fn temp_dir(parent: &Path, prefix: &str) -> io::Result<TempDir> {
     tempfile::Builder::new().prefix(prefix).tempdir_in(parent)
 }
 
+/// Makes a directory that has the same path each time. Go's build cache knows a package by its path,
+/// and that of a checkout has all vendored packages in it. If something is there already, because of
+/// another run or as the rest of one that was killed, the next free name with a number is taken: nobody
+/// gets to see files that are not for them.
+pub(crate) fn same_dir(parent: &Path, name: &str) -> io::Result<TempDir> {
+    let mut number = 0u32;
+    loop {
+        let numbered = match number {
+            0 => name.to_owned(),
+            n => format!("{name}-{n}"),
+        };
+        let made = tempfile::Builder::new()
+            .prefix(&numbered)
+            .rand_bytes(0)
+            .permissions(PermissionsExt::from_mode(0o700))
+            .tempdir_in(parent);
+        match made {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => number += 1,
+            other => return other,
+        }
+    }
+}
+
 pub(crate) async fn blocking<T: Send + 'static, E: From<io::Error> + Send + 'static>(
     f: impl FnOnce() -> Result<T, E> + Send + 'static,
 ) -> Result<T, E> {
@@ -182,4 +208,71 @@ pub(crate) async fn blocking<T: Send + 'static, E: From<io::Error> + Send + 'sta
 /// that it can still be said what took too long.
 pub(crate) fn time_left(until: Instant) -> Duration {
     until.saturating_duration_since(Instant::now()).mul_f32(0.9)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+
+    fn names(dir: &Path) -> Vec<String> {
+        let entries = fs::read_dir(dir).unwrap();
+        let names = entries.map(|e| e.unwrap().file_name().into_string().unwrap());
+        let mut names: Vec<_> = names.collect();
+        names.sort();
+        names
+    }
+
+    #[tokio::test]
+    async fn a_checkout_has_the_path_of_the_last_one_and_none_of_its_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let [work, a, b] = ["work", "a", "b"].map(|name| {
+            let dir = temp.path().join(name);
+            fs::create_dir(&dir).unwrap();
+            dir
+        });
+        fs::write(a.join("a.go"), "package a").unwrap();
+        fs::write(a.join("a.h"), "").unwrap();
+        fs::write(b.join("b.go"), "package b").unwrap();
+        let place = || Workspace::new(&work, a.clone(), Some(b.clone()));
+        let paths = |place: &Workspace| (place.subject.clone(), place.fixture.clone());
+
+        let first = place().await.unwrap();
+        let begin = paths(&first);
+        for path in [&begin.0, &begin.1] {
+            // It is no longer than with random characters, as it was.
+            let most = work.join("mas-run-123456/subject");
+            assert!(path.as_os_str().len() <= most.as_os_str().len());
+            fs::write(path.join("left"), "").unwrap();
+        }
+        // Another run at the same time.
+        let second = place().await.unwrap();
+        assert_ne!(paths(&second), begin);
+        assert_eq!(names(&second.subject), ["a.go", "a.h"]);
+        drop(first);
+        let third = place().await.unwrap();
+        assert_eq!(paths(&third), begin);
+        assert_eq!(names(&third.subject), ["a.go", "a.h"]);
+        assert_eq!(names(&third.fixture), ["b.go"]);
+        drop((second, third));
+        assert_eq!(names(&work), [""; 0]);
+
+        // The rest of a run that was killed.
+        fs::create_dir_all(&begin.0).unwrap();
+        fs::write(begin.0.join("left"), "").unwrap();
+        let next = place().await.unwrap();
+        assert_ne!(paths(&next), begin);
+        assert_eq!(names(&next.subject), ["a.go", "a.h"]);
+        drop(next);
+        fs::remove_dir_all(work.join("run")).unwrap();
+
+        // Go looks at its own files, but perhaps not at the others.
+        fs::write(a.join("a.go"), "package b").unwrap();
+        assert_eq!(paths(&place().await.unwrap()), begin);
+        fs::write(a.join("a.h"), "int a;").unwrap();
+        let other = paths(&place().await.unwrap());
+        assert_ne!(other.0, begin.0);
+        assert_eq!(other.1, begin.1);
+    }
 }

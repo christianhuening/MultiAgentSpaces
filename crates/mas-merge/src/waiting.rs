@@ -9,8 +9,12 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use mas_core::{Constraint, MetaKey, OutOpts, Range, Space, SpaceError, Step, Template};
+use mas_trust::TaskRole;
 use mas_vocab::kinds::{self, IssueState, Problem, VerifyRequest};
-use mas_vocab::{is_passing, BlobStore, GivenBack, Kind, Returned, Typed, RUNNER_CANNOT_RUN};
+use mas_vocab::{
+    is_passing, BlobStore, CommitId, GivenBack, Kind, Returned, Typed, NOTHING_TO_ADAPT,
+    RUNNER_CANNOT_RUN,
+};
 
 use crate::evidence::Gathered;
 use crate::rules::Rules;
@@ -30,6 +34,10 @@ pub(crate) struct Waiting {
     returned: BTreeMap<String, Returned>,
     /// Whether the space has refused to let a problem go.
     refused: bool,
+    /// The commits that patches amount to, by the id of the patch.
+    pub(crate) candidates: BTreeMap<u64, CommitId>,
+    /// Whether the space has refused to let a request go.
+    pub(crate) may_not_take: bool,
 }
 
 struct Wait {
@@ -47,8 +55,20 @@ struct Stuck {
     back: GivenBack,
 }
 
+/// Whether an open problem does not keep a patch from being merged: it passes by itself, or it says
+/// that a consumer has nothing to adapt to the version of an expand patch. The provider may have
+/// left the old behaviour in where it has to be off, and then this is the patch that mends it.
+pub(crate) fn lets_pass(problem: &Typed<Problem>, patch: &kinds::Patch) -> bool {
+    let of_this_change = || {
+        let task = problem.slug()?.strip_prefix(NOTHING_TO_ADAPT)?;
+        let (task, _round) = task.rsplit_once('/')?;
+        Some(task.ends_with(&format!("/{}/{}", patch.contract, patch.target)))
+    };
+    is_passing(problem) || patch.role == TaskRole::Expand && of_this_change() == Some(true)
+}
+
 impl<S: Space, B: BlobStore> MergeActor<S, B> {
-    fn waiting(&self) -> std::sync::MutexGuard<'_, Waiting> {
+    pub(crate) fn waiting(&self) -> std::sync::MutexGuard<'_, Waiting> {
         self.waiting.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -226,11 +246,15 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             state: IssueState::Open,
             text: format!(
                 "No runner can do the {what} at {} that patch #{patch} for realm {:?} waits for. It \
-                 was given back {} times{since}, last by {:?} with this reason:\n\n{}\n\nThat says \
-                 nothing about the patch, and uses up no round. See to what is said there. Nothing \
-                 else is needed: the run is tried again by itself, and mas status shows the reason \
-                 given last. This problem holds nothing up. It is closed by itself when the run is \
-                 through or nobody waits for it any more.",
+                 was given back {} times{since}, last by {:?} with this reason:\n\n{}\n\nSee to \
+                 what is said there; the run is tried again by itself. If that is something that \
+                 the patch itself has brought in and that does not exist, nobody has to do \
+                 anything: once the runner has waited long enough for it, the run counts as failed, \
+                 and the work gets another round. If the cause is in the branch of realm {realm:?}, \
+                 its owner has to mend it there. Merges of others do not wait for this problem, but \
+                 the runner spends time on each try. mas status shows the reason given last. The \
+                 problem is closed by itself when the run is through or nobody waits for it any \
+                 more.",
                 request.subject,
                 self.config.realm,
                 back.times,
@@ -267,15 +291,14 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         }
     }
 
-    /// The open problems with a contract that a merge has to wait for: all but those that pass
-    /// by themselves.
+    /// The open problems with a contract that the merge of a patch has to wait for.
     pub(crate) async fn blocking_problems(
         &self,
-        contract: &str,
+        patch: &kinds::Patch,
     ) -> Result<Vec<Template>, MergeError> {
-        let about = Problem::about(&self.config.space, contract);
+        let about = Problem::about(&self.config.space, &patch.contract);
         let open = self.all(&about).await?;
-        let passing = open.iter().filter(|p| is_passing(p)).take(PASSED_BY);
+        let passing = open.iter().filter(|p| lets_pass(p, patch)).take(PASSED_BY);
         let mut passing: Vec<i64> = passing.filter_map(|p| i64::try_from(p.id()).ok()).collect();
         passing.sort_unstable();
         // There is no template for "none of these", so one for each gap between them.

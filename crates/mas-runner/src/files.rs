@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
@@ -26,6 +27,44 @@ pub(crate) fn copy_dir(src: &Path, dest: &Path) -> io::Result<()> {
             let why = format!("{} is neither a file nor a directory", from.display());
             return Err(io::Error::other(why));
         }
+    }
+    Ok(())
+}
+
+/// A short text that is another one if a checkout differs in something else than files in Go, which
+/// Go's build cache may not notice: it looks at a package's Go files and at what is beside them, but
+/// not at the headers and libraries that C takes from other directories. If the path depends on this,
+/// a package is never taken for the one of another commit.
+pub(crate) fn besides_go(dir: &Path) -> io::Result<String> {
+    let mut found = Vec::new();
+    add_besides_go(dir, Path::new(""), &mut found)?;
+    found.sort();
+    Ok(Digest::of_bytes(found.concat()).hex()[..6].to_owned())
+}
+
+fn add_besides_go(root: &Path, below: &Path, found: &mut Vec<Vec<u8>>) -> io::Result<()> {
+    for entry in fs::read_dir(root.join(below))? {
+        let entry = entry?;
+        let (path, kind) = (below.join(entry.file_name()), entry.file_type()?);
+        let is = |name: &str| path.file_name().is_some_and(|n| n == name);
+        let content = if kind.is_dir() {
+            add_besides_go(root, &path, found)?;
+            continue;
+        } else if kind.is_symlink() {
+            Digest::of_bytes(fs::read_link(entry.path())?.as_os_str().as_bytes())
+        } else if kind.is_file()
+            && path.extension().map_or(true, |e| e != "go")
+            // The go command reads these each time. They change with most changes.
+            && !["go.mod", "go.sum", "modules.txt"].into_iter().any(is)
+        {
+            Digest::of_bytes(fs::read(entry.path())?)
+        } else {
+            continue;
+        };
+        let mut line = path.into_os_string().into_vec();
+        line.push(0);
+        line.extend_from_slice(content.as_str().as_bytes());
+        found.push(line);
     }
     Ok(())
 }

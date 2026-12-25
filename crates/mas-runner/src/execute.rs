@@ -25,8 +25,12 @@ use mas_vocab::{
 use tempfile::TempDir;
 use tokio::time::Instant;
 
-use crate::adapter::{interrupted, AdapterError, Broken, Lack, Listing, Outcome, Run, Target};
+use crate::adapter::{
+    interrupted, still_missing, AdapterError, Broken, Lack, Listing, Outcome, Run, Target,
+    GIVE_ACCESS,
+};
 use crate::files::Contents;
+use crate::named::Named;
 use crate::runner::{Runner, CALL_TIMEOUT};
 use crate::suite::{self, blocking, temp_dir, time_left, Files, Suite, Workspace};
 
@@ -58,6 +62,16 @@ pub(crate) enum Trouble {
 
 fn refused(why: impl Into<String>) -> Trouble {
     Trouble::Refused(why.into())
+}
+
+/// Where it comes from that a run needs what this machine does not have.
+enum Source {
+    /// The patch names a version that does not exist.
+    NoSuchVersion,
+    /// Only the patch names it, in whatever version.
+    Patch,
+    /// It is not the patch's fault, or nobody can tell.
+    Elsewhere,
 }
 
 /// What a carried-out request leads to.
@@ -159,7 +173,9 @@ impl Runner {
                 if lack.test == OWN_GO_MOD && has_failed {
                     run.does_not_tell();
                 } else {
-                    self.settle(id, request.phase, &lack, &mut run)?;
+                    let provider = pristine.provider();
+                    self.settle(id, request, &kit, provider, &lack, &mut run)
+                        .await?;
                 }
             }
             runs.push(run);
@@ -203,25 +219,112 @@ impl Runner {
         })
     }
 
-    /// Decides what a run shows without modules that this machine does not have. As a rule that is
-    /// nothing. But a patch cannot wait for ever for a version that does not exist.
-    fn settle(&self, id: u64, phase: Phase, lack: &Lack, run: &mut Run) -> Result<(), Trouble> {
+    /// Decides what a run shows without something that this machine does not have. As a rule that is
+    /// nothing. But a patch cannot wait for ever for a version that does not exist, nor for what only
+    /// the patch asks for and nobody has: an agent may have made it up.
+    async fn settle(
+        &self,
+        id: u64,
+        request: &VerifyRequest,
+        kit: &Kit,
+        provider: Option<PathBuf>,
+        lack: &Lack,
+        run: &mut Run,
+    ) -> Result<(), Trouble> {
         // What was there before a change is not its fault.
-        if phase == Phase::Control || !lack.is_nowhere() {
-            return Err(refused(format!("no result: {lack}")));
-        }
+        let source = match request.phase == Phase::Control || lack.modules.is_empty() {
+            true => Source::Elsewhere,
+            false => self.source(request, kit, provider, lack).await,
+        };
         let within = in_words(self.config.version_patience);
+        let (yet, at_last) = match source {
+            Source::Elsewhere => return Err(refused(format!("no result: {lack}"))),
+            Source::NoSuchVersion => (
+                format!("{lack} If that does not turn up within {within}, the run counts as failed."),
+                format!("It has not turned up within {within}. go.mod has to name one that exists."),
+            ),
+            Source::Patch if lack.is_of_go() => (
+                format!(
+                    "the patch needs a newer Go than this runner has. {}. go.mod has to do with an \
+                     older one, or whoever runs the runner has to install a newer one. If neither is \
+                     done within {within}, the run counts as failed.",
+                    lack.named()
+                ),
+                format!(
+                    "Neither the realm's branch nor the provider asks for it, but the patch does. The \
+                     runner has waited {within} for a newer Go.\nThe go directive in go.mod, or the \
+                     module that needs this, has to be one that does with the runner's Go. If the \
+                     patch cannot do without it, whoever runs the runner has to install a newer one \
+                     first."
+                ),
+            ),
+            Source::Patch => (
+                format!(
+                    "the patch brings in modules that this runner cannot get: {}. If there is no such \
+                     module, the patch has to do without it. If there is, this is for whoever runs the \
+                     runner. {GIVE_ACCESS} If nothing of that is done within {within}, the run counts \
+                     as failed.",
+                    lack.named()
+                ),
+                format!(
+                    "Neither the realm's branch nor the provider names this, but the patch does. The \
+                     runner has tried to get it for {within}.\nIf it does not exist, take it out of \
+                     the code and of go.mod. If it does, whoever runs the runner has to give it access \
+                     first."
+                ),
+            ),
+        };
         if !self.has_waited_for(id, &lack.modules) {
-            return Err(refused(format!(
-                "no result yet: {lack} If that does not turn up within {within}, the run counts as \
-                 failed."
-            )));
+            return Err(refused(format!("no result yet: {yet}")));
         }
-        run.lacks(
-            lack,
-            &format!("It has not turned up within {within}. go.mod has to name one that exists."),
-        );
+        run.lacks(lack, &at_last);
         Ok(())
+    }
+
+    /// Where it comes from that a run needs what this machine does not have.
+    async fn source(
+        &self,
+        request: &VerifyRequest,
+        kit: &Kit,
+        provider: Option<PathBuf>,
+        lack: &Lack,
+    ) -> Source {
+        let known = self.bounded("reading the base commit", async {
+            let (realm, _) = self.realm(&request.realm).await?;
+            let dir = temp_dir(&self.config.work_dir, "mas-base-")?;
+            let to = dir.path();
+            let git = Git::new();
+            git.export_commit(&realm.repo_url, &request.base, to)
+                .await?;
+            let module = kit.suite.tests.dir().in_checkout(to);
+            blocking(move || {
+                let _dir = dir;
+                let provider = provider.as_deref().map(Named::in_checkout);
+                Ok([
+                    Named::in_module(&module)?,
+                    provider.transpose()?.unwrap_or_default(),
+                ])
+            })
+            .await
+        });
+        let known = match known.await {
+            Ok(known) => Some(known),
+            Err(error) => {
+                tracing::warn!(%error, "nobody knows whether a patch has brought in {}", lack.named());
+                None
+            }
+        };
+        let any = |is: &dyn Fn(&Named, &Missing) -> bool| {
+            let known = known.iter().flatten();
+            lack.modules.iter().any(|m| known.clone().any(|k| is(k, m)))
+        };
+        if lack.is_nowhere() && !any(&Named::has_version) {
+            Source::NoSuchVersion
+        } else if known.is_some() && !any(&Named::has) {
+            Source::Patch
+        } else {
+            Source::Elsewhere
+        }
     }
 
     /// The realm as its owner declared it, and the revision it was seen at.
@@ -246,9 +349,19 @@ impl Runner {
     ) -> Result<Vec<Missing>, AdapterError> {
         let fetched = match self.sandbox.fetch(target, time_left(until)).await {
             Ok(fetched) => fetched,
-            Err(AdapterError::Fetching { limit, output }) => {
-                tracing::warn!("fetching modules took more than {limit:?}: {output}");
-                return Err(AdapterError::Fetching { limit, output });
+            Err(AdapterError::Fetching {
+                limit,
+                missing,
+                output,
+            }) => {
+                let seconds = limit.as_secs();
+                let named = still_missing(&missing);
+                tracing::warn!("fetching modules was not done within {seconds} s; {named}{output}");
+                return Err(AdapterError::Fetching {
+                    limit,
+                    missing,
+                    output,
+                });
             }
             Err(other) => return Err(other),
         };
@@ -318,7 +431,11 @@ impl Runner {
         if kit.broken.is_none() {
             let (subject, fixture) = (pristine.subject(), pristine.provider());
             let target = kit.suite.to_fetch(&subject, fixture.as_deref());
-            missing = self.fetch(target, until).await?;
+            missing = match self.fetch(target, until).await {
+                // The run shows whether they matter, and it is told apart who has asked for them.
+                Err(AdapterError::Fetching { missing, .. }) if !missing.is_empty() => missing,
+                fetched => fetched?,
+            };
         }
         Ok((pristine, kit, missing, rev))
     }
@@ -592,6 +709,7 @@ impl Runner {
                 declared: count(
                     kit.suite.declared.len()
                         + usize::from(tally.own_go_mod)
+                        + usize::from(tally.first_package)
                         + usize::from(tally.uses_gone),
                 ),
                 executed: count(tally.passed.len() + tally.failed.len()),
@@ -615,8 +733,10 @@ struct Tally {
     passed: Vec<String>,
     failed: Vec<String>,
     skipped: u32,
-    /// Whether there was a test besides the declared ones, see [`Run::own_go_mod`].
+    /// Whether there was a test besides the declared ones, see [`Run::own_go_mod`] and
+    /// [`Run::first_package`].
     own_go_mod: bool,
+    first_package: bool,
     /// Whether the reason for others is listed as one more, see [`Run::uses_gone`].
     uses_gone: bool,
 }
@@ -667,6 +787,7 @@ impl Tally {
             failed: failed.into_iter().collect(),
             skipped,
             own_go_mod: runs.iter().any(|r| r.own_go_mod),
+            first_package: runs.iter().any(|r| r.first_package),
             uses_gone,
         }
     }

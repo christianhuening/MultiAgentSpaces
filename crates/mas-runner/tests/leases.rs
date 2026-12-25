@@ -17,7 +17,7 @@ use mas_trust::{
     Verifier,
 };
 use mas_vocab::kinds::{self, Evidence, Realm, TestKit, VerifyRequest};
-use mas_vocab::{out_kind, BlobStore, Kind, DEFAULT_SPACE};
+use mas_vocab::{out_kind, BlobError, BlobStore, Kind, DEFAULT_SPACE};
 use tokio_util::sync::CancellationToken;
 
 async fn once(runner: &Runner) -> Option<Processed> {
@@ -37,6 +37,15 @@ class T(unittest.TestCase):
         marker.to_str().unwrap()
     );
     (s.with_tests(&[("tests/test_x.py", &body)]).await, marker)
+}
+
+/// Waits until a request has its turn again.
+async fn once_there_is_one(runner: &Runner) -> Processed {
+    loop {
+        if let Some(done) = once(runner).await {
+            return done;
+        }
+    }
 }
 
 async fn appears(path: &std::path::Path) {
@@ -273,8 +282,7 @@ async fn infrastructure_errors_release_and_are_retried() {
     std::fs::rename(&away, &repo).unwrap();
     // Not at once, but later.
     assert_eq!(once(&runner).await, None);
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let done = once(&runner).await.unwrap();
+    let done = once_there_is_one(&runner).await;
     assert_eq!(done.request, id);
     assert!(matches!(
         done.outcome,
@@ -283,6 +291,92 @@ async fn infrastructure_errors_release_and_are_retried() {
             ..
         }
     ));
+}
+
+/// Blobs of which some are not answered for, like a server behind a VPN that is off.
+struct Silent {
+    blobs: Arc<dyn BlobStore>,
+    about: Vec<Digest>,
+}
+
+#[async_trait]
+impl BlobStore for Silent {
+    async fn put(&self, bytes: &[u8]) -> std::result::Result<Digest, BlobError> {
+        self.blobs.put(bytes).await
+    }
+    async fn get(&self, digest: &Digest) -> std::result::Result<Vec<u8>, BlobError> {
+        if self.about.contains(digest) {
+            std::future::pending::<()>().await;
+        }
+        self.blobs.get(digest).await
+    }
+    async fn contains(&self, digest: &Digest) -> std::result::Result<bool, BlobError> {
+        self.blobs.contains(digest).await
+    }
+}
+
+/// Each try of such a request takes as long as there is for preparing a run. Two of them are enough to
+/// keep a runner busy all the time.
+#[tokio::test]
+async fn requests_that_hang_delay_others_by_one_try() {
+    let s = Setup::new().await;
+    let expanded = s.expanded().await;
+    let good = &s.world.kits().v2;
+    let alice = s.handle(&names::owner("alice"));
+    let key = s.world.key(&names::owner("alice")).unwrap();
+    let about = vec![Digest::of_bytes("silence")];
+    let mut order = Vec::new();
+    for name in ["one", "two"] {
+        let manifest = KitManifest {
+            name: name.into(),
+            role: "new-shape".into(),
+            oracle: OracleClass::Provider,
+            realm: Some(PROVIDER.into()),
+            framework: "python-unittest".into(),
+            test_dir: "tests".into(),
+            tree_digest: good.tree.clone(),
+            declared_tests: Vec::new(),
+            network: "none".into(),
+        };
+        let archive = about[0].clone();
+        let kit = TestKit::sign(&manifest, PROVIDER, "alice", archive, key).unwrap();
+        out_kind(&alice, DEFAULT_SPACE, &kit).await.unwrap();
+        let request = s.kit_request(&kit.digest, &expanded, Some(mas_trust::OnOff::On));
+        order.push(s.ask(&request).await);
+    }
+    for runs in [1, 2, 3] {
+        let request = s.kit_request(&good.digest, &expanded, Some(mas_trust::OnOff::On));
+        order.push(s.ask(&VerifyRequest { runs, ..request }).await);
+    }
+    let mut config = s.config();
+    config.prepare_timeout = Duration::from_secs(3);
+    // Much shorter than a try.
+    (config.retry_base, config.retry_max) = (Duration::from_millis(1), Duration::from_millis(1));
+    let blobs = Silent {
+        blobs: s.world.blobs().clone(),
+        about,
+    };
+    let runner = Runner::new(
+        Arc::new(s.handle(names::RUNNER)),
+        Arc::new(blobs),
+        s.world.key(names::RUNNER).unwrap().clone(),
+        s.world.verifier().clone(),
+        config,
+    )
+    .unwrap();
+    let mut done = Vec::new();
+    for _ in &order {
+        done.push(once(&runner).await.unwrap());
+    }
+    let ids: Vec<u64> = done.iter().map(|d| d.request).collect();
+    assert_eq!(ids, order, "{done:?}");
+    for done in &done[2..] {
+        assert!(matches!(done.outcome, Outcome::Evidence { .. }), "{done:?}");
+    }
+    // Then it is their turn again, the older one's first.
+    let next = once_there_is_one(&runner).await;
+    assert_eq!(next.request, order[0]);
+    assert!(matches!(next.outcome, Outcome::Released { .. }), "{next:?}");
 }
 
 #[tokio::test]

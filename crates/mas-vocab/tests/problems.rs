@@ -71,12 +71,27 @@ async fn who_can_say_that_there_is_nothing_to_do() {
     let tests = Problem::tests_use_what_is_gone("price", "b", "v2");
     let open = IssueState::Open;
     for (who, key, state, held, held_later) in [
-        ("agent-bob", &nothing, open, true, false),
+        ("agent-bob", &nothing, open, true, true),
         ("agent-bob", &tests, open, true, true),
-        ("merge-b", &nothing, open, true, false),
+        ("merge-b", &nothing, open, true, true),
         ("merge-b", &tests, open, true, true),
         ("merge-b", &tests, IssueState::Closed, false, false),
         ("agent-eve", &nothing, open, false, false),
+        // Of another realm, or for another version.
+        (
+            "merge-b",
+            &nothing.replace("b/adapt", "bb/adapt"),
+            open,
+            false,
+            false,
+        ),
+        (
+            "merge-b",
+            &nothing.replace("/v2/", "/v3/"),
+            open,
+            false,
+            false,
+        ),
         ("flow", &tests, open, false, false),
         ("agent-bob", &"price/x".to_owned(), open, false, false),
     ] {
@@ -183,7 +198,9 @@ fn the_texts_say_what_to_do() {
             base.as_str(),
             "abc of \"a\"",
             "mas apply --withdraw",
-            "close this problem",
+            "with MAS_OLD_PATH=off",
+            "mas_old_path_off",
+            "lose this problem",
         ] {
             assert!(text.contains(part), "{part}: {text}");
         }

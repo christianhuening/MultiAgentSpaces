@@ -35,7 +35,7 @@ mas-server = { path = "../mas-server", version = "0.1.0" }
 mas-trust = { path = "../mas-trust", version = "0.1.0" }
 mas-vocab = { path = "../mas-vocab", version = "0.1.0" }
 mas-worker = { path = "../mas-worker", version = "0.1.0" }
-nix = { version = "0.30", default-features = false, features = ["fs", "process", "signal"] }
+nix = { version = "0.30", default-features = false, features = ["fs", "process", "signal", "user"] }
 serde = { version = "1", features = ["derive"] }
 # Payload floats must survive the trip unchanged.
 serde_json = { version = "1", features = ["float_roundtrip"] }

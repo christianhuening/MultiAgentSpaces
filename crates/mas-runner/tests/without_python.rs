@@ -2,29 +2,14 @@
 
 mod common;
 
-use std::io::Write;
 use std::os::unix::fs::symlink;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
-use common::Setup;
+use common::{Log, Setup};
 use mas_runner::{Outcome, Processed, RunnerConfig};
 use mas_trust::Phase;
 use tokio_util::sync::CancellationToken;
-use tracing::level_filters::LevelFilter;
-
-#[derive(Clone, Default)]
-struct Log(Arc<Mutex<Vec<u8>>>);
-
-impl Write for Log {
-    fn write(&mut self, text: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(text);
-        Ok(text.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
 
 /// Whoever starts it learns that at once, without asking for more than warnings.
 #[tokio::test]
@@ -41,12 +26,7 @@ async fn says_that_it_will_not_run_tests_in_python() {
     std::env::set_var("PATH", &programs);
 
     let log = Log::default();
-    let writer = log.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_max_level(LevelFilter::WARN)
-        .with_writer(move || writer.clone())
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = log.catch();
     let runner = s.runner_with(
         Arc::new(s.handle(mas_demo::names::RUNNER)),
         RunnerConfig {
@@ -54,7 +34,7 @@ async fn says_that_it_will_not_run_tests_in_python() {
             ..s.config()
         },
     );
-    let said = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    let said = log.said();
     assert!(said.contains("no program python3 found"), "{said}");
 
     let request = s.request("b", &s.head("b"), Phase::Regression, None);

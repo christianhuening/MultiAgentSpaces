@@ -930,7 +930,7 @@ const RUNNER: &str = "
 const MERGE: &str = "
 # After max_rounds patches that did not pass, a task waits for a person. If the runners have given
 # back what a patch waits for at least stuck_tries times, over a time of stuck_after, a problem says
-# so, with their reason; it holds nothing up and closes itself.
+# so, with their reason; merges do not wait for it, and it closes itself.
 # [merge]
 # max_rounds = 3
 # stuck_after = \"5m\"

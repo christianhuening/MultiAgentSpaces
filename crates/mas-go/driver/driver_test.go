@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
+	"errors"
 	"go/build/constraint"
 	"io"
 	"os"
@@ -169,6 +171,81 @@ func TestWithoutOldPath(t *testing.T) {
 	}
 }
 
+// A file has a path for each way through links to directories. Directories that are linked to each
+// other must take no more time and memory than there are.
+func TestLinksToDirectories(t *testing.T) {
+	// leftOut are the paths of the files that are something else without the old behaviour.
+	leftOut := func(dirs int, isLinked func(from, to int) bool) ([]string, error) {
+		s := suite{provider: t.TempDir(), temp: t.TempDir(), module: "/"}
+		name := func(i int) string { return "d" + strconv.Itoa(i) }
+		for from := range dirs {
+			dir := filepath.Join(s.provider, name(from))
+			if err := os.Mkdir(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			text := []byte("//go:build !" + oldPathOffTag + "\n\npackage d\n")
+			if err := os.WriteFile(filepath.Join(dir, "old.go"), text, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			for to := range dirs {
+				if isLinked(from, to) {
+					if err := os.Symlink("../"+name(to), filepath.Join(dir, "to"+name(to))); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+		}
+		if err := s.leaveOut(); err != nil {
+			return nil, err
+		}
+		text, err := os.ReadFile(s.overlay)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var overlay struct{ Replace map[string]string }
+		if err := json.Unmarshal(text, &overlay); err != nil {
+			t.Fatal(err)
+		}
+		var paths []string
+		for path := range overlay.Replace {
+			path, err := filepath.Rel(s.provider, path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			paths = append(paths, path)
+		}
+		slices.Sort(paths)
+		return paths, nil
+	}
+	each := func(from, to int) bool { return from != to }
+	next := func(from, to int) bool { return from+1 == to }
+
+	paths, err := leftOut(8, next)
+	if at := "d0/tod1/tod2/tod3/tod4/tod5/tod6/tod7/old.go"; err != nil || !slices.Contains(paths, at) {
+		t.Errorf("%s is not among %q: %v", at, paths, err)
+	}
+	if most := 8 * 9 / 2; len(paths) != most {
+		t.Errorf("%d paths instead of %d: %q", len(paths), most, paths)
+	}
+	paths, err = leftOut(3, each)
+	want := []string{"d0/old.go", "d0/tod1/old.go", "d0/tod1/tod0/old.go", "d0/tod1/tod0/tod2/old.go",
+		"d0/tod1/tod2/old.go", "d0/tod1/tod2/tod0/old.go"}
+	of0 := slices.DeleteFunc(slices.Clone(paths), func(path string) bool {
+		return !strings.HasPrefix(path, "d0/") || strings.HasPrefix(path, "d0/tod2")
+	})
+	if err != nil || !slices.Equal(of0, want) {
+		t.Errorf("%q instead of %q: %v", of0, want, err)
+	}
+	if again, err := leftOut(3, each); err != nil || !slices.Equal(again, paths) {
+		t.Errorf("%q, and then %q: %v", paths, again, err)
+	}
+	_, err = leftOut(9, each)
+	var wrong *fault
+	if !errors.As(err, &wrong) || !strings.Contains(wrong.why, "links to directories") {
+		t.Error(err)
+	}
+}
+
 func TestWhatIsInTheRepository(t *testing.T) {
 	// Something that looks like Go, and a module.
 	root, module := t.TempDir(), t.TempDir()
@@ -186,7 +263,7 @@ func TestWhatIsInTheRepository(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := &suite{env: []string{"GOCACHE=/none", "GOCACHE=/home/a/.cache/go-build"}, temp: "/work/t",
-		goroot: &root, module: module}
+		goIs: &[2]string{root, "go1.27.5"}, module: module}
 	for text, expected := range map[string]bool{
 		"x.go:8:2: undefined: y":                                                               true,
 		"vet: x_test.go:8:2: undefined: y":                                                     true,

@@ -1,0 +1,7 @@
+== run 1 of 1: 0 passed, 1 failed, 0 skipped; the process ended early (exit status: 1)
+=== RUN   TestDies
+not the adapter
+signal: killed
+FAIL	example.com/invoice/invoice	0.004s
+the tests of example.com/invoice/invoice were killed, or not started: signal: killed
+

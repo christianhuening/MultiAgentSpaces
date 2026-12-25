@@ -775,13 +775,26 @@ fn not_run(realm: &str, done: &Tried, of_repository: &[&str], report: &mut Desk<
     }
 }
 
-fn access_to_modules() -> String {
+/// What to do about modules that could not be downloaded, after what was said of them.
+fn about_downloads(messages: &str) -> String {
+    let hint = match about_go_work(messages) {
+        // No access to a host helps, as nobody publishes that module.
+        Some(hint) => format!("{hint}. If it is another module: "),
+        None => String::new(),
+    };
     format!(
-        "Modules are downloaded by the user who runs this. A private one takes GOPRIVATE, from the \
-         environment or from go_env in the table [runner] of the profile, and access to its host by \
-         ~/.netrc or by ssh. For ssh, ~/.gitconfig has to have {INSTEAD_OF} too, since Go knows \
+        "{hint}Modules are downloaded by the user who runs this. A private one takes GOPRIVATE, from \
+         the environment or from go_env in the table [runner] of the profile, and access to its host \
+         by ~/.netrc or by ssh. For ssh, ~/.gitconfig has to have {INSTEAD_OF} too, since Go knows \
          the https address only"
     )
+}
+
+/// What the adapter says if something is only there with a go.work, without the full stop.
+fn about_go_work(messages: &str) -> Option<&str> {
+    let mut lines = messages.lines();
+    let hint = lines.find(|line| line.starts_with(NO_GO_WORK))?;
+    Some(hint.trim_end_matches('.'))
 }
 
 /// Warns if a consumer in Go has less to do with its provider than one might think.
@@ -835,9 +848,12 @@ fn of_the_provider(realm: &str, provider: &str, done: &Tried, report: &mut Desk<
             "nobody can tell here whether this builds",
             match alone.text.contains(NOT_DOWNLOADED) {
                 true if modules.is_empty() => {
-                    format!("a module {NOT_DOWNLOADED}. {}", access_to_modules())
+                    format!(
+                        "a module {NOT_DOWNLOADED}. {}",
+                        about_downloads(&alone.text)
+                    )
                 }
-                true => format!("{}. {}", named(&modules), access_to_modules()),
+                true => format!("{}. {}", named(&modules), about_downloads(&alone.text)),
                 false => first.to_owned(),
             },
         ),
@@ -881,9 +897,8 @@ fn judge(
             0 => String::new(),
             n => format!(", so {n} of {run} tests cannot run or fail"),
         };
-        let go_work = messages.lines().find(|line| line.starts_with(NO_GO_WORK));
-        let hint = match go_work {
-            Some(hint) => format!(". {}", hint.trim_end_matches('.')),
+        let hint = match about_go_work(messages) {
+            Some(hint) => format!(". {hint}"),
             None if GO_MOD_LACKS.iter().any(|text| messages.contains(text)) => {
                 ". Perhaps \"go mod tidy\" mends it".into()
             }
@@ -1034,7 +1049,10 @@ fn explained(e: &TrialError, framework: Framework) -> (String, String) {
                 .lines()
                 .find(|line| !line.starts_with("go: downloading "));
             let why = why.unwrap_or("no reason given");
-            let why = format!("a module {NOT_DOWNLOADED}: {why}. {}", access_to_modules());
+            let why = format!(
+                "a module {NOT_DOWNLOADED}: {why}. {}",
+                about_downloads(output)
+            );
             (why, String::new())
         }
         // The adapter's last word is why it gives up.

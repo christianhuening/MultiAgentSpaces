@@ -418,7 +418,8 @@ impl<'a> Job<'a> {
     }
 
     /// Makes a run directory. Its name is short because tests make sockets somewhere below it, whose
-    /// paths must be.
+    /// paths must be. It is a new one each time: at the same path, Go's build cache would give the
+    /// agent for this task what it has compiled for the last, if only a C header has changed.
     fn run_dir(&self) -> Result<TempDir, End> {
         let root = &self.worker.config.workspace_root;
         std::fs::create_dir_all(root)

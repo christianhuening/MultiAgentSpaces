@@ -90,6 +90,8 @@ pub fn standard_rules(space: &str) -> Vec<Rule> {
         // It closes what it raised about a runner once the runner has answered, and puts what
         // it raised in better words.
         (MERGE_ACTOR, &[Take], &["problem"]),
+        // It takes back what it has asked for once nobody waits for the answer any more.
+        (MERGE_ACTOR, &[Take], &["verify-request"]),
         (FLOW, &[Out, Take], &["obligation", "task"]),
         (FLOW, &[Out], &["verify-request"]),
     ];
@@ -145,7 +147,12 @@ mod tests {
             ("task", &[OWNER, MERGE_ACTOR, FLOW], &[FLOW], &[AGENT]),
             ("test-kit", &[OWNER, RUNNER], &[], &[]),
             ("patch", &[AGENT], &[], &[MERGE_ACTOR]),
-            ("verify-request", &[MERGE_ACTOR, FLOW], &[], &[RUNNER]),
+            (
+                "verify-request",
+                &[MERGE_ACTOR, FLOW],
+                &[MERGE_ACTOR],
+                &[RUNNER],
+            ),
             ("evidence", &[RUNNER], &[], &[]),
             ("verdict", &[MERGE_ACTOR], &[], &[]),
             ("merge-intent", &[MERGE_ACTOR], &[MERGE_ACTOR], &[]),

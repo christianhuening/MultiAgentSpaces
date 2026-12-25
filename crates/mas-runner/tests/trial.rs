@@ -520,9 +520,10 @@ async fn tests_in_go_can_listen_on_a_socket_in_their_directory() {
     }
     let place = consumer();
     write(&place.path("cons"), SERVES);
-    // Like that of the command.
+    // The path is as long as that of the command. Under the same name the next actor to start would
+    // remove it, as nobody has locked it.
     let work_dir = tempfile::Builder::new()
-        .prefix("mas-actor-doctor-")
+        .prefix("mas-tests-")
         .tempdir()
         .unwrap();
     let seen_in = place.path("served");

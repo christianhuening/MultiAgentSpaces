@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::Path;
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use mas_core::{Space, Step, Timestamp};
@@ -23,6 +23,7 @@ use mas_vocab::{
 };
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
+use tracing::level_filters::LevelFilter;
 
 pub struct Setup {
     pub dir: TempDir,
@@ -45,6 +46,36 @@ pub fn without_go() -> bool {
         "there is no go command. These tests need Go; set MAS_TEST_WITHOUT_GO to leave them out"
     );
     false
+}
+
+/// What is logged for whoever runs a runner without asking for more than warnings.
+#[derive(Clone, Default)]
+pub struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl Log {
+    /// Takes what this thread logs from now on.
+    pub fn catch(&self) -> tracing::subscriber::DefaultGuard {
+        let writer = self.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(LevelFilter::WARN)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::set_default(subscriber)
+    }
+
+    pub fn said(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+}
+
+impl Write for Log {
+    fn write(&mut self, text: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(text);
+        Ok(text.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Writes files given in one text, each after a line `-- its/path --`.
