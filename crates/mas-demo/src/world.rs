@@ -447,6 +447,7 @@ impl DemoRealm {
                 test_dir: tests.dir().clone(),
                 framework: tests.framework().to_string(),
                 provides: Vec::from_iter(is_provider.then(|| CONTRACT.into())),
+                go: Default::default(),
             },
             head,
             signed_policy: kinds::Policy::sign(&policy, owner_key)?,

@@ -1,24 +1,30 @@
-//! Running tests once, outside of a runner.
+//! Running tests outside of a runner.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
+use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
-use mas_go::Mode;
+use mas_go::Alone;
 use mas_trust::OnOff;
-use mas_vocab::{block, TestFiles};
+use mas_vocab::kinds::GoSettings;
+use mas_vocab::{block, unpack_archive, Framework, TestFiles};
 use tempfile::TempDir;
+use tokio::time::Instant;
 
-use crate::adapter::{end_of, AdapterError, Outcome, Problem, Run, Sandbox, Target, FAILED_IMPORT};
-use crate::process::Captured;
-use crate::runner::{interpreter, GO, PYTHON};
+use crate::adapter::{end_of, text, AdapterError, Outcome, Problem, Sandbox, FAILED_IMPORT};
+use crate::files::{copy_dir, Contents};
+use crate::runner::{interpreter, GO, PREPARE_TIMEOUT, PYTHON, RUN_TIMEOUT};
+use crate::suite::{self, blocking, temp_dir, time_left, Files, Suite, Workspace};
 
 /// Most bytes kept of what the tests print.
 const LOG_LIMIT: usize = 16 * 1024 * 1024;
-/// Lines of it that an error ends with.
+/// Lines of it that an error ends with, and most characters.
 const LAST_LINES: usize = 20;
+const LAST_CHARS: usize = 20_000;
 
 /// Settings of a [`Trial`]; see those of the same names in [`crate::RunnerConfig`].
 #[derive(Debug, Clone)]
@@ -33,12 +39,16 @@ pub struct TrialConfig {
     pub test_env: BTreeMap<String, String>,
     /// `PATH` given to the tests.
     pub test_path: OsString,
-    /// Wall-clock limit of the tests, and once more for downloading what they need. For Go it
-    /// has to be enough to build everything for the first time.
-    pub limit: Duration,
+    /// Wall-clock limit of the run, and of listing the tests in Python.
+    pub run_timeout: Duration,
+    /// Limit for what comes before the run in Go: downloading modules, and listing the tests, for
+    /// which everything is built.
+    pub prepare_timeout: Duration,
+    /// Where the directory is made that all of this is done in. Must exist.
+    pub work_dir: PathBuf,
 }
 
-/// What a runner has unless told otherwise, but with the `PATH` of this process.
+/// What a runner has unless told otherwise.
 impl Default for TrialConfig {
     fn default() -> Self {
         TrialConfig {
@@ -46,38 +56,120 @@ impl Default for TrialConfig {
             go: GO.into(),
             go_env: BTreeMap::new(),
             test_env: BTreeMap::new(),
-            test_path: std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()),
-            limit: Duration::from_secs(600),
+            test_path: mas_go::TEST_PATH.into(),
+            run_timeout: RUN_TIMEOUT,
+            prepare_timeout: PREPARE_TIMEOUT,
+            work_dir: std::env::temp_dir(),
         }
     }
 }
 
-/// Runs tests once like a [`crate::Runner`] does, with the same adapters and the same
+/// Runs tests like a [`crate::Runner`] does, with the same steps, adapters, limits and
 /// environment, but without a space or a signature: for whoever wants to know beforehand what a
 /// runner will see.
 #[derive(Debug)]
 pub struct Trial {
     sandbox: Sandbox,
-    /// Has the adapters and what the tests' programs are built to.
+    prepare_timeout: Duration,
+    /// Has the adapters, the checkouts and what the tests' programs are built to.
     _work_dir: TempDir,
+}
+
+/// What a [`Trial`] is to run.
+#[derive(Debug, Clone, Copy)]
+pub struct TrialRun<'a> {
+    /// Which files are tests, and how they are run: for a kit as its manifest will say, otherwise
+    /// as the realm does.
+    pub tests: &'a TestFiles,
+    /// What the realm of `checkout` says about building it.
+    pub go: &'a GoSettings,
+    /// The archive of a kit, as [`mas_vocab::pack_dir`] makes it, whose files take the place of
+    /// the tests that `checkout` has. Without one, those are run.
+    pub kit: Option<&'a [u8]>,
+    /// The code under test. It is copied and stays as it is.
+    pub checkout: &'a Path,
+    /// The checkout of its provider, which is `checkout` itself if it is its own.
+    pub provider: &'a Path,
+    /// Whether the provider shows its old behaviour. Tests that are not of a kit are listed as if
+    /// it did, as a runner does.
+    pub old_path: OnOff,
 }
 
 /// What the tests did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tried {
-    /// All tests, sorted. In Go [`mas_go::COMPILES`] is always one of them; if it failed, there
-    /// are packages that do not compile, whose tests have failed as well.
+    /// All tests, sorted. In Go [`mas_go::COMPILES`] and [`mas_go::TESTS_COMPILE`] are always
+    /// among them. [`mas_go::OWN_GO_MOD`] is there if [`Self::alone`] says yes, as it will be for
+    /// each patch then, although no kit declares it.
     pub tests: Vec<String>,
     /// Those that failed.
     pub failed: Vec<String>,
     /// Those that were skipped.
     pub skipped: Vec<String>,
-    /// What was printed meanwhile.
+    /// Why some failed, in the order in which they did. It is not there for all if there are very
+    /// many.
+    pub reasons: Vec<Reason>,
+    /// In Go, what the compiler or vet says if not everything compiles. No patch can be judged by
+    /// tests that are like that without any: a runner says so in a `control` run.
+    pub broken: Option<String>,
+    /// In Go, whether the code under test also builds without the checkout of its provider, if
+    /// that is another. Only if it does, or if it is known here, will a runner on this machine
+    /// notice a patch that changes it.
+    pub alone: Option<Alone>,
+    /// In Go, the files with tests that build constraints leave out, seen from the module. Nobody
+    /// runs those tests. With a kit, only its files are there to be named.
+    pub ignored: Vec<String>,
+    /// The same for the files in packages whose tests [`GoSettings::skip_packages`] leaves out.
+    pub left_out: Vec<String>,
+    /// In Go, the mistakes in files with tests that keep them from compiling whatever the code
+    /// under test will have, each with its place: what is no Go, and packages of modules that
+    /// `go.mod` does not require and the provider does not have. There are none if everything
+    /// compiles. Fit to be shown to people.
+    pub hopeless: Vec<String>,
+    /// In Go, whether a package with tests uses a module of the provider's, itself or through
+    /// others. If none does, all that shows what a change breaks is that something does not
+    /// compile. `None` if the provider is not another, or `go.mod` requires none of its modules.
+    pub reaches_provider: Option<bool>,
+    /// How long the run took. The limit for that is [`TrialConfig::run_timeout`].
+    pub took: Duration,
+    /// What was printed during the run.
     pub log: String,
 }
 
-/// Why it is not known what the tests do. Each `output` is the end of what was printed, fit to
-/// be shown to people.
+/// Why tests failed.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Reason {
+    /// The tests. In Go those of a whole package if its program failed.
+    pub tests: Vec<String>,
+    /// The end of what they printed, or what the compiler says. In Python it is the error. Fit to
+    /// be shown to people.
+    pub text: String,
+}
+
+/// A part of a trial that has a time limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    /// Downloading modules.
+    Fetch,
+    /// Finding out which tests there are. In Go everything is built for that.
+    List,
+    /// Running the tests. In Go the packages under test are built again, as a runner has a new
+    /// checkout for every run.
+    Run,
+}
+
+impl std::fmt::Display for Step {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Step::Fetch => "downloading what the tests need",
+            Step::List => "listing the tests",
+            Step::Run => "running the tests",
+        })
+    }
+}
+
+/// Why it is not known what the tests do. Each `output` is the end of what was printed, unless
+/// it says otherwise. It is fit to be shown to people.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum TrialError {
     /// The tests were not started, through no fault of theirs: a program is missing, for
@@ -99,20 +191,38 @@ pub enum TrialError {
     /// There are none. In Go that everything compiles is one.
     #[error("there are no tests: those in test*.py files with unittest.TestCase classes count")]
     NoTests,
-    /// They, or downloading what they need, took longer than [`TrialConfig::limit`].
+    /// There was not enough time.
     #[error(
-        "the tests did not finish within {} s; their output ends with:\n{output}",
+        "{step} was not done within {} s, which is what {setting} allows; this was \
+         printed:\n{output}",
         .limit.as_secs()
     )]
     TooLong {
+        /// What was not done.
+        step: Step,
         /// The limit.
         limit: Duration,
-        /// See above.
+        /// The setting that has it, by its name in [`TrialConfig`] and in
+        /// [`crate::RunnerConfig`].
+        setting: &'static str,
+        /// See above. For a run in Go, which tests were running, and the last that they printed.
         output: String,
     },
     /// They ended early, or something they need could not be had, such as a module.
     #[error("the tests ended before their report was complete; their output ends with:\n{0}")]
     Incomplete(String),
+    /// They came to their end, but in a way that a runner does not accept, whatever they say.
+    #[error("no run like this one counts: {why}; the output ends with:\n{output}")]
+    NotCounted {
+        /// What is wrong with it.
+        why: String,
+        /// See above.
+        output: String,
+    },
+}
+
+fn not_run(e: impl std::fmt::Display) -> TrialError {
+    TrialError::NotRun(e.to_string())
 }
 
 impl Trial {
@@ -123,13 +233,14 @@ impl Trial {
         let work_dir = tempfile::Builder::new()
             .prefix("mas-trial-")
             .permissions(PermissionsExt::from_mode(0o700))
-            .tempdir()
+            .tempdir_in(&config.work_dir)
             .and_then(|dir| Ok((dir.path().canonicalize()?, dir)));
         let (path, work_dir) = work_dir.map_err(|e| {
-            let parent = std::env::temp_dir();
-            TrialError::NotRun(format!("no directory in {}: {e}", parent.display()))
+            let parent = config.work_dir.display();
+            TrialError::NotRun(format!("no directory in {parent}: {e}"))
         })?;
         Ok(Trial {
+            prepare_timeout: config.prepare_timeout,
             _work_dir: work_dir,
             sandbox: Sandbox {
                 python: interpreter(&config.python).ok_or(config.python),
@@ -138,105 +249,168 @@ impl Trial {
                 path: config.test_path,
                 env: config.test_env,
                 work_dir: path,
-                timeout: config.limit,
+                timeout: config.run_timeout,
                 log_limit: LOG_LIMIT,
                 go_adapter: Default::default(),
             },
         })
     }
 
-    /// Runs the tests that `checkout` has, with the code in `provider` as the provider's; that
-    /// is `checkout` itself if it is its own. [`TestFiles::replace`] puts others there.
-    ///
-    /// With `own_go_mod`, [`mas_go::OWN_GO_MOD`] is a test as well. It fails also if a module
-    /// cannot be downloaded. A runner has it only for a consumer that passes it before the
-    /// change.
-    pub async fn run(
-        &self,
-        tests: &TestFiles,
-        checkout: &Path,
-        provider: &Path,
-        old_path: OnOff,
-        own_go_mod: bool,
-    ) -> Result<Tried, TrialError> {
-        // The tests are told these paths, and may change their working directory.
+    /// Lists the tests in one copy of the checkouts and runs them once in another.
+    pub async fn run(&self, what: &TrialRun<'_>) -> Result<Tried, TrialError> {
         let real = |path: &Path| {
-            std::fs::canonicalize(path)
-                .map_err(|e| TrialError::NotRun(format!("{}: {e}", path.display())))
+            let real = std::fs::canonicalize(path);
+            real.map_err(|e| TrialError::NotRun(format!("{}: {e}", path.display())))
         };
-        let (subject, fixture) = (real(checkout)?, real(provider)?);
-        let target = Target {
-            tests,
-            subject: &subject,
-            fixture: &fixture,
-            old_path,
-            own_go_mod,
-        };
-        let limit = self.sandbox.timeout;
-        let fetched = match self.sandbox.fetch(target, limit).await {
-            Ok(said) => said,
-            Err(AdapterError::Fetching { limit, output }) => {
-                let output = last_lines(&output);
-                return Err(TrialError::TooLong { limit, output });
+        let (subject, provider) = (real(what.checkout)?, real(what.provider)?);
+        let fixture = (subject != provider).then_some(provider);
+        let work_dir = &self.sandbox.work_dir;
+        let tests = what.tests;
+        // There until the copies are made.
+        let pristine = temp_dir(work_dir, "mas-checkout-").map_err(not_run)?;
+        let (subject, files) = match what.kit {
+            None => {
+                let (tests, dir) = (tests.clone(), tests.dir().in_checkout(&subject));
+                let contents = blocking(move || Contents::of(&tests, &dir));
+                (subject, contents.await.map(Arc::new).map(Files::Own))
             }
-            Err(other) => return Err(TrialError::NotRun(other.to_string())),
+            Some(archive) => {
+                let (tests, archive) = (tests.clone(), archive.to_vec());
+                let staged = pristine.path().join("tests");
+                let copy = pristine.path().join("subject");
+                let to = copy.clone();
+                let files = blocking(move || {
+                    copy_dir(&subject, &to)?;
+                    unpack_archive(&archive, &staged).map_err(io::Error::other)?;
+                    tests.put_kit(&to, &staged).map_err(io::Error::other)
+                });
+                (copy, files.await.map(Arc::new).map(Files::Kit))
+            }
         };
-        let started = self.sandbox.start(Mode::Run, target, limit).await;
-        let (mut report, exit, output) = started.map_err(|e| TrialError::NotRun(e.to_string()))?;
-        if exit.is_some() {
-            report.settle_own_go_mod();
-        }
-        let tests = report.discovered.clone().unwrap_or_default();
-        let run = Run::judge(report, exit, &tests);
-        let log = text(&output);
-        // If something could not be downloaded, that may be why.
-        let output = || last_lines(&format!("{fetched}\n{}", end_of(&log, 20_000)));
-        match run.problem {
+        let files = files.map_err(not_run)?;
+        let place = || Workspace::new(work_dir, subject.clone(), fixture.clone());
+
+        let settings = suite::settings(what.go);
+        let until = Instant::now() + self.prepare_timeout;
+        let listed = place().await.map_err(not_run)?;
+        let old_path = what.kit.map_or(OnOff::On, |_| what.old_path);
+        let target = listed.to_list(tests, &settings, old_path, fixture.is_some());
+        let too_long = |step, output: &str| {
+            let is_run = step == Step::Run
+                || step == Step::List && tests.framework() == Framework::PythonUnittest;
+            let (setting, limit) = match is_run {
+                true => ("run_timeout", self.sandbox.timeout),
+                false => ("prepare_timeout", self.prepare_timeout),
+            };
+            TrialError::TooLong {
+                step,
+                limit,
+                setting,
+                output: last_lines(output),
+            }
+        };
+        let failed = |step, e: AdapterError| match e {
+            AdapterError::Fetching { output, .. }
+            | AdapterError::NotStarted {
+                late: true, output, ..
+            } => too_long(step, &output),
+            other => not_run(other),
+        };
+        // It serves the run as well.
+        let fetched = self.sandbox.fetch(target, time_left(until)).await;
+        let fetched = fetched.map_err(|e| failed(Step::Fetch, e))?;
+        // If something could not be downloaded, that may be why there is no result.
+        let with_fetched = |output: &str| last_lines(&format!("{fetched}\n{output}"));
+        let listing = match self.sandbox.list(target, time_left(until)).await {
+            Ok(listing) => listing,
+            Err(AdapterError::Listing { late, output, .. }) => {
+                return Err(match late {
+                    true => too_long(Step::List, &output),
+                    false => TrialError::Incomplete(with_fetched(&output)),
+                });
+            }
+            Err(other) => return Err(failed(Step::List, other)),
+        };
+        drop(listed);
+
+        let mut all: BTreeSet<String> = listing.tests.into_iter().collect();
+        let suite = Suite {
+            tests: tests.clone(),
+            settings,
+            files,
+            declared: all.clone(),
+            alone: listing.alone,
+        };
+        let place = place().await.map_err(not_run)?;
+        let started = Instant::now();
+        let run = suite.run(&self.sandbox, &place, what.old_path).await;
+        let took = started.elapsed();
+        let run = run.map_err(|e| failed(Step::Run, e))?;
+        let log = text(&run.output);
+        match &run.problem {
             None => {}
-            Some(Problem::Timeout) => {
-                let output = last_lines(&log);
-                return Err(TrialError::TooLong { limit, output });
-            }
-            Some(Problem::Exited(_)) => return Err(TrialError::Incomplete(output())),
+            Some(Problem::Timeout) => return Err(too_long(Step::Run, what_was_running(&log))),
+            Some(Problem::Exited(_)) => return Err(TrialError::Incomplete(with_fetched(&log))),
             Some(other) => {
-                let output = format!("{}\n{other}", output());
-                return Err(TrialError::Incomplete(output));
+                return Err(TrialError::NotCounted {
+                    why: block(&other.to_string()),
+                    output: with_fetched(&log),
+                })
             }
         }
-        let modules: Vec<String> = tests
+        let modules: Vec<String> = all
             .iter()
             .filter_map(|t| t.strip_prefix(FAILED_IMPORT))
             .map(str::to_owned)
             .collect();
         if !modules.is_empty() {
-            let output = output();
+            let output = last_lines(&log);
             return Err(TrialError::NotImportable { modules, output });
         }
-        if tests.is_empty() {
+        if run.own_go_mod {
+            all.insert(mas_go::OWN_GO_MOD.into());
+        }
+        if all.is_empty() {
             return Err(TrialError::NoTests);
         }
         let with = |outcome| {
             let all = run.outcomes.iter().filter(|(_, o)| **o == outcome);
             all.map(|(test, _)| test.clone()).collect()
         };
+        let reasons = run.why.iter().map(|(tests, text)| Reason {
+            tests: tests.clone(),
+            text: block(text),
+        });
         Ok(Tried {
             failed: with(Outcome::Failed),
             skipped: with(Outcome::Skipped),
-            tests: tests.into_iter().collect(),
+            reasons: reasons.collect(),
+            tests: all.into_iter().collect(),
+            broken: listing.broken.as_deref().map(block),
+            alone: suite.alone,
+            ignored: listing.seen.ignored,
+            left_out: listing.seen.left_out,
+            hopeless: listing.seen.hopeless.iter().map(|h| block(h)).collect(),
+            reaches_provider: listing.seen.reaches_provider,
+            took,
             log,
         })
     }
 }
 
-fn text(output: &Captured) -> String {
-    let mut text = String::from_utf8_lossy(&output.bytes).into_owned();
-    if output.truncated {
-        text.push_str("\n[output truncated]");
-    }
-    text
+/// The part of a log that people want to see if there was no time left. In Go the stacks of all
+/// goroutines and the processor's registers follow, which are for those who read the whole log.
+fn what_was_running(log: &str) -> &str {
+    let from = log.find(mas_go::NO_TIME_LEFT).unwrap_or(0);
+    let log = &log[from..];
+    &log[..log.find("\nSIGQUIT: quit\n").unwrap_or(log.len())]
 }
 
 fn last_lines(text: &str) -> String {
+    let text = end_of(text, LAST_CHARS);
     let lines: Vec<&str> = text.trim().lines().collect();
+    if lines.is_empty() {
+        return "(nothing)".into();
+    }
     block(&lines[lines.len().saturating_sub(LAST_LINES)..].join("\n"))
 }

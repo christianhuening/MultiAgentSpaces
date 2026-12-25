@@ -23,6 +23,9 @@ pub struct MergeConfig {
     /// rules are read again whenever evidence arrives and at least every
     /// [`MergeConfig::poll`].
     pub evidence_timeout: Duration,
+    /// While waiting for evidence: how often to see whether the branch is still where the patch
+    /// begins. If it is not, the patch is turned down at once, for no evidence can help it.
+    pub head_every: Duration,
     /// Limit on each git operation.
     pub git_timeout: Duration,
     /// How long this actor leaves a patch alone after giving it back undecided.
@@ -49,6 +52,7 @@ impl MergeConfig {
             space: DEFAULT_SPACE.into(),
             lease: Duration::from_secs(60),
             evidence_timeout: Duration::from_secs(600),
+            head_every: Duration::from_secs(60),
             git_timeout: Duration::from_secs(300),
             retry_after: Duration::from_secs(30),
             poll: Duration::from_secs(5),
@@ -222,12 +226,7 @@ impl MergeError {
 /// Why the judgement of a patch ended early.
 pub(crate) enum Halt {
     /// The patch is at fault.
-    Reject {
-        reason: &'static str,
-        detail: String,
-        /// What helps whoever tries again.
-        context: Vec<ContextDoc>,
-    },
+    Reject(Refusal),
     /// Not decidable now.
     Defer(String),
     /// Something failed.
@@ -236,10 +235,27 @@ pub(crate) enum Halt {
 
 impl Halt {
     pub(crate) fn reject(reason: &'static str, detail: impl ToString) -> Self {
-        Halt::Reject {
+        Halt::Reject(Refusal::new(reason, detail))
+    }
+}
+
+/// Why a patch is turned down.
+pub(crate) struct Refusal {
+    pub reason: &'static str,
+    pub detail: String,
+    /// What helps whoever tries again.
+    pub context: Vec<ContextDoc>,
+    /// What people have to know if nobody tries again, since that was the last round.
+    pub at_last: Option<String>,
+}
+
+impl Refusal {
+    pub(crate) fn new(reason: &'static str, detail: impl ToString) -> Self {
+        Refusal {
             reason,
             detail: detail.to_string(),
             context: Vec::new(),
+            at_last: None,
         }
     }
 }

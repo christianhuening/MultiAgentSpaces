@@ -378,7 +378,8 @@ impl Story<'_> {
                 Language::Python => "",
                 Language::Go => {
                     " No program can leave a field out of a struct while it runs, so without the \
-                     old behaviour the code is compiled anew, with the tag."
+                     old behaviour the operator's code is compiled anew, with the tag. That of its \
+                     users is compiled as ever."
                 }
             },
         ))

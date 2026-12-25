@@ -1,12 +1,11 @@
 //! Checks a participant's setup before anything depends on it.
 
-use std::collections::btree_map::{BTreeMap, Entry};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use mas_go::{Go, COMPILES, OWN_GO_MOD};
-use mas_runner::{Trial, TrialError, Tried};
+use mas_go::{Answer, Go, COMPILES, FROM_PROVIDER, NOT_DOWNLOADED, NOT_IN_GO_MOD};
+use mas_runner::{TrialConfig, TrialError, TrialRun, Tried};
 use mas_trust::{Digest, KeyId, OnOff, Role, Verifier};
 use mas_vocab::kinds::{Delegation, Policy, Realm};
 use mas_vocab::{
@@ -19,9 +18,10 @@ use crate::actors::API_BUDGET;
 use crate::checkout::Checkout;
 use crate::participant::Participant;
 use crate::process::{command, run};
-use crate::rehearsal::{compiler_messages, trial};
+use crate::profile::INSTEAD_OF;
+use crate::rehearsal::{is_about_the_module, trial, ENVIRONMENT, LINES};
 use crate::setup::{is_loopback, test_files};
-use crate::text::one_line;
+use crate::text::{beginning, block, ending, one_line};
 use crate::{Error, Result};
 
 /// Tuples read in one go.
@@ -30,14 +30,8 @@ const PAGE: usize = 1_000;
 /// have longer.
 const LIMIT: Duration = Duration::from_secs(60);
 
-/// What the adapter for Go says before the reason why a module does not build with its own
-/// go.mod, and about a module that is not on this machine.
-const OWN_BUILD: &str = "It does not build with its own go.mod: ";
-const NOT_DOWNLOADED: &str = "could not be downloaded";
-const MODULES: &str =
-    "Modules are downloaded by the user who runs this. A private one takes GOPRIVATE, from the \
-     environment or from go_env in the table [runner] of the profile, and access to its host by \
-     ~/.netrc or the ssh agent";
+/// Most tests or files that are named in one line.
+const NAMED: usize = 10;
 
 /// How a check went.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -60,6 +54,10 @@ pub struct Check {
     pub finding: Finding,
     /// What was found, and what to do about it.
     pub detail: String,
+    /// What a compiler or some tests have printed about it, of which this is the part that
+    /// matters most.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
 }
 
 /// Which agent a worker is going to drive.
@@ -88,7 +86,15 @@ impl Report {
             finding,
             // Some of it comes from the hub or a program.
             detail: one_line(&detail.into()),
+            output: None,
         });
+    }
+
+    /// Adds what was printed to the last check.
+    fn printed(&mut self, output: String) {
+        if let Some(last) = self.checks.last_mut().filter(|_| !output.is_empty()) {
+            last.output = Some(block(&output));
+        }
     }
 
     fn ok(&mut self, what: &str, detail: impl Into<String>) {
@@ -334,14 +340,14 @@ async fn git(role: &str, report: &mut Report) {
     }
 }
 
-/// What tests with a framework need to run at all.
+/// What tests with a framework need to run at all. The answer says whether it is there.
 async fn language(
     p: &Participant,
     role: &str,
     agent: &Agent,
     framework: Framework,
     report: &mut Report,
-) {
+) -> bool {
     let runner = &p.profile.runner;
     let or = |set: &Option<PathBuf>, usual: &str| set.clone().unwrap_or_else(|| usual.into());
     let (what, found) = match (framework, role) {
@@ -356,10 +362,20 @@ async fn language(
                 _ => or(&runner.go, "go"),
             };
             let found = Go::find(&go, &std::env::temp_dir()).await;
-            let found = found.map(|go| format!("{}, {}", go.version(), go.program().display()));
+            let found = found.map(|go| {
+                let found = format!("{}, {}", go.version(), go.program().display());
+                match role {
+                    roles::AGENT => format!(
+                        "{found}. No tests were run with it. What they need besides, such as \
+                         KUBEBUILDER_ASSETS, takes test_env in the table [worker] of the profile"
+                    ),
+                    _ => found,
+                }
+            });
             ("go", found.map_err(|e| Error::new(e.to_string())))
         }
     };
+    let is_there = found.is_ok();
     match (found, role) {
         (Ok(found), _) => report.ok(what, found),
         (Err(e), roles::OWNER) => report.warn(
@@ -385,6 +401,7 @@ async fn language(
         },
         (Err(e), _) => report.fail(what, e.to_string()),
     }
+    is_there
 }
 
 async fn look_for_agent(p: &Participant, agent: &Agent, report: &mut Report) {
@@ -479,11 +496,15 @@ async fn repositories(
         let provides = |r: &&Typed<Realm>| !r.provides.is_empty();
         providers.extend(all.iter().filter(provides).map(|r| r.realm.clone()));
     }
+    // Without what they need there is nothing to add about any tests.
+    let mut missing = BTreeSet::new();
     if role != roles::MERGE_ACTOR {
         let named = |realm| Framework::named(&realm_by_owner(verifier, &all, realm)?.framework);
         let frameworks: BTreeSet<Framework> = wanted.iter().filter_map(|r| named(r)).collect();
         for framework in frameworks {
-            language(p, role, agent, framework, report).await;
+            if !language(p, role, agent, framework, report).await {
+                missing.insert(framework);
+            }
         }
     }
     wanted.extend(providers);
@@ -530,8 +551,8 @@ async fn repositories(
                 continue;
             }
         };
-        if let Some(why) = without_tests(&tests, &checkout) {
-            report.fail(&what, format!("{url}: {why} at the head of {branch}"));
+        if let Some((why, hint)) = without_tests(&tests, &checkout) {
+            report.fail(&what, format!("{url}: {why} at the head of {branch}{hint}"));
             continue;
         }
         let mut detail = format!("{url} fetched, {branch} at {}", checkout.head);
@@ -547,37 +568,52 @@ async fn repositories(
         checkouts.insert(realm, fetched);
     }
     if role == roles::RUNNER {
+        checkouts.retain(|_, fetched| !missing.contains(&fetched.tests.framework()));
         run_tests(p, verifier, &checkouts, report).await?;
     }
     Ok(())
 }
 
-/// What is not where the realm says that its tests are.
-fn without_tests(tests: &TestFiles, checkout: &Checkout) -> Option<String> {
+/// What is not where the realm says that its tests are, and what may be meant.
+fn without_tests(tests: &TestFiles, checkout: &Checkout) -> Option<(String, String)> {
     let dir = tests.dir().in_checkout(checkout.root());
+    let modules = || {
+        let mut found = checkout.files().unwrap_or_default();
+        found.retain(|path| path == "go.mod" || path.ends_with("/go.mod"));
+        found
+    };
     match tests.framework() {
+        Framework::PythonUnittest if dir.is_dir() => None,
         Framework::PythonUnittest => {
-            (!dir.is_dir()).then(|| format!("there is no test directory {}", tests.dir()))
+            let hint = match modules().first() {
+                Some(path) => format!(
+                    ". But there is {path}. For tests in Go, the manifest has to have framework = \
+                     {:?} for this realm",
+                    Framework::GoTest.name()
+                ),
+                None => String::new(),
+            };
+            let why = format!("there is no test directory {}", tests.dir());
+            Some((why, hint))
         }
         Framework::GoTest => {
             if dir.join("go.mod").is_file() {
                 return None;
             }
             let place = tests.dir().below_root().unwrap_or("the root");
-            let others = checkout.files().unwrap_or_default();
-            let mut others: Vec<&str> = others
+            let others = modules();
+            let others = others
                 .iter()
-                .filter_map(|path| path.strip_suffix("/go.mod"))
-                .collect();
-            others.sort_unstable();
-            others.truncate(5);
+                .filter_map(|path| path.strip_suffix("/go.mod"));
+            let others: Vec<&str> = others.take(5).collect();
             let others = match others.is_empty() {
                 true => String::new(),
                 false => format!(", but in {}", others.join(", ")),
             };
-            Some(format!(
+            let why = format!(
                 "test_dir has to be the directory of go.mod, and there is none in {place}{others}"
-            ))
+            );
+            Some((why, String::new()))
         }
     }
 }
@@ -595,7 +631,10 @@ async fn run_tests(
     // That of a provider also judges the tests of its consumers, when the old behaviour is
     // removed.
     let policies = policies(p, verifier).await?;
-    let mut trials: BTreeMap<Framework, Trial> = BTreeMap::new();
+    let limit = p.profile.runner.run_timeout.map(Duration::from);
+    let limit = limit.unwrap_or(TrialConfig::default().run_timeout);
+    let trial = trial(&p.profile.runner)?;
+    let mut looked_into = BTreeSet::new();
     for (provider, provided) in checkouts {
         for contract in &provided.realm.provides {
             let consumers = dependencies.in_force.iter();
@@ -604,31 +643,47 @@ async fn run_tests(
                 .map(|d| d.realm.as_str())
                 .filter(|c| c != provider);
             for realm in std::iter::once(provider.as_str()).chain(consumers) {
-                let Some(Fetched {
-                    tests, checkout, ..
-                }) = checkouts.get(realm)
-                else {
+                let Some(fetched) = checkouts.get(realm) else {
                     continue;
                 };
-                let framework = tests.framework();
-                let trial = match trials.entry(framework) {
-                    Entry::Occupied(known) => known.into_mut(),
-                    Entry::Vacant(new) => new.insert(trial(&p.profile.runner, framework)?),
+                let run = TrialRun {
+                    tests: &fetched.tests,
+                    go: &fetched.realm.go,
+                    kit: None,
+                    checkout: fetched.checkout.root(),
+                    provider: provided.checkout.root(),
+                    old_path: OnOff::On,
                 };
-                let (root, provided) = (checkout.root(), provided.checkout.root());
-                let own_go_mod = framework == Framework::GoTest && realm != provider;
-                let done = trial.run(tests, root, provided, OnOff::On, own_go_mod);
                 let what = format!("tests of {realm} with {contract}");
-                match (done.await, framework) {
-                    (Ok(done), Framework::PythonUnittest) => {
-                        judge(&what, &done, [realm, provider], &policies, report);
-                    }
-                    (Ok(mut done), Framework::GoTest) => {
-                        if !without_builds(&what, realm, &mut done, report) {
-                            judge(&what, &done, [realm, provider], &policies, report);
+                let framework = fetched.tests.framework();
+                match trial.run(&run).await {
+                    Ok(done) => {
+                        judge(
+                            &what,
+                            &done,
+                            [realm, provider],
+                            framework,
+                            &policies,
+                            report,
+                        );
+                        if near(done.took, limit) {
+                            report.warn(&what, too_slow(done.took, limit));
+                        }
+                        if framework == Framework::GoTest {
+                            if looked_into.insert(realm) {
+                                not_run(realm, &done, report);
+                            }
+                            let provider_in_go = provided.tests.framework() == framework;
+                            if realm != provider && provider_in_go {
+                                of_the_provider(realm, provider, &done, report);
+                            }
                         }
                     }
-                    (Err(e), _) => report.fail(&what, explained(&e)),
+                    Err(e) => {
+                        let (why, output) = explained(&e, framework);
+                        report.fail(&what, why);
+                        report.printed(output);
+                    }
                 }
             }
         }
@@ -636,74 +691,194 @@ async fn run_tests(
     Ok(())
 }
 
-/// Reports whether a repository in Go compiles, takes that out of what its tests did, and
-/// returns whether there is no more to say.
-fn without_builds(what: &str, realm: &str, done: &mut Tried, report: &mut Report) -> bool {
-    if done.failed.iter().any(|test| test == OWN_GO_MOD) {
-        let said = done.log.split_once(OWN_BUILD).map_or("", |(_, said)| said);
-        let mut said = said.lines().filter(|l| !l.starts_with("exit status"));
-        let why = match said.next() {
-            Some(line) => line.trim_end_matches("; to add:").to_owned(),
-            // The machine could not even try.
-            None => format!("a module {NOT_DOWNLOADED}. {MODULES}"),
-        };
+/// Whether a run could well take longer than it may the next time.
+fn near(took: Duration, limit: Duration) -> bool {
+    took * 3 > limit * 2
+}
+
+fn too_slow(took: Duration, limit: Duration) -> String {
+    format!(
+        "they took {} s, and a run may take {} s. One that takes longer is cut off and shows \
+         nothing: raise run_timeout in the table [runner] of the profile",
+        took.as_secs(),
+        limit.as_secs()
+    )
+}
+
+/// Warns of files with tests that nobody looks at.
+fn not_run(realm: &str, done: &Tried, report: &mut Report) {
+    if !done.ignored.is_empty() {
         report.warn(
-            &format!("go.mod of {realm}"),
+            &format!("files of {realm}"),
             format!(
-                "with the version of the provider that go.mod names, instead of its checkout, \
-                 this does not build here, so nobody will notice if a patch forgets to raise \
-                 that version: {why}"
+                "build constraints leave out {}. The tests in there are neither compiled nor run, \
+                 so nobody will notice what a change breaks in them. A build tag that every build \
+                 should have belongs into the manifest: go = {{ build_tags = [\"TAG\"] }} for this \
+                 realm",
+                named(&done.ignored)
             ),
         );
     }
-    let messages = compiler_messages(done);
-    for tests in [&mut done.tests, &mut done.failed] {
-        tests.retain(|test| test != OWN_GO_MOD && test != COMPILES);
+}
+
+fn access_to_modules() -> String {
+    format!(
+        "Modules are downloaded by the user who runs this. A private one takes GOPRIVATE, from the \
+         environment or from go_env in the table [runner] of the profile, and access to its host by \
+         ~/.netrc or by ssh. For ssh, ~/.gitconfig has to have {INSTEAD_OF} too, since Go knows \
+         the https address only"
+    )
+}
+
+/// Warns if a consumer in Go has less to do with its provider than one might think.
+fn of_the_provider(realm: &str, provider: &str, done: &Tried, report: &mut Report) {
+    let go_mod = format!("go.mod of {realm}");
+    if !done
+        .tests
+        .iter()
+        .any(|test| test.starts_with(FROM_PROVIDER))
+    {
+        report.warn(
+            &go_mod,
+            format!(
+                "it requires no module of {provider}, so its tests get nothing from there but \
+                 MAS_FIXTURE_DIR. If none of them uses that, they cannot tell the old behaviour \
+                 from the new, and no patch for {realm} will be merged. Have a test import a package \
+                 of {provider}, or start the provider from that directory"
+            ),
+        );
+        return;
     }
-    if let Some(messages) = messages {
-        let first = messages.lines().next().unwrap_or_default();
+    if done.reaches_provider == Some(false) {
+        report.warn(
+            &format!("tests of {realm}"),
+            format!(
+                "no package with tests uses {provider}. Of what a change of the contract breaks, \
+                 only what does not compile will be noticed, and a patch counts as proven as soon as \
+                 it compiles. A test of the code that uses {provider} would tell more"
+            ),
+        );
+    }
+    let Some(alone) = &done.alone else { return };
+    let first = first_of(&alone.text);
+    let (finding, why) = match alone.answer {
+        Answer::Yes if alone.vendor_differs => {
+            report.warn(
+                &go_mod,
+                "vendor/ is not known to be what \"go mod vendor\" makes of it, so nobody will \
+                 notice if a patch forgets to renew that. See whether that command changes anything",
+            );
+            return;
+        }
+        Answer::Yes => return,
+        Answer::No => ("this does not build", first.to_owned()),
+        Answer::Unknown => (
+            "nobody can tell here whether this builds",
+            match alone.text.contains(NOT_DOWNLOADED) {
+                true => format!("a module {NOT_DOWNLOADED}. {}", access_to_modules()),
+                false => first.to_owned(),
+            },
+        ),
+    };
+    report.warn(
+        &go_mod,
+        format!(
+            "with the version of the provider that go.mod names, instead of its checkout, \
+             {finding}, so nobody will notice if a patch forgets to raise that version: {why}"
+        ),
+    );
+    if alone.text.lines().count() > 1 {
+        report.printed(beginning(&alone.text, LINES));
+    }
+}
+
+/// Says what tests did without any patch. `whose` are the realm and the provider, whose policies
+/// say what may be skipped.
+fn judge(
+    what: &str,
+    done: &Tried,
+    whose: [&str; 2],
+    framework: Framework,
+    policies: &BTreeMap<String, mas_trust::Policy>,
+    report: &mut Report,
+) {
+    let of_people = |tests: &[String]| -> Vec<String> {
+        let own = tests.iter().filter(|test| !is_about_the_module(test));
+        own.cloned().collect()
+    };
+    let (failed, run) = (of_people(&done.failed), of_people(&done.tests).len());
+    if let Some(messages) = &done.broken {
+        let how = match done.failed.iter().any(|test| test == COMPILES) {
+            true => "it does not compile",
+            false => "its tests do not compile, or go vet objects,",
+        };
+        let count = match failed.len() {
+            0 => String::new(),
+            n => format!(", so {n} of {run} tests cannot run or fail"),
+        };
+        let hint = match GO_MOD_LACKS.iter().any(|text| messages.contains(text)) {
+            true => ". Perhaps \"go mod tidy\" mends it",
+            false => "",
+        };
+        let first = first_of(messages);
         report.fail(
             what,
             format!(
-                "it does not compile without any patch, so {} of {} tests cannot run or fail: \
-                 {first}. Until it does here, no patch for this realm can pass",
-                done.failed.len(),
-                done.tests.len()
+                "{how} without any patch{count}: {first}{hint}. Until that is mended, no patch for \
+                 this realm can pass"
             ),
         );
-        return true;
+        if messages.lines().count() > 1 {
+            report.printed(beginning(messages, LINES));
+        }
+        return;
     }
-    if done.tests.is_empty() {
+    // Nobody has written the others, but they count as well.
+    let failed = match failed.is_empty() {
+        true => done.failed.clone(),
+        false => failed,
+    };
+    if run == 0 && failed.is_empty() {
         report.warn(
             what,
             "it compiles, but there are no tests. Of what a patch breaks, only what the compiler \
              finds will be noticed",
         );
-        return true;
+        return;
     }
-    false
-}
-
-/// `whose` are the realm and the provider, whose policies say what may be skipped.
-fn judge(
-    what: &str,
-    done: &Tried,
-    whose: [&str; 2],
-    policies: &BTreeMap<String, mas_trust::Policy>,
-    report: &mut Report,
-) {
-    let (skipped, run) = (done.skipped.len(), done.tests.len());
-    if !done.failed.is_empty() {
+    if !failed.is_empty() {
+        // That of the first is most likely what the others fail for, too.
+        let output = done.reasons.first().map_or(&done.log, |r| &r.text);
+        let output = ending(output, LINES);
+        let mut hint = ENVIRONMENT.to_owned();
+        if NO_ENVTEST
+            .iter()
+            .any(|text| output.contains(text) || done.log.contains(text))
+        {
+            hint.push_str(
+                ". The programs of envtest are missing: KUBEBUILDER_ASSETS in test_env has to be \
+                 their directory",
+            );
+        }
+        if framework == Framework::GoTest {
+            hint.push_str(
+                ". Packages whose tests can only be run elsewhere, such as in a cluster, can be left \
+                 out: go = { skip_packages = [\"./test/e2e/...\"] } for this realm in the manifest",
+            );
+        }
         report.fail(
             what,
             format!(
-                "{} fail without any patch: {}. Until they pass here, no patch for this realm can",
-                done.failed.len(),
-                done.failed.join(", ")
+                "{} fail without any patch: {}. Until they pass here, no patch for this realm can. \
+                 {hint}",
+                failed.len(),
+                named(&failed)
             ),
         );
+        report.printed(output);
         return;
     }
+    let skipped = done.skipped.len();
     let strict = whose
         .into_iter()
         .filter_map(|r| Some((policies.get(r)?.non_vacuity.max_skipped, r)))
@@ -717,7 +892,7 @@ fn judge(
                  {most}, so no run of them counts. Either see that they run here, or let the \
                  owner of {whose} set max_skipped under [realms.policy] in the manifest and \
                  apply it",
-                done.skipped.join(", ")
+                named(&done.skipped)
             ),
         ),
         None if skipped > 0 => report.ok(
@@ -728,17 +903,75 @@ fn judge(
     }
 }
 
-/// Why it is not known what tests do, with what to do about it.
-fn explained(e: &TrialError) -> String {
-    let text = e.to_string();
-    if !text.contains(NOT_DOWNLOADED) {
-        return gist(&text);
+/// The first line of what a compiler says. The go command adds a remedy, which takes others.
+fn first_of(messages: &str) -> &str {
+    let first = messages.lines().next().unwrap_or_default();
+    let cut = first.strip_suffix("; to add it:");
+    cut.or(first.strip_suffix("; to add:")).unwrap_or(first)
+}
+
+/// What the go command says if go.mod or go.sum is not up to date.
+const GO_MOD_LACKS: [&str; 4] = [
+    NOT_IN_GO_MOD,
+    "no required module provides package ",
+    "missing go.sum entry",
+    "updates to go.mod needed",
+];
+
+/// What envtest says if it does not find etcd and the API server.
+const NO_ENVTEST: [&str; 2] = ["kubebuilder/bin", "unable to start control plane"];
+
+/// The first of some names, and how many there are besides.
+fn named(names: &[String]) -> String {
+    let (shown, others) = names.split_at(names.len().min(NAMED));
+    match others.len() {
+        0 => shown.join(", "),
+        n => format!("{} and {n} more", shown.join(", ")),
     }
-    // First comes what downloading said, and then what was missing for the build.
-    let mut said = text.lines().skip(1);
-    let why = said.find(|line| !line.starts_with(['#']) && !line.starts_with("go: downloading "));
-    let why = why.unwrap_or("no reason given");
-    format!("a module {NOT_DOWNLOADED}: {why}. {MODULES}")
+}
+
+/// Why it is not known what tests do, with what to do about it, and what they have printed.
+fn explained(e: &TrialError, framework: Framework) -> (String, String) {
+    let go = framework == Framework::GoTest;
+    match e {
+        TrialError::TooLong {
+            step,
+            limit,
+            setting,
+            output,
+        } => (
+            format!(
+                "{step} was not done within {} s, which is what {setting} in the table [runner] of \
+                 the profile allows",
+                limit.as_secs()
+            ),
+            output.clone(),
+        ),
+        TrialError::Incomplete(output) if go && output.contains(NOT_DOWNLOADED) => {
+            // First comes what downloading said, and then what was missing for the build.
+            let why = output
+                .lines()
+                .find(|line| !line.starts_with("go: downloading "));
+            let why = why.unwrap_or("no reason given");
+            let why = format!("a module {NOT_DOWNLOADED}: {why}. {}", access_to_modules());
+            (why, String::new())
+        }
+        // The adapter's last word is why it gives up.
+        TrialError::Incomplete(output) if go => (
+            format!(
+                "they cannot be run here: {}",
+                output.lines().next_back().unwrap_or_default()
+            ),
+            match output.lines().count() {
+                0 | 1 => String::new(),
+                _ => output.clone(),
+            },
+        ),
+        TrialError::NotImportable { output, .. }
+        | TrialError::Incomplete(output)
+        | TrialError::NotCounted { output, .. } => (gist(&e.to_string()), output.clone()),
+        TrialError::NotRun(_) | TrialError::NoTests => (gist(&e.to_string()), String::new()),
+    }
 }
 
 /// The newest policy of each realm that has one.
@@ -766,4 +999,29 @@ fn gist(message: &str) -> String {
     lines
         .next_back()
         .map_or_else(|| first.to_owned(), |last| format!("{first} {last}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_run_that_nearly_takes_too_long_is_pointed_out() {
+        let limit = Duration::from_secs(300);
+        assert!(!near(Duration::from_secs(200), limit));
+        assert!(near(Duration::from_secs(201), limit));
+        let says = "they took 201 s, and a run may take 300 s. One that takes longer is cut off";
+        assert!(too_slow(Duration::from_secs(201), limit).starts_with(says));
+    }
+
+    #[test]
+    fn long_lists_and_messages_are_cut() {
+        let names: Vec<String> = (0..12).map(|n| n.to_string()).collect();
+        assert_eq!(named(&names[..2]), "0, 1");
+        assert_eq!(named(&names), "0, 1, 2, 3, 4, 5, 6, 7, 8, 9 and 2 more");
+        let first = "a.go:1:8: no required module provides package b";
+        for messages in [first.into(), format!("{first}; to add it:\n\tgo get b")] {
+            assert_eq!(first_of(&messages), first);
+        }
+    }
 }

@@ -14,8 +14,8 @@
 //! this person. With a [`WorkerConfig::verifier`] the delegation's signature and expiry are
 //! checked before tokens are spent on it, and only tasks count that the flow rules, the
 //! realm's owner or its merge actor wrote. That is a courtesy to the person, not a
-//! safeguard: the merge actor is where delegations are enforced, including their path
-//! allowlist, which the worker does not look at. The worker follows the trust policies in the
+//! safeguard: the merge actor is where delegations are enforced, including the paths they
+//! allow. The worker only tells its agent about those. It follows the trust policies in the
 //! space.
 //!
 //! While a patch that this worker offered is being judged, it starts nothing else in the same
@@ -45,26 +45,43 @@
 //! workspace as well, `check.py` for Python and `check/run` for Go, and the brief tells the
 //! agent to run the tests with it: an agent that may only start certain programs can neither
 //! set variables for one nor be expected to guess how the tests will be run. The one for Go is
-//! built for each run, with [`WorkerConfig::go`]. The run's directory holds nothing else: no
-//! keys, no credentials. It is removed when the run ends, however it ends, unless the process
-//! is killed.
+//! built for each run, with [`WorkerConfig::go`]; what it writes is in the run's directory, too.
+//! That holds nothing else: no keys, no credentials. It is removed when the run ends, however it
+//! ends, unless the process is killed.
 //!
-//! An agent in a Go repository is told as well how the old behaviour of a provider is left out
-//! when things are compiled, and, if go.mod requires the provider's module, to raise the
-//! version there.
+//! # What agents are told besides the task's brief
+//!
+//! Where the provider is, and how to test. Whoever works by delegation is told which files he
+//! may change, if there is a [`WorkerConfig::verifier`] to read the delegation with. In Go, the agent of a provider is told how to leave the old behaviour out when
+//! things are compiled. That of a consumer is told that no such switch belongs into its own
+//! code, and, if go.mod requires the provider's module, to raise the version there.
+//!
+//! # What tests can reach
+//!
+//! Tests may do anything that the person can do, and nobody looks at them before they run: the
+//! agent runs them, and so does the worker, after an agent that has changed nothing. For
+//! repositories in Go, the program above therefore gives them what a runner gives them and
+//! nothing of the person's environment: an empty home directory, a `PATH` of system
+//! directories, no access to modules over the network, and [`WorkerConfig::test_env`]. Only
+//! downloading modules uses the rest. An agent may also start tests in its own way, as programs
+//! of its own. For that case, whatever the language, its `KUBECONFIG` leads nowhere unless
+//! `test_env` says otherwise. This keeps accidents away from the cluster that somebody happens to
+//! work with; it is no sandbox.
 //!
 //! # What becomes part of the patch
 //!
 //! Every difference from the base commit, untracked files included, except what agents and
 //! tools leave behind: `.git` anywhere, `__pycache__` directories, `*.pyc` files, and editor
-//! swap files (vim's `.*.sw?`, emacs' `.#*` and `#*#`). Of what Go leaves behind, these are
-//! recognised by their content, whatever their names: programs that it has built, records of
-//! test coverage, and a `go.work` that uses something outside of the repository, such as the
-//! provider's checkout. Files that are already in the base commit are not junk.
+//! swap files (vim's `.*.sw?`, emacs' `.#*` and `#*#`). In a realm whose tests are in Go, these
+//! are recognised by their content as well, whatever their names: programs that Go has built,
+//! records of test coverage, and a `go.work` that uses something outside of the repository, such
+//! as the provider's checkout. Files that are already in the base commit are not junk, nor are
+//! copies of them. The log and the patch's `summary` name what was left out, except for bytecode
+//! and for what git ignores in this repository anyway.
 //!
 //! A diff is not published if it adds the worker's own signing key or any other key file,
-//! or the value of an environment variable whose name looks like a credential's, or one of
-//! [`WorkerConfig::secrets`]. What the diff's removed or context lines contain as well does
+//! or the value of an environment variable whose name looks like a credential's, those in
+//! [`WorkerConfig::test_env`] included, or one of [`WorkerConfig::secrets`]. What the diff's removed or context lines contain as well does
 //! not count, since the repository has it already. The worker's own key is recognised as raw
 //! bytes, in hexadecimal and in base64, all others only as they are. This catches accidents,
 //! not an agent that hides what it gives away.

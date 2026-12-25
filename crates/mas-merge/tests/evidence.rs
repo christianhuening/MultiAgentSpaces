@@ -12,11 +12,11 @@ use mas_kernel::SystemClock;
 use mas_merge::{reason, MergeConfig, MergeError, Outcome};
 use mas_trust::{
     sign_statement, Audience, Lineage, OnOff, OracleClass, Phase, Policy, RequireLine, Statement,
-    SubjectSelector, TaskRole, TestResult,
+    SubjectSelector, TaskRole, TestExecution, TestResult,
 };
 use mas_vocab::kinds::{
     Dependency, Evidence, IssueState, MergeIntent, MergeRecord, Obligation, ObligationState, Patch,
-    Problem, Rejection, Verdict, VerifyRequest,
+    Problem, Rejection, TestKit, Verdict, VerifyRequest,
 };
 use mas_vocab::{
     out_kind, transition, BlobStore, CommitId, Git, Kind, KitSelector, StepExt,
@@ -553,6 +553,13 @@ async fn contract_needs_the_removal_kit_and_every_consumer() {
     assert!(detail.contains("consumer c at"), "{detail}");
     assert!(!detail.contains("consumer b at"), "{detail}");
     assert!(detail.contains("log of the ProviderVerify run of realm c at"));
+    // It passes without the patch, but that does not say whose fault it is.
+    assert!(
+        detail.contains("realm \"c\" may be at fault, too"),
+        "{detail}"
+    );
+    assert!(detail.contains("Its owner is \"carol\""), "{detail}");
+    assert!(!detail.contains("realm \"b\" may be"), "{detail}");
     drop(runner);
 
     // A removal that removes nothing.
@@ -1018,6 +1025,265 @@ async fn tests_of_the_old_behaviour_cost_the_removal_no_round() {
     let last = &evidence.last().unwrap().request;
     assert_eq!(last.subject, last.base);
     assert_eq!(old_path(last), OnOff::Off);
+}
+
+const COMPILES: &str = mas_go::COMPILES;
+const TESTS_COMPILE: &str = mas_go::TESTS_COMPILE;
+/// A test of the realm's own.
+const OWN: &str = "example.com/b/report.TestSum";
+
+/// What a run of tests in Go leaves in its log if something does not compile.
+const LOG: &str = "== run 1 of 1: 0 passed, 3 failed, 0 skipped\n\
+    # example.com/b/report [example.com/b/report.test]\n\
+    Not checked: whether it builds alone. It did not before: a/a.go:4:8: missing\n\
+    vet: report/report_test.go:12:20: unknown field Size in struct literal of type v1.Spec\n\
+    report/report_test.go:14:3: undefined: Old\n\
+    \u{20}   report_test.go:20: this is what a test says\n\
+    report/report_test.go:14:3: undefined: Old\n\
+    FAIL\texample.com/b/report [build failed]\n";
+
+/// The consumer's code does not compile, though the provider still has the old behaviour and
+/// nobody has changed the consumer. What is red about it shows nothing.
+#[tokio::test]
+async fn a_realm_that_was_broken_before_the_change_costs_no_round() {
+    let b = Bench::expanded().await;
+    let log = b.world.blobs().put(LOG.as_bytes()).await.unwrap();
+    let base = b.head("b").await;
+    // The others take their time. They are not waited for.
+    let runner = b.runner_with_log(log, |r| match (r.phase, r.realm.as_str()) {
+        (Phase::Control, "b") => Answer::Ran(vec![], vec![COMPILES, OWN, TestExecution::BROKEN]),
+        (_, "b") => Answer::Silence,
+        _ => truth(r),
+    });
+    b.offer("bob", "b", "stock_report/x.py").await;
+    let why = deferred(one(&b.actor("b")).await);
+    assert!(
+        why.contains("realm b does not compile without the change either"),
+        "{why}"
+    );
+    let evidence = || async {
+        let all = b.all::<Evidence>().await;
+        all.iter().filter(|e| e.request.realm == "b").count()
+    };
+    assert_eq!(evidence().await, 1, "asked once");
+    assert_eq!(b.obligation("b").await, (ObligationState::Open, 1));
+    assert!(b.all::<Rejection>().await.is_empty());
+
+    let problem = b.all::<Problem>().await.remove(0);
+    let key = format!("{CONTRACT}/tests-fail-without-patch:b#");
+    assert!(problem.key.starts_with(&key), "{}", problem.key);
+    assert!(why.contains(&problem.key), "{why}");
+    let expanded = b.records("a").await.remove(0).candidate.clone();
+    for part in [
+        base.as_str(),
+        expanded.as_str(),
+        "\nreport/report_test.go:12:20: unknown field Size in struct literal of type v1.Spec\n\
+         report/report_test.go:14:3: undefined: Old",
+        "close this problem",
+    ] {
+        assert!(problem.text.contains(part), "{part}: {}", problem.text);
+    }
+    assert!(!problem.text.contains("a test says"), "{}", problem.text);
+    assert!(!problem.text.contains("Not checked"), "{}", problem.text);
+    assert!(!problem.text.contains(TestExecution::BROKEN));
+
+    // Nothing is run or raised again as long as it is open.
+    deferred(one(&b.actor("b")).await);
+    assert_eq!(evidence().await, 1);
+    assert_eq!(b.all::<Problem>().await.len(), 1);
+
+    drop(runner);
+    close(&b, &problem).await;
+    let _runner = b.runner(truth);
+    b.expect_merge("b").await;
+}
+
+/// The problem shows what the compiler said, or how the log ends if that was something else.
+#[tokio::test]
+async fn the_problem_quotes_what_matters_of_the_log() {
+    let b = Bench::expanded().await;
+    let many: Vec<String> = (1..20).map(|i| format!("a.go:{i}:1: wrong")).collect();
+    let long = format!("a.go:1:1: {}", "ä".repeat(1_000));
+    let cases: [(Vec<u8>, String); 5] = [
+        (many.join("\n").into(), many[..10].join("\n")),
+        (long.clone().into(), long[..300].to_owned()),
+        (
+            b"go: updates to go.mod needed\n\n\tdo this\n".into(),
+            "go: updates to go.mod needed\n\tdo this".into(),
+        ),
+        (
+            b"x\n.go:\n.go:1\n.go:1:\n.go:1:2\n.go:a:1:\n.go::: \n\xff\n".into(),
+            "x\n.go:\n.go:1\n.go:1:\n.go:1:2\n.go:a:1:\n.go::: \n\u{fffd}".into(),
+        ),
+        (vec![], String::new()),
+    ];
+    b.offer("bob", "b", "stock_report/x.py").await;
+    for (log, shown) in cases {
+        let log = b.world.blobs().put(&log).await.unwrap();
+        let _runner = b.runner_with_log(log.clone(), |r| match r.phase {
+            Phase::Control => Answer::Ran(vec![], vec![COMPILES, TestExecution::BROKEN]),
+            _ => truth(r),
+        });
+        deferred(one(&b.actor("b")).await);
+        let mut problems = b.all::<Problem>().await;
+        problems.retain(|p| p.state == IssueState::Open);
+        let text = &problems[0].text;
+        let end = match shown.is_empty() {
+            true => format!("Log: blob {log}."),
+            false => format!("Log: blob {log}. From it:\n\n{shown}"),
+        };
+        assert!(text.ends_with(&end), "{text}");
+        close(&b, &problems[0]).await;
+    }
+}
+
+/// The realm's tests name the field that goes. No agent may change them, so no round could
+/// mend that.
+#[tokio::test]
+async fn tests_that_use_what_is_to_go_are_for_the_owner() {
+    let b = Bench::expanded().await;
+    let log = b.world.blobs().put(LOG.as_bytes()).await.unwrap();
+    let runner = b.runner_with_log(log, |r| match r.phase {
+        Phase::Control => Answer::Ran(vec![], vec![COMPILES, TESTS_COMPILE, OWN]),
+        Phase::Green => Answer::Ran(vec![COMPILES], vec![TESTS_COMPILE, OWN]),
+        _ => Answer::Ran(vec![COMPILES, TESTS_COMPILE, OWN], vec![]),
+    });
+    b.offer("bob", "b", "stock_report/x.py").await;
+    let why = deferred(one(&b.actor("b")).await);
+    assert!(
+        why.contains("tests of realm b use the old behaviour"),
+        "{why}"
+    );
+    assert_eq!(b.obligation("b").await, (ObligationState::Open, 1));
+    assert!(b.all::<Rejection>().await.is_empty());
+    let problem = b.all::<Problem>().await.remove(0);
+    let key = format!("{CONTRACT}/tests-fail-without-patch:b#");
+    assert!(problem.key.starts_with(&key), "{}", problem.key);
+    let expanded = b.records("a").await.remove(0).candidate.clone();
+    for part in [
+        "\nreport/report_test.go:12:20: unknown field Size",
+        "\"bob\"",
+        "go.mod",
+        "branch main",
+        expanded.as_str(),
+        "close this problem",
+    ] {
+        assert!(problem.text.contains(part), "{part}: {}", problem.text);
+    }
+    let count = b.all::<Evidence>().await.len();
+    deferred(one(&b.actor("b")).await);
+    assert_eq!(b.all::<Evidence>().await.len(), count);
+    drop(runner);
+
+    // The owner does as told. The patch is for another commit now, which costs no round.
+    move_on(&b, "b").await;
+    close(&b, &problem).await;
+    let _runner = b.runner(truth);
+    rejected(one(&b.actor("b")).await, reason::STALE_BASE);
+    b.offer("bob", "b", "stock_report/x.py").await;
+    b.expect_merge("b").await;
+    assert_eq!(b.obligation("b").await, (ObligationState::Proven, 1));
+}
+
+/// If the patch has a part in it, it is turned down as ever.
+#[tokio::test]
+async fn what_the_patch_breaks_is_not_blamed_on_the_tests() {
+    let all = || Answer::Ran(vec![COMPILES, TESTS_COMPILE, OWN], vec![]);
+    let no_tests = || Answer::Ran(vec![COMPILES], vec![TESTS_COMPILE, OWN]);
+    let nothing = || Answer::Ran(vec![], vec![COMPILES, TESTS_COMPILE, OWN]);
+    let cases: [(Answer, Answer); 2] = [
+        // The tests do not compile with the old behaviour either.
+        (no_tests(), no_tests()),
+        // Nor does the code without it.
+        (nothing(), all()),
+    ];
+    for (green, regression) in cases {
+        let b = Bench::expanded().await;
+        let base = b.head("b").await;
+        let _runner = b.runner(move |r| match r.phase {
+            Phase::Control => nothing(),
+            Phase::Green => green.clone(),
+            _ if r.subject == base => all(),
+            _ => regression.clone(),
+        });
+        b.offer("bob", "b", "stock_report/x.py").await;
+        rejected(one(&b.actor("b")).await, reason::POLICY_UNSATISFIED);
+        assert!(b.all::<Problem>().await.is_empty());
+        assert_eq!(b.obligation("b").await, (ObligationState::Open, 2));
+    }
+}
+
+/// While a patch waits for evidence, the owner corrects the branch, for example because its
+/// tests could not even be listed.
+#[tokio::test]
+async fn a_branch_that_moves_while_the_patch_waits_is_noticed() {
+    let b = Bench::expanded().await;
+    b.offer("bob", "b", "stock_report/x.py").await;
+    let actor = b.actor_with(MergeConfig {
+        evidence_timeout: Duration::from_secs(60),
+        head_every: Duration::from_millis(50),
+        ..b.config("b")
+    });
+    let job = tokio::spawn(async move { one(&actor).await });
+    b.requested().await;
+    // A repository that cannot be reached for a while changes nothing.
+    let url = b.world.realm("b").unwrap().tuple.repo_url.to_string();
+    let away = format!("{url}.away");
+    std::fs::rename(&url, &away).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    std::fs::rename(&away, &url).unwrap();
+    assert!(!job.is_finished());
+
+    let head = move_on(&b, "b").await;
+    let outcome = tokio::time::timeout(Duration::from_secs(10), job).await;
+    let detail = rejected(outcome.unwrap().unwrap(), reason::STALE_BASE);
+    assert!(detail.contains(head.as_str()), "{detail}");
+    let task = b.tasks("b").await.remove(0);
+    assert_eq!((task.round, task.base_hint.clone()), (1, Some(head)));
+}
+
+/// Nobody can exchange a kit that a change pins, so trying again does not help if it is the kit
+/// that is wrong.
+#[tokio::test]
+async fn the_last_rejection_says_so_if_a_pinned_kit_failed() {
+    for failing in ["inventory-v1", "inventory-v2", "its own tests"] {
+        let b = Bench::proposed().await;
+        let kits = b.all::<TestKit>().await;
+        let bad = kits.iter().find(|k| k.name == failing);
+        let bad = bad.map(|k| k.digest.clone());
+        let selected = bad.clone().map_or(KitSelector::PreExisting, |digest| {
+            KitSelector::Manifest(digest)
+        });
+        let base = b.head("a").await;
+        let _runner = b.runner(move |r| match r.kit == selected && r.subject != base {
+            true => Answer::Signed(TestResult::Failed),
+            false => truth(r),
+        });
+        let actor = b.actor_with(MergeConfig {
+            max_rounds: 2,
+            ..b.config("a")
+        });
+        for _ in 0..2 {
+            b.offer("alice", "a", "inventory_api/x.py").await;
+            // Whoever is to try again has no use for it.
+            let detail = rejected(one(&actor).await, reason::POLICY_UNSATISFIED);
+            assert!(!detail.contains("be exchanged"), "{detail}");
+        }
+        let text = b.all::<Problem>().await.remove(0).text.clone();
+        let Some(bad) = bad else {
+            assert!(!text.contains("be exchanged"), "{text}");
+            continue;
+        };
+        for part in [
+            &format!("It failed test kit {failing:?} ({bad})"),
+            "cannot be exchanged",
+            "no patch will ever pass it",
+            "has to wait for it",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        assert!(!text.contains("retry"), "{text}");
+    }
 }
 
 /// Whoever tries again gets to see how the tests failed.

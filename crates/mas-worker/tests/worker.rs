@@ -4,7 +4,7 @@ mod common;
 
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::*;
@@ -453,6 +453,44 @@ async fn delegates_need_an_open_task_and_a_valid_delegation() {
     patch.verify(s.world.verifier()).unwrap();
 }
 
+/// A patch that touches anything else is turned down by the merge actor, and the agent would
+/// never know why. An owner may change everything.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delegate_is_told_which_files_he_may_change() {
+    let s = Setup::new().await;
+    let dave = s.handle(&names::owner("dave"));
+    s.world.delegate(&dave, "d", "alice").await.unwrap();
+    for (person, open_to) in [("alice", OpenTo::Delegates), ("bob", OpenTo::Owner)] {
+        let realm = if person == "alice" { "d" } else { "b" };
+        s.out_task(realm, open_to).await;
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let agent = {
+            let told = told.clone();
+            MockHarness::from_fn(move |brief, _| {
+                *told.lock().unwrap() = brief.constraints.clone();
+                Vec::new()
+            })
+        };
+        let mut config = s.config(person, agent);
+        config.verifier = Some(s.world.verifier().clone());
+        let outcome = s.worker_with(person, config).work_one(NOW, &token()).await;
+        assert!(matches!(outcome.unwrap(), Outcome::Failed { .. }));
+        let told = told.lock().unwrap();
+        assert!(!told.is_empty());
+        let rules: Vec<_> = told.iter().filter(|c| c.contains("allows you")).collect();
+        if person == "bob" {
+            assert!(rules.is_empty(), "{rules:?}");
+            continue;
+        }
+        assert_eq!(rules.len(), 1, "{told:?}");
+        let paths = &s.world.realm("d").unwrap().source_paths;
+        assert!(!paths.is_empty());
+        for path in paths {
+            assert!(rules[0].contains(&format!("`{path}`")), "{rules:?}");
+        }
+    }
+}
+
 /// Dave has delegated the same work to alice, but in another space with the same root key
 /// and the same keys.
 #[tokio::test(flavor = "multi_thread")]
@@ -823,12 +861,7 @@ async fn tests_that_are_all_skipped_do_not_pass() {
          done";
     for edit in [skipped, none] {
         let s = Setup::new().await;
-        let dir = tempfile::tempdir().unwrap();
-        let program = dir.path().join("edit");
-        std::fs::write(&program, format!("#!/bin/sh\nset -eu\n{edit}\n")).unwrap();
-        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
-        std::fs::set_permissions(&program, mode).unwrap();
-        s.push("b", &program);
+        s.push_script("b", edit);
         s.out_task_after_expand("b").await;
         let agent = shell(
             "set +e; python3 ../check.py > ../said; test $? = 5 || exit 1
@@ -847,6 +880,64 @@ async fn tests_that_are_all_skipped_do_not_pass() {
             "{text}"
         );
     }
+}
+
+/// Tests in any language can call `kubectl`, which works on the cluster that the person
+/// happens to look at. The agent's own programs see the same as what the worker runs in its
+/// place.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_test_finds_the_persons_cluster_by_accident() {
+    std::env::set_var("KUBECONFIG", "/home/somebody/.kube/config");
+    let test = "import os, unittest
+class Environment(unittest.TestCase):
+    def test_it(self):
+        with open(os.environ['NOTED'], 'a') as file:
+            file.write(os.environ.get('KUBECONFIG', 'none') + '\\n')";
+    let edit = format!("cat > tests/test_environment.py <<'EOF'\n{test}\nEOF");
+    for (theirs, seen) in [(None, "/dev/null"), (Some("/their/own"), "/their/own")] {
+        let s = Setup::new().await;
+        s.push_script("b", &edit);
+        s.out_task_after_expand("b").await;
+        let noted = s.dir.path().join("noted");
+        let mut test_env = vec![("NOTED".to_owned(), noted.display().to_string())];
+        test_env.extend(theirs.map(|path| ("KUBECONFIG".to_owned(), path.to_owned())));
+        let work = |script: &str| {
+            let config = WorkerConfig {
+                test_env: test_env.iter().cloned().collect(),
+                ..s.config("bob", shell(script))
+            };
+            let worker = s.worker_with("bob", config);
+            // A failed attempt keeps the task away for a moment.
+            let wait = Duration::from_secs(10);
+            async move { worker.work_one(wait, &token()).await.unwrap() }
+        };
+        let read = || std::fs::read_to_string(&noted).unwrap();
+        // The worker runs the tests itself, with the old behaviour and without.
+        assert!(matches!(work("").await, Outcome::Failed { .. }));
+        assert_eq!(read(), format!("{seen}\n").repeat(2));
+        let script = "echo \"$KUBECONFIG\" > \"$NOTED\"; echo x > notes.txt";
+        let outcome = work(script).await;
+        assert!(matches!(outcome, Outcome::Patched { .. }), "{outcome:?}");
+        assert_eq!(read(), format!("{seen}\n"));
+    }
+}
+
+/// What the go command leaves behind can be something that is wanted elsewhere: here it would
+/// be the input of a program that reads such records.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_is_taken_for_a_leftover_of_go_in_a_repository_in_python() {
+    let s = Setup::new().await;
+    s.out_task("b", OpenTo::Owner).await;
+    let script = "printf 'mode: set\\nexample.com/x/y.go:3.24,5.2 1 0\\n' > sample.out
+         echo 'use ../x' > go.work; touch .x.swp";
+    let outcome = s.worker("bob", shell(script)).work_one(NOW, &token()).await;
+    assert!(matches!(outcome.unwrap(), Outcome::Patched { .. }));
+    let patch = &s.all::<Patch>().await[0];
+    assert_eq!(patch.touched, ["go.work", "sample.out"]);
+    assert_eq!(
+        patch.summary,
+        "Left out of the patch: .x.swp (an editor's swap file)."
+    );
 }
 
 /// An agent whose CLI lets it start `python3` and nothing else can still run the tests as the

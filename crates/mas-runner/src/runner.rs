@@ -27,6 +27,9 @@ const SCAN_LIMIT: usize = 1000;
 pub(crate) const PYTHON: &str = "python3";
 /// The go command unless another is asked for.
 pub(crate) const GO: &str = "go";
+/// Limits unless others are asked for.
+pub(crate) const RUN_TIMEOUT: Duration = Duration::from_secs(300);
+pub(crate) const PREPARE_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Settings of a [`Runner`].
 #[derive(Debug, Clone)]
@@ -39,7 +42,9 @@ pub struct RunnerConfig {
     pub lease: Duration,
     /// How long [`Runner::run_once`] waits for a request.
     pub claim_wait: Duration,
-    /// Wall-clock limit of one run of a kit, and of listing its tests in Python.
+    /// Wall-clock limit of one run of a kit, and of listing its tests in Python. In Go building
+    /// is part of a run: each has a new checkout, whose packages Go has to compile again. Only
+    /// what they need from elsewhere is there already.
     pub run_timeout: Duration,
     /// Limit for everything before the runs of a request: its repositories, for Go also its
     /// modules, and listing the tests. For Go all of it is built then, which takes long the
@@ -80,8 +85,8 @@ impl RunnerConfig {
             space_id: space_id.into(),
             lease: Duration::from_secs(60),
             claim_wait: Duration::from_secs(30),
-            run_timeout: Duration::from_secs(300),
-            prepare_timeout: Duration::from_secs(600),
+            run_timeout: RUN_TIMEOUT,
+            prepare_timeout: PREPARE_TIMEOUT,
             max_runs: 100,
             log_limit: 1 << 20,
             retry_base: Duration::from_secs(2),
@@ -90,7 +95,7 @@ impl RunnerConfig {
             go: GO.into(),
             go_env: BTreeMap::new(),
             test_env: BTreeMap::new(),
-            test_path: "/usr/local/bin:/usr/bin:/bin".into(),
+            test_path: mas_go::TEST_PATH.into(),
             work_dir: std::env::temp_dir(),
         }
     }
@@ -229,9 +234,13 @@ impl Runner {
         let python = interpreter(&config.python).ok_or_else(|| config.python.clone());
         match &python {
             Ok(python) => config.python.clone_from(python),
-            // Where all tests are in Go nobody needs it.
+            // Where all tests are in Go nobody needs it. But whoever has some in Python should
+            // not have to find out from requests that are given back.
             Err(name) if has_go && name == Path::new(PYTHON) => {
-                tracing::info!("no program {PYTHON} found: tests in Python cannot be run");
+                tracing::warn!(
+                    "no program {PYTHON} found: this runner will give back every request for \
+                     tests in Python"
+                );
             }
             Err(name) => return Err(RunnerError::NoPython(name.clone())),
         }

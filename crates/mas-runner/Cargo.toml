@@ -36,3 +36,4 @@ mas-kernel = { path = "../mas-kernel" }
 mas-server = { path = "../mas-server" }
 nix = { version = "0.30", default-features = false, features = ["user"] }
 tokio = { version = "1", features = ["net", "rt-multi-thread"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }

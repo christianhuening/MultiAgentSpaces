@@ -195,14 +195,25 @@ enum Look {
     Limited(DateTime<Utc>),
     Open {
         /// Worth claiming, best first.
-        tasks: Vec<Typed<Task>>,
+        tasks: Vec<Found>,
         /// From before the look: what happens afterwards must wake the worker up.
         rev: u64,
     },
 }
 
+/// A task and what allows this person to work on it.
+#[derive(Clone)]
+struct Found {
+    task: Typed<Task>,
+    /// If the realm is somebody else's, and there is a verifier to read it.
+    delegation: Option<mas_trust::Delegation>,
+}
+
 pub(crate) struct Claim {
     pub(crate) task: Typed<Task>,
+    /// The permission by which this person may work on it, if the realm is somebody else's.
+    /// Unknown without a verifier.
+    pub(crate) delegation: Option<mas_trust::Delegation>,
     pub(crate) fence: u64,
     /// Taken before the claim.
     pub(crate) since: Instant,
@@ -272,11 +283,12 @@ impl Worker {
             };
             if let Look::Open { tasks, .. } = &look {
                 let mut taken = BTreeSet::new();
-                for task in tasks {
+                for found in tasks {
+                    let task = &found.task;
                     if taken.contains(&task.realm) {
                         continue;
                     }
-                    let claim = self.claim(task, cancel).await?;
+                    let claim = self.claim(found, cancel).await?;
                     match claim {
                         Some(claim) if cancel.is_cancelled() => {
                             self.give_back(&claim, "the worker was cancelled").await;
@@ -326,9 +338,10 @@ impl Worker {
     /// the space grants it, somebody has to know, or the lease has to run out.
     async fn claim(
         &self,
-        task: &Typed<Task>,
+        found: &Found,
         cancel: &CancellationToken,
     ) -> Result<Option<Claim>, WorkerError> {
+        let Found { task, delegation } = found;
         let since = Instant::now();
         let this = task.this();
         let mut claim = self.space.claim(&this, self.config.lease_ttl, NOW);
@@ -345,6 +358,7 @@ impl Worker {
                 envelope: claimed.tuple.envelope,
                 ..task.clone()
             },
+            delegation: delegation.clone(),
             fence: claimed.fence,
             since,
         }))
@@ -435,21 +449,20 @@ impl Worker {
         let mut templates = Vec::new();
         if !realms.is_empty() {
             let realms = realms.iter().map(Value::from).collect();
-            templates.push(any().realm(Constraint::In(realms)));
+            templates.push((any().realm(Constraint::In(realms)), None));
         }
-        for d in self.delegations(&realms).await? {
-            templates.push(
-                any()
-                    .realm(d.realm.as_str())
-                    .contract(d.contract.as_str())
-                    .open_to(OpenTo::Delegates),
-            );
+        for (d, permission) in self.delegations(&realms).await? {
+            let template = any()
+                .realm(d.realm.as_str())
+                .contract(d.contract.as_str())
+                .open_to(OpenTo::Delegates);
+            templates.push((template, permission));
         }
 
         let mut tasks = Vec::new();
         let mut seen = HashSet::new();
         let mut complete = true;
-        for template in templates {
+        for (template, delegation) in templates {
             let snapshot = scan_kind(&self.space, &template, SCAN).await?;
             complete &= !snapshot.truncated;
             for bad in snapshot.malformed {
@@ -463,14 +476,15 @@ impl Worker {
                 if !genuine {
                     tracing::debug!(id = task.id(), "ignoring a task written by a stranger");
                 } else if task.envelope.lease.is_none() && !self.is_left_alone(task.id()) {
-                    tasks.push(task);
+                    let delegation = delegation.clone();
+                    tasks.push(Found { task, delegation });
                 }
             }
         }
-        tasks.retain(|task| !busy.contains(&task.realm));
+        tasks.retain(|found| !busy.contains(&found.task.realm));
         if !tasks.is_empty() {
             let done = self.nothing_to_adapt().await?;
-            tasks.retain(|task| !done.contains(&nothing_to_adapt(task)));
+            tasks.retain(|found| !done.contains(&nothing_to_adapt(&found.task)));
         }
         if complete {
             self.state().returned.retain(|id, _| seen.contains(id));
@@ -548,19 +562,22 @@ impl Worker {
     }
 
     /// Delegations to this person that hold, as far as the worker can tell, for other realms
-    /// than these.
-    async fn delegations(&self, realms: &[String]) -> Result<Vec<Typed<Delegation>>, WorkerError> {
+    /// than these. What they allow is known if there is a verifier.
+    async fn delegations(
+        &self,
+        realms: &[String],
+    ) -> Result<Vec<(Typed<Delegation>, Option<mas_trust::Delegation>)>, WorkerError> {
         let mine = Delegation::template_in(&self.config.space).grantee(self.config.person.as_str());
         let verifier = self.verifier();
         let found = scan_kind(&self.space, &mine, SCAN).await?.items;
         Ok(found
             .into_iter()
             .filter(|d| !realms.contains(&d.realm))
-            .filter(|d| match check_delegation(verifier.as_ref(), d) {
-                Ok(()) => true,
+            .filter_map(|d| match check_delegation(verifier.as_ref(), &d) {
+                Ok(permission) => Some((d, permission)),
                 Err(why) => {
                     tracing::warn!(id = d.id(), realm = %d.realm, %why, "delegation ignored");
-                    false
+                    None
                 }
             })
             .collect())
@@ -817,12 +834,13 @@ impl Returned {
 }
 
 /// Saves the person from working for nothing. The merge actor is what enforces delegations.
+/// Returns what was signed, if there is a verifier.
 fn check_delegation(
     verifier: Option<&Verifier>,
     delegation: &Typed<Delegation>,
-) -> Result<(), String> {
+) -> Result<Option<mas_trust::Delegation>, String> {
     let Some(verifier) = verifier else {
-        return Ok(());
+        return Ok(None);
     };
     let verified = delegation.verify(verifier).map_err(|e| e.to_string())?;
     if !written_by_owner(verifier, &delegation.envelope, &delegation.realm) {
@@ -830,8 +848,8 @@ fn check_delegation(
         return Err("it was not put up by the realm's owner".into());
     }
     match verified.get::<mas_trust::Delegation>() {
-        Some(d) if Utc::now() < d.expires_at => Ok(()),
-        Some(d) => Err(format!("it expired at {}", d.expires_at)),
+        Some(d) if Utc::now() >= d.expires_at => Err(format!("it expired at {}", d.expires_at)),
+        Some(d) => Ok(Some(d.clone())),
         None => Err("it is no delegation".into()),
     }
 }
@@ -915,5 +933,13 @@ mod tests {
         let mut c = config();
         c.poll_interval = Duration::ZERO;
         assert!(c.check().is_err());
+        for name in ["", "A=B", "A\0", "PATH", "HOME", "MAS_OLD_PATH"] {
+            let mut c = config();
+            c.test_env = [(name.to_owned(), "x".to_owned())].into();
+            assert!(c.check().unwrap_err().contains("test_env"), "{name}");
+        }
+        let mut c = config();
+        c.test_env = [("KUBEBUILDER_ASSETS".to_owned(), "/opt".to_owned())].into();
+        c.check().unwrap();
     }
 }

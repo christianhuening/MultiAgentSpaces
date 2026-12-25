@@ -13,6 +13,10 @@ pub const NONE: &str = "none";
 /// The literal in a verify-request's `kit` field that asks for the realm's own tests.
 pub const PRE_EXISTING: &str = "pre-existing";
 
+/// The build tag with which a provider in Go is built without its old behaviour. It is for what
+/// a program cannot decide while it runs, such as the fields of a struct.
+pub const OLD_PATH_OFF_TAG: &str = "mas_old_path_off";
+
 const MAX_NAME_BYTES: usize = 200;
 
 /// A string that is not a valid identifier of its type.
@@ -142,6 +146,22 @@ validated_string!(
     check_repo_dir
 );
 
+validated_string!(
+    /// A build tag of Go: ASCII letters, digits, `_` and `.`. Not [`OLD_PATH_OFF_TAG`], which
+    /// only the tests set.
+    BuildTag,
+    "build tag",
+    check_build_tag
+);
+validated_string!(
+    /// Packages of a Go module as the go command takes them, relative to its directory:
+    /// `./cmd`, or `./test/e2e/...` for a directory with everything below it. `./` is the
+    /// package in the directory itself.
+    PackagePattern,
+    "package pattern",
+    check_package_pattern
+);
+
 impl RepoDir {
     /// The path from the root of the repository, `None` for the root itself.
     pub fn below_root(&self) -> Option<&str> {
@@ -243,6 +263,42 @@ fn check_repo_dir(s: &str) -> Result<(), &'static str> {
     }
 }
 
+fn check_build_tag(s: &str) -> Result<(), &'static str> {
+    let allowed = |b: u8| b.is_ascii_alphanumeric() || b"_.".contains(&b);
+    if s.is_empty() {
+        Err("is empty")
+    } else if !s.bytes().all(allowed) {
+        Err("only letters, digits, _ and . are allowed")
+    } else if s == OLD_PATH_OFF_TAG {
+        Err("leaves out a provider's old behaviour, which only its tests may do")
+    } else {
+        Ok(())
+    }
+}
+
+/// Go builds no package whose path has other characters than these.
+fn check_package_pattern(s: &str) -> Result<(), &'static str> {
+    let Some(path) = s.strip_prefix("./") else {
+        return Err("does not begin with \"./\"");
+    };
+    let allowed = |b: u8| b.is_ascii_alphanumeric() || b"-._~+/".contains(&b);
+    if !path.bytes().all(allowed) {
+        return Err("only letters, digits and -._~+/ are allowed");
+    }
+    // The package in the directory of the module.
+    if path.is_empty() {
+        return Ok(());
+    }
+    for component in path.split('/') {
+        match component {
+            "" => return Err("has an empty component"),
+            "." | ".." => return Err("has a \".\" or \"..\" component"),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Checks a name used in keys: realm, contract, version, person and the like. It must not
 /// be empty, longer than 200 bytes, or contain `/` (which separates the parts of a key)
 /// or control characters.
@@ -326,6 +382,69 @@ mod tests {
             assert!(CommitId::new(bad).is_err(), "{bad}");
         }
         assert!(CommitId::new(format!("{}\n", "a".repeat(39))).is_err());
+    }
+
+    #[test]
+    fn build_tags() {
+        for good in [
+            "integration",
+            "e2e",
+            "go1.24",
+            "386",
+            "a_b",
+            "Mas_old_path_off",
+        ] {
+            assert!(BuildTag::new(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "",
+            "a,b",
+            "a b",
+            "!a",
+            "a-b",
+            "-a",
+            "a\n",
+            "ä",
+            OLD_PATH_OFF_TAG,
+        ] {
+            assert!(BuildTag::new(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn package_patterns() {
+        for good in [
+            "./",
+            "./...",
+            "./cmd",
+            "./test/e2e/...",
+            "./a.b-c_d~e+f/x...",
+            "./a..b",
+        ] {
+            assert!(PackagePattern::new(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "",
+            ".",
+            "...",
+            "cmd",
+            "/cmd",
+            "../x",
+            "./../x",
+            "./a/../../x",
+            "./a/..",
+            "./.",
+            "./a/./b",
+            "./a//b",
+            "./a/",
+            "./a b",
+            "./a,./b",
+            "./a\nb",
+            "./a@v1",
+            "-x",
+        ] {
+            assert!(PackagePattern::new(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

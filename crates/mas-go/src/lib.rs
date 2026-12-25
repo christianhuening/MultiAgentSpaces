@@ -1,7 +1,7 @@
 //! Running the tests of Go repositories (`docs/ARCHITECTURE.md` section 11.5).
 //!
 //! The work is done by a program of our own, the adapter, whose source is part of this crate
-//! (`driver/main.go`; its beginning says what it does and how to talk to it). It is built
+//! (`driver/`; the beginning of `main.go` says what it does and how to talk to it). It is built
 //! with the machine's Go when it is needed. The runner starts it for test requests, `mas` for
 //! trying kits and repositories, and a worker leaves it in the run directory for its agent:
 //! so all of them see the same tests do the same thing.
@@ -9,12 +9,34 @@
 //! [`Go::find`] looks for the go command, [`Go::build_adapter`] builds the adapter,
 //! [`Go::arguments`] and [`Go::environment`] are what it is started with, and
 //! [`Go::leave_check`] prepares it for an agent.
+//!
+//! The adapter's report has one JSON object per line, each with the `token` that it was given and
+//! an `event`: `ready` first; `discovered` with all `tests` that there will be a result for;
+//! `start` with a `test`; `result` with a `test` and its `outcome` (`passed`, `skipped` or
+//! `failed`), of which a test can have several; `why` with a `text` for people about `tests` that
+//! have failed: the end of what they printed, or what the compiler says, for as many as there is
+//! room for; `timeout`, after which nothing follows; `done` at the end of a complete report. For
+//! [`Mode::List`] there are also `broken`, with the compiler's messages as `text`, if not
+//! everything compiles, `alone` with the fields of [`Alone`] if [`OwnGoMod::Ask`] asked for it,
+//! and `seen`, all between `discovered` and `done`.
+//!
+//! What a listing has `seen` is for people. Files are given as seen from the module. `ignored` are
+//! those with tests that build constraints leave out, and `left_out` those in packages that
+//! [`Settings::skip_packages`] leaves out. `hopeless` are the mistakes in the others that no change
+//! of other files can mend, if not everything compiles: what is no Go, and packages of modules that
+//! `go.mod` does not require. `reaches_provider` says whether a package with tests uses a module of
+//! the provider's, itself or through others. That is null without [`OwnGoMod::Ask`], or if `go.mod`
+//! requires none.
 
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
+
+use nix::sys::signal::{killpg, Signal};
+use nix::unistd::Pid;
 
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
@@ -22,19 +44,46 @@ use tokio::process::Command;
 /// The build tag that is set while the provider leaves out its old behaviour. It is for what
 /// a program cannot decide while it runs, such as the fields of a struct.
 pub const OLD_PATH_OFF_TAG: &str = "mas_old_path_off";
-/// Id of the test that everything compiles, untested packages included.
+/// Id of the test that all packages compile, without their tests.
 pub const COMPILES: &str = "go build ./...";
+/// Id of the test that all tests compile, too, and that `go vet` has no objection, as far as
+/// `go test` asks it. A package that does not compile itself fails both.
+pub const TESTS_COMPILE: &str = "go vet ./...";
+/// How the id of the test begins that the provider's checkout is what is used of it. The paths of
+/// the modules that this is about follow, sorted and separated by `", "`. It is only there if
+/// `go.mod` requires modules that the provider has.
+pub const FROM_PROVIDER: &str = "go.mod takes from the provider: ";
 /// Id of the test that everything compiles with the versions `go.mod` names itself, that is
-/// without the provider's checkout, as it will for everybody else.
+/// without the provider's checkout, as it will for everybody else. It is in no listing, as only
+/// a machine that has these versions can tell: a run has it if [`OwnGoMod::Compare`] says so.
 pub const OWN_GO_MOD: &str = "go build -mod=readonly ./...";
+/// What the log says before the reason why [`OWN_GO_MOD`] failed.
+pub const NOT_ALONE: &str = "It does not build with its own go.mod: ";
+/// What the log, or [`Alone::text`], says of a module that is not on this machine.
+pub const NOT_DOWNLOADED: &str = "could not be downloaded";
+/// What a message says of a package that is imported although `go.mod` names no module that has
+/// it.
+pub const NOT_IN_GO_MOD: &str = "go.mod does not require its module";
+/// What the log says, before the limit, when time is up. Which tests were running follows, with
+/// what they had printed, and then where they were.
+pub const NO_TIME_LEFT: &str = "There is no time left after ";
+/// `PATH` for tests, to which that of the go command is added.
+pub const TEST_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 /// The oldest Go that reports failed builds in a way that can be read.
 pub const OLDEST: (u32, u32) = (1, 24);
 /// Directory of an agent's program, beside its workspace, and the program in it.
 pub const CHECK: &str = "check/run";
 
-const SOURCES: [(&str, &str); 2] = [
+const SOURCES: [(&str, &str); 9] = [
     ("go.mod", include_str!("../driver/go.mod")),
     ("main.go", include_str!("../driver/main.go")),
+    ("suite.go", include_str!("../driver/suite.go")),
+    ("provider.go", include_str!("../driver/provider.go")),
+    ("listing.go", include_str!("../driver/listing.go")),
+    ("build.go", include_str!("../driver/build.go")),
+    ("results.go", include_str!("../driver/results.go")),
+    ("exec.go", include_str!("../driver/exec.go")),
+    ("check.go", include_str!("../driver/check.go")),
 ];
 
 /// How long the go command may take to say where things are.
@@ -46,7 +95,14 @@ const BUILD: Duration = Duration::from_secs(600);
 /// Why Go cannot be used.
 #[derive(Debug, thiserror::Error)]
 pub enum GoError {
-    /// There is no such program, or files could not be written.
+    /// There is no such program.
+    #[error(
+        "there is no program {} here, which tests in Go need. Install Go {}.{} or newer, or say \
+         where it is with go = \"/path/to/go\" in the table [runner] or [worker] of the profile",
+        .0.display(), OLDEST.0, OLDEST.1
+    )]
+    Missing(PathBuf),
+    /// A program could not be started, or files not be written.
     #[error("{what}: {source}")]
     Io {
         /// What was being done.
@@ -84,6 +140,8 @@ pub struct Go {
     version: String,
     cache: PathBuf,
     modules: PathBuf,
+    /// Whether nobody else uses the cache of modules.
+    own_modules: bool,
 }
 
 /// What the adapter is to do.
@@ -92,11 +150,87 @@ pub enum Mode {
     /// Download the modules that the tests need. Runs no code of a repository, and is the
     /// only one that uses the network.
     Fetch,
-    /// Tell which tests there are, and see that everything compiles. Runs no code of a
+    /// Tell which tests there are, and whether everything compiles. Runs no code of a
     /// repository.
     List,
     /// Run the tests.
     Run,
+}
+
+/// What a realm says about building it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Settings {
+    /// Build tags that are always set. [`OLD_PATH_OFF_TAG`] must not be among them.
+    pub build_tags: Vec<String>,
+    /// Packages whose tests are only compiled, neither declared nor run, as patterns like
+    /// `./test/e2e/...` that are relative to the module.
+    pub skip_packages: Vec<String>,
+}
+
+/// What [`Go::arguments`] needs besides the place.
+#[derive(Debug, Clone, Copy)]
+pub struct Options<'a> {
+    /// Those of the realm.
+    pub settings: &'a Settings,
+    /// For [`Mode::Run`], and [`Mode::Fetch`] before it: the whole id beginning with
+    /// [`FROM_PROVIDER`] that the listing declared, if it did. It passes if each of its modules
+    /// that `go.mod` still requires is taken from the provider's checkout, and at least one
+    /// module is.
+    pub from_provider: Option<&'a str>,
+    /// Whether to look at how it builds without the provider's checkout.
+    pub own_go_mod: OwnGoMod<'a>,
+}
+
+/// Whether to look at how a module builds without the provider's checkout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnGoMod<'a> {
+    /// No.
+    Skip,
+    /// [`Mode::List`] tells, as the event `alone`. [`Mode::Fetch`] downloads what that needs.
+    /// For [`Mode::Run`] it is the same as `Skip`.
+    Ask,
+    /// [`Mode::Run`] sees that it is not worse than before the change, of which a listing said
+    /// this. If that built, there is a result for [`OWN_GO_MOD`], or the report breaks off
+    /// because this machine cannot tell. Otherwise there is one only if the change adds a
+    /// `replace` that leads out of the repository, which fails it; if it does not, the log says
+    /// why nothing was checked. [`Mode::Fetch`] downloads what it needs.
+    Compare(&'a Alone),
+}
+
+/// What a listing says of whether the module builds without the provider's checkout.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Alone {
+    /// Whether it does.
+    pub answer: Answer,
+    /// Why, if it is not yes.
+    pub text: String,
+    /// The `replace` directives in `go.mod` that lead out of the repository.
+    pub outside: Vec<String>,
+    /// There is a vendor directory, and it is not known to be what `go mod vendor` makes.
+    pub vendor_differs: bool,
+}
+
+/// An answer that can depend on what a machine has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Answer {
+    /// Yes.
+    Yes,
+    /// No, because of what is in the repository.
+    No,
+    /// This machine cannot tell.
+    Unknown,
+}
+
+/// The options as the adapter reads them.
+#[derive(Serialize)]
+struct Arguments<'a> {
+    #[serde(flatten)]
+    settings: &'a Settings,
+    from_provider: &'a str,
+    ask_alone: bool,
+    base: Option<&'a Alone>,
+    own_modules: bool,
 }
 
 /// How an agent's program runs the tests. Written beside it as JSON.
@@ -104,21 +238,34 @@ pub enum Mode {
 pub struct Check {
     /// The checkout the agent works in, relative to the run directory.
     pub workspace: String,
-    /// The provider's, likewise.
+    /// The provider's, likewise. The same if the workspace is its own provider.
     pub provider: String,
     /// The directory of `go.mod`, relative to the workspace.
     pub module: String,
     /// The settings of `MAS_OLD_PATH` to run the tests with.
     pub old_path: Vec<String>,
-    /// Longest time for one run.
+    /// Longest time for each step: downloading, a run of the tests, building without the
+    /// provider's checkout.
     pub seconds: u64,
+    /// The commit that the agent begins with, in the workspace's repository.
+    pub base: String,
+    /// Those of the realm.
+    #[serde(flatten)]
+    pub settings: Settings,
+    /// Variables for the tests besides those that a runner gives all of them.
+    pub test_env: BTreeMap<String, String>,
 }
 
+/// What the program needs to know besides.
 #[derive(Serialize)]
-struct Settings<'a> {
+struct Arrangement<'a> {
     #[serde(flatten)]
     check: &'a Check,
     go: &'a Path,
+    path: PathBuf,
+    cache: &'a Path,
+    modules: &'a Path,
+    own_modules: bool,
 }
 
 #[derive(Deserialize)]
@@ -183,6 +330,7 @@ impl Go {
         Ok(Go {
             program,
             version: env.goversion,
+            own_modules: !env.gomodcache.is_absolute(),
             cache: or(env.gocache, "go-build"),
             modules: or(env.gomodcache, "go-mod"),
         })
@@ -200,12 +348,16 @@ impl Go {
 
     /// Builds the adapter in `dir`, which must exist, and returns the program.
     pub async fn build_adapter(&self, dir: &Path) -> Result<PathBuf, GoError> {
-        let source = tempfile::Builder::new()
+        let work = tempfile::Builder::new()
             .prefix("source-")
             .tempdir_in(dir)
             .map_err(io_error(dir.display().to_string()))?;
+        let (source, temp) = (work.path().join("src"), work.path().join("tmp"));
+        for dir in [&source, &temp] {
+            std::fs::create_dir(dir).map_err(io_error(dir.display().to_string()))?;
+        }
         for (name, text) in SOURCES {
-            let path = source.path().join(name);
+            let path = source.join(name);
             std::fs::write(&path, text).map_err(io_error(path.display().to_string()))?;
         }
         let program = dir.join("go-test");
@@ -214,9 +366,11 @@ impl Go {
             .args(["build", "-trimpath", "-o"])
             .arg(&program)
             .arg(".")
-            .current_dir(source.path())
+            .current_dir(&source)
             .env("GOCACHE", &self.cache)
             .env("GOMODCACHE", &self.modules)
+            .env("GOTMPDIR", &temp)
+            .env("TMPDIR", &temp)
             .env("CGO_ENABLED", "0")
             // What "go env -w" has stored, such as another platform.
             .env("GOENV", "off")
@@ -226,24 +380,37 @@ impl Go {
     }
 
     /// The arguments with which the adapter works on the module in `dir`, relative to its
-    /// working directory, for at most `limit`. With `own_go_mod` it also sees whether
-    /// everything compiles with the versions `go.mod` names itself, [`OWN_GO_MOD`].
+    /// working directory. It ends by itself shortly before `limit` has passed since its start,
+    /// and tells which tests were running, except for [`Mode::Fetch`].
     pub fn arguments(
         &self,
         mode: Mode,
         dir: &str,
         limit: Duration,
-        own_go_mod: bool,
+        options: &Options<'_>,
     ) -> Vec<OsString> {
         let mode = match mode {
             Mode::Fetch => "fetch",
             Mode::List => "list",
             Mode::Run => "run",
         };
-        let mut args: Vec<OsString> = vec![mode.into(), dir.into(), self.program.clone().into()];
-        args.push(limit.as_secs().max(1).to_string().into());
-        args.extend(own_go_mod.then(|| "own-go-mod".into()));
-        args
+        let options = serde_json::json!(Arguments {
+            settings: options.settings,
+            from_provider: options.from_provider.unwrap_or_default(),
+            ask_alone: options.own_go_mod == OwnGoMod::Ask,
+            base: match options.own_go_mod {
+                OwnGoMod::Compare(base) => Some(base),
+                OwnGoMod::Skip | OwnGoMod::Ask => None,
+            },
+            own_modules: self.own_modules,
+        });
+        vec![
+            mode.into(),
+            dir.into(),
+            self.program.clone().into(),
+            limit.as_secs().max(1).to_string().into(),
+            options.to_string().into(),
+        ]
     }
 
     /// The variables that the adapter needs in any mode. For [`Mode::Fetch`] they go on top
@@ -268,29 +435,38 @@ impl Go {
         if mode != Mode::Fetch {
             std::fs::create_dir_all(&home)?;
             env.push(("HOME", home.into()));
-            // Tests may call the go command, too.
-            let bin = self.program.parent().map(Path::to_owned);
-            let dirs = std::env::split_paths(path).chain(bin);
-            env.push((
-                "PATH",
-                std::env::join_paths(dirs).map_err(io::Error::other)?,
-            ));
+            env.push(("PATH", self.path(path)?));
         }
         Ok(env)
+    }
+
+    /// `path` with the directory of the go command, as tests may call it, too.
+    fn path(&self, path: &OsStr) -> io::Result<OsString> {
+        let bin = self.program.parent().map(Path::to_owned);
+        let dirs = std::env::split_paths(path).chain(bin);
+        std::env::join_paths(dirs).map_err(io::Error::other)
     }
 
     /// Leaves the adapter in a run directory for an agent, as [`CHECK`]: called without
     /// arguments from anywhere, it runs the tests like the runner will and tells what
     /// failed. It exits with 0 if all passed, with 5 if there was nothing to run, and with 1
-    /// otherwise.
+    /// otherwise, also if the module no longer builds without the provider's checkout.
+    ///
+    /// Only what downloads modules, and git, get the environment that it is started in. Tests get
+    /// what a runner gives them: [`TEST_PATH`], an empty home directory, Go's caches, and
+    /// [`Check::test_env`]. What is written meanwhile is in the run directory.
     pub async fn leave_check(&self, run_dir: &Path, check: &Check) -> Result<(), GoError> {
         let program = run_dir.join(CHECK);
         let dir = program.parent().unwrap_or(run_dir);
         let failed = || io_error(dir.display().to_string());
         std::fs::create_dir_all(dir).map_err(failed())?;
-        let settings = Settings {
+        let settings = Arrangement {
             check,
             go: &self.program,
+            path: self.path(TEST_PATH.as_ref()).map_err(failed())?.into(),
+            cache: &self.cache,
+            modules: &self.modules,
+            own_modules: self.own_modules,
         };
         let settings =
             serde_json::to_vec_pretty(&settings).map_err(|e| failed()(io::Error::other(e)))?;
@@ -327,22 +503,49 @@ fn is_new_enough(version: &str) -> bool {
         .is_some_and(|minor| (1, minor) >= OLDEST)
 }
 
-/// Runs a command without input to its end and returns its standard output.
+/// A process group, which is killed when this is dropped.
+struct Group(Option<Pid>);
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        if let Some(leader) = self.0 {
+            // ESRCH: everybody is gone already.
+            let _ = killpg(leader, Signal::SIGKILL);
+        }
+    }
+}
+
+/// Runs a command without input to its end and returns its standard output. If it takes too long,
+/// or nobody waits any more, it is killed with everything that it has started.
 async fn run(mut command: Command, what: &str, limit: Duration) -> Result<Vec<u8>, GoError> {
     let program = PathBuf::from(command.as_std().get_program());
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .process_group(0)
         .kill_on_drop(true);
     let failed = |output: String| GoError::Failed {
         what: what.to_owned(),
         output,
     };
-    let done = match tokio::time::timeout(limit, command.output()).await {
-        Ok(done) => done.map_err(io_error(format!("cannot start {}", program.display())))?,
+    let child = command.spawn().map_err(|source| match source.kind() {
+        io::ErrorKind::NotFound => GoError::Missing(program.clone()),
+        _ => GoError::Io {
+            what: format!("cannot start {}", program.display()),
+            source,
+        },
+    })?;
+    let leader = child.id().and_then(|id| i32::try_from(id).ok());
+    let done = child.wait_with_output();
+    tokio::pin!(done);
+    // Dropped before the child is waited for, so that nobody else can have its id.
+    let mut group = Group(leader.map(Pid::from_raw));
+    let done = match tokio::time::timeout(limit, &mut done).await {
+        Ok(done) => done.map_err(io_error(what))?,
         Err(_) => return Err(failed(format!("not done after {} s", limit.as_secs()))),
     };
+    group.0 = None;
     if done.status.success() {
         return Ok(done.stdout);
     }
@@ -370,6 +573,25 @@ mod tests {
         }
         for old in ["go1.23.9", "go1.9", "go1", "", "devel +abc", "gone"] {
             assert!(!is_new_enough(old), "{old}");
+        }
+    }
+
+    /// Others look for them in the report and in the log.
+    #[test]
+    fn the_adapter_has_the_same_texts() {
+        let quoted = |text: &str| format!("= {}\n", serde_json::json!(text));
+        for text in [
+            OLD_PATH_OFF_TAG,
+            COMPILES,
+            TESTS_COMPILE,
+            FROM_PROVIDER,
+            OWN_GO_MOD,
+            NOT_ALONE,
+            NOT_DOWNLOADED,
+            NOT_IN_GO_MOD,
+        ] {
+            let has = |(_, source): &(&str, &str)| source.contains(&quoted(text));
+            assert!(SOURCES.iter().any(has), "{text}");
         }
     }
 }

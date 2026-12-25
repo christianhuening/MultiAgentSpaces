@@ -438,6 +438,7 @@ impl<'a> Owner<'a> {
             test_dir: entry.tests()?.dir().clone(),
             framework: entry.framework.clone(),
             provides: entry.provides.clone(),
+            go: entry.go_settings()?,
         };
         let template = Realm::template_in(&self.p.profile.space).realm(name);
         let found = scan_pages(space, &template, PAGE).await?.items;
@@ -705,8 +706,15 @@ pub(crate) async fn file_at_head(realm: &RealmEntry, file: &RelPath) -> Result<V
     })
 }
 
+fn list<T: ToString>(items: &[T]) -> String {
+    let items: Vec<String> = items.iter().map(T::to_string).collect();
+    items.join(", ")
+}
+
 fn differences(old: &Realm, new: &Realm) -> String {
     let provides = |r: &Realm| r.provides.join(", ");
+    let tags = |r: &Realm| list(&r.go.build_tags);
+    let skipped = |r: &Realm| list(&r.go.skip_packages);
     let fields = [
         ("owner", old.owner.clone(), new.owner.clone()),
         ("repo", old.repo_url.to_string(), new.repo_url.to_string()),
@@ -718,6 +726,8 @@ fn differences(old: &Realm, new: &Realm) -> String {
         ),
         ("framework", old.framework.clone(), new.framework.clone()),
         ("provides", provides(old), provides(new)),
+        ("go.build_tags", tags(old), tags(new)),
+        ("go.skip_packages", skipped(old), skipped(new)),
     ];
     let changed = fields.iter().filter(|(_, a, b)| a != b);
     let changed: Vec<String> = changed

@@ -49,6 +49,7 @@ pub async fn worker(
     set(&mut config.finish_timeout, tuning.finish_timeout);
     set(&mut config.limit_default, tuning.limit_pause);
     set(&mut config.go, tuning.go.clone());
+    set(&mut config.test_env, tuning.test_env.clone());
 
     let what = format!("worker of {person} ({})", harness.name);
     let verifier = match join(p, &what, deadline, cancel).await? {

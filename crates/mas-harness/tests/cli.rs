@@ -188,6 +188,44 @@ async fn api_key_run_through_the_cli() {
     ));
 }
 
+/// They are the person's choice, so a name that only looks like a credential's is no reason to
+/// leave one out.
+#[tokio::test]
+async fn the_variables_of_a_brief_reach_the_cli() {
+    let mut fake = Fake::seat(NORMAL);
+    fake.harness = fake.harness.env("ASSETS", "configured");
+    let given = [("ASSETS", "/opt/assets"), ("DATABASE_API_KEY", "for tests")];
+    let brief = Brief {
+        env: given.map(|(n, v)| (n.into(), v.into())).into(),
+        ..Brief::new("x")
+    };
+    fake.run(brief).await;
+    let env = std::fs::read_to_string(fake.workspace().join("env.txt")).unwrap();
+    for line in ["ASSETS=/opt/assets", "DATABASE_API_KEY=for tests"] {
+        assert!(env.lines().any(|l| l == line), "{line}");
+    }
+}
+
+#[tokio::test]
+async fn a_brief_cannot_change_who_pays() {
+    let fake = Fake::seat(NORMAL);
+    for name in ["ANTHROPIC_API_KEY", "CLAUDE_CODE_USE_BEDROCK", "MAS_TOKEN"] {
+        let brief = Brief {
+            env: [(name.to_owned(), "k".to_owned())].into(),
+            ..Brief::new("x")
+        };
+        let result = fake
+            .harness
+            .run(brief, &fake.workspace(), CancellationToken::new())
+            .await;
+        let Some(HarnessError::Config(why)) = result.err() else {
+            panic!("{name} was accepted")
+        };
+        assert!(why.contains(name), "{why}");
+    }
+    assert!(!fake.workspace().join("env.txt").exists());
+}
+
 #[tokio::test]
 async fn a_seat_run_cannot_be_given_a_key() {
     let mut fake = Fake::seat(NORMAL);

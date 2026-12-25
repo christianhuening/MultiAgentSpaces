@@ -1,5 +1,6 @@
 //! Test kits that a provider publishes with a change of its contract.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use mas_trust::{KitManifest, OracleClass, Verifier};
@@ -10,11 +11,11 @@ use mas_vocab::{
 };
 use serde::Serialize;
 
+use crate::actors::WorkDir;
 use crate::checkout::{files_below, Checkout};
-use crate::files::private_temp_dir;
 use crate::moves::OwnRealm;
 use crate::participant::Participant;
-use crate::rehearsal::{rehearse, Rehearsal};
+use crate::rehearsal::{is_about_the_module, rehearse, Rehearsal, ENVIRONMENT};
 use crate::setup::test_files;
 use crate::{Error, Result};
 
@@ -48,7 +49,7 @@ impl KitRole {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KitSource {
     /// The directory whose content takes the place of the provider's own tests: in Python of
-    /// its `test_dir`, in Go of all test files below that.
+    /// its `test_dir`, in Go of all `*_test.go` files below that.
     pub dir: PathBuf,
     /// The realm of the provider.
     pub realm: String,
@@ -79,7 +80,8 @@ pub struct Published {
 ///
 /// In Go, a kit that names what the change is to add does not compile yet. For the role
 /// `new-shape` that is as good as failing. A kit that has to compile where it was tried, and
-/// does not, could never pass and is refused.
+/// does not, could never pass and is refused, as is one that no change of the provider can make
+/// compile, or that has tests which nobody would run.
 pub async fn publish(p: &Participant, source: &KitSource) -> Result<Published> {
     let own = OwnRealm::enter(p, &source.realm).await?;
     let realm = &own.realm;
@@ -91,7 +93,7 @@ pub async fn publish(p: &Participant, source: &KitSource) -> Result<Published> {
     let (scratch, head);
     let checkout = match &source.against {
         Some(dir) => {
-            scratch = private_temp_dir(None, "mas-checkout-")?;
+            scratch = WorkDir::open(None, "checkout")?;
             let checkout = scratch.path().join("checkout");
             copy_checkout(dir, &checkout)?;
             checkout
@@ -101,11 +103,13 @@ pub async fn publish(p: &Participant, source: &KitSource) -> Result<Published> {
             head.root().to_owned()
         }
     };
+    check_modules(&source.dir, &tests, &checkout)?;
     let hint = meant_instead(&source.dir, &tests, &checkout)?;
     let hint = hint.map_or(String::new(), |dir| {
         format!(" Did you mean {}?", dir.display())
     });
-    let rehearsal = rehearse(&source.dir, &checkout, &tests, &p.profile.runner).await?;
+    let runner = &p.profile.runner;
+    let rehearsal = rehearse(&source.dir, &checkout, &tests, &realm.go, runner).await?;
     if let (Some(messages), Some(why)) = (&rehearsal.does_not_compile, why_broken(source)) {
         return Err(Error::new(format!(
             "{} does not compile {why}.{hint} The compiler says:\n{messages}",
@@ -174,12 +178,18 @@ fn unlikely(source: &KitSource, rehearsal: &Rehearsal, hint: &str) -> Vec<String
             "{name} does not compile, perhaps only because its directories are not those of the \
              provider's module.{hint}"
         )),
-        KitRole::OldShape if !passed => Some(format!(
-            "{name} does not pass, so it does not describe the old behaviour: {}",
-            [&rehearsal.failed[..], &rehearsal.skipped[..]]
-                .concat()
-                .join(", ")
+        KitRole::NewShape if !passed && source.against.is_some() => Some(format!(
+            "{name} does not pass on a checkout that has the change, so no patch that adds the \
+             new behaviour like that would be merged. {ENVIRONMENT}"
         )),
+        KitRole::OldShape if !passed => {
+            let mut which = [&rehearsal.failed[..], &rehearsal.skipped[..]].concat();
+            which.retain(|test| !is_about_the_module(test));
+            Some(format!(
+                "{name} does not pass, so it does not describe the old behaviour: {}. {ENVIRONMENT}",
+                which.join(", ")
+            ))
+        }
         _ => None,
     };
     warnings.extend(unexpected);
@@ -279,6 +289,45 @@ fn check_directory(dir: &Path, tests: &TestFiles) -> Result<()> {
         "{shown} has no test*.py. Give the directory with the test files themselves; its content \
          takes the place of {}/ in the provider's checkout{hint}",
         tests.dir()
+    )))
+}
+
+/// Refuses a kit in Go with tests that would be in another module than the provider's, one in a
+/// directory of it: only those of the module itself are run.
+fn check_modules(kit: &Path, tests: &TestFiles, checkout: &Path) -> Result<()> {
+    if tests.framework() != Framework::GoTest {
+        return Ok(());
+    }
+    let module = tests.dir().in_checkout(checkout);
+    let is_module = |dir: &&str| module.join(dir).join("go.mod").is_file();
+    let mut elsewhere = Vec::new();
+    let mut modules = BTreeSet::new();
+    for file in files_below(kit)? {
+        // What is in testdata is nothing but data.
+        if !file.ends_with("_test.go") || file.split('/').any(|name| name == "testdata") {
+            continue;
+        }
+        let mut above = file.rmatch_indices('/').map(|(at, _)| &file[..at]);
+        if let Some(dir) = above.find(is_module) {
+            modules.insert(format!("{dir}/go.mod"));
+            elsewhere.push(file.clone());
+        }
+    }
+    if elsewhere.is_empty() {
+        return Ok(());
+    }
+    let own = match tests.dir().below_root() {
+        Some(dir) => format!("{dir}/go.mod"),
+        None => "go.mod".into(),
+    };
+    Err(Error::new(format!(
+        "{} would be in another module of the provider, that of {}. Only the tests in that of {own} \
+         are run, so nobody would ever run these. Put them where no other go.mod is above them, such \
+         as in {}/. They can import the packages of the other module from there, as long as {own} \
+         requires it",
+        elsewhere.join(", "),
+        Vec::from_iter(modules).join(" or "),
+        kit.join("conformance").display()
     )))
 }
 

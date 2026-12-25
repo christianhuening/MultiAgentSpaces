@@ -1,6 +1,6 @@
 //! The tools offered to the model. Every error is text for the model to react to.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -163,6 +163,8 @@ pub(super) struct Toolbox {
     readable: Vec<(String, Arc<Dir>)>,
     workspace: PathBuf,
     hidden_env: Vec<OsString>,
+    /// Those of the brief.
+    env: BTreeMap<String, String>,
     command_timeout: Duration,
     max_output: usize,
     /// What precedes `sh -c <command>`, or `None` if commands are not allowed.
@@ -178,6 +180,7 @@ impl Toolbox {
     pub(super) fn open(
         workspace: &Path,
         config: &ApiConfig,
+        env: &BTreeMap<String, String>,
         secrets: Secrets,
     ) -> Result<Self, HarnessError> {
         let wrapper = match &config.commands {
@@ -227,6 +230,7 @@ impl Toolbox {
                     name == config.api_key_env || is_space_variable(&name) || looks_secret(&name)
                 })
                 .collect(),
+            env: env.clone(),
             command_timeout: config.command_timeout,
             max_output: config.max_tool_output,
             wrapper,
@@ -342,6 +346,7 @@ impl Toolbox {
         for name in &self.hidden_env {
             command.env_remove(name);
         }
+        command.envs(&self.env);
         let (mut child, mut group) = ProcessGroup::spawn(&mut command, &self.mark)
             .map_err(|error| format!("cannot start the shell: {error}"))?;
         let mut stdout = child.stdout.take();
@@ -538,7 +543,7 @@ mod tests {
         config.commands = commands;
         config.max_tool_output = 100;
         config.command_timeout = Duration::from_secs(20);
-        Toolbox::open(dir, &config, Secrets::new(SECRET))
+        Toolbox::open(dir, &config, &BTreeMap::new(), Secrets::new(SECRET))
     }
 
     #[tokio::test]
@@ -627,7 +632,8 @@ mod tests {
         std::os::unix::fs::symlink("../other", beside.join("link")).unwrap();
         let mut config = ApiConfig::new("m", "http://127.0.0.1:1", 1, "KEY");
         config.readable = vec!["../fixture".into(), "../not-there".into()];
-        let tools = Toolbox::open(&workspace, &config, Secrets::new(SECRET)).unwrap();
+        let tools =
+            Toolbox::open(&workspace, &config, &BTreeMap::new(), Secrets::new(SECRET)).unwrap();
 
         let read = |path: &str| json!({ "path": path });
         let listed = tools.call("list_dir", &read("../fixture")).await;

@@ -34,6 +34,29 @@ pub fn indented(text: &str, indent: &str) -> String {
     lines.join("\n")
 }
 
+/// What stands for lines that are not shown.
+const MORE: &str = "[...]";
+
+/// At most the first `lines` of a text, fit to be shown.
+pub fn beginning(text: &str, lines: usize) -> String {
+    let all: Vec<&str> = text.trim_end().lines().collect();
+    let mut shown = all[..lines.min(all.len())].to_vec();
+    if shown.len() < all.len() {
+        shown.push(MORE);
+    }
+    block(&shown.join("\n"))
+}
+
+/// At most the last `lines` of a text, fit to be shown.
+pub fn ending(text: &str, lines: usize) -> String {
+    let all: Vec<&str> = text.trim_end().lines().collect();
+    let mut shown = all[all.len().saturating_sub(lines)..].to_vec();
+    if shown.len() < all.len() {
+        shown.insert(0, MORE);
+    }
+    block(&shown.join("\n"))
+}
+
 /// Breaks a text into lines of at most `width` characters, where possible, each beginning
 /// with `indent`.
 pub fn wrap(text: &str, width: usize, indent: &str) -> String {
@@ -127,6 +150,17 @@ mod tests {
             wrap(&"x".repeat(200), 72, " "),
             format!(" {}", "x".repeat(200))
         );
+    }
+
+    #[test]
+    fn long_texts_are_cut_at_lines() {
+        let text = "a\nb\x1b\nc\n";
+        assert_eq!(beginning(text, 2), "a\nb\\u{1b}\n[...]");
+        assert_eq!(ending(text, 2), "[...]\nb\\u{1b}\nc");
+        for same in [beginning(text, 3), ending(text, 3)] {
+            assert_eq!(same, "a\nb\\u{1b}\nc");
+        }
+        assert_eq!(beginning("", 1) + &ending("", 1), "");
     }
 
     #[test]

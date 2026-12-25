@@ -14,18 +14,37 @@ failures=0
 pass() { echo "PASS  $1"; }
 fail() { echo "FAIL  $1"; failures=$((failures + 1)); }
 
+# without_old <provider> <dest>: a copy that is without the build tag what the provider is with
+# it. The runner has the go command read such files in the place of the provider's.
+without_old() {
+    rm -rf "${2:?}" && cp -R "$1" "$2"
+    grep -rlx --include='*.go' '//go:build !mas_old_path_off' "$2" | while read -r file; do
+        rm "$file"
+    done
+    grep -rlx --include='*.go' '//go:build mas_old_path_off' "$2" | while read -r file; do
+        sed '1s/.*//' "$file" >"$WORK/plain.go" && cp "$WORK/plain.go" "$file"
+    done
+}
+
 # expect <pass|fail> <module> <provider> <on|off> <label> [reason]
 # Runs the module's tests as the runner does. For another module than the provider's own, the
-# provider's is replaced by its checkout in a copy of go.mod; without the old path the build
-# tag is set. A "fail" only counts if the extended regex <reason> appears in the output.
+# provider's is replaced by its checkout in a copy of go.mod. Without the old path the build tag
+# is set for the provider's files only. A "fail" only counts if the extended regex <reason>
+# appears in the output.
 expect() {
     want=$1 dir=$2 provider=$3 switch=$4 label="$5 [old=$4] -> $1" reason=${6:-^ok}
     set -- -count=1
-    [ "$switch" = on ] || set -- "$@" -tags=mas_old_path_off
     if [ "$dir" != "$provider" ]; then
-        { cat "$dir/go.mod"; echo "replace $OPERATOR => $provider"; } >"$WORK/go.mod"
+        replaced=$provider
+        if [ "$switch" = off ]; then
+            replaced=$WORK/without-old
+            without_old "$provider" "$replaced"
+        fi
+        { cat "$dir/go.mod"; echo "replace $OPERATOR => $replaced"; } >"$WORK/go.mod"
         rm -f "$WORK/go.sum"
         set -- "$@" -modfile="$WORK/go.mod" -mod=mod
+    elif [ "$switch" = off ]; then
+        set -- "$@" -tags=mas_old_path_off
     fi
     (
         cd "$dir" || exit 99

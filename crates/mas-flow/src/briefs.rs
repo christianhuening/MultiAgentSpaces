@@ -3,7 +3,7 @@
 
 use mas_trust::FixtureRef;
 use mas_vocab::kinds::{Change, ContextDoc, MergeRecord, Realm, TaskBrief};
-use mas_vocab::{Framework, TestFiles};
+use mas_vocab::{Framework, TestFiles, OLD_PATH_OFF_TAG};
 
 const SCOPE: &str = "Change only what this task needs; keep all unrelated behaviour as it is.";
 
@@ -32,33 +32,6 @@ fn what_changes(change: &Change) -> String {
     }
 }
 
-/// What turns the provider's old behaviour off when the tests of a realm run. In Go, fields and
-/// functions are there or not once everything is compiled, so there is a second switch.
-struct Switch {
-    /// Its names.
-    is: &'static str,
-    /// Set to off.
-    off: &'static str,
-    /// In any position.
-    any: &'static str,
-}
-
-fn switch(realm: Option<&Realm>) -> Switch {
-    match framework(realm) {
-        Some(Framework::GoTest) => Switch {
-            is: "the switches that turn it off (the environment variable MAS_OLD_PATH and the \
-                 build tag mas_old_path_off)",
-            off: "MAS_OLD_PATH=off and the build tag mas_old_path_off",
-            any: "whatever MAS_OLD_PATH is set to, with the build tag and without",
-        },
-        Some(Framework::PythonUnittest) | None => Switch {
-            is: "the switch that turns it off (MAS_OLD_PATH)",
-            off: "MAS_OLD_PATH=off",
-            any: "whatever MAS_OLD_PATH is set to",
-        },
-    }
-}
-
 /// For a consumer: move to the new version.
 pub(crate) fn adapt(
     change: &Change,
@@ -70,9 +43,17 @@ pub(crate) fn adapt(
         contract, from, to, ..
     } = change;
     let provider = &change.realm;
-    let tests = match framework(tuple) {
-        Some(Framework::GoTest) => "Everything compiles, and the repository's own tests",
-        Some(Framework::PythonUnittest) | None => "The repository's own tests",
+    // How the compiler is told to leave something out is the provider's business: a consumer's
+    // own files must not depend on it.
+    let (tests, off) = match framework(tuple) {
+        Some(Framework::GoTest) => (
+            "Everything compiles, and the repository's own tests",
+            format!(
+                "; what only the compiler can leave out, such as a field of a struct, is then \
+                 missing from the code of realm {provider:?} altogether"
+            ),
+        ),
+        Some(Framework::PythonUnittest) | None => ("The repository's own tests", String::new()),
     };
     TaskBrief {
         objective: format!(
@@ -89,13 +70,16 @@ pub(crate) fn adapt(
                 "Use only the new version of {contract:?}. The provider still serves the old \
                  behaviour next to the new one, but removes it once all consumers have moved."
             ),
+            format!(
+                "MAS_OLD_PATH, and whatever other switches realm {provider:?} has for its old \
+                 behaviour, are there only for testing: nothing that you add may look at them."
+            ),
         ],
         expected_output: format!(
             "{tests}, unchanged, pass against realm {provider:?} at commit {}, both while it \
              still serves the old behaviour (MAS_OLD_PATH=on) and with the old behaviour \
-             switched off ({}).",
+             switched off (MAS_OLD_PATH=off{off}).",
             fixture.commit,
-            switch(tuple).off
         ),
     }
 }
@@ -122,15 +106,28 @@ pub(crate) fn contract(
         name: "consumers".into(),
         content: list,
     });
-    let switch = switch(tuple);
+    // In Go, fields and functions are there or not once everything is compiled, so there is a
+    // second switch.
+    let (switches, always) = match framework(tuple) {
+        Some(Framework::GoTest) => (
+            format!(
+                "the switches that turn it off (the environment variable MAS_OLD_PATH and the \
+                 build tag {OLD_PATH_OFF_TAG})"
+            ),
+            "whatever MAS_OLD_PATH is set to, with the build tag and without",
+        ),
+        Some(Framework::PythonUnittest) | None => (
+            "the switch that turns it off (MAS_OLD_PATH)".into(),
+            "whatever MAS_OLD_PATH is set to",
+        ),
+    };
     TaskBrief {
         objective: format!(
             "This repository, realm {:?}, provides the contract {contract:?} and currently \
              serves two versions of it: the old one, {from}, and the new one, {to}. Every \
              known consumer has moved to the new version (see the document \"consumers\"). \
-             Remove the old behaviour, together with {}.\n\n{}",
+             Remove the old behaviour, together with {switches}.\n\n{}",
             change.realm,
-            switch.is,
             what_changes(change)
         ),
         context,
@@ -145,10 +142,9 @@ pub(crate) fn contract(
                 .into(),
         ],
         expected_output: format!(
-            "Only the new version of {contract:?} is served, {}, and no trace of the old one is \
-             left, neither in the code nor in the files that describe the contract. The \
-             repository's own tests, unchanged, pass.",
-            switch.any
+            "Only the new version of {contract:?} is served, {always}, and no trace of the old \
+             one is left, neither in the code nor in the files that describe the contract. The \
+             repository's own tests, unchanged, pass."
         ),
     }
 }

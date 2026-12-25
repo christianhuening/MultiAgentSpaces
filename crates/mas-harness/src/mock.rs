@@ -8,7 +8,7 @@ use futures_util::StreamExt;
 use tokio_util::sync::CancellationToken;
 
 use crate::cli::env::credentials;
-use crate::cli::{unenforced_limits, EventMapper, ExitInfo, PlainTextMapper};
+use crate::cli::{unenforced_limits, with_brief, EventMapper, ExitInfo, PlainTextMapper};
 use crate::process::Job;
 use crate::redact::Secrets;
 use crate::stream::{channel, check_workspace};
@@ -126,7 +126,7 @@ impl Harness for MockHarness {
                 Job {
                     program: program.clone(),
                     args: args.clone(),
-                    env: env.clone(),
+                    env: with_brief(env, &brief),
                     env_remove: credentials(),
                     stdin: None,
                     workspace: workspace.to_owned(),

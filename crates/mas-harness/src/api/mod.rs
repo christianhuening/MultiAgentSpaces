@@ -83,7 +83,8 @@ pub const WORKSPACE_PLACEHOLDER: &str = "{workspace}";
 /// Whether and how the model may run commands.
 ///
 /// Whatever is chosen, a command starts in the workspace, does not inherit variables that
-/// look like credentials or start with `MAS_`, and is limited in time and output.
+/// look like credentials or start with `MAS_`, gets those of [`Brief::env`], and is limited in
+/// time and output.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum CommandAccess {
     /// Not at all: the model only has the file tools, which cannot leave the workspace except
@@ -477,7 +478,7 @@ impl Harness for ApiHarness {
             ));
         }
         let secrets = Secrets::new(&key);
-        let toolbox = Toolbox::open(workspace, &self.config, secrets.clone())?;
+        let toolbox = Toolbox::open(workspace, &self.config, &brief.env, secrets.clone())?;
         let (emitter, stream) = channel(cancel, brief.limits.max_wall_clock, secrets);
         hide_own_process();
         let harness = self.clone();

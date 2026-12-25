@@ -2,7 +2,8 @@
 
 use std::fmt::Debug;
 
-use mas_core::{Envelope, Stored, Template, Tuple, Value};
+use mas_core::{Envelope, Space, SpaceError, Stored, Template, Tuple, Value};
+use mas_kernel::{Config, Kernel};
 use mas_trust::*;
 use mas_vocab::kinds::{self, *};
 use mas_vocab::{
@@ -375,6 +376,70 @@ fn task() -> Task {
     }
 }
 
+fn go_realm() -> Realm {
+    Realm {
+        realm: "B".into(),
+        owner: "bea".into(),
+        repo_url: RepoUrl::new("/srv/b.git").unwrap(),
+        branch: BranchName::new("main").unwrap(),
+        test_dir: RepoDir::new(".").unwrap(),
+        framework: "go-test".into(),
+        provides: vec![],
+        go: GoSettings::default(),
+    }
+}
+
+/// Actors that do not know the settings read every realm that has none.
+#[test]
+fn settings_for_go_are_only_there_if_there_are_some() {
+    let plain = go_realm();
+    let tuple = plain.to_tuple("dev").unwrap();
+    let members: Vec<_> = tuple.payload.as_object().unwrap().keys().collect();
+    let known = ["branch", "framework", "provides", "repo_url", "test_dir"];
+    assert_eq!(members, known);
+
+    let special = Realm {
+        go: GoSettings {
+            build_tags: vec!["integration".parse().unwrap()],
+            skip_packages: vec!["./test/e2e/...".parse().unwrap()],
+        },
+        ..plain
+    };
+    let tuple = special.to_tuple("dev").unwrap();
+    let settings = json!({"build_tags": ["integration"], "skip_packages": ["./test/e2e/..."]});
+    assert_eq!(tuple.payload["go"], settings);
+    assert_eq!(Realm::from_tuple(&tuple).unwrap(), special);
+
+    let with = |go: serde_json::Value| {
+        let mut tuple = tuple.clone();
+        tuple.payload["go"] = go;
+        Realm::from_tuple(&tuple).map_err(|e| e.to_string())
+    };
+    let half = with(json!({"skip_packages": ["./e2e"]})).unwrap();
+    assert!(half.go.build_tags.is_empty());
+    assert_eq!(half.go.skip_packages[0].as_str(), "./e2e");
+    for (bad, why) in [
+        (json!({"build_tags": ["mas_old_path_off"]}), "old behaviour"),
+        (json!({"build_tags": ["a b"]}), "only letters"),
+        (json!({"skip_packages": ["../x"]}), "begin with"),
+        (json!({"skip_packages": ["./a/../../x"]}), "component"),
+        (json!({"tags": []}), "unknown field"),
+    ] {
+        let e = with(bad.clone()).unwrap_err();
+        assert!(e.contains(why), "{bad}: {e}");
+    }
+
+    let python = Realm {
+        framework: "python-unittest".into(),
+        ..special
+    };
+    let e = python.to_tuple("dev").unwrap_err().to_string();
+    assert!(e.contains("only for framework go-test"), "{e}");
+    let mut written = tuple.clone();
+    written.payload["framework"] = "python-unittest".into();
+    assert!(Realm::from_tuple(&written).is_err());
+}
+
 #[test]
 fn realm_kinds() {
     let k = keys();
@@ -387,6 +452,7 @@ fn realm_kinds() {
             test_dir: RepoDir::new("tests").unwrap(),
             framework: "python-unittest".into(),
             provides: vec!["labels".into()],
+            go: GoSettings::default(),
         },
         "realm",
         &["realm", "owner"],
@@ -1157,4 +1223,40 @@ fn verification_uses_what_the_hub_observed() {
     // The agent's key is distrusted from revision 6 on.
     t.envelope.rev = 6;
     assert!(matches!(t.verify(&v), Err(VocabError::Trust(_))));
+}
+
+/// The ids of all tests are in the evidence about them and in the kit's manifest. With ids of 100
+/// bytes, as Go's can be, a hub with the default limits takes 7,600 of them.
+#[tokio::test]
+async fn how_many_tests_a_tuple_has_room_for() {
+    let kernel = Kernel::in_memory(Config::open("hub")).unwrap();
+    let space = kernel.handle("runner-1").unwrap();
+    let k = keys();
+    for (tests, fits) in [(7_600, true), (10_000, false)] {
+        let ids: Vec<String> = (0..tests).map(|i| format!("{i:0>100}")).collect();
+        let mut evidence = evidence(&k);
+        let signed = verifier(&k, SPACE_ID).verify(&evidence.envelope, Observed::default());
+        let run = TestExecution {
+            passed_tests: ids.clone(),
+            ..signed.unwrap().get::<TestExecution>().unwrap().clone()
+        };
+        let statement = Statement::test_execution("B", evidence.request.subject.as_str(), run);
+        evidence.envelope = sign_statement(&statement, &k.runner).unwrap();
+
+        let kit = kit(&k);
+        let signed = verifier(&k, SPACE_ID).verify(&kit.envelope, Observed::default());
+        let manifest = KitManifest {
+            declared_tests: ids,
+            ..signed.unwrap().get::<KitManifest>().unwrap().clone()
+        };
+        let kit = TestKit::sign(&manifest, "B", "runner-1", kit.archive, &k.runner).unwrap();
+
+        for tuple in [evidence.to_tuple("dev"), kit.to_tuple("dev")] {
+            match space.out(tuple.unwrap(), Default::default()).await {
+                Ok(_) => assert!(fits, "{tests}"),
+                Err(SpaceError::Limit { .. }) => assert!(!fits, "{tests}"),
+                Err(e) => panic!("{e}"),
+            }
+        }
+    }
 }

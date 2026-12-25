@@ -93,7 +93,7 @@ impl Language {
     pub(crate) fn implied_tests(self) -> &'static [&'static str] {
         match self {
             Language::Python => &[],
-            Language::Go => &[mas_go::COMPILES],
+            Language::Go => &[mas_go::COMPILES, mas_go::TESTS_COMPILE],
         }
     }
 }

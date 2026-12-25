@@ -7,7 +7,7 @@ use mas_core::{OutResult, Space, Step};
 use mas_trust::{sign_statement, Audience, Role, Statement, TrustedKey};
 use mas_vocab::kinds::{Delegation, IssueState, Question, Realm};
 use mas_vocab::{
-    out_kind, rd_kind, scan_pages, transition, written_by_owner, Kind, StepExt, Typed,
+    out_kind, rd_kind, scan_pages, transition, written_by_owner, Framework, Kind, StepExt, Typed,
 };
 use serde::Serialize;
 
@@ -91,14 +91,16 @@ pub async fn delegate(
         head.files()
     };
     match tokio::time::timeout(LOOK, files).await {
-        Ok(Ok(files)) if permission.not_covered(&files).len() == files.len() => {
-            warnings.push(format!(
-                "no file at the head of {} matches {}",
-                own.realm.branch,
-                permission.paths.join(", ")
-            ));
+        Ok(Ok(files)) => {
+            if permission.not_covered(&files).len() == files.len() {
+                warnings.push(format!(
+                    "no file at the head of {} matches {}",
+                    own.realm.branch,
+                    permission.paths.join(", ")
+                ));
+            }
+            warnings.extend(modules_not_covered(&own.realm, &permission, &files));
         }
-        Ok(Ok(_)) => {}
         Ok(Err(e)) => warnings.push(format!("whether any file matches was not checked: {e}")),
         Err(_) => warnings.push("whether any file matches was not checked: no answer".into()),
     }
@@ -123,6 +125,42 @@ pub async fn delegate(
         replaced: earlier.iter().map(Typed::id).collect(),
         warnings,
     })
+}
+
+/// Says which files the adaptation of a consumer in Go cannot do without that a delegation does
+/// not allow.
+fn modules_not_covered(
+    realm: &Realm,
+    permission: &mas_trust::Delegation,
+    files: &[String],
+) -> Option<String> {
+    let provides = realm.provides.contains(&permission.contract);
+    if provides || Framework::named(&realm.framework) != Some(Framework::GoTest) {
+        return None;
+    }
+    let below = |name: &str| match realm.test_dir.below_root() {
+        Some(dir) => format!("{dir}/{name}"),
+        None => name.to_owned(),
+    };
+    let vendor = below("vendor/");
+    // Whether or not there is a go.sum already.
+    let mut missing = permission.not_covered(&[below("go.mod"), below("go.sum")]);
+    let vendored: Vec<&String> = files.iter().filter(|f| f.starts_with(&vendor)).collect();
+    if !permission.not_covered(&vendored).is_empty() {
+        missing.push(format!("{vendor}**"));
+    }
+    if missing.is_empty() {
+        return None;
+    }
+    let options = missing.iter().map(|path| format!(" --path '{path}'"));
+    Some(format!(
+        "{} may not change {}. In Go, a patch that adapts a consumer has to raise the version of the \
+         provider there, and one that touches other files than those allowed is turned down. Delegate \
+         again with{} besides, or with these in source_paths of the manifest",
+        permission.grantee,
+        missing.join(", "),
+        options.collect::<String>()
+    ))
 }
 
 /// Raises a question about a contract, which holds back the removal of the old behaviour.
@@ -172,4 +210,57 @@ pub async fn close(
     };
     let commit = transition(space, &question, &closed, NOW).await?;
     Ok(commit.ok_or_else(none)?.rev)
+}
+
+#[cfg(test)]
+mod tests {
+    use mas_vocab::{BranchName, RepoDir, RepoUrl};
+
+    use super::*;
+
+    #[test]
+    fn a_delegation_in_go_takes_what_belongs_to_the_module() {
+        let missing = |framework: &str, dir: &str, paths: &[&str], files: &[&str]| {
+            let mut realm = Realm {
+                realm: "shop".into(),
+                repo_url: RepoUrl::new("https://git.example.com/shop.git").unwrap(),
+                branch: BranchName::new("main").unwrap(),
+                owner: "ben".into(),
+                framework: framework.into(),
+                test_dir: RepoDir::new(dir).unwrap(),
+                go: Default::default(),
+                provides: Vec::new(),
+            };
+            let permission = mas_trust::Delegation {
+                audience: Audience::new("acme"),
+                realm: "shop".into(),
+                grantee: "ann".into(),
+                contract: "price".into(),
+                paths: paths.iter().map(|p| (*p).to_owned()).collect(),
+                expires_at: Utc::now(),
+            };
+            let files: Vec<String> = files.iter().map(|f| (*f).to_owned()).collect();
+            let warning = modules_not_covered(&realm, &permission, &files);
+            realm.provides.push("price".into());
+            assert_eq!(modules_not_covered(&realm, &permission, &files), None);
+            warning
+        };
+        let vendored = ["a.go", "go.mod", "vendor/modules.txt", "vendor/b/b.go"];
+        let says = missing("go-test", ".", &["shop/**", "go.mod"], &vendored).unwrap();
+        for part in [
+            "ann may not change go.sum, vendor/**.",
+            " with --path 'go.sum' --path 'vendor/**' besides",
+        ] {
+            assert!(says.contains(part), "{part}: {says}");
+        }
+        let says = missing("go-test", "svc", &["svc/shop/**"], &vendored).unwrap();
+        assert!(says.contains("change svc/go.mod, svc/go.sum."), "{says}");
+        let all = ["go.mod", "go.sum", "vendor/**"];
+        assert_eq!(missing("go-test", ".", &all, &vendored), None);
+        assert_eq!(
+            missing("go-test", "svc", &["svc/**"], &["svc/vendor/x"]),
+            None
+        );
+        assert_eq!(missing("python-unittest", ".", &["a.py"], &vendored), None);
+    }
 }

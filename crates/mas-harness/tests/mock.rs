@@ -69,6 +69,30 @@ async fn the_command_inherits_no_credentials() {
     }
 }
 
+/// More than what the harness was given once for all runs, and than what is inherited.
+#[tokio::test]
+async fn the_variables_of_a_brief_reach_the_command() {
+    let dir = tempfile::tempdir().unwrap();
+    std::env::set_var("MOCK_TEST_INHERITED", "from the parent");
+    let mock = MockHarness::command("sh", ["-c", "env >env.txt"])
+        .env("ONE", "configured")
+        .env("TWO", "configured");
+    let given = [("TWO", "a brief's"), ("MOCK_TEST_INHERITED", "a brief's")];
+    let brief = Brief {
+        env: given.map(|(n, v)| (n.into(), v.into())).into(),
+        ..Brief::new("x")
+    };
+    run(&mock, brief, dir.path()).await;
+    let env = std::fs::read_to_string(dir.path().join("env.txt")).unwrap();
+    for line in [
+        "ONE=configured",
+        "TWO=a brief's",
+        "MOCK_TEST_INHERITED=a brief's",
+    ] {
+        assert!(env.lines().any(|l| l == line), "{line}");
+    }
+}
+
 #[tokio::test]
 async fn failure_carries_status_and_stderr() {
     let dir = tempfile::tempdir().unwrap();

@@ -9,7 +9,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use mas_demo::{names, repo_fixtures_dir, DemoError, DemoOptions, DemoWorld, Language};
-use mas_go::{Go, Mode};
+use mas_go::{Go, Mode, Options, OwnGoMod, Settings};
 use mas_trust::{Digest, KeyPair, KitManifest, Observed, Policy, TaskRole};
 use mas_vocab::{
     tree_digest, unpack_archive, BlobStore, Framework, Git, RepoDir, TestFiles, VocabError,
@@ -244,14 +244,19 @@ impl GoAdapter {
         run(&world.agents().expand, &checkout);
         TestFiles::new(Framework::GoTest, RepoDir::new(".").unwrap())
             .unwrap()
-            .replace(&checkout, tests)
+            .put_kit(&checkout, tests)
             .unwrap();
 
         std::fs::create_dir(&private).unwrap();
         let path = "/usr/local/bin:/usr/bin:/bin".as_ref();
         let limit = Duration::from_secs(300);
+        let options = Options {
+            settings: &Settings::default(),
+            from_provider: None,
+            own_go_mod: OwnGoMod::Skip,
+        };
         let mut adapter = Command::new(&self.program)
-            .args(self.go.arguments(Mode::List, ".", limit, false))
+            .args(self.go.arguments(Mode::List, ".", limit, &options))
             .current_dir(&checkout)
             .env_clear()
             .envs(self.go.environment(Mode::List, path, &private).unwrap())

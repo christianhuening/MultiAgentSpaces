@@ -209,6 +209,16 @@ impl Setup {
         git_ok(&copy, &["rev-parse", "HEAD"]).trim().to_owned()
     }
 
+    /// Like [`Self::push`], with a shell script.
+    pub fn push_script(&self, realm: &str, script: &str) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("edit");
+        std::fs::write(&program, format!("#!/bin/sh\nset -eu\n{script}\n")).unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(&program, mode).unwrap();
+        self.push(realm, &program)
+    }
+
     /// The adapt task for a consumer whose provider serves the new version as well.
     pub async fn out_task_after_expand(&self, realm: &str) -> Task {
         let expanded = self.push("a", &self.world.agents().expand);

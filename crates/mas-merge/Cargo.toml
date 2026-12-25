@@ -26,6 +26,7 @@ async-trait = "0.1"
 chrono = { version = "0.4", default-features = false }
 mas-demo = { path = "../mas-demo" }
 mas-flow = { path = "../mas-flow" }
+mas-go = { path = "../mas-go" }
 mas-kernel = { path = "../mas-kernel" }
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread"] }

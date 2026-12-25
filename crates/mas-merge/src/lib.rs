@@ -57,3 +57,4 @@ mod settle;
 
 pub use actor::MergeActor;
 pub use config::{reason, Checkpoint, MergeConfig, MergeError, Next, Outcome, Report};
+pub use evidence::PINNED_BY_THE_CHANGE;

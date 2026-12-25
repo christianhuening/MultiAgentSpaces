@@ -21,7 +21,7 @@ use crate::files::{
     check_private, create_private, create_private_dir, private_temp_dir, random_token,
 };
 use crate::profile::{
-    without_values, FlowTuning, MergeTuning, Profile, RunnerTuning, Token, WorkerTuning,
+    without_values, FlowTuning, MergeTuning, Profile, RunnerTuning, Token, WorkerTuning, INSTEAD_OF,
 };
 use crate::{Error, Result};
 
@@ -794,9 +794,11 @@ impl Desk<'_> {
             runner.push(
                 "For the repositories in Go it needs Go, and access to the modules they need. For \
                  private ones, GOPRIVATE goes into go_env in the table [runner] of the profile, \
-                 and what gives access to their host into ~/.netrc or the ssh agent."
+                 and what gives access to their host into ~/.netrc or the ssh agent. For ssh, \
+                 ~/.gitconfig has to have this besides, since Go knows the https address only:"
                     .into(),
             );
+            runner.push(INSTEAD_OF.into());
         }
         runner.push("mas --profile runner.toml doctor".into());
         runner.push("mas --profile runner.toml run runner".into());
@@ -869,15 +871,33 @@ fn set_aside(path: &Path, version: u64) -> Result<()> {
     )))
 }
 
-/// What an agent's profile says about its limits as long as it sets none.
-const LIMITS: &str = "
+/// What an agent's profile says about the table `[worker]` as long as it sets nothing there.
+const WORKER: &str = "
 # Limits for each task that the agent works on. Without this table a task may take an hour,
 # and nothing limits its turns or its cost; with --harness api it may take 100 turns.
 # max_budget_usd is for --harness claude: with --harness api a worker that has it does not start.
+# go is where Go is, if it is not in PATH. The tests that the agent runs with ../check/run in
+# repositories in Go get no variable of your shell; what they need of this machine is in test_env.
 # [worker]
 # max_wall_clock = \"60m\"
 # max_turns = 100
 # max_budget_usd = 5.0
+# go = \"/usr/local/go/bin/go\"
+# test_env = { KUBEBUILDER_ASSETS = \"/path/to/assets\" }
+";
+
+/// The same for a runner and the table `[runner]`.
+const RUNNER: &str = "
+# Tests get no variable of this machine's environment: test_path is their PATH, and test_env has
+# what else they need. A run that takes longer than run_timeout is cut off and shows nothing.
+# For repositories in Go, go is where Go is, if it is not in PATH, and go_env has what it takes to
+# download modules, such as private ones. No secret belongs into either table.
+# [runner]
+# run_timeout = \"5m\"
+# test_path = \"/usr/local/bin:/usr/bin:/bin\"
+# test_env = { KUBEBUILDER_ASSETS = \"/path/to/assets\" }
+# go = \"/usr/local/go/bin/go\"
+# go_env = { GOPRIVATE = \"git.example.com/group\" }
 ";
 
 fn to_toml(identity: &Identity, profile: &Profile) -> Result<String> {
@@ -885,8 +905,10 @@ fn to_toml(identity: &Identity, profile: &Profile) -> Result<String> {
         let why = without_values(&e.to_string());
         Error::new(format!("cannot write a profile: {why}"))
     })?;
-    if matches!(identity, Identity::Agent(_)) && profile.worker == WorkerTuning::default() {
-        text.push_str(LIMITS);
+    match identity {
+        Identity::Agent(_) if profile.worker == WorkerTuning::default() => text.push_str(WORKER),
+        Identity::Runner if profile.runner == RunnerTuning::default() => text.push_str(RUNNER),
+        _ => {}
     }
     Ok(text)
 }

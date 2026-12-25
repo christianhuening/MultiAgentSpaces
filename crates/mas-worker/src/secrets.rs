@@ -1,5 +1,6 @@
 //! Keeping the worker's own credentials out of what it publishes.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
 use std::io;
@@ -31,10 +32,15 @@ pub(crate) struct Secrets {
 }
 
 impl Secrets {
-    /// The worker's key, the values of all variables of this process that look like
-    /// credentials, and `extra`.
-    pub(crate) fn collect(own: &KeyPair, extra: &[String]) -> Self {
-        Self::from_vars(own, std::env::vars_os(), extra)
+    /// The worker's key, the values of all variables that look like credentials, of this
+    /// process and of its agents, and `extra`.
+    pub(crate) fn collect(
+        own: &KeyPair,
+        agent_env: &BTreeMap<String, String>,
+        extra: &[String],
+    ) -> Self {
+        let given = agent_env.iter().map(|(n, v)| (n.into(), v.into()));
+        Self::from_vars(own, std::env::vars_os().chain(given), extra)
     }
 
     fn from_vars(
@@ -337,6 +343,16 @@ mod tests {
         assert!(find(&s, &adding("configured-value")).is_some());
         assert_eq!(find(&s, &adding("/home/user 20000 abcdefgh")), None);
         assert_eq!(s.mask("a abcdefgh1 b"), "a [redacted] b");
+    }
+
+    #[test]
+    fn knows_the_credentials_that_agents_are_given() {
+        let given = [("STAGING_TOKEN".to_owned(), "abcdefgh2".to_owned())];
+        let s = Secrets::collect(&KeyPair::from_seed([0xa7; 32]), &given.into(), &[]);
+        assert_eq!(
+            find(&s, &adding("abcdefgh2")).as_deref(),
+            Some("the value of environment variable STAGING_TOKEN")
+        );
     }
 
     #[test]

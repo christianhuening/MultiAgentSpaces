@@ -48,6 +48,10 @@ pub enum Answer {
     FailedAndCutShort,
     /// Signs the expected result, with one test skipped.
     Skipped,
+    /// Signs that these tests passed and those failed.
+    Ran(Vec<&'static str>, Vec<&'static str>),
+    /// Takes the request and never answers.
+    Silence,
 }
 
 /// What the scenario's tests really do.
@@ -370,9 +374,17 @@ impl Bench {
                 };
                 let Some(claimed) = claimed else { continue };
                 let request = VerifyRequest::from_tuple(&claimed.tuple.tuple).unwrap();
+                let answer = answer(&request);
+                if matches!(answer, Answer::Silence) {
+                    space
+                        .step(&Step::new().guard(claimed.consume()), NOW)
+                        .await
+                        .unwrap();
+                    continue;
+                }
                 let evidence = Evidence {
                     log: log.clone(),
-                    ..evidence(&world, &request, &answer(&request))
+                    ..evidence(&world, &request, &answer)
                 };
                 let step = Step::new().guard(claimed.consume());
                 let step = step.out_kind(DEV, &evidence).unwrap();
@@ -496,6 +508,14 @@ pub fn evidence(world: &DemoWorld, r: &VerifyRequest, answer: &Answer) -> Eviden
             (TestResult::Failed, names::RUNNER, &r.subject)
         }
         Answer::Skipped => (expected, names::RUNNER, &r.subject),
+        Answer::Ran(_, failed) => {
+            let result = match failed.is_empty() {
+                true => TestResult::Passed,
+                false => TestResult::Failed,
+            };
+            (result, names::RUNNER, &r.subject)
+        }
+        Answer::Silence => unreachable!(),
     };
     let (kit, tree) = match &r.kit {
         KitSelector::PreExisting => {
@@ -563,19 +583,25 @@ pub fn evidence(world: &DemoWorld, r: &VerifyRequest, answer: &Answer) -> Eviden
                 passed: if passed { r.runs } else { 0 },
             },
             non_vacuity: NonVacuityCounts {
-                declared: 2,
+                declared: match answer {
+                    Answer::Ran(passed, failed) => (passed.len() + failed.len()) as u32,
+                    _ => 2,
+                },
                 executed: match answer {
+                    Answer::Ran(passed, failed) => (passed.len() + failed.len()) as u32,
                     Answer::CutShort | Answer::FailedAndCutShort => 3,
                     _ => 2,
                 },
                 skipped: matches!(answer, Answer::Skipped).into(),
             },
             passed_tests: match answer {
+                Answer::Ran(passed, _) => passed.iter().map(|t| t.to_string()).collect(),
                 Answer::FailedAndCutShort => vec![],
                 _ if passed => vec![test("a"), test("b")],
                 _ => vec![test("a")],
             },
             failed_tests: match answer {
+                Answer::Ran(_, failed) => failed.iter().map(|t| t.to_string()).collect(),
                 Answer::CutShort => vec![interrupted("b"), TestExecution::TIMED_OUT.into()],
                 Answer::FailedAndCutShort => {
                     vec![test("a"), interrupted("b"), TestExecution::TIMED_OUT.into()]

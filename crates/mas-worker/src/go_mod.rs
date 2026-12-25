@@ -11,13 +11,21 @@ use std::path::Path;
 /// The modules in the checkout `provider` that the go.mod in the directory `module` requires,
 /// sorted.
 pub(crate) fn required_from(module: &Path, provider: &Path) -> Vec<String> {
-    let text = fs::read_to_string(module.join("go.mod")).unwrap_or_default();
+    let text = read(&module.join("go.mod"));
     let required = named_by("require", &text);
     if required.is_empty() {
         return Vec::new();
     }
     let provided = modules(provider);
     required.intersection(&provided).cloned().collect()
+}
+
+/// The text of a file, or nothing. A link could lead to anything, also to something that does not
+/// end.
+fn read(path: &Path) -> String {
+    let is_file = fs::symlink_metadata(path).is_ok_and(|m| m.is_file());
+    let text = is_file.then(|| fs::read_to_string(path));
+    text.and_then(Result::ok).unwrap_or_default()
 }
 
 /// The modules in a checkout. Leaves out the directories that `./...` does, like the program
@@ -35,7 +43,7 @@ fn modules(root: &Path) -> BTreeSet<String> {
             if is_dir && !hidden && name != "vendor" && name != "testdata" {
                 dirs.push(entry.path());
             } else if !is_dir && name == "go.mod" {
-                let text = fs::read_to_string(entry.path()).unwrap_or_default();
+                let text = read(&entry.path());
                 found.extend(named_by("module", &text));
             }
         }
@@ -139,5 +147,13 @@ mod tests {
         );
         // No go.mod, or no such directory.
         assert!(shared("consumer").is_empty() && shared("gone").is_empty());
+        // A link could lead to something that has no end.
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("provider/api/go.mod");
+            fs::rename(&link, dir.path().join("moved")).unwrap();
+            std::os::unix::fs::symlink(dir.path().join("moved"), link).unwrap();
+            assert_eq!(shared("consumer/op"), ["example.com/p"]);
+        }
     }
 }

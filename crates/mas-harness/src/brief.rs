@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::time::Duration;
 
@@ -20,6 +21,12 @@ pub struct Brief {
     /// When to stop regardless of progress.
     #[serde(default)]
     pub limits: Limits,
+    /// Variables for the programs that the agent runs, such as the repository's tests. They
+    /// come on top of what those inherit and of what the harness was configured with. The
+    /// prompt does not mention them. A [`crate::CliHarness`] refuses to run if one would change
+    /// who pays, or begins with `MAS_`.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
 }
 
 /// A named document handed to the agent.
@@ -57,7 +64,8 @@ impl Brief {
         }
     }
 
-    /// Renders the brief as the prompt given to an agent. Limits are not part of it.
+    /// Renders the brief as the prompt given to an agent. Limits and variables are not part
+    /// of it.
     pub fn render_prompt(&self) -> String {
         let mut out = format!("# Objective\n\n{}\n", self.objective.trim());
         if !self.constraints.is_empty() {
@@ -108,6 +116,7 @@ mod tests {
             constraints: vec!["No new dependencies".into()],
             expected_output: "Tests pass".into(),
             limits: Limits::default(),
+            env: BTreeMap::from([("ASSETS".into(), "/opt".into())]),
         };
         let prompt = brief.render_prompt();
         for part in [
@@ -118,6 +127,7 @@ mod tests {
         ] {
             assert!(prompt.contains(part), "{part:?} missing in {prompt}");
         }
+        assert!(!prompt.contains("ASSETS"));
         assert!(!Brief::new("x").render_prompt().contains("# Context"));
     }
 

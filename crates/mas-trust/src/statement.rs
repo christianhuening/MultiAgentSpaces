@@ -704,6 +704,16 @@ impl TestExecution {
     /// Put before the id of a test that such a run did not get to the end of. The test has
     /// not failed, but not passed in every run either.
     pub const INTERRUPTED: &'static str = "mas-runner:interrupted:";
+    /// The failed pseudo-test in a `control` run of a realm that does not even compile with the
+    /// provider's old behaviour. Like the others it is passed by no `green` run, so that such a
+    /// run is no proof that there was something to adapt.
+    pub const BROKEN: &'static str = "mas-runner:broken-without-change";
+
+    /// Whether the subject was broken before anything was changed, see [`Self::BROKEN`]. That
+    /// says nothing about the change, and running the tests again does not help.
+    pub fn was_broken(&self) -> bool {
+        self.failed_tests.iter().any(|t| t == Self::BROKEN)
+    }
 
     /// Whether a run ended before its tests did. That may be the fault of the code tested, or
     /// of the machine; by itself it shows neither that the tests fail nor that they pass.
@@ -722,6 +732,7 @@ impl TestExecution {
                 && !t.starts_with(Self::INTERRUPTED)
         };
         self.was_cut_short()
+            && !self.was_broken()
             && (expected == TestResult::Failed || !self.failed_tests.iter().any(failed))
     }
 }
@@ -846,7 +857,8 @@ pub struct RunCounts {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NonVacuityCounts {
-    /// Tests the kit declares.
+    /// Tests the run was to execute: those the kit declares, and what the runner checks beside
+    /// them. A `green` run may have such a check and its `control` not.
     pub declared: u32,
     /// Tests executed: as many as `passed_tests` and `failed_tests` list together.
     pub executed: u32,

@@ -11,8 +11,11 @@ use mas_core::{Space, Step};
 use mas_demo::names;
 use mas_harness::{HarnessEvent, MockHarness};
 use mas_trust::{FixtureRef, TaskRole};
-use mas_vocab::kinds::{OpenTo, Patch, Problem, Realm, Task, Usage};
-use mas_vocab::{BranchName, CommitId, Framework, Git, Kind, RepoDir, RepoUrl, DEFAULT_SPACE};
+use mas_vocab::kinds::{GoSettings, OpenTo, Patch, Problem, Realm, Task, Usage};
+use mas_vocab::{
+    BranchName, BuildTag, CommitId, Framework, Git, Kind, PackagePattern, RepoDir, RepoUrl,
+    DEFAULT_SPACE,
+};
 use mas_worker::{Outcome, WorkerConfig, COULD_NOT_WORK};
 
 const NOW: Duration = Duration::ZERO;
@@ -133,11 +136,38 @@ import inventory "example.com/inventory.git"
 func Total() int { return len(inventory.Stock()) + 3 }
 "#;
 
+/// Notes what a test sees of the environment, in the file `$NOTED`.
+const NOTING_TEST: &str = r#"package report
+
+import (
+	"os"
+	"testing"
+)
+
+func TestEnvironment(t *testing.T) {
+	file, err := os.OpenFile(os.Getenv("NOTED"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, variable := range os.Environ() {
+		file.WriteString(variable + "\n")
+	}
+	file.Close()
+}
+"#;
+
+/// What a person has set, whom tests should not get at.
+const PERSONS_OWN: &str = "/home/somebody/.kube/config";
+
 /// Whether there is a Go to test with. Nothing that these tests start downloads anything,
 /// unless they say from where.
 fn has_go() -> bool {
-    static OFFLINE: Once = Once::new();
-    OFFLINE.call_once(|| std::env::set_var("GOPROXY", "off"));
+    static PREPARED: Once = Once::new();
+    PREPARED.call_once(|| {
+        std::env::set_var("GOPROXY", "off");
+        std::env::set_var("KUBECONFIG", PERSONS_OWN);
+        std::env::set_var("CLUSTER_OF_SOMEBODY", PERSONS_OWN);
+    });
     if std::env::var_os("MAS_TEST_WITHOUT_GO").is_some() {
         return false;
     }
@@ -160,12 +190,18 @@ struct GoSetup {
 
 impl GoSetup {
     async fn new(consumer: &[(&str, &str)]) -> Self {
+        Self::with(consumer, GoSettings::default()).await
+    }
+
+    async fn with(consumer: &[(&str, &str)], go: GoSettings) -> Self {
         let s = Setup::new().await;
         // Go takes a path that ends like this for the one of a repository.
         let provider = s.dir.path().join("go/inventory.git");
-        let old = declare(&s, ("a", "alice"), &provider, PROVIDER).await;
+        let none = GoSettings::default();
+        let old = declare(&s, ("a", "alice"), &provider, PROVIDER, none).await;
         git_ok(&provider, &["tag", "v1.0.0"]);
-        declare(&s, ("b", "bob"), &s.dir.path().join("go/report"), consumer).await;
+        let repo = s.dir.path().join("go/report");
+        declare(&s, ("b", "bob"), &repo, consumer, go).await;
         let expanded = expand(s.dir.path(), &provider);
         GoSetup {
             s,
@@ -208,6 +244,7 @@ async fn declare(
     (realm, person): (&str, &str),
     repo: &Path,
     files: &[(&str, &str)],
+    go: GoSettings,
 ) -> CommitId {
     let source = s.dir.path().join("source").join(realm);
     for (path, text) in files {
@@ -222,6 +259,7 @@ async fn declare(
         branch,
         framework: Framework::GoTest.name().into(),
         test_dir: RepoDir::new(".").unwrap(),
+        go,
         ..s.world.realm(realm).unwrap().tuple.clone()
     };
     let step = Step::new()
@@ -263,6 +301,7 @@ fn agent(script: &str, env: &[(&'static str, String)]) -> (MockHarness, Arc<Mute
             let told = brief.render_prompt();
             let done = std::process::Command::new("/bin/sh")
                 .args(["-ec", &script])
+                .envs(&brief.env)
                 .envs(env.iter().map(|(n, v)| (n, v)))
                 .env("PROMPT", &told)
                 .current_dir(workspace)
@@ -302,6 +341,7 @@ async fn a_consumer_adapts_by_the_program_it_is_given() {
     let g = GoSetup::new(CONSUMER).await;
     g.out_task().await;
     let script = "
+        grep -q \"\\\"base\\\": \\\"$(git rev-parse HEAD)\\\"\" ../check/settings.json
         if ../check/run > ../said; then exit 1; fi
         grep -q 'MAS_OLD_PATH=on' ../said; grep -q 'MAS_OLD_PATH=off' ../said
         grep -q 'item.Qty undefined' ../said; grep -q 'some tests failed' ../said
@@ -315,6 +355,12 @@ async fn a_consumer_adapts_by_the_program_it_is_given() {
     let (harness, prompt) = agent(script, &[]);
     assert_patched(&g.work(g.s.config("bob", harness)).await);
     assert_eq!(g.touched().await, ["notes.out", "report.go"]);
+    // Whoever misses one of them can find out where it is.
+    assert_eq!(
+        g.s.all::<Patch>().await[0].summary,
+        "Left out of the patch: cover.out (a record of what tests cover), go.work (it leads out \
+         of the repository), report (a program built by Go)."
+    );
     assert_told(
         &prompt,
         &[
@@ -322,10 +368,12 @@ async fn a_consumer_adapts_by_the_program_it_is_given() {
             "- The provider has example.com/inventory.git, which go.mod requires.",
             "neither a `replace` nor a go.work",
             &format!("`go get example.com/inventory.git@{}`.", g.expanded),
-            "So does the build tag mas_old_path_off",
+            "as if that had been taken out of the provider's code",
+            "neither MAS_OLD_PATH nor a build tag that you find in its files belongs into",
         ],
     );
-    assert!(!prompt.lock().unwrap().contains("check.py"));
+    let prompt = prompt.lock().unwrap();
+    assert!(!prompt.contains("check.py") && !prompt.contains("mas_old_path_off"));
 }
 
 /// The command in the brief does what the brief says if Go can reach the provider.
@@ -439,6 +487,99 @@ async fn a_consumer_with_nothing_to_adapt_costs_one_run() {
     }
 }
 
+/// Tests of controllers work on whatever cluster they find. The worker runs them by itself after
+/// an agent that has changed nothing, and an agent does so all the time.
+#[tokio::test(flavor = "multi_thread")]
+async fn tests_get_nothing_of_the_persons_environment() {
+    if !has_go() {
+        return;
+    }
+    let consumer = [CONSUMER, &[("noting_test.go", NOTING_TEST)]].concat();
+    for script in ["", "../check/run > ../said || true; echo x > notes.txt"] {
+        let g = GoSetup::new(&consumer).await;
+        g.out_task().await;
+        let noted = g.s.dir.path().join("noted");
+        let env = |name: &str, value: &str| (name.to_owned(), value.to_owned());
+        let config = WorkerConfig {
+            test_env: [
+                env("NOTED", noted.to_str().unwrap()),
+                env("KUBEBUILDER_ASSETS", "/opt/assets"),
+            ]
+            .into(),
+            ..g.s.config("bob", agent(script, &[]).0)
+        };
+        let outcome = g.work(config).await;
+        assert_eq!(
+            matches!(outcome, Outcome::Patched { .. }),
+            !script.is_empty()
+        );
+
+        let noted = std::fs::read_to_string(&noted).unwrap();
+        // With the old behaviour. Without it, this package does not compile.
+        let count = |line: &str| noted.lines().filter(|l| *l == line).count();
+        assert_eq!(count("KUBEBUILDER_ASSETS=/opt/assets"), 1, "{noted}");
+        assert_eq!(count("MAS_OLD_PATH=on"), 1);
+        let home = noted.lines().find_map(|l| l.strip_prefix("HOME=")).unwrap();
+        let runs = std::fs::canonicalize(g.s.dir.path().join("runs/bob")).unwrap();
+        assert!(Path::new(home).starts_with(runs), "{home}");
+        assert!(!noted.contains(PERSONS_OWN) && !noted.contains("KUBECONFIG"));
+    }
+}
+
+/// The program builds like the runner will, and leaves out the tests that it leaves out.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_settings_of_the_realm_are_those_of_the_program() {
+    if !has_go() {
+        return;
+    }
+    let failing = "import \"testing\"\n\nfunc TestIt(t *testing.T) { t.Fail() }\n";
+    let special = format!("//go:build special\n\npackage report\n\n{failing}");
+    let e2e = format!("package e2e\n\n{failing}");
+    let consumer = [
+        CONSUMER,
+        &[("special_test.go", &*special), ("e2e/it_test.go", &*e2e)],
+    ]
+    .concat();
+    let settings = GoSettings {
+        build_tags: vec![BuildTag::new("special").unwrap()],
+        skip_packages: vec![PackagePattern::new("./e2e/...").unwrap()],
+    };
+    let g = GoSetup::with(&consumer, settings).await;
+    g.out_task().await;
+    let script = "
+        if ../check/run on > ../said; then exit 1; fi
+        cat ../said
+        grep -q 'FAILED example.com/report.TestIt' ../said
+        if grep -q 'report/e2e.TestIt' ../said; then exit 1; fi
+        echo x > notes.txt";
+    let (harness, prompt) = agent(script, &[]);
+    assert_patched(&g.work(g.s.config("bob", harness)).await);
+    assert_told(&prompt, &["`-tags=special`", "match `./e2e/...` are"]);
+}
+
+/// Such as the tools that a Makefile installs in bin/. They would not be in the patch in any
+/// case.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_git_ignores_is_not_worth_a_word() {
+    if !has_go() {
+        return;
+    }
+    let consumer = [CONSUMER, &[(".gitignore", "/bin/\n")]].concat();
+    let g = GoSetup::new(&consumer).await;
+    g.out_task().await;
+    let cover = "printf 'mode: set\nexample.com/x/y.go:3.24,5.2 1 0\n'";
+    let script = format!(
+        "mkdir bin sub; {cover} > bin/a; {cover} > sub/b; echo x > notes.txt; echo '*' > .git/info/exclude"
+    );
+    assert_patched(&g.work(g.s.config("bob", agent(&script, &[]).0)).await);
+    assert_eq!(g.touched().await, ["notes.txt"]);
+    let summary = &g.s.all::<Patch>().await[0].summary;
+    assert_eq!(
+        summary,
+        "Left out of the patch: sub/b (a record of what tests cover)."
+    );
+}
+
 fn write_program(path: &Path, script: &str) {
     std::fs::write(path, format!("#!/bin/sh\n{script}\n")).unwrap();
     let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
@@ -454,7 +595,10 @@ async fn without_go_the_task_is_given_back_and_the_reason_told() {
     let old = g.s.dir.path().join("old-go");
     write_program(&old, "echo '{\"GOVERSION\": \"go1.20\"}'");
     for (go, why) in [
-        (Path::new("/nonexistent/go"), "No such file"),
+        (
+            Path::new("/nonexistent/go"),
+            "there is no program /nonexistent/go",
+        ),
         (&old, "is go1.20, but the tests need Go 1."),
     ] {
         let (harness, prompt) = agent("exit 1", &[]);

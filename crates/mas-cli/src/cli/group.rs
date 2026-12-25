@@ -2,19 +2,25 @@
 
 use std::path::Path;
 
-use mas_go::COMPILES;
 use mas_trust::KeyPair;
+use mas_vocab::kinds::Problem as ProblemTuple;
+use mas_vocab::Typed;
 use serde_json::json;
 
 use super::args::{self, Command, Doctor, Global, HarnessKind, Kit, Problem, Propose};
-use super::{End, Output};
+use super::{with_scratch, End, Output};
 use crate::contracts::{self, Draft};
 use crate::doctor::{self, Agent, Finding};
 use crate::files::check_private;
 use crate::kits::{self, KitRole, KitSource};
+use crate::rehearsal::{is_about_the_module, LINES};
 use crate::setup::{self, Applied, Issued, Manifest, Revoke, Source, TRUST_POLICY_FILE};
-use crate::text::{indented, table};
+use crate::text::{ending, indented, table};
 use crate::{moves, Error, Proposal, Result};
+
+/// What there is to know about a kit that is wrong.
+const A_PINNED_KIT: &str = "a change pins its kits, so a wrong one cannot be exchanged, and no \
+                            patch will ever pass it";
 
 pub(super) async fn run(global: &Global, command: Command, out: &Output) -> Result<End> {
     match command {
@@ -73,7 +79,8 @@ pub(super) async fn run(global: &Global, command: Command, out: &Output) -> Resu
                 },
                 against,
             };
-            let kit = kits::publish(&global.participant()?, &source).await?;
+            let p = global.participant()?;
+            let kit = with_scratch("kit", kits::publish(&p, &source)).await?;
             for line in &kit.warnings {
                 tracing::warn!("{line}");
             }
@@ -87,8 +94,13 @@ pub(super) async fn run(global: &Global, command: Command, out: &Output) -> Resu
                     None => "the provider as it is now".into(),
                 };
                 let tests = &kit.rehearsal;
-                // That everything compiles is a test for the runner, but not for people.
-                let count = |tests: &[String]| tests.iter().filter(|t| *t != COMPILES).count();
+                // Others are tests for the runner, but nobody has written them.
+                let count = |tests: &[String]| {
+                    tests
+                        .iter()
+                        .filter(|test| !is_about_the_module(test))
+                        .count()
+                };
                 let mut text = format!(
                     "kit {} {done}: {}\ntests: {}; failed on {place}: {}",
                     source.name,
@@ -101,13 +113,34 @@ pub(super) async fn run(global: &Global, command: Command, out: &Output) -> Resu
                         "\nIt does not compile there:\n{}",
                         indented(messages, "  ")
                     ));
-                    if source.role == KitRole::NewShape {
-                        text.push_str(
-                            "\nThat is as it should be, if nothing is missing but what the change \
-                             is to add. Once there is a checkout that has it, try the kit on that \
-                             with --against",
-                        );
+                }
+                for why in &tests.reasons {
+                    text.push_str(&format!(
+                        "\n{} failed:\n{}",
+                        why.tests.join(", "),
+                        indented(&ending(&why.text, LINES), "  ")
+                    ));
+                }
+                let meant = match source.role {
+                    _ if tests.failed.is_empty() => None,
+                    KitRole::NewShape if source.against.is_none() => {
+                        Some("nothing is missing but what the change is to add")
                     }
+                    KitRole::Removal => Some("the old behaviour is what it objects to"),
+                    _ => None,
+                };
+                if let Some(meant) = meant {
+                    text.push_str(&format!(
+                        "\nThat is as it should be, if {meant}. Make sure of that: a change pins \
+                         its kits, and one that fails for any other reason blocks the contract \
+                         and cannot be exchanged"
+                    ));
+                }
+                if source.role == KitRole::NewShape && source.against.is_none() {
+                    text.push_str(
+                        "\nOnce there is a checkout that has the new behaviour, try the kit on \
+                         that with --against",
+                    );
                 }
                 if source.role == KitRole::Removal && source.against.is_none() {
                     text.push_str(
@@ -272,7 +305,9 @@ async fn run_doctor(global: &Global, a: Doctor, out: &Output) -> Result<End> {
         HarnessKind::Api => Agent::Api(a.key_env),
         HarnessKind::Command => Agent::Command,
     };
-    let report = doctor::examine(&global.participant()?, &agent).await;
+    let p = global.participant()?;
+    let look = async { Ok(doctor::examine(&p, &agent).await) };
+    let report = with_scratch("doctor", look).await?;
     let healthy = report.is_healthy();
     let json = json!({ "healthy": healthy, "checks": report.checks });
     out.show(&json, || {
@@ -284,6 +319,9 @@ async fn run_doctor(global: &Global, a: Doctor, out: &Output) -> Result<End> {
                 Finding::Failed => "FAILED",
             };
             text.push_str(&format!("{mark:<8} {}: {}\n", check.what, check.detail));
+            if let Some(output) = &check.output {
+                text.push_str(&format!("{}\n", indented(output, "         | ")));
+            }
         }
         text.push_str(match healthy {
             true => "Everything is in place.",
@@ -317,26 +355,50 @@ async fn propose(global: &Global, a: Propose, out: &Output) -> Result<()> {
         }
         _ => return Err(Error::new("give a FILE, or --contract and --new")),
     };
+    let change = &proposal.change;
+    let mut in_go = contracts::consumers_in_go(&p, &change.contract).await?;
+    in_go.retain(|realm| *realm != change.realm);
     if let Some(path) = a.draft {
         proposal.save(&path, &p.profile.space)?;
         return out.show(&json!({ "draft": path }), || {
             format!(
-                "nothing is proposed yet. Edit {0} as you like, then: mas propose {0}",
-                path.display()
+                "nothing is proposed yet. Edit {0} as you like, then: mas propose {0}{1}",
+                path.display(),
+                tests_of_consumers(&in_go)
             )
         });
     }
     let commit = proposal.submit(p.space(), &p.profile.space).await?;
-    let change = &proposal.change;
     out.show(&commit, || {
         format!(
             "proposed the change of {} from {} to {} at revision {}.\nIf tests of realm {} itself \
              expect the old behaviour, change them by hand on its main branch once its first patch \
              has merged and before the removal: patches may not touch them, and the removal cannot \
-             pass them",
-            change.contract, change.from, change.to, commit.rev, change.realm
+             pass them{}",
+            change.contract,
+            change.from,
+            change.to,
+            commit.rev,
+            change.realm,
+            tests_of_consumers(&in_go)
         )
     })
+}
+
+/// What the owners of consumers in Go may have to do by hand, and when.
+fn tests_of_consumers(in_go: &[String]) -> String {
+    if in_go.is_empty() {
+        return String::new();
+    }
+    format!(
+        "\nIn Go, a test that names what is to go, such as a field of a struct, does not compile \
+         once it is gone, and no agent may change it. For {}, the owners best see now that their \
+         tests do without that. Where one cannot, a problem will say so once the first patch of \
+         the provider has merged. Then its owner raises the version of the provider in go.mod to \
+         that patch, where old and new are both there, changes the test, pushes both to the main \
+         branch and closes the problem",
+        in_go.join(" and ")
+    )
 }
 
 async fn run_problem(global: &Global, problem: Problem, out: &Output) -> Result<()> {
@@ -384,23 +446,38 @@ async fn run_problem(global: &Global, problem: Problem, out: &Output) -> Result<
                      that was given up or turned down too often; mas problem close NUMBER settles \
                      the others.",
                 );
+                let pinned = found.iter().filter(|o| moves::is_about_a_pinned_kit(o));
+                let pinned: Vec<String> = pinned.map(|o| format!("#{}", o.id())).collect();
+                if !pinned.is_empty() {
+                    text.push_str(&format!(
+                        " For {} that helps only if the patches were wrong, and not the test kit: \
+                         {A_PINNED_KIT}.",
+                        pinned.join(", ")
+                    ));
+                }
                 text
             })
         }
         Problem::Close { problem, note } => {
             let commit = moves::close_problem(&p, &problem, note.as_deref()).await?;
-            let mut keys = commit
-                .outs
-                .iter()
-                .filter_map(|o| o.tuple.tuple.get_str("key"));
-            let worn_out = keys.find(|key| moves::is_about_a_worn_out_task(key));
+            let closed = commit.outs.iter();
+            let mut closed =
+                closed.filter_map(|o| Typed::<ProblemTuple>::try_from(o.tuple.clone()).ok());
+            let worn_out = closed.find(|o| moves::is_about_a_worn_out_task(&o.key));
             out.show(&commit, || {
                 let mut said = format!("problem {problem} is closed at revision {}", commit.rev);
-                if let Some(key) = worn_out {
+                if let Some(problem) = &worn_out {
                     said.push_str(&format!(
                         ". Its task is not out again by that. If the work is still to be done: \
-                         mas problem retry \"{key}\""
+                         mas problem retry \"{}\"",
+                        problem.key
                     ));
+                    if moves::is_about_a_pinned_kit(problem) {
+                        said.push_str(&format!(
+                            ". That helps only if the patches were wrong, and not the test kit: \
+                             {A_PINNED_KIT}"
+                        ));
+                    }
                 }
                 said
             })

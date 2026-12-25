@@ -10,13 +10,15 @@ use std::time::Duration;
 
 use common::{without_go, write, Seen, Setup};
 use mas_demo::{names, PROVIDER};
-use mas_go::{COMPILES, OWN_GO_MOD};
+use mas_go::{COMPILES, OWN_GO_MOD, TESTS_COMPILE};
 use mas_runner::{Outcome, Processed, Runner, RunnerConfig, RunnerError};
 use mas_trust::OnOff::{Off, On};
 use mas_trust::TestResult::{Failed, Passed};
 use mas_trust::{KitManifest, OracleClass, Phase, TaskRole};
-use mas_vocab::kinds::{Evidence, TestKit, VerifyRequest};
-use mas_vocab::{out_kind, pack_dir, tree_digest, BlobStore, CommitId, DEFAULT_SPACE};
+use mas_vocab::kinds::{Evidence, GoSettings, TestKit, VerifyRequest};
+use mas_vocab::{
+    out_kind, pack_dir, tree_digest, BlobStore, BuildTag, CommitId, PackagePattern, DEFAULT_SPACE,
+};
 use tokio_util::sync::CancellationToken;
 
 const PROVIDER_FILES: &str = r#"
@@ -131,6 +133,8 @@ func Total(i api.Item) int { return i.Quantity }
 
 const TOTAL: &str = "example.com/cons/report.TestTotal";
 const OTHER: &str = "example.com/cons/other.TestOther";
+/// That the provider's checkout is used.
+const USES: &str = "go.mod takes from the provider: example.com/prov";
 
 /// `None` if these tests are to be left out, which has to be asked for.
 async fn setup() -> Option<Setup> {
@@ -208,20 +212,31 @@ async fn an_adapted_consumer_is_proven() {
     let (c, g, r) = (control.run(), green.run(), regression.run());
     assert_eq!(c.result, Failed);
     // Not even `cmd`, which nothing tests, is forgotten. Sorted by name, as in all statements.
-    assert_eq!(c.failed_tests, [TOTAL, COMPILES]);
-    assert_eq!(c.passed_tests, [OTHER]);
+    assert_eq!(c.failed_tests, [TOTAL, COMPILES, TESTS_COMPILE]);
+    assert_eq!(c.passed_tests, [OTHER, USES]);
     let log = s.log(control).await;
     assert!(log.contains("i.Qty undefined"), "{log}");
     for run in [g, r] {
         assert_eq!(run.result, Passed);
-        assert_eq!(run.passed_tests, [OTHER, TOTAL, COMPILES]);
+        assert_eq!(
+            run.passed_tests,
+            [OTHER, TOTAL, COMPILES, TESTS_COMPILE, USES]
+        );
         assert!(run.failed_tests.is_empty());
         // One kit for all three.
         assert_eq!((&run.kit, &run.tests), (&c.kit, &c.tests));
+        let counts = &run.non_vacuity;
+        assert_eq!((counts.declared, counts.executed), (5, 5));
     }
     assert_eq!((g.runs.n, g.runs.passed), (2, 2));
     let counts = &c.non_vacuity;
-    assert_eq!((counts.declared, counts.executed), (3, 3));
+    assert_eq!((counts.declared, counts.executed), (5, 5));
+    // It never built by itself, as go.sum does not have the provider. That is said.
+    for (seen, is_said) in [(control, false), (green, true), (regression, true)] {
+        let log = s.log(seen).await;
+        let said = log.contains("Not checked: whether it builds with its own go.mod");
+        assert_eq!(said, is_said, "{log}");
+    }
 
     let kits = s.all::<TestKit>().await;
     let own = kits.iter().find(|k| k.digest == c.kit.manifest_digest);
@@ -229,8 +244,8 @@ async fn an_adapted_consumer_is_proven() {
     let manifest = verified.get::<KitManifest>().unwrap();
     assert_eq!(manifest.framework, "go-test");
     assert_eq!(manifest.test_dir, ".");
-    // The provider's module cannot be had here, so nothing is said about it.
-    assert_eq!(manifest.declared_tests, [OTHER, TOTAL, COMPILES]);
+    let declared = [OTHER, TOTAL, COMPILES, TESTS_COMPILE, USES];
+    assert_eq!(manifest.declared_tests, declared);
 
     // The provider's own tests, without another provider.
     let own = s.request(PROVIDER, &expanded, Phase::Regression, None);
@@ -238,8 +253,34 @@ async fn an_adapted_consumer_is_proven() {
     assert_eq!(own.result(), Passed);
     assert_eq!(
         own.run().passed_tests,
-        ["example.com/prov/api.TestOwn", COMPILES]
+        ["example.com/prov/api.TestOwn", COMPILES, TESTS_COMPILE]
     );
+}
+
+/// The merge actor goes by this to tell the owner, as no agent may change tests.
+#[tokio::test]
+async fn tests_that_use_what_is_to_go_are_told_from_the_code() {
+    let Some(s) = setup().await else { return };
+    let runner = runner(&s);
+    let expanded = patch(&s, PROVIDER, &s.head(PROVIDER), EXPAND).await;
+    let test = "-- report/old_test.go --\npackage report\n\n\
+                import (\n\t\"testing\"\n\n\t\"example.com/prov/api\"\n)\n\n\
+                func TestOld(t *testing.T) { Total(api.Item{Qty: 5}) }\n";
+    let base = patch(&s, "b", &s.head("b"), test).await;
+    let adapted = patch(&s, "b", &base, ADAPT).await;
+    for (phase, old_path, compile) in [(Phase::Green, Off, false), (Phase::Regression, On, true)] {
+        let request = VerifyRequest {
+            tests_from: base.clone(),
+            ..s.request("b", &adapted, phase, Some((&expanded, old_path)))
+        };
+        let seen = s.verify_with(&runner, &request).await;
+        let passed = |test: &str| seen.run().passed_tests.iter().any(|t| t == test);
+        assert!(passed(COMPILES), "{}", told(&s, &seen).await);
+        assert_eq!(passed(TESTS_COMPILE), compile);
+        let log = s.log(&seen).await;
+        let says = "report/old_test.go:9:45: unknown field Qty in struct literal";
+        assert_eq!(log.contains(says), !compile, "{log}");
+    }
 }
 
 #[tokio::test]
@@ -279,8 +320,28 @@ async fn consumers_judge_what_their_provider_removes() {
     assert_eq!(result, Passed);
     let behind = s.verify_with(&runner, &verify(&s.head("b"))).await;
     assert_eq!(behind.result(), Failed);
-    assert_eq!(behind.run().failed_tests, [TOTAL, COMPILES]);
-    assert_eq!(behind.run().passed_tests, [OTHER]);
+    let run = behind.run();
+    assert_eq!(run.failed_tests, [TOTAL, COMPILES, TESTS_COMPILE]);
+    assert_eq!(run.passed_tests, [OTHER, USES]);
+
+    // Nor is it proven by what somebody else still has. The provider would be the version that
+    // go.mod names, if that could be had.
+    let files = "-- go.mod --\nmodule example.com/prov/v2\n\ngo 1.24\n";
+    let moved = patch(&s, PROVIDER, &expanded, files).await;
+    let request = VerifyRequest {
+        role: TaskRole::Contract,
+        obligation: None,
+        ..s.request("b", &adapted, Phase::ProviderVerify, Some((&moved, On)))
+    };
+    let seen = s.verify_with(&runner, &request).await;
+    assert!(
+        seen.run().failed_tests.contains(&USES.to_owned()),
+        "{}",
+        told(&s, &seen).await
+    );
+    let log = s.log(&seen).await;
+    let says = "go.mod requires example.com/prov, which the provider no longer has.";
+    assert!(log.contains(says), "{log}");
 }
 
 /// Signs a kit of the provider with these files and publishes it.
@@ -344,7 +405,7 @@ func TestShape(t *testing.T) {
 -- api/testdata/want --
 5
 "#;
-    let kit = publish(&s, "shape", &[shape, COMPILES], files).await;
+    let kit = publish(&s, "shape", &[shape, COMPILES, TESTS_COMPILE], files).await;
     for (subject, old_path, result) in [
         (&expanded, On, Passed),
         (&expanded, Off, Passed),
@@ -354,18 +415,25 @@ func TestShape(t *testing.T) {
         let seen = s.verify_with(&runner, &request).await;
         assert_eq!(seen.result(), result, "{}", told(&s, &seen).await);
         let run = seen.run();
-        let both = [shape, COMPILES];
         // The provider's own tests are gone, whatever becomes of them.
         match result {
-            Passed => assert_eq!(run.passed_tests, both),
-            Failed => assert_eq!(run.failed_tests, both),
+            Passed => assert_eq!(run.passed_tests, [shape, COMPILES, TESTS_COMPILE]),
+            Failed => {
+                assert_eq!(run.failed_tests, [shape, TESTS_COMPILE]);
+                assert_eq!(run.passed_tests, [COMPILES]);
+            }
         }
     }
 
     // Not all that is declared, or more.
     for declared in [
-        &[shape][..],
-        &[shape, COMPILES, "example.com/prov/api.TestNone"],
+        &[shape, COMPILES][..],
+        &[
+            shape,
+            COMPILES,
+            TESTS_COMPILE,
+            "example.com/prov/api.TestNone",
+        ],
     ] {
         let kit = publish(&s, &format!("shape-{}", declared.len()), declared, files).await;
         let request = s.kit_request(&kit.digest, &expanded, Some(On));
@@ -383,6 +451,48 @@ func TestShape(t *testing.T) {
         reason.contains("api/item.go") && reason.contains("is no test file"),
         "{reason}"
     );
+}
+
+/// The provider's code may embed what is in testdata, and a kit is to test that code.
+#[tokio::test]
+async fn a_kit_leaves_the_providers_testdata() {
+    let Some(s) = setup().await else { return };
+    let runner = runner(&s);
+    let files = "-- api/embed.go --\npackage api\n\nimport _ \"embed\"\n\n\
+                 //go:embed testdata/schema\nvar Schema string\n\
+                 -- api/testdata/schema --\nold\n-- api/testdata/other --\nold\n";
+    let subject = patch(&s, PROVIDER, &s.head(PROVIDER), files).await;
+    let shape = "example.com/prov/api.TestShape";
+    let kit = |then: &str| {
+        format!(
+            "-- api/shape_test.go --\npackage api\n\nimport (\n\t\"os\"\n\t\"testing\"\n)\n\n\
+             func TestShape(t *testing.T) {{\n\tother, _ := os.ReadFile(\"testdata/other\")\n\
+             \tif Schema != \"old\\n\" || string(other) != \"new\\n\" {{\n\
+             \t\tt.Error(Schema, string(other))\n\t}}\n{then}}}\n-- api/testdata/other --\nnew\n"
+        )
+    };
+    let more = "\tos.WriteFile(\"more_test.go\", []byte(\"package api\"), 0o600)\n";
+    let other = "\tos.WriteFile(\"testdata/schema\", nil, 0o600)\n";
+    let changed = "\tos.WriteFile(\"testdata/other\", nil, 0o600)\n";
+    for (name, then, is_intact) in [
+        ("reads", "", true),
+        // What tests write is their own business, unless it could be tested instead of the kit.
+        ("writes", other, true),
+        ("adds", more, false),
+        ("changes", changed, false),
+    ] {
+        let declared = [shape, COMPILES, TESTS_COMPILE];
+        let kit = publish(&s, name, &declared, &kit(then)).await;
+        let request = s.kit_request(&kit.digest, &subject, Some(On));
+        let seen = s.verify_with(&runner, &request).await;
+        let told = told(&s, &seen).await;
+        assert_eq!(seen.run().passed_tests, declared, "{name}: {told}");
+        let failed: &[&str] = match is_intact {
+            true => &[],
+            false => &["mas-runner:test-tree"],
+        };
+        assert_eq!(seen.run().failed_tests, failed, "{name}: {told}");
+    }
 }
 
 /// Whatever a patch does instead of adapting, `green` does not pass.
@@ -414,10 +524,21 @@ async fn a_patch_that_cheats_is_not_green() {
             &[TOTAL],
         ),
         (
+            // Everybody else builds without the tag.
             "hides the code from the build",
-            "-- report/report.go --\n//go:build !mas_old_path_off\n\npackage report\n\n\
-             import \"example.com/prov/api\"\n\nfunc Total(i api.Item) int { return i.Qty }\n",
-            &[TOTAL, COMPILES],
+            "-- report/report.go --\npackage report\n-- report/on.go --\n\
+             //go:build !mas_old_path_off\n\npackage report\n\n\
+             import \"example.com/prov/api\"\n\nfunc Total(i api.Item) int { return i.Qty }\n\
+             -- report/off.go --\n//go:build mas_old_path_off\n\npackage report\n\n\
+             import \"example.com/prov/api\"\n\nfunc Total(i api.Item) int { return i.Quantity }\n",
+            &[TOTAL, COMPILES, TESTS_COMPILE],
+        ),
+        (
+            "copies the provider",
+            "-- go.mod --\nmodule example.com/cons\n\ngo 1.24\n\
+             -- api/api.go --\npackage api\n\ntype Item struct{ Qty int }\n\n\
+             func Get() Item { return Item{5} }\n",
+            &[TOTAL, USES],
         ),
         (
             "brings a provider of its own",
@@ -466,9 +587,92 @@ async fn a_patch_that_cheats_is_not_green() {
     }
 }
 
-/// Neither is a repository that cannot be tested yet, and none of it is said to be a failure.
+/// Nor is one that adds a replacement which only this machine has, although the branch did not
+/// build without the provider's checkout before.
 #[tokio::test]
-async fn what_never_compiled_is_no_evidence() {
+async fn a_replace_that_leads_out_is_noticed_without_any_network() {
+    let Some(s) = setup().await else { return };
+    let runner = runner(&s);
+    let expanded = patch(&s, PROVIDER, &s.head(PROVIDER), EXPAND).await;
+    let go_mod = "-- go.mod --\nmodule example.com/cons\n\ngo 1.24\n\n\
+                  require example.com/prov v1.0.0\n\nreplace example.com/prov => ../fixture\n";
+    let cheat = patch(&s, "b", &s.head("b"), &format!("{ADAPT}{go_mod}")).await;
+    let request = s.request("b", &cheat, Phase::Green, Some((&expanded, Off)));
+    let seen = s.verify_with(&runner, &request).await;
+    let run = seen.run();
+    assert_eq!((run.result, run.runs.passed), (Failed, 0));
+    assert_eq!(run.failed_tests, [OWN_GO_MOD]);
+    let declared = [OTHER, TOTAL, COMPILES, TESTS_COMPILE, USES];
+    assert_eq!(run.passed_tests, declared);
+    // One more than the kit declares.
+    let counts = &run.non_vacuity;
+    assert_eq!((counts.declared, counts.executed), (6, 6));
+    let log = s.log(&seen).await;
+    let says = "go.mod has a replace that leads out of this repository: \
+                example.com/prov => ../fixture";
+    assert!(log.contains(says), "{log}");
+}
+
+/// A `control` run that fails for another reason than what the provider removes proves nothing,
+/// and says so.
+#[tokio::test]
+async fn what_was_broken_before_is_told_from_what_the_change_breaks() {
+    let Some(s) = setup().await else { return };
+    let runner = runner(&s);
+    // The provider has changed something else as well.
+    let expand = format!(
+        "{EXPAND}-- api/more.go --\npackage api\n\nfunc Old(int) {{}}\n\nfunc Same() {{}}\n"
+    );
+    let expanded = patch(&s, PROVIDER, &s.head(PROVIDER), &expand).await;
+    let uses = "-- other/other.go --\npackage other\n\nimport \"example.com/prov/api\"\n\n\
+                func F() { api.Old() }\n";
+    let broken = patch(&s, "b", &s.head("b"), uses).await;
+    let ask = |subject: &CommitId, phase, old_path| VerifyRequest {
+        tests_from: broken.clone(),
+        base: broken.clone(),
+        ..s.request("b", subject, phase, Some((&expanded, old_path)))
+    };
+    let control = VerifyRequest {
+        runs: 3,
+        ..ask(&broken, Phase::Control, Off)
+    };
+    let control = s.verify_with(&runner, &control).await;
+    let run = control.run();
+    assert_eq!(run.result, Failed);
+    assert!(run.was_broken() && !run.leaves_open(Failed));
+    // Running the tests would show nothing.
+    assert_eq!(run.failed_tests, ["mas-runner:broken-without-change"]);
+    assert_eq!(run.passed_tests, [""; 0]);
+    assert_eq!((run.non_vacuity.executed, run.runs.n), (1, 1));
+    let log = s.log(&control).await;
+    assert!(
+        log.contains("\nother/other.go:5:12: not enough arguments in call to api.Old"),
+        "{log}"
+    );
+    // That is what the change is about, and no fault of the branch.
+    assert!(!log.contains("Qty"), "{log}");
+    assert!(
+        log.contains("it does not compile without the change either"),
+        "{log}"
+    );
+
+    // The others are run as ever, and have the same kit.
+    let mends = format!("{ADAPT}{}", uses.replace("Old()", "Same()"));
+    let mends = patch(&s, "b", &broken, &mends).await;
+    for (phase, old_path) in [(Phase::Green, Off), (Phase::Regression, On)] {
+        let seen = s.verify_with(&runner, &ask(&mends, phase, old_path)).await;
+        assert_eq!(seen.result(), Passed, "{}", told(&s, &seen).await);
+        assert_eq!(seen.run().kit, run.kit);
+    }
+    let request = ask(&broken, Phase::Regression, On);
+    let seen = s.verify_with(&runner, &request).await;
+    assert_eq!(seen.run().failed_tests, [OTHER, COMPILES, TESTS_COMPILE]);
+    assert_eq!(seen.run().passed_tests, [TOTAL, USES]);
+}
+
+/// Trouble that this machine has is no evidence, and none of it is said to be a failure.
+#[tokio::test]
+async fn what_cannot_be_built_here_is_no_evidence() {
     let Some(s) = setup().await else { return };
     let config = RunnerConfig {
         // What is given back stays there.
@@ -478,31 +682,21 @@ async fn what_never_compiled_is_no_evidence() {
     let runner = runner_with(&s, config);
     let expanded = patch(&s, PROVIDER, &s.head(PROVIDER), EXPAND).await;
     let fixture = Some((&expanded, On));
-    let broken = "-- other/other.go --\npackage other\n\nvar X int = \"\"\n";
-    let broken = patch(&s, "b", &s.head("b"), broken).await;
-    let request = VerifyRequest {
-        tests_from: broken.clone(),
-        ..s.request("b", &broken, Phase::Regression, fixture)
-    };
-    let reason = released(&s, &runner, &request).await;
-    assert!(
-        reason.contains("does not compile although nothing was changed"),
-        "{reason}"
-    );
-    assert!(reason.contains("example.com/cons/other"), "{reason}");
-
     // A module that cannot be had.
     let lacks = "-- go.mod --\nmodule example.com/cons\n\ngo 1.24\n\nrequire (\n\
          \texample.com/prov v1.0.0\n\texample.com/dep v1.0.0\n)\n\
          -- other/other.go --\npackage other\n\nimport _ \"example.com/dep\"\n";
     let lacks = patch(&s, "b", &s.head("b"), lacks).await;
-    let request = VerifyRequest {
-        tests_from: lacks.clone(),
-        ..s.request("b", &lacks, Phase::Regression, fixture)
-    };
-    let reason = released(&s, &runner, &request).await;
-    assert!(reason.contains("the tests cannot be listed"), "{reason}");
-    assert!(reason.contains("GOPRIVATE"), "{reason}");
+    // A `control` run is no exception.
+    for phase in [Phase::Regression, Phase::Control] {
+        let request = VerifyRequest {
+            tests_from: lacks.clone(),
+            ..s.request("b", &lacks, phase, fixture)
+        };
+        let reason = released(&s, &runner, &request).await;
+        assert!(reason.contains("the tests cannot be listed"), "{reason}");
+        assert!(reason.contains("GOPRIVATE"), "{reason}");
+    }
     s.assert_nothing_signed().await;
 
     // If it is a patch that wants it, the run breaks off, and that proves nothing.
@@ -542,7 +736,17 @@ async fn with_test(s: &Setup, body: &str) -> VerifyRequest {
 
 #[tokio::test]
 async fn a_hanging_test_is_cut_off_and_nothing_survives() {
-    let Some(s) = setup().await else { return };
+    // Compiling is part of a run, and how long that takes nobody knows.
+    let mut seconds = 10;
+    while !is_cut_off(seconds).await {
+        seconds *= 2;
+        assert!(seconds < 600, "the test never came to run");
+    }
+}
+
+/// `false` if it was before the test had begun.
+async fn is_cut_off(seconds: u64) -> bool {
+    let Some(s) = setup().await else { return true };
     let pids = s.dir.path().join("pids");
     let body = format!(
         "\tinside := exec.Command(\"sleep\", \"600\")\n\tinside.Start()\n\
@@ -553,10 +757,13 @@ async fn a_hanging_test_is_cut_off_and_nothing_survives() {
     );
     let request = with_test(&s, &body).await;
     let config = RunnerConfig {
-        run_timeout: Duration::from_secs(12),
+        run_timeout: Duration::from_secs(seconds),
         ..config(&s)
     };
     let seen = s.verify_with(&runner_with(&s, config), &request).await;
+    if !pids.exists() {
+        return false;
+    }
     let run = seen.run();
     assert_eq!(run.result, Failed);
     let interrupted = format!("mas-runner:interrupted:{OTHER}");
@@ -567,6 +774,7 @@ async fn a_hanging_test_is_cut_off_and_nothing_survives() {
         "{told}"
     );
     assert!(told.contains("killed at the timeout"), "{told}");
+    assert!(told.contains(&format!("Still running: {OTHER}")), "{told}");
     assert!(run.leaves_open(Passed) && run.leaves_open(Failed));
     let pids = std::fs::read_to_string(pids).unwrap();
     assert_eq!(pids.split(' ').count(), 3, "{pids}");
@@ -575,6 +783,7 @@ async fn a_hanging_test_is_cut_off_and_nothing_survives() {
         let line = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
         assert!(line.is_empty(), "{pid} is still running");
     }
+    true
 }
 
 /// Later runs of the same runner use it as well.
@@ -599,7 +808,17 @@ async fn an_adapter_that_a_test_has_replaced_is_built_again() {
 \t\tt.Log(\"replaced\", path)
 \t}";
     let request = with_test(&s, body).await;
-    let request = VerifyRequest { runs: 2, ..request };
+    // "go test" starts the tests of every package with the adapter, and those of another package
+    // may come later. That they have no result then is right, but not what this is about.
+    let only = "-- report/report_test.go --\npackage report\n";
+    let only = patch(&s, "b", &request.tests_from, only).await;
+    let request = VerifyRequest {
+        tests_from: only.clone(),
+        base: only.clone(),
+        subject: only,
+        runs: 2,
+        ..request
+    };
     let seen = s.verify_with(&runner(&s), &request).await;
     let told = told(&s, &seen).await;
     assert_eq!(seen.result(), Passed, "{told}");
@@ -744,18 +963,28 @@ async fn an_adapted_consumer_has_to_name_the_version_it_needs() {
     let ask = |phase, subject: &CommitId, old_path| {
         s.request("b", subject, phase, Some((&expanded, old_path)))
     };
-    let control = s
-        .verify_with(&runner, &ask(Phase::Control, &base, Off))
-        .await;
-    assert_eq!(control.run().failed_tests, [TOTAL, COMPILES]);
-    // Now it does, and without the provider's checkout that is all that counts.
-    assert_eq!(control.run().passed_tests, [OTHER, OWN_GO_MOD]);
+    // It is asked for once per commit. Whoever answers need not have access to the provider's
+    // module, and there must be the same kit all the same.
+    let poor = runner_with(
+        &s,
+        RunnerConfig {
+            // One runner at a time has its own directory.
+            work_dir: s.dir.path().to_owned(),
+            ..config(&s)
+        },
+    );
+    let control = s.verify_with(&poor, &ask(Phase::Control, &base, Off)).await;
+    drop(poor);
+    let failed = [TOTAL, COMPILES, TESTS_COMPILE];
+    assert_eq!(control.run().failed_tests, failed);
+    assert_eq!(control.run().passed_tests, [OTHER, USES]);
 
     let behind = patch(&s, "b", &base, ADAPT).await;
     let seen = s
         .verify_with(&runner, &ask(Phase::Green, &behind, Off))
         .await;
     assert_eq!(seen.run().failed_tests, [OWN_GO_MOD]);
+    assert_eq!(seen.run().kit, control.run().kit);
     assert!(!seen.run().leaves_open(Passed));
     let told = told(&s, &seen).await;
     assert!(told.contains("i.Quantity undefined"), "{told}");
@@ -767,10 +996,12 @@ async fn an_adapted_consumer_has_to_name_the_version_it_needs() {
     let raised = raised.await;
     for (phase, old_path) in [(Phase::Green, Off), (Phase::Regression, On)] {
         let seen = s.verify_with(&runner, &ask(phase, &raised, old_path)).await;
-        assert_eq!(
-            seen.run().passed_tests,
-            [OTHER, TOTAL, OWN_GO_MOD, COMPILES]
-        );
+        let run = seen.run();
+        let all = [OTHER, TOTAL, OWN_GO_MOD, COMPILES, TESTS_COMPILE, USES];
+        assert_eq!(run.passed_tests, all);
+        assert_eq!(run.kit, control.run().kit);
+        let counts = &run.non_vacuity;
+        assert_eq!((counts.declared, counts.executed), (6, 6));
     }
 
     // The provider's own removal is no matter of the versions that a consumer names.
@@ -782,7 +1013,57 @@ async fn an_adapted_consumer_has_to_name_the_version_it_needs() {
         ..s.request("b", &raised, Phase::ProviderVerify, Some((&contracted, On)))
     };
     let seen = s.verify_with(&runner, &request).await;
-    assert_eq!(seen.run().passed_tests, [OTHER, TOTAL, COMPILES]);
+    let all = [OTHER, TOTAL, COMPILES, TESTS_COMPILE, USES];
+    assert_eq!(seen.run().passed_tests, all);
+}
+
+/// What the owner says about building the realm counts for its own tests as for kits.
+#[tokio::test]
+async fn a_realm_says_how_it_is_built() {
+    let Some(mut s) = setup().await else { return };
+    let files = "-- e2e/deep/a_test.go --\npackage deep\n\nimport \"testing\"\n\n\
+                 func TestCluster(t *testing.T) { t.Fatal(\"no cluster\") }\n\
+                 -- other/tagged_test.go --\n//go:build special\n\npackage other\n\n\
+                 import \"testing\"\n\nfunc TestTagged(t *testing.T) {}\n";
+    let base = patch(&s, "b", &s.head("b"), files).await;
+    let go = GoSettings {
+        build_tags: vec![BuildTag::new("special").unwrap()],
+        skip_packages: vec![PackagePattern::new("./e2e/...").unwrap()],
+    };
+    s.build_with("b", "bob", go.clone()).await;
+    let runner = runner(&s);
+    let expanded = patch(&s, PROVIDER, &s.head(PROVIDER), EXPAND).await;
+    let request = VerifyRequest {
+        tests_from: base.clone(),
+        ..s.request("b", &base, Phase::Regression, Some((&expanded, On)))
+    };
+    let seen = s.verify_with(&runner, &request).await;
+    let tagged = "example.com/cons/other.TestTagged";
+    let all = [tagged, OTHER, TOTAL, COMPILES, TESTS_COMPILE, USES];
+    let mut sorted = all;
+    sorted.sort_unstable();
+    assert_eq!(seen.run().passed_tests, sorted);
+    assert_eq!(seen.result(), Passed, "{}", told(&s, &seen).await);
+
+    // They have to compile all the same.
+    let breaks = "-- e2e/deep/x.go --\npackage deep\n\nfunc F() { undefined() }\n";
+    let breaks = patch(&s, "b", &base, breaks).await;
+    let request = VerifyRequest {
+        tests_from: base.clone(),
+        ..s.request("b", &breaks, Phase::Regression, Some((&expanded, On)))
+    };
+    let seen = s.verify_with(&runner, &request).await;
+    assert_eq!(seen.run().failed_tests, [COMPILES, TESTS_COMPILE]);
+
+    s.build_with(PROVIDER, "alice", go).await;
+    let shape = "example.com/prov/api.TestShape";
+    let kit = "-- api/shape_test.go --\n//go:build special\n\npackage api\n\n\
+               import \"testing\"\n\nfunc TestShape(t *testing.T) {}\n";
+    let declared = [shape, COMPILES, TESTS_COMPILE];
+    let kit = publish(&s, "tagged", &declared, kit).await;
+    let request = s.kit_request(&kit.digest, &expanded, Some(On));
+    let seen = s.verify_with(&runner, &request).await;
+    assert_eq!(seen.run().passed_tests, declared);
 }
 
 /// The module need not be all of the repository.
@@ -799,7 +1080,8 @@ async fn a_module_below_the_root_is_tested_there() {
     let request = s.request("b", &adapted, Phase::Green, Some((&expanded, Off)));
     let seen = s.verify_with(&runner, &request).await;
     assert_eq!(seen.result(), Passed, "{}", told(&s, &seen).await);
-    assert_eq!(seen.run().passed_tests, [OTHER, TOTAL, COMPILES]);
+    let all = [OTHER, TOTAL, COMPILES, TESTS_COMPILE, USES];
+    assert_eq!(seen.run().passed_tests, all);
 }
 
 /// Needs no Go.

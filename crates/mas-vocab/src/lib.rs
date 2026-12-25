@@ -14,8 +14,9 @@
 //!   [`written_by_owner`] and [`written_by_merge_actor`] say which of the tuples it lets
 //!   through count.
 //! - [`BlobStore`] holds what is too large for a tuple.
-//! - [`TestFiles`] says which files of a repository are its tests. [`tree_digest`],
-//!   [`pack_dir`] and [`unpack_archive`] turn them into digests and archives and back.
+//! - [`TestFiles`] says which files of a repository are its tests, and puts a kit in their
+//!   place. [`tree_digest`], [`pack_dir`] and [`unpack_archive`] turn them into digests and
+//!   archives and back.
 //! - [`Git`] wraps the system git binary.
 //! - [`one_line`] and [`block`] make text from the space safe to print.
 //!
@@ -51,14 +52,14 @@ pub use blob::{BlobError, BlobStore, FsBlobStore, MemBlobStore};
 pub use field::{Field, FieldArg, FieldReader};
 pub use git::{Advance, Candidate, Git, GitError, WorkspaceDiff, CANDIDATE_REF_PREFIX};
 pub use ident::{
-    check_name, obligation_key, task_key, BranchName, CommitId, IdentError, KitSelector, RelPath,
-    RepoDir, RepoUrl, FIRST_ROUND, NONE, PRE_EXISTING,
+    check_name, obligation_key, task_key, BranchName, BuildTag, CommitId, IdentError, KitSelector,
+    PackagePattern, RelPath, RepoDir, RepoUrl, FIRST_ROUND, NONE, OLD_PATH_OFF_TAG, PRE_EXISTING,
 };
 pub use kind::{
     out_kind, out_kind_with, rd_kind, scan_kind, scan_pages, transition, Kind, Malformed,
     SignedKind, StepExt, TemplateOf, Typed, TypedSnapshot, VocabError, DEFAULT_SPACE,
 };
 pub use rules::{roles, standard_rules};
-pub use test_files::{Framework, TestFiles};
+pub use test_files::{Framework, KitFiles, TestFiles};
 pub use text::{block, one_line};
 pub use tree::{pack_dir, tree_digest, unpack_archive, TreeError};

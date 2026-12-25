@@ -691,6 +691,52 @@ fn green_must_pass_the_tests_that_failed_in_control() {
     assert!(with_control_and_green(vec![control()], vec![e, green()]).satisfied);
 }
 
+/// What did not compile before the change either proves nothing, whatever a policy tolerates.
+#[test]
+fn a_realm_that_was_broken_anyway_is_no_control() {
+    let mut p = policy();
+    p.non_vacuity.require_declared_equals_executed = false;
+    let mut broken = control();
+    broken.failed_tests.push(TestExecution::BROKEN.into());
+    broken.non_vacuity.executed += 1;
+    assert!(broken.was_broken() && !broken.was_cut_short());
+    let evidence = [
+        verified("B", "base", broken.clone()),
+        verified("B", "cand", green()),
+        verified("B", "cand", regression()),
+    ];
+    let eval = evaluate(&p, &context(), &evidence);
+    assert!(!eval.satisfied);
+    assert_eq!(
+        reasons(&eval, 0),
+        [Reason::FailingTestsNotPassed {
+            green: evidence[1].digest().clone(),
+            tests: vec![TestExecution::BROKEN.into()]
+        }]
+    );
+
+    // Nor is there any use in asking again, even if it was cut short as well.
+    assert!(!broken.leaves_open(TestResult::Failed));
+    broken.failed_tests.push(TestExecution::TIMED_OUT.into());
+    assert!(!broken.leaves_open(TestResult::Failed) && !broken.leaves_open(TestResult::Passed));
+}
+
+/// The runner may check more than the kit has, where only the change is judged.
+#[test]
+fn a_green_run_may_have_a_test_that_the_control_did_not() {
+    let mut more = green();
+    more.passed_tests.push("builds by itself".into());
+    more.non_vacuity.declared += 1;
+    more.non_vacuity.executed += 1;
+    let eval = with_control_and_green(vec![control()], vec![more.clone()]);
+    assert!(eval.satisfied, "{}", eval.explain());
+
+    more.failed_tests.push(more.passed_tests.pop().unwrap());
+    more.result = TestResult::Failed;
+    more.runs.passed = 0;
+    assert!(!with_control_and_green(vec![control()], vec![more]).satisfied);
+}
+
 /// With a threshold above one, every run that counts must take part in the proof.
 #[test]
 fn control_and_green_are_paired_for_every_counted_signer() {

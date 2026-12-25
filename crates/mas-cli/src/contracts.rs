@@ -1,5 +1,6 @@
 //! Drafting the change of a contract from a file with its new version.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
@@ -10,9 +11,12 @@ use mas_trust::{
     TestResult,
 };
 use mas_vocab::kinds::{
-    Change, ChangeRequire, ContextDoc, Dependency, Lineage, OpenTo, Task, TaskBrief,
+    Change, ChangeRequire, ContextDoc, Dependency, Lineage, OpenTo, Realm, Task, TaskBrief,
 };
-use mas_vocab::{rd_kind, scan_pages, Framework, Git, Kind, RelPath, TestFiles, FIRST_ROUND};
+use mas_vocab::{
+    rd_kind, realm_by_owner, scan_pages, Dependencies, Framework, Git, Kind, RelPath, TestFiles,
+    FIRST_ROUND,
+};
 
 use crate::kits::{self, KitRole};
 use crate::moves::OwnRealm;
@@ -224,6 +228,22 @@ pub async fn draft(p: &Participant, draft: &Draft) -> Result<(Proposal, Vec<Stri
         fixture: None,
     };
     Ok((Proposal { change, task }, warnings))
+}
+
+/// The realms in Go that depend on a contract, by name. A test in one of them that names what a
+/// change takes away does not compile any more then, and no agent may touch it.
+pub async fn consumers_in_go(p: &Participant, contract: &str) -> Result<Vec<String>> {
+    let name = &p.profile.space;
+    let verifier = p.require_verifier().await?;
+    let known = Dependencies::read(p.space(), name, &verifier, Some(contract)).await?;
+    let all = scan_pages(p.space(), &Realm::template_in(name), PAGE).await?;
+    let is_in_go = |realm: &str| {
+        realm_by_owner(&verifier, &all.items, realm)
+            .is_some_and(|r| Framework::named(&r.framework) == Some(Framework::GoTest))
+    };
+    let consumers = known.in_force.iter().map(|d| d.realm.clone());
+    let consumers: BTreeSet<String> = consumers.filter(|realm| is_in_go(realm)).collect();
+    Ok(consumers.into_iter().collect())
 }
 
 /// The caller's realm that provides the contract.

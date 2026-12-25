@@ -136,6 +136,10 @@ tuning! {
         work_dir: PathBuf,
         /// The go command, for realms with tests in Go. A bare name is looked up in `PATH`.
         go: PathBuf,
+        /// Variables for the tests that the agent runs, and for the agent, such as
+        /// `KUBEBUILDER_ASSETS`: the tests get nothing else of the worker's environment. Nothing
+        /// secret belongs here.
+        test_env: BTreeMap<String, String>,
     }
 }
 
@@ -162,8 +166,9 @@ tuning! {
         go: PathBuf,
         /// Variables for downloading Go modules, such as `GOPRIVATE` and `GOPROXY`. Tests do
         /// not get them. No place for a password or a token, not even within the address of a
-        /// proxy: those belong into `~/.netrc`, which Go reads itself, as does git, or, for a
-        /// repository that is reached by ssh, to the ssh agent.
+        /// proxy: those belong into `~/.netrc`, which Go reads itself, as does git, or to the ssh
+        /// agent. Go asks git for https addresses only, so for a host that is reached by ssh
+        /// `~/.gitconfig` has to have `[url "ssh://git@HOST/"] insteadOf = https://HOST/`.
         go_env: BTreeMap<String, String>,
         /// Variables for the tests, such as `KUBEBUILDER_ASSETS`. The code of every patch can
         /// read them, so nothing secret belongs here either.
@@ -212,7 +217,39 @@ pub(crate) fn without_values(message: &str) -> String {
     shown
 }
 
+/// The line of `~/.gitconfig` that has git reach a host by ssh for whoever knows its https
+/// address, as Go does.
+pub(crate) const INSTEAD_OF: &str = "[url \"ssh://git@HOST/\"] insteadOf = https://HOST/";
+
+/// Variables that would have no effect where Go's tests are run, and what does.
+const WITHOUT_EFFECT: [(&str, &str); 2] = [
+    (
+        "GOFLAGS",
+        "build tags are set for a realm, so that everybody uses the same: go = { build_tags = \
+         [\"NAME\"] } under [[realms]] in the manifest",
+    ),
+    (
+        "GOTOOLCHAIN",
+        "no other version of Go is downloaded, so install one that is new enough for all \
+         repositories",
+    ),
+];
+
 impl Profile {
+    /// What is set where it would change nothing.
+    fn without_effect(&self) -> Option<String> {
+        let tables = [
+            ("[runner] go_env", &self.runner.go_env),
+            ("[runner] test_env", &self.runner.test_env),
+            ("[worker] test_env", &self.worker.test_env),
+        ];
+        tables.into_iter().find_map(|(table, set)| {
+            let set = set.as_ref()?;
+            let (name, instead) = WITHOUT_EFFECT.iter().find(|(n, _)| set.contains_key(*n))?;
+            Some(format!("{table} must not have {name}: {instead}"))
+        })
+    }
+
     /// Reads a profile. Refuses a file that others may read, since it holds a token. A
     /// relative key path is relative to the profile's directory. Error messages do not
     /// repeat values from the file.
@@ -231,6 +268,9 @@ impl Profile {
                 without_values(e.message())
             ))
         })?;
+        if let Some(why) = profile.without_effect() {
+            return Err(Error::new(format!("{}: {why}", path.display())));
+        }
         if let Some(dir) = path.parent() {
             profile.key = profile.key.map(|key| dir.join(key));
         }
@@ -268,6 +308,7 @@ mod tests {
             realms: vec!["b".into()],
             worker: WorkerTuning {
                 lease: Some(Span(Duration::from_secs(5))),
+                test_env: Some(BTreeMap::from([("ASSETS".into(), "/opt".into())])),
                 ..Default::default()
             },
             runner: RunnerTuning {
@@ -307,6 +348,34 @@ mod tests {
             std::fs::set_permissions(&path, open).unwrap();
             let error = Profile::load(&path).unwrap_err().to_string();
             assert!(error.contains("chmod 600"), "{error}");
+        }
+    }
+
+    /// Nobody would notice that tests behind a build tag are not run after all.
+    #[test]
+    fn settings_without_effect_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let set = |name: &str| Some(BTreeMap::from([(name.to_owned(), "tok-secret".to_owned())]));
+        let mut profiles = vec![profile(); 4];
+        profiles[0].runner.go_env = set("GOFLAGS");
+        profiles[1].runner.test_env = set("GOFLAGS");
+        profiles[2].worker.test_env = set("GOFLAGS");
+        profiles[3].runner.go_env = set("GOTOOLCHAIN");
+        for (i, (profile, says)) in profiles
+            .iter()
+            .zip([
+                "[runner] go_env must not have GOFLAGS: build tags",
+                "[runner] test_env must not have GOFLAGS: build tags",
+                "[worker] test_env must not have GOFLAGS: build tags",
+                "[runner] go_env must not have GOTOOLCHAIN: no other version",
+            ])
+            .enumerate()
+        {
+            let path = dir.path().join(format!("{i}.toml"));
+            profile.save(&path).unwrap();
+            let error = Profile::load(&path).unwrap_err().to_string();
+            assert!(error.contains(says), "{error}");
+            assert!(!error.contains("tok-secret"), "{error}");
         }
     }
 

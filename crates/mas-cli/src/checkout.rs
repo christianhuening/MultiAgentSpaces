@@ -3,17 +3,16 @@
 use std::path::{Path, PathBuf};
 
 use mas_vocab::{BranchName, CommitId, Git, RepoUrl};
-use tempfile::TempDir;
 
-use crate::files::private_temp_dir;
+use crate::actors::WorkDir;
 use crate::{Error, Result};
 
 /// The files at the head of a branch, written out like for the runner, and refused where it
-/// refuses them. Removed when dropped.
+/// refuses them. Removed when dropped, and by the next actor or doctor if this is killed.
 pub(crate) struct Checkout {
     pub(crate) head: CommitId,
     root: PathBuf,
-    _scratch: TempDir,
+    _scratch: WorkDir,
 }
 
 impl Checkout {
@@ -21,7 +20,7 @@ impl Checkout {
         let git = Git::new();
         let head = git.branch_head(url, branch).await?;
         let head = head.ok_or_else(|| Error::new(format!("{url} has no branch {branch}")))?;
-        let scratch = private_temp_dir(None, "mas-checkout-")?;
+        let scratch = WorkDir::open(None, "checkout")?;
         let root = scratch.path().join("checkout");
         git.export_commit(url, &head, &root).await?;
         Ok(Checkout {

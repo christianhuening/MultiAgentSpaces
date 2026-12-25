@@ -5,7 +5,7 @@ mod common;
 use std::time::Duration;
 
 use common::{adapter, World};
-use mas_go::COMPILES;
+use mas_go::{COMPILES, NO_TIME_LEFT, TESTS_COMPILE};
 
 #[tokio::test]
 async fn every_test_has_the_outcome_that_go_gives_it() {
@@ -148,6 +148,7 @@ func TestA(t *testing.T) {}
     let report = world.run("on");
     assert!(report.done && report.success, "{report}");
     report.is(COMPILES, "passed");
+    report.is(TESTS_COMPILE, "passed");
     for (test, outcome) in [
         ("/plain.TestPass", "passed"),
         ("/plain.TestFail", "failed"),
@@ -195,6 +196,47 @@ func TestA(t *testing.T) {}
     ] {
         assert!(report.log.contains(said), "{said}\n{report}");
     }
+    for (test, why, not) in [
+        ("plain.TestFail", "the reason", "a part"),
+        ("plain.TestFailedPart", "a part", "the reason"),
+        ("panics.TestPanic", "panic: oh dear", "exit status"),
+        ("panics.TestAfter", "There was no result", "the reason"),
+        ("exits.TestAfter", "cannot go on", "oh dear"),
+        ("main1.TestA", "as the program did", "There was no result"),
+        ("init.TestA", "There was no result", "as the program did"),
+    ] {
+        let said = report.why(&format!("example.com/cons/{test}"));
+        assert!(said.contains(why) && !said.contains(not), "{test}: {said}");
+    }
+}
+
+/// What tests say is only told for people, and must not make the report too long for the runner.
+#[tokio::test]
+async fn failures_are_explained_up_to_a_limit() {
+    let Some(adapter) = adapter().await else {
+        return;
+    };
+    let mut files = "-- a_test.go --
+package cons
+
+import (
+	\"strings\"
+	\"testing\"
+)
+
+func fails(t *testing.T) { t.Error(\"begins\" + strings.Repeat(\"\\x01 \", 5000) + \"ends\") }
+"
+    .to_owned();
+    for test in 0..400 {
+        files += &format!("func Test{test}(t *testing.T) {{ fails(t) }}\n");
+    }
+    let report = World::alone(adapter, &files).run("on");
+    assert!(report.done, "{:?}", report.why);
+    assert_eq!(report.outcomes.len(), 402);
+    let said = report.why("example.com/cons.Test0");
+    assert!(said.contains("ends") && !said.contains("begins"), "{said}");
+    let told: usize = report.why.iter().map(|(_, text)| text.len()).sum();
+    assert!((900_000..=1 << 20).contains(&told), "{told}");
 }
 
 /// Being cut off says nothing about the tests, so it must not look as if they had failed.
@@ -245,7 +287,9 @@ func TestC(t *testing.T) {{}}
     for report in [killed, left, hangs] {
         let started = ["example.com/cons.TestA", "example.com/cons.TestB"];
         assert_eq!(report.started, started, "{report}");
-        assert!(report.outcomes.is_empty(), "{report}");
+        // That was known before.
+        assert_eq!(report.outcomes.len(), 1, "{report}");
+        report.is(COMPILES, "passed");
         assert!(report.log.contains("last words"), "{report}");
     }
 
@@ -259,7 +303,7 @@ func TestB2(t *testing.T) {
     .limit(Duration::from_secs(5))
     .run("on");
     report.is(".TestB", "failed");
-    assert!(report.timeout && report.outcomes.len() == 1, "{report}");
+    assert!(report.timeout && report.outcomes.len() == 2, "{report}");
 }
 
 #[tokio::test]
@@ -268,12 +312,143 @@ async fn a_module_without_tests_still_has_to_compile() {
         return;
     };
     let world = World::alone(adapter, "-- a.go --\npackage cons\n");
-    assert_eq!(world.listed(), [COMPILES]);
+    assert_eq!(world.listed(), [COMPILES, TESTS_COMPILE]);
     world.run("on").all("passed");
     // Nor is a module without packages one that compiles.
     let world = World::alone(adapter, "");
     world.list().broke_off("no packages");
     world.run("on").broke_off("no packages");
+}
+
+/// Go's own limit counts from the start of each package, and not before `m.Run`. So somebody else
+/// would end the tests first, and nobody would know which one hangs.
+#[tokio::test]
+async fn there_is_one_limit_for_everything() {
+    let Some(adapter) = adapter().await else {
+        return;
+    };
+    for seconds in [8, 16, 32, 64] {
+        let limit = Duration::from_secs(seconds);
+        let half = limit.as_millis() / 2;
+        let files = format!(
+            "-- late/a_test.go --
+package late
+
+import (
+	\"fmt\"
+	\"os\"
+	\"testing\"
+	\"time\"
+)
+
+func TestMain(m *testing.M) {{
+	time.Sleep({half} * time.Millisecond)
+	os.Exit(m.Run())
+}}
+func TestDone(t *testing.T)  {{ fmt.Println(\"is done\") }}
+func TestHangs(t *testing.T) {{
+	fmt.Println(\"waiting for the lease\")
+	time.Sleep(time.Hour)
+}}
+-- main/a_test.go --
+package main
+
+import (
+	\"fmt\"
+	\"testing\"
+	\"time\"
+)
+
+func TestMain(m *testing.M) {{
+	fmt.Println(\"starting the control plane\")
+	time.Sleep(time.Hour)
+}}
+func TestA(t *testing.T) {{}}
+"
+        );
+        let world = World::alone(adapter, &files).limit(limit);
+        let begun = std::time::Instant::now();
+        let report = world.run("on");
+        let took = begun.elapsed();
+        assert!(report.timeout && !report.done, "{report}");
+        // On a busy machine it may not have come that far.
+        let started = "example.com/cons/late.TestHangs".to_owned();
+        if !report.started.contains(&started) && seconds < 64 {
+            continue;
+        }
+        assert!(took < limit, "{took:?}\n{report}");
+        for said in [
+            NO_TIME_LEFT,
+            "Still running: example.com/cons/late.TestHangs\n",
+            "waiting for the lease",
+            "late.TestHangs(",
+            "Still running: example.com/cons/main, between or before its tests\n",
+            "starting the control plane",
+            "main.TestMain(",
+        ] {
+            assert!(report.log.contains(said), "{said}\n{report}");
+        }
+        assert!(!report.log.contains("late.TestDone\nStill"), "{report}");
+        return;
+    }
+}
+
+/// For Go a suite of Ginkgo's is one test. That specs were skipped is only in its output.
+#[tokio::test]
+async fn skipped_specs_count_like_skipped_subtests() {
+    let Some(adapter) = adapter().await else {
+        return;
+    };
+    let mut files = "-- a_test.go --
+package cons
+
+import (
+	\"fmt\"
+	\"testing\"
+)
+
+func say(ran, all, failed, pending, skipped int) {
+	fmt.Printf(\"Ran %d of %d Specs in 0.001 seconds\\n\", ran, all)
+	fmt.Printf(\"SUCCESS! -- %d Passed | %d Failed | %d Pending | %d Skipped\\n\",
+		ran-failed, failed, pending, skipped)
+}
+func colourful(ran, all, pending, skipped int) {
+	fmt.Printf(\"\\x1b[1mRan %d of %d Specs in 0.001 seconds\\x1b[0m\\n\", ran, all)
+	fmt.Printf(\"\\x1b[38;5;10m\\x1b[1mSUCCESS!\\x1b[0m -- \\x1b[38;5;10m\\x1b[1m%d Passed\\x1b[0m | \"+
+		\"\\x1b[38;5;9m\\x1b[1m0 Failed\\x1b[0m | \\x1b[38;5;11m\\x1b[1m%d Pending\\x1b[0m | \"+
+		\"\\x1b[38;5;14m\\x1b[1m%d Skipped\\x1b[0m\\n\", ran, pending, skipped)
+}
+"
+    .to_owned();
+    let cases = [
+        ("All", "say(3, 3, 0, 0, 0)", "passed"),
+        ("Empty", "say(0, 0, 0, 0, 0)", "passed"),
+        ("Pending", "say(12, 13, 0, 1, 0)", "passed"),
+        ("OnlyPending", "say(0, 1, 0, 1, 0)", "skipped"),
+        ("None", "say(0, 3, 0, 1, 2)", "skipped"),
+        ("Some", "say(20, 30, 0, 0, 10)", "skipped"),
+        ("Colours", "colourful(0, 3, 1, 2)", "skipped"),
+        ("ColoursAll", "colourful(3, 3, 0, 0)", "passed"),
+        (
+            "InSubtest",
+            "t.Run(\"x\", func(t *testing.T) { say(2, 3, 0, 0, 1) })",
+            "skipped",
+        ),
+        // It never makes anything better.
+        ("Failed", "say(3, 3, 0, 0, 0); t.Fail()", "failed"),
+        ("SkippedAndFailed", "say(0, 3, 0, 0, 3); t.Fail()", "failed"),
+        ("Skipped", "say(3, 3, 0, 0, 0); t.Skip()", "skipped"),
+    ];
+    for (name, body, _) in cases {
+        files += &format!("func Test{name}(t *testing.T) {{ {body} }}\n");
+    }
+    let report = World::alone(adapter, &files).run("on");
+    assert!(report.done, "{report}");
+    for (name, _, outcome) in cases {
+        report.is(&format!(".Test{name}"), outcome);
+    }
+    let pending = "example.com/cons.TestPending has pending specs, which nobody expects to run: 1";
+    assert!(report.log.contains(pending), "{report}");
 }
 
 /// The environment is what the runner says it is, and what the tests need of it works.

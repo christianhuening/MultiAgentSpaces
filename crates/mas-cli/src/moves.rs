@@ -192,6 +192,12 @@ pub fn is_about_a_worn_out_task(problem: &str) -> bool {
     slug.starts_with(GIVEN_UP) || slug.starts_with(EXHAUSTED)
 }
 
+/// Whether a problem is that patches have failed a test kit which the change pins. If the kit is
+/// what is wrong, nothing helps.
+pub fn is_about_a_pinned_kit(problem: &Problem) -> bool {
+    is_about_a_worn_out_task(&problem.key) && problem.text.contains(mas_merge::PINNED_BY_THE_CHANGE)
+}
+
 /// Puts the task out again that a problem says was worn out, opens the obligation behind it
 /// again if that is exhausted, and closes the problem unless it is closed, all or nothing.
 /// Takes the owner of the task's realm. Returns the new task.

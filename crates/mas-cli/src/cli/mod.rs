@@ -4,6 +4,7 @@ pub mod args;
 mod group;
 mod space;
 
+use std::future::Future;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -220,6 +221,20 @@ pub async fn run(cli: Cli) -> Result<End> {
         command => return space::run(&global.participant()?, command, &out).await,
     }
     Ok(End::Done)
+}
+
+/// Does something that takes a while and leaves files about while it does, unless a signal comes
+/// first. Either way they are gone in the end; after a crash, whoever is next removes them.
+async fn with_scratch<T>(what: &str, work: impl Future<Output = Result<T>>) -> Result<T> {
+    let scratch = actors::WorkDir::open(None, what)?;
+    let _ = tempfile::env::override_temp_dir(scratch.path());
+    let cancel = crate::stop_token(false)?;
+    let done = cancel.run_until_cancelled(work).await;
+    // By now, whatever was started has been killed.
+    if let Err(e) = scratch.remove().await {
+        tracing::warn!("{e}");
+    }
+    done.unwrap_or_else(|| Err(Error::new(format!("{what} was interrupted"))))
 }
 
 fn write_output(path: &Path, bytes: &[u8]) -> Result<()> {

@@ -1,28 +1,30 @@
 //! Tries the tests of a kit on their provider before anybody relies on them.
 //!
-//! The runner refuses a kit whose tests are not exactly the declared ones, so they are
-//! listed here by the very adapter that the runner lists them with.
+//! The runner refuses a kit whose tests are not exactly the declared ones, so they are listed
+//! here by the very adapter that the runner lists them with, from the same archive.
 
 use std::path::Path;
 use std::time::Duration;
 
-use mas_go::{COMPILES, OLD_PATH_OFF_TAG};
-use mas_runner::{Trial, TrialConfig, TrialError, Tried};
+use mas_go::{COMPILES, FROM_PROVIDER, OLD_PATH_OFF_TAG, OWN_GO_MOD, TESTS_COMPILE};
+use mas_runner::{Reason, Trial, TrialConfig, TrialError, TrialRun, Tried};
 use mas_trust::OnOff;
-use mas_vocab::{Framework, TestFiles};
+use mas_vocab::kinds::GoSettings;
+use mas_vocab::{pack_dir, TestFiles};
 use serde::Serialize;
 
 use crate::checkout::files_below;
 use crate::profile::RunnerTuning;
-use crate::text::block;
+use crate::text::beginning;
 use crate::{Error, Result};
 
-/// Longest time for tests in Python: what a runner takes unless told otherwise.
-const LIMIT: Duration = Duration::from_secs(300);
-/// The same for Go, where everything may have to be built for the first time.
-const LIMIT_WITH_BUILD: Duration = Duration::from_secs(900);
 /// Lines shown of what the compiler says.
-const LINES: usize = 20;
+pub(crate) const LINES: usize = 20;
+
+/// What tests are given.
+pub(crate) const ENVIRONMENT: &str =
+    "Tests do not get the environment of your shell. In the table [runner] of the profile, \
+     test_path is their PATH, and test_env has other variables";
 
 /// What the tests of a kit did.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -33,8 +35,10 @@ pub struct Rehearsal {
     pub failed: Vec<String>,
     /// Those that were skipped.
     pub skipped: Vec<String>,
-    /// What the compiler says, if the kit and its provider do not compile together. The tests
-    /// that this keeps from running have failed.
+    /// Why some failed, apart from what does not compile.
+    pub reasons: Vec<Reason>,
+    /// What the compiler says, or `go vet`, if the kit and its provider do not compile together.
+    /// The tests that this keeps from running have failed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub does_not_compile: Option<String>,
 }
@@ -46,11 +50,16 @@ impl Rehearsal {
     }
 }
 
-/// Runs tests like a runner with these settings does, except that there is time enough to build
-/// everything in Go for the first time. Later runs do not need it.
-pub(crate) fn trial(tuning: &RunnerTuning, framework: Framework) -> Result<Trial> {
+/// Whether a test in Go is one of the adapter's own, about the module as a whole. For the runner it
+/// is a test like others, but not for people, who have written none.
+pub(crate) fn is_about_the_module(test: &str) -> bool {
+    [COMPILES, TESTS_COMPILE, OWN_GO_MOD].contains(&test) || test.starts_with(FROM_PROVIDER)
+}
+
+/// Runs tests like a runner with these settings does.
+pub(crate) fn trial(tuning: &RunnerTuning) -> Result<Trial> {
     let usual = TrialConfig::default();
-    let limit = tuning.run_timeout.map_or(LIMIT, Duration::from);
+    let or = |set: Option<crate::Span>, usual| set.map_or(usual, Duration::from);
     let test_path = tuning.test_path.as_ref();
     Ok(Trial::new(TrialConfig {
         python: tuning.python.clone().unwrap_or(usual.python),
@@ -58,42 +67,35 @@ pub(crate) fn trial(tuning: &RunnerTuning, framework: Framework) -> Result<Trial
         go_env: tuning.go_env.clone().unwrap_or_default(),
         test_env: tuning.test_env.clone().unwrap_or_default(),
         test_path: test_path.map_or(usual.test_path, |path| path.into()),
-        limit: match framework {
-            Framework::PythonUnittest => limit,
-            Framework::GoTest => limit.max(LIMIT_WITH_BUILD),
-        },
+        run_timeout: or(tuning.run_timeout, usual.run_timeout),
+        prepare_timeout: or(tuning.prepare_timeout, usual.prepare_timeout),
+        work_dir: tempfile::env::temp_dir(),
     })?)
 }
 
-/// What the compiler said about code that does not compile: the lines with a position in a file,
-/// or if there are none, the last ones.
-pub(crate) fn compiler_messages(tried: &Tried) -> Option<String> {
-    if !tried.failed.iter().any(|test| test == COMPILES) {
-        return None;
-    }
-    // What tests say about a line of theirs is indented.
-    let is_message = |line: &&str| line.contains(".go:") && !line.starts_with([' ', '\t']);
-    let mut lines: Vec<&str> = tried.log.lines().filter(is_message).take(LINES).collect();
-    if lines.is_empty() {
-        lines = tried.log.trim().lines().collect();
-        lines = lines.split_off(lines.len().saturating_sub(LINES));
-    }
-    Some(block(&lines.join("\n")))
-}
-
-/// Puts the tests in `kit` into the checkout of a provider, in place of its own, and runs
-/// them with the old behaviour switched on.
+/// Runs the tests in `kit` in a copy of the checkout of their provider, in place of its own, with
+/// the old behaviour switched on. `go` is what the provider's realm says.
+///
+/// Refuses a kit that could never pass, or that has tests which nobody would run.
 pub async fn rehearse(
     kit: &Path,
     checkout: &Path,
     tests: &TestFiles,
+    go: &GoSettings,
     tuning: &RunnerTuning,
 ) -> Result<Rehearsal> {
-    let tree = |e: mas_vocab::TreeError| Error::new(e.to_string());
-    tests.replace(checkout, kit).map_err(tree)?;
-    let trial = trial(tuning, tests.framework())?;
-    let run = |old_path| trial.run(tests, checkout, checkout, old_path, false);
-    let tried = run(OnOff::On).await.map_err(|e| match e {
+    // The runner gets the archive, in which files are not executable, for example.
+    let archive = pack_dir(kit).map_err(|e| Error::new(e.to_string()))?;
+    let trial = trial(tuning)?;
+    let with = |old_path| TrialRun {
+        tests,
+        go,
+        kit: Some(&archive),
+        checkout,
+        provider: checkout,
+        old_path,
+    };
+    let on = trial.run(&with(OnOff::On)).await.map_err(|e| match e {
         TrialError::NotImportable { modules, output } => Error::new(format!(
             "{} cannot be imported, so nobody can tell which tests are in there. A kit is \
              published before the change exists: import the provider's module at the top of the \
@@ -103,8 +105,15 @@ pub async fn rehearse(
         )),
         other => other.into(),
     })?;
-    let does_not_compile = compiler_messages(&tried);
-    if tried.tests == [COMPILES] {
+    let off = match has_tagged_files(kit)? {
+        true => Some(trial.run(&with(OnOff::Off)).await?),
+        false => None,
+    };
+    let off = off.as_ref().unwrap_or(&on);
+    all_can_run(&on, off)?;
+    let does_not_compile = on.broken.as_deref().map(|said| beginning(said, LINES));
+    // In Python it is an error already.
+    if on.tests.iter().all(|test| is_about_the_module(test)) {
         let why = does_not_compile.map_or(String::new(), |said| {
             format!(". It does not compile, which may be the reason:\n{said}")
         });
@@ -113,15 +122,60 @@ pub async fn rehearse(
              count{why}"
         )));
     }
-    if has_tagged_files(kit)? {
-        same_tests(&tried, &run(OnOff::Off).await?)?;
+    same_tests(&on, off)?;
+    let mut reasons = on.reasons;
+    if let Some(said) = &on.broken {
+        reasons.retain(|why| {
+            let known = said.contains(why.text.trim());
+            !known && !why.tests.iter().any(|test| is_about_the_module(test))
+        });
     }
     Ok(Rehearsal {
         does_not_compile,
-        tests: tried.tests,
-        failed: tried.failed,
-        skipped: tried.skipped,
+        tests: on.tests,
+        failed: on.failed,
+        skipped: on.skipped,
+        reasons,
     })
+}
+
+/// Refuses a kit in Go that has files with tests which would not be run with the old behaviour nor
+/// without, or that no change of the provider could make compile.
+fn all_can_run(on: &Tried, off: &Tried) -> Result<()> {
+    let both = |a: &[String], b: &[String]| -> String {
+        let both: Vec<&str> = a.iter().filter(|x| b.contains(x)).map(|x| &**x).collect();
+        both.join(", ")
+    };
+    let never = "so nobody would ever run what is in there";
+    let ignored = both(&on.ignored, &off.ignored);
+    if !ignored.is_empty() {
+        return Err(Error::new(format!(
+            "build constraints leave out {ignored}, {never}. Such a constraint is a line \
+             //go:build, or the name of a system at the end of the file's name. Take it away; or if \
+             it is a build tag that every build of the realm should have, name it in the manifest, \
+             go = {{ build_tags = [\"TAG\"] }} under [[realms]], and apply that"
+        )));
+    }
+    let left_out = both(&on.left_out, &off.left_out);
+    if !left_out.is_empty() {
+        return Err(Error::new(format!(
+            "skip_packages of the realm leaves out the package of {left_out}, {never}. Put it into \
+             another directory"
+        )));
+    }
+    let mut hopeless = on.hopeless.clone();
+    hopeless.extend(off.hopeless.iter().cloned());
+    hopeless.sort();
+    hopeless.dedup();
+    if !hopeless.is_empty() {
+        return Err(Error::new(format!(
+            "no change of the code of the provider can make this compile, so it could never pass:\n{}\nWhat is \
+             imported must be in the provider's own modules, or in one that its go.mod requires \
+             already",
+            hopeless.join("\n")
+        )));
+    }
+    Ok(())
 }
 
 /// Whether some files of a kit are only there with the old behaviour, or without.
@@ -163,7 +217,7 @@ fn same_tests(on: &Tried, off: &Tried) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use mas_vocab::RepoDir;
+    use mas_vocab::{Framework, RepoDir};
 
     use super::*;
 
@@ -181,7 +235,8 @@ mod tests {
         }
         let dir = RepoDir::new("tests").unwrap();
         let tests = TestFiles::new(Framework::PythonUnittest, dir).unwrap();
-        rehearse(&kit, &checkout, &tests, &RunnerTuning::default()).await
+        let go = GoSettings::default();
+        rehearse(&kit, &checkout, &tests, &go, &RunnerTuning::default()).await
     }
 
     const HEAD: &str = "import os, sys, unittest\n\
@@ -195,14 +250,19 @@ mod tests {
              \x20   def test_new(self): self.assertIn('amount', prices.FIELDS)\n\
              \x20   def test_old(self): self.assertIn('cents', prices.FIELDS)\n\
              \x20   def test_on(self): self.assertEqual(os.environ['MAS_OLD_PATH'], 'on')\n\
+             \x20   def test_path(self): self.assertEqual(os.environ['PATH'], '{path}')\n\
              \x20   @unittest.skip('no')\n\
-             \x20   def test_skipped(self): pass\n"
+             \x20   def test_skipped(self): pass\n",
+            path = mas_go::TEST_PATH
         ))
         .await
         .unwrap();
-        assert_eq!(done.tests.len(), 4);
+        assert_eq!(done.tests.len(), 5);
         assert_eq!(done.failed, ["test_it.T.test_new"]);
         assert_eq!(done.skipped, ["test_it.T.test_skipped"]);
+        assert_eq!(done.reasons.len(), 1);
+        let why = &done.reasons[0].text;
+        assert!(why.contains("'amount' not found in ['cents']"), "{why}");
         assert_eq!(done.does_not_compile, None);
         assert!(!done.passed());
     }
@@ -222,30 +282,40 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_compiler_is_told_from_the_tests() {
-        let tried = |log: &str, failed: &[&str]| Tried {
-            tests: Vec::new(),
-            failed: failed.iter().map(|t| (*t).to_owned()).collect(),
+    fn tried(tests: &[&str]) -> Tried {
+        Tried {
+            tests: tests.iter().map(|t| (*t).to_owned()).collect(),
+            failed: Vec::new(),
             skipped: Vec::new(),
-            log: log.into(),
-        };
-        let log = "    a_test.go:3: no amount\n# example.com/a\na/a.go:1:2: undefined: b\nFAIL\n";
-        assert_eq!(compiler_messages(&tried(log, &["a.TestA"])), None);
-        let messages = compiler_messages(&tried(log, &["a.TestA", COMPILES]));
-        assert_eq!(messages.unwrap(), "a/a.go:1:2: undefined: b");
-        let messages = compiler_messages(&tried("import cycle\u{1b}\n", &[COMPILES]));
-        assert_eq!(messages.unwrap(), "import cycle\\u{1b}");
+            reasons: Vec::new(),
+            broken: None,
+            alone: None,
+            ignored: Vec::new(),
+            left_out: Vec::new(),
+            hopeless: Vec::new(),
+            reaches_provider: None,
+            took: Duration::ZERO,
+            log: String::new(),
+        }
+    }
+
+    /// A file can be there for one of the two settings only.
+    #[test]
+    fn what_is_run_with_one_setting_is_run() {
+        let (mut on, mut off) = (tried(&["a.TestA"]), tried(&["a.TestA"]));
+        on.ignored = vec!["a/off_test.go".into()];
+        off.ignored = vec!["a/on_test.go".into()];
+        all_can_run(&on, &off).unwrap();
+        let error = all_can_run(&on, &on).unwrap_err().to_string();
+        let says = "build constraints leave out a/off_test.go, so nobody";
+        assert!(error.starts_with(says), "{error}");
+        off.hopeless = vec!["a/off_test.go:1:1: no".into()];
+        let error = all_can_run(&on, &off).unwrap_err().to_string();
+        assert!(error.contains("pass:\na/off_test.go:1:1: no\n"), "{error}");
     }
 
     #[test]
     fn a_kit_has_the_same_tests_with_the_tag_and_without() {
-        let tried = |tests: &[&str]| Tried {
-            tests: tests.iter().map(|t| (*t).to_owned()).collect(),
-            failed: Vec::new(),
-            skipped: Vec::new(),
-            log: String::new(),
-        };
         let both = tried(&["a.TestA", COMPILES]);
         let more = tried(&["a.TestA", "a.TestB", COMPILES]);
         same_tests(&both, &both).unwrap();

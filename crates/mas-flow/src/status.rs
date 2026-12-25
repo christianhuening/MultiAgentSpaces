@@ -226,6 +226,9 @@ pub struct EvidenceStatus {
     pub result: TestResult,
     /// Whether the run was cut short, so that `result` says nothing about the tests.
     pub cut_short: bool,
+    /// Whether the realm did not even compile before the change, so that a failed `control`
+    /// says nothing either.
+    pub broken: bool,
 }
 
 /// Events read at a time.
@@ -431,10 +434,12 @@ pub async fn status_in(
             Phase::Control => TestResult::Failed,
             _ => TestResult::Passed,
         };
-        let cut_short = match e.verify(&verifier) {
+        let (cut_short, broken) = match e.verify(&verifier) {
             Ok(statement) => statement
                 .get::<TestExecution>()
-                .is_some_and(|run| run.leaves_open(expected)),
+                .map_or((false, false), |run| {
+                    (run.leaves_open(expected), run.was_broken())
+                }),
             Err(error) => {
                 let r = &e.request;
                 unverified.push(Unverified::new(&e, &r.realm, &r.contract, &error));
@@ -453,6 +458,7 @@ pub async fn status_in(
                 subject: r.subject,
                 result: e.item.result,
                 cut_short,
+                broken,
             },
         );
     }
@@ -611,6 +617,8 @@ impl Status {
         for e in &self.evidence {
             let result = if e.cut_short {
                 "cut short, shows nothing".into()
+            } else if e.broken {
+                "did not compile before the change either, shows nothing".into()
             } else {
                 e.result.to_string()
             };

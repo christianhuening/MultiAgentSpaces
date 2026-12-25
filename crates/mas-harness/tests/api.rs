@@ -199,6 +199,31 @@ async fn tool_turn_then_final_turn() {
 }
 
 #[tokio::test]
+async fn the_variables_of_a_brief_reach_commands() {
+    std::env::set_var("API_TEST_INHERITED", "from the parent");
+    let setup = Setup::new(vec![
+        reply(
+            "tool_use",
+            json!([tool("t", "run_command", json!({"command": "env"}))]),
+        ),
+        reply("end_turn", json!([text("Done.")])),
+    ])
+    .await;
+    let given = [("API_TEST_INHERITED", "a brief's"), ("DB_PASSWORD", "x y")];
+    let brief = Brief {
+        env: given.map(|(n, v)| (n.into(), v.into())).into(),
+        ..Brief::new("Look around")
+    };
+    setup.run(brief).await;
+    let bodies = setup.bodies().await;
+    let output = bodies[1]["messages"][2]["content"][0]["content"].as_str();
+    let output = output.unwrap();
+    for line in ["API_TEST_INHERITED=a brief's", "DB_PASSWORD=x y"] {
+        assert!(output.lines().any(|l| l == line), "{output}");
+    }
+}
+
+#[tokio::test]
 async fn escaping_the_workspace_is_refused_and_reported() {
     let setup = Setup::new(vec![
         reply(

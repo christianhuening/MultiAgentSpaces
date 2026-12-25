@@ -170,12 +170,69 @@ async fn status_shows_work_in_progress() {
     serde_json::to_string(&status).unwrap();
 }
 
-/// The runner's word on a request.
+/// A control has to fail. If it did for a reason that shows nothing, that must be seen.
+#[tokio::test]
+async fn failures_that_show_nothing_are_called_that() {
+    let s = Setup::fanned_out().await;
+    let runner = s.handle(names::RUNNER);
+    for (reason, broken, cut_short, printed) in [
+        ("t.T.other", false, false, "FAILED"),
+        (
+            TestExecution::BROKEN,
+            true,
+            false,
+            "did not compile before the change either, shows nothing",
+        ),
+        (
+            TestExecution::TIMED_OUT,
+            false,
+            true,
+            "cut short, shows nothing",
+        ),
+    ] {
+        let request = VerifyRequest {
+            realm: "b".into(),
+            base: commit(1),
+            tests_from: commit(1),
+            subject: commit(1),
+            phase: Phase::Control,
+            kit: KitSelector::PreExisting,
+            fixture: None,
+            contract: CONTRACT.into(),
+            target: s.world.d1().into(),
+            role: TaskRole::Adapt,
+            obligation: None,
+            runs: 1,
+            policy: None,
+        };
+        let evidence = signed(&s, request, TestResult::Failed, |run| {
+            run.failed_tests.push(reason.into());
+        });
+        let tuple = evidence.to_tuple(DEFAULT_SPACE).unwrap();
+        runner.out(tuple, OutOpts::new()).await.unwrap();
+        let status = look(&s).await;
+        let shown = &status.evidence[0];
+        assert_eq!((shown.broken, shown.cut_short), (broken, cut_short));
+        let line = format!("evidence b adapt control 0000000000 with pre-existing: {printed}\n");
+        assert!(status.to_string().contains(&line), "{status}");
+    }
+}
+
 fn evidence(s: &Setup, request: VerifyRequest, result: TestResult) -> Evidence {
+    signed(s, request, result, |_| {})
+}
+
+/// The runner's word on a request.
+fn signed(
+    s: &Setup,
+    request: VerifyRequest,
+    result: TestResult,
+    edit: impl FnOnce(&mut TestExecution),
+) -> Evidence {
     let passed = result == TestResult::Passed;
     let test = |yes: bool| Vec::from_iter(yes.then(|| "t.T.test".to_owned()));
     let kit = Digest::of_bytes("kit");
-    let run = TestExecution {
+    let mut run = TestExecution {
         result,
         audience: Audience {
             space_id: s.world.space_id().into(),
@@ -223,6 +280,7 @@ fn evidence(s: &Setup, request: VerifyRequest, result: TestResult) -> Evidence {
         started_at: Default::default(),
         finished_at: Default::default(),
     };
+    edit(&mut run);
     let statement = Statement::test_execution(&request.realm, request.subject.as_str(), run);
     let envelope = sign_statement(&statement, s.world.key(names::RUNNER).unwrap()).unwrap();
     Evidence {

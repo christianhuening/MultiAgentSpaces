@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use mas_go::{Go, Mode};
+use mas_go::{Alone, Go, Mode, Options, OwnGoMod, Settings, FROM_PROVIDER};
 use serde_json::Value;
 use tempfile::TempDir;
 use tokio::sync::OnceCell;
@@ -43,6 +43,18 @@ pub async fn adapter() -> Option<&'static Adapter> {
         Some(Adapter { go, program })
     };
     ADAPTER.get_or_init(build).await.as_ref()
+}
+
+/// A program called `go` that does what `script` says.
+pub fn launcher(dir: &Path, script: &str) -> PathBuf {
+    let (text, path) = (dir.join("text"), dir.join("go"));
+    std::fs::write(&text, format!("#!/bin/sh\n{script}\n")).unwrap();
+    // By another process: what this one has open for writing while another test starts
+    // something cannot be executed.
+    let mut install = Command::new("install");
+    let done = install.args(["-m", "755"]).args([&text, &path]).status();
+    assert!(done.unwrap().success());
+    path
 }
 
 /// Writes files given in one text, each after a line `-- its/path --`.
@@ -93,7 +105,19 @@ pub struct Report {
     pub discovered: Vec<String>,
     pub started: Vec<String>,
     pub outcomes: BTreeMap<String, String>,
+    /// What was said of failed tests, for people.
+    pub why: Vec<(Vec<String>, String)>,
     pub timeout: bool,
+    /// For a listing.
+    pub broken: Option<String>,
+    pub alone: Option<Alone>,
+    /// Files with tests that build constraints leave out, mistakes in the others, and whether
+    /// tests get to the provider.
+    pub ignored: Vec<String>,
+    /// The same for packages that are left out.
+    pub left_out: Vec<String>,
+    pub hopeless: Vec<String>,
+    pub reaches_provider: Option<bool>,
     pub done: bool,
     pub success: bool,
     pub log: String,
@@ -103,7 +127,7 @@ impl Report {
     /// The outcome of a test, whose id is given without the module.
     #[track_caller]
     pub fn is(&self, test: &str, outcome: &str) {
-        let id = match test.starts_with("go build") {
+        let id = match test.starts_with("go") {
             true => test.to_owned(),
             false => format!("example.com/cons{test}"),
         };
@@ -118,6 +142,24 @@ impl Report {
             let known = self.outcomes.get(id).map(String::as_str);
             assert_eq!(known, Some(outcome), "{id}\n{self}");
         }
+    }
+
+    /// What was said of a test that has failed or passed, or `None` if it was not there.
+    pub fn outcome(&self, id: &str) -> Option<&str> {
+        self.outcomes.get(id).map(String::as_str)
+    }
+
+    /// What was said of a failed test, whose id is given in full.
+    pub fn why(&self, id: &str) -> String {
+        let about = |(tests, _): &&(Vec<String>, String)| tests.iter().any(|t| t == id);
+        let said = self.why.iter().filter(about).map(|(_, text)| text.as_str());
+        said.collect::<Vec<_>>().join("\n")
+    }
+
+    /// The id of the test that the provider's checkout is used, if it is there.
+    pub fn uses_provider(&self) -> Option<&str> {
+        let mut ids = self.discovered.iter().map(String::as_str);
+        ids.find(|id| id.starts_with(FROM_PROVIDER))
     }
 
     /// The report broke off, and this is why.
@@ -139,7 +181,11 @@ pub struct World {
     adapter: &'static Adapter,
     dir: TempDir,
     limit: Duration,
-    own_go_mod: bool,
+    pub settings: Settings,
+    /// As the listing of the state before the change said it, and whether it is to be asked.
+    from_provider: Option<String>,
+    base: Option<Alone>,
+    ask_alone: bool,
     /// On top of the environment of the runner, and of that for the tests.
     env: BTreeMap<String, OsString>,
 }
@@ -153,7 +199,10 @@ impl World {
             adapter,
             dir,
             limit: LIMIT,
-            own_go_mod: false,
+            settings: Settings::default(),
+            from_provider: None,
+            base: None,
+            ask_alone: false,
             env: BTreeMap::from([("GOPROXY".into(), "off".into())]),
         };
         std::fs::create_dir(world.provider()).unwrap();
@@ -178,9 +227,31 @@ impl World {
         self
     }
 
-    pub fn with_own_go_mod(mut self) -> Self {
-        self.own_go_mod = true;
+    /// Has listings say whether it builds without the provider's checkout.
+    pub fn asks_alone(mut self) -> Self {
+        self.ask_alone = true;
         self
+    }
+
+    /// Fetches, lists and keeps what the listing says for the runs that follow, as the runner does
+    /// with the state before a change.
+    #[track_caller]
+    pub fn is_the_base(&mut self) -> Report {
+        self.ask_alone = true;
+        (self.from_provider, self.base) = (None, None);
+        let fetched = self.fetch();
+        assert!(fetched.done, "{fetched}");
+        let listed = self.list();
+        assert!(listed.done, "{listed}");
+        self.from_provider = listed.uses_provider().map(str::to_owned);
+        self.base = listed.alone.clone();
+        listed
+    }
+
+    /// Runs do not look at how it builds without the provider's checkout, as those of a
+    /// provider's patch.
+    pub fn only_with_the_provider(&mut self) {
+        (self.base, self.ask_alone) = (None, false);
     }
 
     pub fn env(mut self, name: &str, value: impl Into<OsString>) -> Self {
@@ -274,7 +345,16 @@ with zipfile.ZipFile(target, 'w') as z:
         let provided = files(&fixture);
         let private = tempfile::tempdir().unwrap();
         let go = &self.adapter.go;
-        let args = go.arguments(mode, dir, self.limit, self.own_go_mod);
+        let options = Options {
+            settings: &self.settings,
+            from_provider: self.from_provider.as_deref(),
+            own_go_mod: match (&self.base, self.ask_alone) {
+                (Some(base), _) if mode != Mode::List => OwnGoMod::Compare(base),
+                (_, true) => OwnGoMod::Ask,
+                _ => OwnGoMod::Skip,
+            },
+        };
+        let args = go.arguments(mode, dir, self.limit, &options);
         let path = OsString::from("/usr/local/bin:/usr/bin:/bin");
         let env = go.environment(mode, &path, private.path()).unwrap();
         let mut command = Command::new(&self.adapter.program);
@@ -328,9 +408,33 @@ with zipfile.ZipFile(target, 'w') as z:
                     let before = report.outcomes.insert(test, outcome.clone());
                     assert!(before.is_none() || before == Some(outcome));
                 }
+                "why" => {
+                    let tests = line["tests"].as_array().unwrap().iter().map(text);
+                    report.why.push((tests.collect(), text(&line["text"])));
+                }
                 "timeout" => report.timeout = true,
+                "broken" => report.broken = Some(text(&line["text"])),
+                "alone" => report.alone = Some(serde_json::from_value(line.clone()).unwrap()),
+                "seen" => {
+                    let list = |of: &str| line[of].as_array().unwrap().iter().map(text).collect();
+                    (report.ignored, report.left_out) = (list("ignored"), list("left_out"));
+                    report.hopeless = list("hopeless");
+                    report.reaches_provider = line["reaches_provider"].as_bool();
+                }
                 "done" => report.done = true,
                 other => panic!("{other}"),
+            }
+        }
+        if mode == Mode::Run && report.done {
+            for test in &report.discovered {
+                assert!(report.outcomes.contains_key(test), "{test} has no result");
+                let failed = report.outcomes[test] == "failed";
+                let explained = !report.why(test).is_empty();
+                // Up to a limit.
+                assert!(
+                    explained == failed || report.why.len() > 100,
+                    "{test}\n{report}"
+                );
             }
         }
         report

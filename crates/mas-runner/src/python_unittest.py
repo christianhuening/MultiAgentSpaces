@@ -22,6 +22,11 @@ import unittest
 from unittest import util
 
 
+# Most characters told about one failure, and about all of them: what reads the report does not
+# take one of any length.
+ENOUGH, MOST_SAID = 4000, 1 << 18
+
+
 def machinery():
     """The functions that decide whether a test passes, as (class, name, function)."""
     modules = (unittest.case, unittest.loader, unittest.result, unittest.suite)
@@ -66,6 +71,14 @@ class Result(unittest.TestResult):
         self._emit = emit
         self._log = log
         self._outcomes = {}
+        self._said = 0
+
+    def _explain(self, names, detail):
+        """Tells people why tests have failed."""
+        detail = detail[-ENOUGH:]
+        self._said += len(detail)
+        if detail and self._said <= MOST_SAID:
+            self._emit(event="why", tests=names, text=detail)
 
     def _note(self, test, outcome, detail=""):
         test = getattr(test, "test_case", test)  # A subtest counts for its test.
@@ -73,6 +86,8 @@ class Result(unittest.TestResult):
         if id(test) in self._ids:
             before = self._outcomes.get(id(test), outcome)
             self._outcomes[id(test)] = max(before, outcome, key=self.RANK.get)
+            if outcome == "failed":
+                self._explain([self._ids[id(test)]], detail)
             return
         # A class or module fixture: "setUpClass (test_x.SomeTest)". No test in its
         # scope can count as passed, whether it was reached or not.
@@ -81,8 +96,11 @@ class Result(unittest.TestResult):
             t for t in self._tests
             if scope in (util.strclass(type(t)), type(t).__module__)
         ]
-        for t in hit or self._tests:
-            self._emit(event="result", test=self._ids[id(t)], outcome=outcome)
+        names = [self._ids[id(t)] for t in hit or self._tests]
+        for name in names:
+            self._emit(event="result", test=name, outcome=outcome)
+        if outcome == "failed":
+            self._explain(names, detail)
 
     def startTest(self, test):
         super().startTest(test)

@@ -8,9 +8,9 @@ use mas_vocab::{kinds, Announced, BlobStore, Kind, Typed};
 use tokio_util::sync::CancellationToken;
 
 use crate::actor::hurry;
-use crate::config::{reason, Halt, Outcome};
+use crate::config::{reason, Halt, Outcome, Refusal};
 use crate::rules::Rules;
-use crate::settle::{by, out_undeduped, stored, Refusal};
+use crate::settle::{by, out_undeduped, stored};
 use crate::{MergeActor, MergeError, Report};
 
 /// Most given-up patches looked at in one pass.
@@ -215,7 +215,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             match self.vouch_again(rules, intent, held).await {
                 Ok(()) => {}
                 Err(Halt::Fail(e)) => return Err(e),
-                Err(Halt::Defer(more) | Halt::Reject { detail: more, .. }) => {
+                Err(Halt::Defer(more) | Halt::Reject(Refusal { detail: more, .. })) => {
                     why.push_str(&format!(", which is in the branch already: {more}"));
                     return Ok(Outcome::Deferred { why });
                 }

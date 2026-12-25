@@ -1,5 +1,6 @@
 //! One claimed task from preparation to patch.
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,7 +10,7 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use mas_core::{OutOpts, SpaceError, Step};
 use mas_harness::{Brief, ContextDoc, HarnessEvent, Limits};
-use mas_trust::{sign_statement, FixtureRef, Statement, TaskRole};
+use mas_trust::{sign_statement, Delegation, FixtureRef, Statement, TaskRole};
 use mas_vocab::kinds::{IssueState, Patch, Problem, Realm, Task, Usage};
 use mas_vocab::{realm_by_owner, scan_pages, CommitId, Git, Kind, StepExt, VocabError};
 use tokio::sync::Notify;
@@ -19,7 +20,8 @@ use tokio_util::sync::CancellationToken;
 use crate::framework::{Tests, FIXTURE, NOTHING_TESTED, WORKSPACE};
 use crate::secrets::{clip, Secrets};
 use crate::worker::{mode, Claim, Outcome};
-use crate::{workspace, Worker, COULD_NOT_WORK};
+use crate::workspace::{self, LeftOut};
+use crate::{Worker, COULD_NOT_WORK};
 
 /// How long a harness may take to end after it was cancelled. The ones in `mas-harness`
 /// give their child two seconds.
@@ -37,6 +39,13 @@ const LAST_WRITES: Duration = Duration::from_secs(5);
 const MAX_SUMMARY: usize = 16 * 1024;
 /// Longest one written to the log.
 const MAX_SAID: usize = 1024;
+/// Of the files that are left out of a patch, how many git is asked about, how many are named, and
+/// how much of the path of each.
+const MAX_CANDIDATES: usize = 200;
+const MAX_NAMED: usize = 20;
+const MAX_PATH: usize = 200;
+/// How long git may take to say which of them it leaves out anyway.
+const GIT_ANSWERS: Duration = Duration::from_secs(10);
 /// The slug under which it is raised that a task's work is done already.
 const NOTHING_TO_ADAPT: &str = "nothing-to-adapt:";
 
@@ -98,7 +107,11 @@ impl<'a> Job<'a> {
             key: claim.task.key(),
             stop: cancel.child_token(),
             cancel: cancel.clone(),
-            secrets: Arc::new(Secrets::collect(&worker.config.key, &worker.config.secrets)),
+            secrets: Arc::new(Secrets::collect(
+                &worker.config.key,
+                &worker.config.test_env,
+                &worker.config.secrets,
+            )),
             worker,
             claim,
             lost: AtomicBool::new(false),
@@ -412,29 +425,36 @@ impl<'a> Job<'a> {
         let realm = self.realm(&task.realm, deadline).await?;
         let tests = Tests::of(&realm, task.role);
         let runs_programs = config.harness_for(task.role).caps().runs_programs;
-        if let Some(tests) = tests.as_ref().filter(|_| runs_programs) {
-            // First, as without the framework on this machine all else would be in vain.
-            let leave = self.leave_check(tests, dir, deadline).await;
-            leave.map_err(|end| match end {
-                End::Failed(why) => End::Unavailable(format!("{COULD_NOT_WORK}: {why}")),
-                end => end,
-            })?;
-        }
         let git = Git::new();
         let head = git.branch_head(&realm.repo_url, &realm.branch);
         let base = self
             .step("reading the branch", deadline, head)
             .await?
             .ok_or_else(|| End::failed("realm", format!("no branch {}", realm.branch)))?;
+        if let Some(tests) = tests.as_ref().filter(|_| runs_programs) {
+            // Before the rest, which would be in vain without the framework on this machine.
+            let leave = self.leave_check(tests, &base, dir, deadline).await;
+            leave.map_err(|end| match end {
+                End::Failed(why) => End::Unavailable(format!("{COULD_NOT_WORK}: {why}")),
+                end => end,
+            })?;
+        }
         let clone = git.clone_at(&realm.repo_url, &base, &checkout);
         self.step("cloning the realm", deadline, clone).await?;
         let before = {
             let checkout = checkout.clone();
-            let list = blocking(move || workspace::contents(&checkout));
+            let in_go = tests.as_ref().is_some_and(Tests::are_in_go);
+            let list = blocking(move || {
+                let before = workspace::contents(&checkout)?;
+                let known = in_go.then(|| workspace::go_leftovers(&checkout, &before));
+                Ok((before, known))
+            });
             Arc::new(self.step("listing the workspace", deadline, list).await?)
         };
 
         let mut brief = self.brief();
+        let delegation = self.claim.delegation.as_ref();
+        brief.constraints.extend(delegation.map(allowed_paths));
         if let Some(fixture) = &task.fixture {
             let dest = dir.join(FIXTURE);
             self.export_fixture(fixture, &dest, deadline).await?;
@@ -446,7 +466,10 @@ impl<'a> Job<'a> {
                 brief.constraints.push(tests.how_to_test());
             }
             let (tests, dir, fixture) = (tests.clone(), dir.to_owned(), task.fixture.clone());
-            let read = blocking(move || Ok(tests.how_to_change(&dir, fixture.as_ref())));
+            let delegation = delegation.cloned();
+            let read = blocking(move || {
+                Ok(tests.how_to_change(&dir, fixture.as_ref(), delegation.as_ref()))
+            });
             let more = self.step("reading the checkouts", deadline, read).await?;
             brief.constraints.extend(more);
         }
@@ -454,11 +477,15 @@ impl<'a> Job<'a> {
         let summary = self.drive(brief, &checkout, deadline, usage).await?;
 
         let until = Instant::now() + config.finish_timeout;
-        {
+        let left_out = {
             let (checkout, before) = (checkout.clone(), before.clone());
-            let clean = blocking(move || workspace::remove_junk(&checkout, &before));
-            self.step("cleaning up", until, clean).await?;
-        }
+            let clean = blocking(move || {
+                let (before, known) = &*before;
+                workspace::remove_junk(&checkout, before, known.as_ref())
+            });
+            self.step("cleaning up", until, clean).await?
+        };
+        let left_out = self.about(left_out, dir, &checkout).await;
         let diff = git.diff_workspace(&checkout, &base);
         let diff = self.step("computing the diff", until, diff).await?;
         if diff.diff.is_empty() {
@@ -485,7 +512,8 @@ impl<'a> Job<'a> {
         let scan = {
             let (diff, secrets) = (diff.clone(), self.secrets.clone());
             blocking(move || {
-                let found = secrets.find_in_diff(&diff.diff, &checkout, &diff.touched, &before)?;
+                let found =
+                    secrets.find_in_diff(&diff.diff, &checkout, &diff.touched, &before.0)?;
                 Ok(found.map(str::to_owned))
             })
         };
@@ -496,16 +524,23 @@ impl<'a> Job<'a> {
         }
 
         let digest = self.store(&diff.diff, until).await?;
+        let summary = with_note(&self.secrets.mask(&summary), &left_out);
         let patch = self
-            .sign(&base, digest, &summary, diff.touched.clone())
+            .sign(&base, digest, summary, diff.touched.clone())
             .map_err(|e| End::failed("signing the patch", e))?;
         self.offer(&patch, usage.as_ref(), until).await
     }
 
     /// Puts the program that runs the tests into a run directory.
-    async fn leave_check(&self, tests: &Tests, dir: &Path, until: Instant) -> Result<(), End> {
+    async fn leave_check(
+        &self,
+        tests: &Tests,
+        base: &CommitId,
+        dir: &Path,
+        until: Instant,
+    ) -> Result<(), End> {
         let left = until.saturating_duration_since(Instant::now());
-        let leave = tests.leave_check(dir, &self.worker.config.go, left);
+        let leave = tests.leave_check(dir, &self.worker.config, base, left);
         self.step("preparing the tests", until, leave).await
     }
 
@@ -533,12 +568,13 @@ impl<'a> Job<'a> {
         self.step("cloning the realm", deadline, clone).await?;
         self.export_fixture(fixture, &again.join(FIXTURE), deadline)
             .await?;
-        self.leave_check(tests, &again, deadline).await?;
+        self.leave_check(tests, base, &again, deadline).await?;
         let left = deadline.saturating_duration_since(Instant::now());
+        let env = self.worker.config.agent_env();
         let status = tokio::select! {
             biased;
             () = self.stop.cancelled() => return Err(End::Stopped),
-            status = tests.run_check(&again, left) => status,
+            status = tests.run_check(&again, env, left) => status,
         };
         let (name, contract, target) = (&task.realm, &task.contract, &task.target);
         let commits = format!(
@@ -577,6 +613,41 @@ impl<'a> Job<'a> {
              finished: then only the test helps."
         );
         Err(End::NothingToAdapt { reason, text })
+    }
+
+    /// Tells the log what does not become part of the patch, and returns it as a sentence, which
+    /// is empty if there is nothing. What git leaves out anyway nobody will miss. `dir` is the
+    /// directory of the run.
+    async fn about(&self, left_out: Vec<LeftOut>, dir: &Path, checkout: &Path) -> String {
+        if left_out.is_empty() {
+            return String::new();
+        }
+        let candidates = left_out.iter().take(MAX_CANDIDATES);
+        let candidates: Vec<_> = candidates.map(|l| l.path.as_str()).collect();
+        // Whatever goes wrong, the files are mentioned.
+        let ask = workspace::ignored(dir, checkout, &candidates);
+        let ignored = match tokio::time::timeout(GIT_ANSWERS, ask).await {
+            Ok(Ok(ignored)) => ignored,
+            _ => HashSet::new(),
+        };
+        let mut missed = left_out;
+        missed.retain(|l| !ignored.contains(&l.path));
+        if missed.is_empty() {
+            return String::new();
+        }
+        let named = missed.iter().take(MAX_NAMED);
+        let mut named: Vec<_> = named
+            .map(|l| {
+                let path = self.secrets.mask(&l.path);
+                format!("{} ({})", clip(&path, MAX_PATH), l.what)
+            })
+            .collect();
+        if missed.len() > named.len() {
+            named.push(format!("and {} more", missed.len() - named.len()));
+        }
+        let text = format!("Left out of the patch: {}.", named.join(", "));
+        tracing::info!(task = %self.key, "{text}");
+        text
     }
 
     /// Stores the diff. The work is done and paid for, so a store that fails is asked
@@ -638,6 +709,7 @@ impl<'a> Job<'a> {
                 max_wall_clock: None,
                 max_budget_usd: config.max_budget_usd,
             },
+            env: config.agent_env(),
         }
     }
 
@@ -739,7 +811,7 @@ impl<'a> Job<'a> {
         &self,
         base: &CommitId,
         diff: mas_trust::Digest,
-        summary: &str,
+        summary: String,
         touched: Vec<String>,
     ) -> Result<Patch, VocabError> {
         let task = &self.claim.task;
@@ -763,7 +835,7 @@ impl<'a> Job<'a> {
             diff,
             task: self.key.clone(),
             envelope,
-            summary: clip(&self.secrets.mask(summary), MAX_SUMMARY),
+            summary,
             touched,
         })
     }
@@ -850,9 +922,32 @@ pub(crate) fn nothing_to_adapt(task: &Task) -> String {
     Problem::key_for(&task.contract, &format!("{NOTHING_TO_ADAPT}{}", task.key()))
 }
 
-/// Where the provider is and how it is judged with. `how` is another way to leave its old
+/// What goes with the patch: the agent's summary, as much of it as there is room for, and what
+/// became of its files.
+fn with_note(summary: &str, left_out: &str) -> String {
+    let between = if left_out.is_empty() || summary.is_empty() {
+        ""
+    } else {
+        "\n\n"
+    };
+    let room = MAX_SUMMARY.saturating_sub(between.len() + left_out.len());
+    format!("{}{between}{left_out}", clip(summary, room))
+}
+
+/// What somebody else's realm allows this person, for the agent, which could not know why its
+/// patch was turned down.
+fn allowed_paths(delegation: &Delegation) -> String {
+    format!(
+        "The owner of this repository allows you to change, add or delete only files that match \
+         `{}` (`*` stays within a directory, `**` does not). A patch that touches any other file \
+         is turned down. If the task takes more than that, say so in your summary.",
+        delegation.paths.join("` or `")
+    )
+}
+
+/// Where the provider is and how it is judged with. `how` says more about how it leaves its old
 /// behaviour out.
-fn fixture_doc(fixture: &FixtureRef, dest: &Path, how: Option<String>) -> ContextDoc {
+fn fixture_doc(fixture: &FixtureRef, dest: &Path, how: Option<&str>) -> ContextDoc {
     let dest = dest.display();
     let how = how.map(|how| format!(" {how}")).unwrap_or_default();
     ContextDoc {
@@ -865,5 +960,23 @@ fn fixture_doc(fixture: &FixtureRef, dest: &Path, how: Option<String>) -> Contex
              must also work with it. Changes to that directory are discarded.",
             fixture.realm, fixture.commit
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_summary_makes_room_for_what_was_left_out() {
+        assert_eq!(with_note("", ""), "");
+        assert_eq!(with_note("Done.", ""), "Done.");
+        assert_eq!(with_note("", "Left out."), "Left out.");
+        assert_eq!(with_note("Done.", "Left out."), "Done.\n\nLeft out.");
+        let long = "x".repeat(MAX_SUMMARY);
+        assert_eq!(with_note(&long, ""), long);
+        let text = with_note(&long, "Left out.");
+        assert_eq!(text.len(), MAX_SUMMARY);
+        assert!(text.ends_with("x...\n\nLeft out."));
     }
 }

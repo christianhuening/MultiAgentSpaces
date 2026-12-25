@@ -9,12 +9,14 @@ use mas_trust::{
     Digest, FixtureRun, OnOff, Phase, Policy, TaskRole, TestExecution, TestResult,
     VerifiedStatement,
 };
-use mas_vocab::kinds::{ContextDoc, IssueState, MergeIntent, Patch, Problem, VerifyRequest};
+use mas_vocab::kinds::{
+    ContextDoc, IssueState, MergeIntent, Patch, Problem, TestKit, VerifyRequest,
+};
 use mas_vocab::{
     out_kind, written_by_merge_actor, written_by_owner, BlobStore, Kind, KitSelector, Typed,
 };
 
-use crate::config::{reason, Halt};
+use crate::config::{reason, Halt, Refusal};
 use crate::plan::Plan;
 use crate::rules::Rules;
 use crate::settle::{by, cut, out_undeduped};
@@ -28,6 +30,17 @@ const LOGS: usize = 3;
 const LOG_TAIL: usize = 4 * 1024;
 /// Most failed tests named in a problem.
 const NAMED: usize = 20;
+/// Most lines of a log shown in a problem, and most of each.
+const LINES: usize = 10;
+const LINE: usize = 300;
+
+/// Says in the text of a problem that patches have failed a test kit that the change names, which
+/// nobody can exchange. Doing the same again helps only if the kit is right.
+pub const PINNED_BY_THE_CHANGE: &str = "which the change pins";
+
+/// The pseudo-tests of runs in Go: that the code compiles, and that the tests do.
+const COMPILES: &str = "go build ./...";
+const TESTS_COMPILE: &str = "go vet ./...";
 
 /// An answer that verifies.
 pub(crate) struct Answer {
@@ -42,6 +55,20 @@ impl Answer {
         self.statement.get::<TestExecution>()
     }
 
+    fn passed(&self, test: &str) -> bool {
+        let run = self.run();
+        run.is_some_and(|run| run.passed_tests.iter().any(|t| t == test))
+    }
+
+    fn failed(&self, test: &str) -> bool {
+        let run = self.run();
+        run.is_some_and(|run| run.failed_tests.iter().any(|t| t == test))
+    }
+
+    fn was_broken(&self) -> bool {
+        self.run().is_some_and(TestExecution::was_broken)
+    }
+
     fn leaves_open(&self, expected: TestResult) -> bool {
         self.run().is_some_and(|run| run.leaves_open(expected))
     }
@@ -49,7 +76,9 @@ impl Answer {
     /// Whether it shows what a line expects, as far as the run alone can tell.
     fn shows(&self, expected: TestResult, policy: &Policy) -> bool {
         self.run().is_some_and(|run| match expected {
-            TestResult::Failed => run.result == expected && !run.was_cut_short(),
+            TestResult::Failed => {
+                run.result == expected && !run.was_cut_short() && !run.was_broken()
+            }
             TestResult::Passed => {
                 run.result == expected
                     && run.non_vacuity.executed > 0
@@ -103,6 +132,33 @@ fn wanted(request: &VerifyRequest) -> TestResult {
         Phase::Control => TestResult::Failed,
         _ => TestResult::Passed,
     }
+}
+
+/// The lines of a log in which Go's compiler or vet complains about a place in the code, each
+/// once.
+fn complaints(log: &str) -> Vec<&str> {
+    let mut found = Vec::new();
+    for line in log.lines() {
+        let line = line.strip_prefix("vet: ").unwrap_or(line);
+        // What tests print about a place is indented, or has no column.
+        let Some((path, rest)) = line.split_once(".go:") else {
+            continue;
+        };
+        let mut rest = rest.splitn(3, ':');
+        let mut number = || {
+            rest.next()
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        };
+        // Nor does it matter what the adapter has not checked.
+        let has_place = !path.contains(": ") && number() && number() && rest.next().is_some();
+        if has_place && !path.starts_with(char::is_whitespace) && !found.contains(&line) {
+            found.push(line);
+            if found.len() == LINES {
+                break;
+            }
+        }
+    }
+    found
 }
 
 /// The realm's tests fail without the patch as well.
@@ -340,8 +396,10 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         if let Some((request, answer)) = own.copied().chain(failed).next() {
             return self.unusable_tests(rules, request, answer).await;
         }
-        let mut detail = why;
-        let mut context = Vec::new();
+        let mut refusal = Refusal::new(reason::POLICY_UNSATISFIED, why);
+        let Refusal {
+            detail, context, ..
+        } = &mut refusal;
         for (request, answer) in &off {
             let run = format!(
                 "{:?} run of realm {} at {}",
@@ -352,11 +410,50 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
                 context.extend(self.log(&run, answer).await);
             }
         }
-        Ok(Halt::Reject {
-            reason: reason::POLICY_UNSATISFIED,
-            detail,
-            context,
-        })
+        let consumers = off
+            .iter()
+            .filter(|(r, _)| r.kit == KitSelector::PreExisting && r.phase == Phase::ProviderVerify);
+        for (request, _) in consumers {
+            let realm = &request.realm;
+            detail.push_str(&format!(
+                "The tests of realm {realm:?} pass without the patch. Still, the branch of realm \
+                 {realm:?} may be at fault, too, for example if its code depends on how the old \
+                 behaviour is switched off for tests."
+            ));
+            if let Some(realm) = self.realm(&rules.verifier, realm).await? {
+                detail.push_str(&format!(" Its owner is {:?}.", realm.owner));
+            }
+            detail.push('\n');
+        }
+        let pinned = off.iter().find_map(|(r, _)| match &r.kit {
+            KitSelector::Manifest(digest) => Some((digest, &r.contract)),
+            KitSelector::PreExisting => None,
+        });
+        if let Some((digest, contract)) = pinned {
+            refusal.at_last = Some(self.about_pinned(rules, digest, contract).await?);
+        }
+        Ok(Halt::Reject(refusal))
+    }
+
+    /// What it means that patches fail a kit which the change pins. Nobody should believe that
+    /// a better kit, or doing the same once more, could get out of that.
+    async fn about_pinned(
+        &self,
+        rules: &Rules,
+        digest: &Digest,
+        contract: &str,
+    ) -> Result<String, MergeError> {
+        let template = TestKit::template_in(&self.config.space).digest(digest);
+        let kits = self.all(&template).await?;
+        let kit = kits.iter().find(|k| k.verify(&rules.verifier).is_ok());
+        let name = kit.map_or_else(String::new, |kit| format!(" {:?}", kit.name));
+        Ok(format!(
+            "It failed test kit{name} ({digest}), {PINNED_BY_THE_CHANGE}. A change cannot be \
+             altered, so the kit cannot be exchanged. If the kit itself is wrong, no patch will \
+             ever pass it, and the change is never finished: the old behaviour stays, and what \
+             later changes of {contract} ask of the consumers has to wait for it. So see from the \
+             log first whether the kit is wrong or the patches are."
+        ))
     }
 
     async fn log(&self, run: &str, answer: &Answer) -> Option<ContextDoc> {
@@ -376,6 +473,108 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         })
     }
 
+    /// Whether answers show, whatever the others are, that no patch can satisfy the policy as
+    /// long as a realm's branch is as it is. Then raises a problem and defers.
+    pub(crate) async fn hopeless(
+        &self,
+        rules: &Rules,
+        patch: &Patch,
+        plan: &Plan,
+        found: &Gathered<'_>,
+    ) -> Result<Option<Halt>, MergeError> {
+        let broken = found.answered.iter().find(|(_, a)| a.was_broken());
+        if let Some((request, answer)) = broken {
+            return self.broken(rules, request, answer).await.map(Some);
+        }
+        if patch.role != TaskRole::Adapt {
+            return Ok(None);
+        }
+        let own = |phase: Phase| {
+            let mut answers = found.answered.iter();
+            answers.find(move |(r, _)| {
+                r.phase == phase
+                    && r.kit == KitSelector::PreExisting
+                    && plan.expected(r) == TestResult::Passed
+            })
+        };
+        let runs = own(Phase::Green).zip(own(Phase::Regression));
+        // Without the old behaviour only the tests do not compile, and with it they do.
+        let runs = runs.filter(|((_, green), (_, regression))| {
+            green.passed(COMPILES)
+                && green.failed(TESTS_COMPILE)
+                && regression.passed(TESTS_COMPILE)
+        });
+        let Some(((request, green), _)) = runs else {
+            return Ok(None);
+        };
+        let halt = self.tests_use_the_old(rules, request, green).await?;
+        Ok(Some(halt))
+    }
+
+    /// Raises the problem that a realm was broken before anybody changed it.
+    async fn broken(
+        &self,
+        rules: &Rules,
+        request: &VerifyRequest,
+        answer: &Answer,
+    ) -> Result<Halt, MergeError> {
+        let (realm, base) = (&request.realm, &request.subject);
+        let (against, cause) = match &request.fixture {
+            Some(f) if f.realm != *realm => (
+                format!(
+                    ", against {:?} at {} and with the old behaviour",
+                    f.realm, f.commit
+                ),
+                format!(
+                    " or something else that has changed in {:?} breaks it, such as newer versions \
+                     of modules that both use",
+                    f.realm
+                ),
+            ),
+            _ => Default::default(),
+        };
+        let either = if cause.is_empty() { "" } else { "either " };
+        let text = format!(
+            "Realm {realm:?} does not compile at {base}{against}. That is without the patch, so \
+             that its tests fail there does not show that it has anything to adapt, and no patch \
+             can help it: {either}its branch is broken{cause}. {} corrects the branch by hand.",
+            self.owner(rules, realm).await?
+        );
+        let what = format!("realm {realm} does not compile without the change either");
+        self.unusable(rules, request, answer, &what, text).await
+    }
+
+    /// Raises the problem that tests, which no agent may change, use what is to go.
+    async fn tests_use_the_old(
+        &self,
+        rules: &Rules,
+        request: &VerifyRequest,
+        answer: &Answer,
+    ) -> Result<Halt, MergeError> {
+        let (realm, branch) = (&request.realm, &rules.realm.branch);
+        let (provider, commit) = match &request.fixture {
+            Some(f) => (f.realm.as_str(), f.commit.as_str()),
+            None => (mas_vocab::NONE, mas_vocab::NONE),
+        };
+        let text = format!(
+            "The tests of realm {realm:?} use the old behaviour, which is to go: with the patch \
+             the code compiles without it, but the tests only compile with it. No patch may change \
+             tests, so none can help it. {} does it by hand, on branch {branch}: raise the \
+             version of the module of {provider:?} in go.mod to commit {commit} (go get \
+             MODULE@{commit}), where there is the old and the new, change these tests to the new, \
+             and push. No round was used up.",
+            self.owner(rules, realm).await?
+        );
+        let what = format!("the tests of realm {realm} use the old behaviour");
+        self.unusable(rules, request, answer, &what, text).await
+    }
+
+    /// The owner of a realm, as the subject of a sentence.
+    async fn owner(&self, rules: &Rules, realm: &str) -> Result<String, MergeError> {
+        let realm = self.realm(&rules.verifier, realm).await?;
+        Ok(realm.map_or("The owner".into(), |r| format!("The owner, {:?},", r.owner)))
+    }
+
     /// Raises the problem that a realm's tests are no use as they are.
     async fn unusable_tests(
         &self,
@@ -383,7 +582,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         request: &VerifyRequest,
         answer: &Answer,
     ) -> Result<Halt, MergeError> {
-        let (realm, contract) = (&request.realm, &request.contract);
+        let realm = &request.realm;
         let run = answer.run();
         let failed = run.map_or(&[][..], |r| &r.failed_tests[..]);
         let mut tests = failed
@@ -418,7 +617,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         } else if request.phase == Phase::Control {
             "They must fail there, or nothing shows that the realm has anything to adapt; and a \
              run that was cut short shows nothing. A test that uses the changed part of the \
-             contract may be missing."
+             contract may be missing, or the tests do not use the provider at all."
         } else if request.phase == Phase::ProviderVerify {
             "So the realm uses the old behaviour, although it has adapted before, or its tests \
              fail for a reason of their own. Its branch has to be corrected before the old \
@@ -443,24 +642,55 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         } else {
             format!(" Failed: {tests}.")
         };
+        let text = format!(
+            "The tests of realm {realm:?} {result} at {}{against}. That is without the patch, so \
+             no patch can help it.{tests} {what}",
+            request.subject
+        );
+        let what = format!("the tests of realm {realm} {result} without the patch too");
+        self.unusable(rules, request, answer, &what, text).await
+    }
+
+    /// Raises the problem that a realm's tests are no use, with what the compiler says, and
+    /// defers.
+    async fn unusable(
+        &self,
+        rules: &Rules,
+        request: &VerifyRequest,
+        answer: &Answer,
+        what: &str,
+        text: String,
+    ) -> Result<Halt, MergeError> {
+        let log = self.blobs().get(&answer.log).await;
+        let log = log.map_err(|e| tracing::debug!("no log for the problem: {e}"));
+        let log = String::from_utf8_lossy(log.as_deref().unwrap_or_default());
+        let mut lines = complaints(&log);
+        if lines.is_empty() && answer.was_broken() {
+            // Then it is something else, and what is said last is the likeliest to tell.
+            let last = log.lines().rev().filter(|line| !line.trim().is_empty());
+            lines = last.take(LINES).collect();
+            lines.reverse();
+        }
+        let mut text = format!(
+            "{text} Once that is seen to, close this problem: the tests are then run again. Log: \
+             blob {}.",
+            answer.log
+        );
+        if !lines.is_empty() {
+            text.push_str(" From it:\n");
+        }
+        for line in lines {
+            text.push('\n');
+            text.push_str(&cut(line.to_owned(), LINE));
+        }
+        let prefix = problem_prefix(&request.contract, UNUSABLE, &request.realm);
         let problem = Problem {
-            key: format!("{}{}", problem_prefix(contract, UNUSABLE, realm), answer.id),
+            key: format!("{prefix}{}", answer.id),
             state: IssueState::Open,
-            text: cut(
-                format!(
-                    "The tests of realm {realm:?} {result} at {}{against}. That is without the \
-                     patch, so no patch can help it.{tests} {what} Once that is seen to, close \
-                     this problem: the tests are then run again. Log: blob {}.",
-                    request.subject, answer.log
-                ),
-                LOG_TAIL,
-            ),
+            text: cut(text, LOG_TAIL),
         };
         self.raise(rules, &problem).await?;
-        Ok(Halt::Defer(format!(
-            "the tests of realm {realm} {result} without the patch too, see problem {}",
-            problem.key
-        )))
+        Ok(Halt::Defer(format!("{what}, see problem {}", problem.key)))
     }
 
     /// Raises the problem that the evidence there is now does not vouch for a merge that is in

@@ -139,7 +139,9 @@ impl Group {
 
     /// Somebody commits a file to main by hand.
     pub fn commit(&self, realm: &str, file: &str, text: &str) {
-        std::fs::write(self.path(&format!("src/{realm}/{file}")), text).unwrap();
+        let path = self.path(&format!("src/{realm}/{file}"));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
         self.commit_all(realm);
     }
 
@@ -315,6 +317,22 @@ file = "contract/price.json"
     pub fn run(&self, principal: &str, args: &[&str]) -> Output {
         let profile = self.profile(principal);
         self.mas(&[&["--profile", &profile], args].concat())
+    }
+
+    /// Starts a command with a directory for temporary files, sends SIGINT once `running` is
+    /// there, and waits for its end.
+    pub fn interrupt(&self, principal: &str, args: &[&str], temp: &Path, running: &Path) -> Output {
+        let profile = self.profile(principal);
+        let mut command = self.command(&[&["--profile", &profile], args].concat());
+        command.env("TMPDIR", temp).stdout(Stdio::piped());
+        let child = command.stderr(Stdio::piped()).spawn().unwrap();
+        let pid = Pid::from_raw(child.id().try_into().unwrap());
+        let deadline = Instant::now() + A_MINUTE;
+        while !running.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        kill(pid, Signal::SIGINT).unwrap();
+        child.wait_with_output().unwrap()
     }
 
     pub fn json(&self, principal: &str, args: &[&str]) -> Value {

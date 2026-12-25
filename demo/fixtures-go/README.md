@@ -25,7 +25,7 @@ module behave as they do in the real thing.
 
 Tests in Go are next to the code: all `*_test.go` files are a service's tests. A kit has its
 test files with their paths in the provider's module, in a package of their own, and takes the
-place of the provider's own tests.
+place of the provider's own `*_test.go` files.
 
 Provider kits and the provider's own tests run in its checkout:
 
@@ -41,6 +41,11 @@ which the provider's module is replaced:
     echo "replace example.com/inventory-operator => <provider checkout>" >> /tmp/go.mod
     go test -modfile=/tmp/go.mod -mod=mod ./...
 
+Besides the tests in the files, a run in Go has two that are about the whole module,
+`go build ./...` and `go vet ./...`: that it compiles, and that its tests do. That of a consumer
+also has `go.mod takes from the provider: example.com/inventory-operator`. It passes as long as
+the consumer uses the checkout, and not a copy of its own.
+
 ## The switch
 
 `MAS_OLD_PATH=off` cannot take a field out of a struct while the program runs. So the build tag
@@ -50,6 +55,11 @@ which the provider's module is replaced:
 |---|---|---|
 | `api/v1/item_spec_old.go` | `!mas_old_path_off` | `Quantity` and `Qty`, which is deprecated |
 | `api/v1/item_spec.go` | `mas_old_path_off` | `Quantity` |
+
+The tag is for the provider only: its own tests and the kits are run with `-tags`, but a
+consumer is built without it, as everybody else builds it. The go command is then given the
+provider's files as they are with the tag (`-overlay`): the first one is not there, and the
+second one has no constraint. So a consumer cannot look at the tag to pass.
 
 The contract step deletes the first file and the build tag of the second one. The definition of
 the resource knows no tags: it has both properties until then.

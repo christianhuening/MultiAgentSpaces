@@ -118,16 +118,24 @@ Honest limits recorded by the red team:
 | D46 | Revoking by key id | Acts on that key only and can lower its revision | It revoked the current key instead; found by review | Keep |
 | D47 | Second framework | `go test`, asked for by the author, whose repositories are mostly in Go | A framework is an adapter plus the answer to "which files are tests"; signatures, merging and removal did not change | Keep |
 | D48 | Tests in Go | Recognised by name (`*_test.go`, `testdata`), not by directory | That is where Go has them; helpers in ordinary files are code, and a patch may change them unless the policy forbids it | Per realm, by `forbid_paths` |
-| D49 | A compile failure | Counts as failed tests; that everything compiles is a declared test of its own | It is how a Go consumer notices a removed field. Broken builds prove nothing, because listing refuses them with the old behaviour on | Keep |
-| D50 | Leaving out the old in Go | Build tag `mas_old_path_off` beside `MAS_OLD_PATH` | A struct field can only vanish at compile time | Convention; could be a setting |
+| D49 | A compile failure | Counts as failed tests; that everything compiles is a declared test of its own | It is how a Go consumer notices a removed field. What was broken before proves nothing, see D61 | Keep |
+| D50 | Leaving out the old in Go | Build tag `mas_old_path_off` beside `MAS_OLD_PATH`; since the review only for the provider's files, see D59 | A struct field can only vanish at compile time | Convention; could be a setting |
 | D51 | Provider in a Go consumer's tests | Replaced in a copy of `go.mod` | A workspace or a changed `go.mod` in the checkout would be part of what is judged | Keep |
-| D52 | The consumer's own `go.mod` | Must build alone after the patch if it did before | With only the replaced provider, a consumer could merge what does not build in its own branch | Keep |
+| D52 | The consumer's own `go.mod` | Must build alone after the patch if it did before; reported in addition, never declared, see D60 | With only the replaced provider, a consumer could merge what does not build in its own branch | Keep |
 | D53 | Results from `go test -json` | Accepted although a hostile test can write such events | The same holds for Python, where a test can change the framework; only a sandbox helps against intent | With the sandbox |
 | D54 | A build that failed, the reason in doubt | Counts as trouble of the machine: no result | A red control for a reason of the machine would be a false proof. Some real failures are asked for three times | Keep |
 | D55 | No Go on a worker's machine | The task is released, not failed | The task is not at fault; the same person on another machine can take it | Keep |
 | D56 | What Go leaves in a workspace | Removed only if new and recognised by content | A `go.work` that leads out of the repository breaks everybody's build while the tests, which ignore it, pass | Keep |
 | D57 | Trying kits and `doctor` | Use the runner's own code (`mas_runner::Trial`) | A second copy of the protocol could disagree about which tests there are | Keep |
 | D58 | Kits in Go that do not compile yet | New shape: counts as failing. Removal: warning. Old shape: refused | A typed kit cannot name a field that is not there; the merge actor has no control run for removal kits | Keep |
+| D59 | The tag for the old behaviour | Applied to the provider's files only, by an overlay; the consumer's are compiled as in everybody's build | A consumer could hide its old code behind the same tag and count as adapted; found by review | Keep |
+| D60 | Whether a consumer builds with its own `go.mod` | Not in the kit; `green` and `regression` report it beside the declared tests | It depends on the network, so control and green had different kits on different machines, and a patch never got its evidence; found by review | Keep |
+| D61 | A consumer that was broken before the change | The control is signed as failed with `mas-runner:broken-without-change`, and its owner gets a problem | Giving the request back repeated it for ever, and nobody was told; found by review | Keep |
+| D62 | Consumers' tests that name what is to go | A problem for the owner after the first patch, no round | Usual in typed Go; no agent may change tests, so all rounds were wasted; found by review | See question 11 |
+| D63 | What a consumer takes from the provider | A declared test of its own | A removal that renamed the module was "verified" against the old published version; found by review | Keep |
+| D64 | End-to-end tests and build tags | Settings of the realm, not of a machine | Everybody has to run the same tests; `GOFLAGS` and `GOTOOLCHAIN` in a profile are refused | Keep |
+| D65 | What the agent's tests get | The runner's environment, not the person's; `KUBECONFIG=/dev/null` for the agent | End-to-end tests without a build tag created objects in the person's cluster; found by review with a fake API server | Python tests as well; a sandbox |
+| D66 | Kits in Go | A kit that could never pass is refused when it is published, and what publishing prints says why tests fail | A change pins its kits, and a wrong one cannot be exchanged | See question 13 |
 
 ## How the code was built, and what that says about it
 
@@ -197,6 +205,23 @@ From the reviews of the prototype:
    signed? Today whoever runs the hub could hide a withdrawal.
 10. May the merge actor re-base a patch that still applies cleanly? Today the task is put out
     again, which costs another agent run.
+
+From the review of the Go support:
+
+11. Who changes a consumer's tests that name what is to go? In typed Go that is the usual case.
+    Today the owner does, by hand. An idea: a role "tests" of its own, whose patches may change
+    only tests and must pass against the unchanged code with the old behaviour on; another
+    person's agent than the one that adapts would do it. It would weaken "the tests are from
+    before the change", so it is the author's decision.
+12. Should the provider's first patch be tried against all consumers with the old behaviour on
+    before it merges? Today a first patch that breaks a consumer after all is found when that
+    consumer is to adapt. It would cost one run per consumer.
+13. How is a change withdrawn, or a wrong kit in it exchanged? Today it cannot be, and it holds up
+    later changes of the contract. The likeliest form: the provider's owner signs that the change
+    ends, and consumers that have adapted already stay as they are.
+14. Should a patch fail that takes packages out of the build, for example by a build constraint?
+    Their tests from before the change are declared and fail; packages without tests go
+    unnoticed.
 
 ## Environment notes
 

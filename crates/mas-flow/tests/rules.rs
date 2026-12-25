@@ -83,6 +83,8 @@ async fn briefs_say_what_is_right_for_go() {
     }
     s.expand().await;
     s.tick().await;
+    // What the briefs and the realms' settings say is what the adapter sets.
+    assert_eq!(mas_vocab::OLD_PATH_OFF_TAG, mas_go::OLD_PATH_OFF_TAG);
     let tag = format!("the build tag {}", mas_go::OLD_PATH_OFF_TAG);
     for task in s.tasks(Adapt).await {
         let is_go = task.realm == "b";
@@ -93,8 +95,14 @@ async fn briefs_say_what_is_right_for_go() {
         assert!(task.brief.constraints[0].contains(tests), "{task:?}");
         let expected = &task.brief.expected_output;
         assert!(expected.contains("(MAS_OLD_PATH=off"), "{expected}");
-        assert_eq!(expected.contains(&tag), is_go, "{expected}");
         assert_eq!(expected.contains("Everything compiles"), is_go);
+        let compiler = "missing from the code of realm \"a\" altogether";
+        assert_eq!(expected.contains(compiler), is_go, "{expected}");
+        // That switch is the provider's. An agent that knew of it might use it.
+        let all = serde_json::to_string(&task.brief).unwrap();
+        assert!(!all.contains(mas_go::OLD_PATH_OFF_TAG), "{all}");
+        let hint = &task.brief.constraints[3];
+        assert!(hint.contains("MAS_OLD_PATH") && hint.contains("only for testing"));
     }
 
     s.prove_all().await;

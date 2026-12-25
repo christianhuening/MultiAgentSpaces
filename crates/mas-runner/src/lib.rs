@@ -5,8 +5,9 @@
 //!
 //! 1. exports the subject commit into a fresh directory and replaces its test files
 //!    ([`mas_vocab::TestFiles`]): by those of the `tests_from` commit for a `pre-existing` kit,
-//!    or by the unpacked archive of the published kit the request names, once the kit's
-//!    signature, authority and tree digest are verified;
+//!    or by the unpacked archive of the published kit the request names
+//!    ([`mas_vocab::TestFiles::put_kit`]), once the kit's signature, authority and tree digest
+//!    are verified;
 //! 2. exports the provider commit beside it, if the request names a fixture;
 //! 3. runs the tests `runs` times through its own adapter for their framework, each time in a
 //!    fresh copy and with a scrubbed environment;
@@ -26,7 +27,8 @@
 //! alone for a while.
 //!
 //! [`Trial`] runs tests once in the same way for people who want to know beforehand what a
-//! runner will see.
+//! runner will see. It lists the tests within [`RunnerConfig::prepare_timeout`], runs them in
+//! another copy within [`RunnerConfig::run_timeout`], and gives them a runner's `PATH`.
 //!
 //! # Python
 //!
@@ -40,15 +42,33 @@
 //! `go test ./...` and is no part of the process under test. What is different:
 //!
 //! - The provider takes effect when the tests are compiled: its checkout replaces its modules
-//!   in a copy of the subject's `go.mod`. Without its old behaviour the build tag
-//!   [`mas_go::OLD_PATH_OFF_TAG`] is set as well.
-//! - That everything compiles is a test, [`mas_go::COMPILES`]. Tests in a package that does not
-//!   compile have failed. Listing builds everything with the old behaviour, and a repository
-//!   that does not compile then is no evidence but a reason to give the request back. So if
-//!   `control` does not compile, that is due to what the provider removed.
+//!   in a copy of the subject's `go.mod`. Without its old behaviour its files are read as with
+//!   the build tag [`mas_go::OLD_PATH_OFF_TAG`]. A consumer's own files never are: they are
+//!   built as they are for everybody else. The tag itself is only set where a provider tests
+//!   itself.
+//! - Two tests are always declared: that all packages compile, [`mas_go::COMPILES`], and that
+//!   all tests do, [`mas_go::TESTS_COMPILE`]. Tests in a package that does not compile have
+//!   failed.
+//! - If the consumer's `go.mod` requires modules that the provider has, that they are taken from
+//!   the provider's checkout is declared, too ([`mas_go::FROM_PROVIDER`] and their paths). So
+//!   a provider that no longer has them, and a consumer that copies them, do not pass.
+//! - Listing builds everything with the old behaviour. If that does not compile, `control` is
+//!   not run: it fails with the pseudo-test `mas-runner:broken-without-change`, and its log
+//!   has what the compiler says. It would fail whatever the provider removes, and proves nothing.
+//!   All other runs are as usual.
 //! - If a consumer builds with its own `go.mod` before the change, without the provider's
-//!   checkout, that it still does is a test, too: [`mas_go::OWN_GO_MOD`]. Otherwise its branch
-//!   would be broken once the patch is merged.
+//!   checkout, it has to do so afterwards as well: otherwise its branch would be broken once the
+//!   patch is merged. As only a machine that can download the provider's modules can tell, no
+//!   kit declares that test, [`mas_go::OWN_GO_MOD`]. `green` and `regression` run it if the
+//!   answer for the commit before the change was yes on this machine, or if the patch adds a
+//!   `replace` that leads out of the repository. Then it counts as one more declared test.
+//!   Otherwise the log says that it was not checked, and why.
+//! - The realm says which build tags are set, and in which packages tests are neither declared nor
+//!   run, though they have to compile ([`mas_vocab::kinds::GoSettings`]). That holds for kits
+//!   as well.
+//! - A kit replaces all `*_test.go` files, while `testdata` directories stay, with the kit's
+//!   files put over them. After a run the kit's files must be as they were, and there must be no
+//!   other `*_test.go`.
 //! - Modules are downloaded beforehand, by programs that see this process's environment and
 //!   [`RunnerConfig::go_env`] but run no code of a repository. The tests are built and run
 //!   with `GOPROXY=off`. If a module is missing, the run breaks off, which proves nothing. Why it
@@ -61,9 +81,10 @@
 //!
 //! When a run ends other than by its tests failing, `failed_tests` also has a pseudo-test
 //! that says why: `mas-runner:timeout`, `mas-runner:exited`, `mas-runner:report`,
-//! `mas-runner:declared-tests` or `mas-runner:test-tree`. It is counted as executed. No run
-//! can pass it, so a `control` run that was cut off, perhaps only because the machine was
-//! slow, never has an answer in `green` and proves nothing.
+//! `mas-runner:declared-tests`, `mas-runner:test-tree` or, instead of a `control` run,
+//! `mas-runner:broken-without-change`. It is counted as executed. No run can pass it, so a
+//! `control` run that was cut off, perhaps only because the machine was slow, never has an
+//! answer in `green` and proves nothing.
 //!
 //! # `pre-existing` kits
 //!
@@ -112,7 +133,8 @@ mod files;
 mod guard;
 mod process;
 mod runner;
+mod suite;
 mod trial;
 
 pub use runner::{interpreter, Outcome, Processed, Runner, RunnerConfig, RunnerError};
-pub use trial::{Trial, TrialConfig, TrialError, Tried};
+pub use trial::{Reason, Step, Trial, TrialConfig, TrialError, TrialRun, Tried};

@@ -16,7 +16,7 @@ use mas_trust::{
     sign_statement, Audience, Digest, DsseEnvelope, FixtureRun, Lineage, OnOff, Phase, Statement,
     TaskRole, TestExecution, TestResult, TrustPolicy, VerifiedStatement,
 };
-use mas_vocab::kinds::{Evidence, MergeRecord, Realm, TestKit, VerifyRequest};
+use mas_vocab::kinds::{Evidence, GoSettings, MergeRecord, Realm, TestKit, VerifyRequest};
 use mas_vocab::{
     obligation_key, out_kind, scan_kind, CommitId, Framework, Git, Kind, KitSelector, RepoDir,
     RepoUrl, StepExt, Typed, DEFAULT_SPACE,
@@ -119,13 +119,25 @@ impl Setup {
             test_dir: RepoDir::new(dir).unwrap(),
             ..old
         };
+        self.declare(owner, &new).await;
+        self.moved.insert(realm.into(), (new, head));
+    }
+
+    /// Has the owner of a realm that has moved to Go say how it is built.
+    pub async fn build_with(&mut self, realm: &str, owner: &str, go: GoSettings) {
+        let (new, head) = self.moved.remove(realm).unwrap();
+        let new = Realm { go, ..new };
+        self.declare(owner, &new).await;
+        self.moved.insert(realm.into(), (new, head));
+    }
+
+    async fn declare(&self, owner: &str, new: &Realm) {
         let owner = self.handle(&names::owner(owner));
-        let declared = Realm::template_in(DEFAULT_SPACE).realm(realm);
+        let declared = Realm::template_in(DEFAULT_SPACE).realm(&new.realm);
         let declared = scan_kind(&owner, &declared, 10).await.unwrap().items;
-        let step = Step::new().replace(&declared[0], &new).unwrap();
+        let step = Step::new().replace(&declared[0], new).unwrap();
         let done = owner.step(&step, Duration::ZERO).await.unwrap();
         assert!(done.is_some());
-        self.moved.insert(realm.into(), (new, head));
     }
 
     pub fn handle(&self, name: &str) -> Handle {

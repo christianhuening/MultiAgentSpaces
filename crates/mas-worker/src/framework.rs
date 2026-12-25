@@ -1,25 +1,26 @@
 //! What is different for each test framework: the program with which an agent tests its
 //! change, and what agents are told that no other framework needs.
 
+use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
 use std::time::Duration;
 
-use mas_go::{Check, Go, GoError, CHECK, OLD_PATH_OFF_TAG};
+use mas_go::{Check, Go, GoError, Settings, CHECK, COMPILES, OLD_PATH_OFF_TAG, TESTS_COMPILE};
 use mas_harness::exit_status;
-use mas_trust::{FixtureRef, TaskRole};
+use mas_trust::{Delegation, FixtureRef, TaskRole};
 use mas_vocab::kinds::Realm;
-use mas_vocab::{Framework, RepoDir};
+use mas_vocab::{CommitId, Framework, RepoDir};
 
-use crate::go_mod;
 use crate::secrets::looks_secret;
+use crate::{go_mod, WorkerConfig};
 
 /// Exit status of the program if there was no test to run.
 pub(crate) const NOTHING_TESTED: i32 = 5;
 /// The checkout an agent works in, in a run directory, and that of the provider.
 pub(crate) const WORKSPACE: &str = "workspace";
 pub(crate) const FIXTURE: &str = "fixture";
-/// Longest time for running Go's tests once: what a runner takes unless told otherwise.
+/// Longest time for each step of running Go's tests: what a runner takes unless told otherwise.
 const GO_RUN: Duration = Duration::from_secs(300);
 
 /// Why there is no program to test with.
@@ -37,6 +38,8 @@ pub(crate) struct Tests {
     framework: Framework,
     /// The realm's `test_dir`.
     dir: RepoDir,
+    /// What the realm says about building it, if it is in Go.
+    settings: Settings,
     role: TaskRole,
 }
 
@@ -46,8 +49,21 @@ impl Tests {
         Some(Tests {
             framework: Framework::named(&realm.framework)?,
             dir: realm.test_dir.clone(),
+            settings: Settings {
+                build_tags: realm.go.build_tags.iter().map(|t| t.to_string()).collect(),
+                skip_packages: realm
+                    .go
+                    .skip_packages
+                    .iter()
+                    .map(|p| p.to_string())
+                    .collect(),
+            },
             role,
         })
+    }
+
+    pub(crate) fn are_in_go(&self) -> bool {
+        self.framework == Framework::GoTest
     }
 
     /// The provider's checkout in the run directory, and the settings of `MAS_OLD_PATH` that
@@ -59,12 +75,14 @@ impl Tests {
         }
     }
 
-    /// Puts the program that runs the tests into a run directory. `go` is the go command, and
-    /// `left` the time there is for the run. For Python, nothing is run here.
+    /// Puts the program that runs the tests into a run directory. `base` is the commit that the
+    /// agent begins with, and `left` the time there is for the run. For Python, nothing is run
+    /// here.
     pub(crate) async fn leave_check(
         &self,
         run_dir: &Path,
-        go: &Path,
+        config: &WorkerConfig,
+        base: &CommitId,
         left: Duration,
     ) -> Result<(), CheckError> {
         let (provider, old_path) = self.setting();
@@ -86,29 +104,36 @@ impl Tests {
                     module: self.dir.to_string(),
                     old_path: old_path.iter().map(|s| (*s).to_owned()).collect(),
                     seconds: GO_RUN.min(left).as_secs().max(1),
+                    base: base.to_string(),
+                    settings: self.settings.clone(),
+                    test_env: config.test_env.clone(),
                 };
-                let go = Go::find(go, run_dir).await?;
+                let go = Go::find(&config.go, run_dir).await?;
                 go.leave_check(run_dir, &check).await?;
             }
         }
         Ok(())
     }
 
-    /// Runs that program in the place of an agent. Returns its exit status, or `None` if it
-    /// did not come to an end.
-    pub(crate) async fn run_check(&self, run_dir: &Path, limit: Duration) -> Option<i32> {
+    /// Runs that program in the place of an agent, whose variables are `agent_env`. Returns its
+    /// exit status, or `None` if it did not come to an end.
+    pub(crate) async fn run_check(
+        &self,
+        run_dir: &Path,
+        agent_env: BTreeMap<String, String>,
+        limit: Duration,
+    ) -> Option<i32> {
         let workspace = run_dir.join(WORKSPACE);
-        match self.framework {
+        let (program, args, mut env) = match self.framework {
             Framework::PythonUnittest => {
-                let args = ["-B", "../check.py"];
-                exit_status("python3", &args, &[], &workspace, limit).await
+                let args: &[&str] = &["-B", "../check.py"];
+                ("python3".into(), args, BTreeMap::new())
             }
-            Framework::GoTest => {
-                let env = environment();
-                let env: Vec<_> = env.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
-                exit_status(run_dir.join(CHECK), &[], &env, &workspace, limit).await
-            }
-        }
+            Framework::GoTest => (run_dir.join(CHECK), &[][..], for_modules()),
+        };
+        env.extend(agent_env);
+        let env: Vec<_> = env.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
+        exit_status(program, args, &env, &workspace, limit).await
     }
 
     /// How to use the program. For agents that can.
@@ -117,53 +142,81 @@ impl Tests {
             Framework::PythonUnittest => "python3 ../check.py".to_owned(),
             Framework::GoTest => format!("../{CHECK}"),
         };
-        let off = format!("MAS_OLD_PATH=off and the build tag {OLD_PATH_OFF_TAG}");
         let what = match (self.role, self.framework) {
             (TaskRole::Adapt, Framework::PythonUnittest) => {
                 "It runs this repository's tests the way they will be judged, once with the \
                  provider's old behaviour and once without."
                     .to_owned()
             }
-            (TaskRole::Adapt, Framework::GoTest) => format!(
+            (TaskRole::Adapt, Framework::GoTest) => {
                 "It builds everything and runs this repository's tests the way they will be \
-                 judged, once with the provider's old behaviour and once without, that is with \
-                 {off}."
-            ),
+                 judged, once with the provider's old behaviour and once without, as if that had \
+                 been taken out of the provider's code."
+                    .to_owned()
+            }
             (TaskRole::Expand, Framework::PythonUnittest) => format!(
                 "It runs this repository's tests with the old behaviour, and `{run} off` \
                  without: then tests of the old behaviour fail, and only they may."
             ),
             (TaskRole::Expand, Framework::GoTest) => format!(
                 "It builds everything and runs this repository's tests with the old behaviour, \
-                 and `{run} off` without, that is with {off}: then tests of the old behaviour \
-                 fail, or all of their package if they do not compile any more, and nothing \
-                 else may."
+                 and `{run} off` without, that is with MAS_OLD_PATH=off and the build tag \
+                 {OLD_PATH_OFF_TAG}: then tests of the old behaviour fail, or, if they do not \
+                 compile any more, all of their package and \"{TESTS_COMPILE}\". Nothing else \
+                 may, least of all \"{COMPILES}\"."
             ),
             (TaskRole::Contract, _) => {
                 "It runs this repository's tests the way they will be judged.".to_owned()
             }
         };
-        let slow = match self.framework {
-            Framework::PythonUnittest => "",
-            Framework::GoTest => " The first run can take minutes.",
+        let more = match self.framework {
+            Framework::PythonUnittest => String::new(),
+            Framework::GoTest => self.about_settings() + " The first run can take minutes.",
         };
         format!(
-            "To test your change, run `{run}`. {what}{slow} The variables MAS_FIXTURE_DIR and \
+            "To test your change, run `{run}`. {what}{more} The variables MAS_FIXTURE_DIR and \
              MAS_OLD_PATH are set for you; do not set them yourself."
         )
     }
 
-    /// What else to know about a change in this framework's language. Reads the checkouts in
-    /// the run directory, so it blocks.
+    /// What an agent has to know of the realm's settings if it calls the go command itself.
+    fn about_settings(&self) -> String {
+        let Settings {
+            build_tags,
+            skip_packages,
+        } = &self.settings;
+        let mut text = String::new();
+        if !build_tags.is_empty() {
+            text += &format!(
+                " Everything is built with `-tags={}`.",
+                build_tags.join(",")
+            );
+        }
+        if !skip_packages.is_empty() {
+            text += &format!(
+                " Tests in packages that match `{}` are compiled but not run: do not run them \
+                 yourself either.",
+                skip_packages.join("` or `")
+            );
+        }
+        text
+    }
+
+    /// What else to know about a change in this framework's language. Somebody with a
+    /// `delegation` may not change everything. Reads the checkouts in the run directory, so it
+    /// blocks.
     pub(crate) fn how_to_change(
         &self,
         run_dir: &Path,
         fixture: Option<&FixtureRef>,
+        delegation: Option<&Delegation>,
     ) -> Option<String> {
         const TAG: &str = OLD_PATH_OFF_TAG;
         match (self.framework, self.role) {
             (Framework::PythonUnittest, _) => None,
-            (Framework::GoTest, TaskRole::Adapt) => go_requirement(&self.dir, run_dir, fixture?),
+            (Framework::GoTest, TaskRole::Adapt) => {
+                go_requirement(&self.dir, run_dir, fixture?, delegation)
+            }
             (Framework::GoTest, TaskRole::Expand) => Some(format!(
                 "The old behaviour has two switches. What is decided while the program runs, \
                  such as what it answers, leaves the old out if the environment variable \
@@ -180,21 +233,26 @@ impl Tests {
         }
     }
 
-    /// How else than by a variable the provider's old behaviour is left out, as a sentence
-    /// for whoever reads its code.
-    pub(crate) fn about_fixture(&self) -> Option<String> {
+    /// What a consumer must not take over from the provider's code, as a sentence for whoever
+    /// reads that. The tests cannot tell: nothing is switched off in the consumer's own files.
+    pub(crate) fn about_fixture(&self) -> Option<&'static str> {
         match self.framework {
             Framework::PythonUnittest => None,
-            Framework::GoTest => Some(format!(
-                "So does the build tag {OLD_PATH_OFF_TAG}: what it takes away is in files that \
-                 begin with `//go:build !{OLD_PATH_OFF_TAG}`."
-            )),
+            Framework::GoTest => Some(
+                "How it does that is its own business: neither MAS_OLD_PATH nor a build tag that \
+                 you find in its files belongs into the code of this repository.",
+            ),
         }
     }
 }
 
 /// What a consumer has to know if the go.mod in `dir` requires modules that the provider has.
-fn go_requirement(dir: &RepoDir, run_dir: &Path, fixture: &FixtureRef) -> Option<String> {
+fn go_requirement(
+    dir: &RepoDir,
+    run_dir: &Path,
+    fixture: &FixtureRef,
+    delegation: Option<&Delegation>,
+) -> Option<String> {
     let module = dir.in_checkout(&run_dir.join(WORKSPACE));
     let shared = go_mod::required_from(&module, &run_dir.join(FIXTURE));
     if shared.is_empty() {
@@ -208,25 +266,41 @@ fn go_requirement(dir: &RepoDir, run_dir: &Path, fixture: &FixtureRef) -> Option
         Some(dir) => format!(" in {dir}/"),
         None => String::new(),
     };
-    let vendor = match module.join("vendor/modules.txt").is_file() {
-        true => ", then `go mod vendor`",
-        false => "",
+    let mut written = vec!["go.mod", "go.sum"];
+    let mut vendor = "";
+    if module.join("vendor/modules.txt").is_file() {
+        written.push("vendor/modules.txt");
+        vendor = ", then `go mod vendor`";
+    }
+    let below = |file: &&str| match dir.below_root() {
+        Some(dir) => format!("{dir}/{file}"),
+        None => (*file).to_owned(),
+    };
+    let written: Vec<_> = written.iter().map(below).collect();
+    let get = format!("`go get {}`{place}{vendor}", versions.join(" "));
+    let what_to_do = match delegation.is_some_and(|d| !d.not_covered(&written).is_empty()) {
+        false => format!(
+            ": run {get}. If that version cannot be had, leave go.mod and go.sum alone and say so \
+             in your summary."
+        ),
+        true => format!(
+            ". You may not change all of {}, though: leave them alone, and say in your summary \
+             that the owner has to run {get}.",
+            written.join(", ")
+        ),
     };
     Some(format!(
         "The provider has {}, which go.mod requires. The tests use ../fixture instead: add \
          neither a `replace` nor a go.work for that. But others must be able to build this \
-         repository, too, so go.mod has to require a version with the new behaviour: run \
-         `go get {}`{place}{vendor}. If that version cannot be had, leave go.mod and go.sum \
-         alone and say so in your summary.",
+         repository, too, so go.mod has to require a version with the new behaviour{what_to_do}",
         shared.join(" and "),
-        versions.join(" "),
     ))
 }
 
-/// The environment of this process, as an agent's programs have it: git and Go need much of it
-/// to get at private modules, and tests may as well. What belongs to the space, or looks like a
-/// credential, is left out.
-fn environment() -> Vec<(String, String)> {
+/// The environment of this process, much of which git and Go may need to get at private modules.
+/// The program gives it to them and to nothing else, least of all to tests. What belongs to the
+/// space, or looks like a credential, is left out.
+fn for_modules() -> BTreeMap<String, String> {
     let all = std::env::vars_os();
     let readable = all.filter_map(|(n, v)| Some((n.into_string().ok()?, v.into_string().ok()?)));
     readable
@@ -244,6 +318,7 @@ mod tests {
         Tests {
             framework,
             dir: RepoDir::new(dir).unwrap(),
+            settings: Settings::default(),
             role,
         }
     }
@@ -256,23 +331,45 @@ mod tests {
             let text = tests.how_to_test();
             assert!(text.starts_with("To test your change, run `python3 ../check.py`. It runs"));
             assert!(!text.contains("build"), "{text}");
-            assert_eq!(tests.how_to_change(nowhere, None), None);
+            assert_eq!(tests.how_to_change(nowhere, None, None), None);
             assert_eq!(tests.about_fixture(), None);
         }
     }
 
+    /// The second switch is the provider's. A consumer that knew of it could make its own files
+    /// depend on it.
     #[test]
-    fn go_is_told_of_both_switches() {
+    fn a_provider_in_go_is_told_of_both_switches() {
         for role in ROLES {
             let tests = tests(Framework::GoTest, ".", role);
             let text = tests.how_to_test();
             assert!(text.starts_with("To test your change, run `../check/run`. It "));
-            let more = tests.how_to_change(Path::new("/nonexistent"), None);
+            let more = tests.how_to_change(Path::new("/nonexistent"), None, None);
             // A consumer that does not require the provider's module has nothing to change
             // about that.
-            assert_eq!(more.is_none(), role == TaskRole::Adapt);
-            let all = text + &more.unwrap_or_default();
-            assert!(all.contains("the build tag mas_old_path_off"), "{all}");
+            let is_provider = role != TaskRole::Adapt;
+            assert_eq!(more.is_some(), is_provider);
+            let all = text + &more.unwrap_or_default() + tests.about_fixture().unwrap();
+            let has = |text: &str| all.contains(text);
+            assert_eq!(has("the build tag mas_old_path_off"), is_provider, "{all}");
+            assert!(is_provider || !has("mas_old_path_off"), "{all}");
+        }
+    }
+
+    #[test]
+    fn the_settings_of_a_realm_are_told() {
+        let mut tests = tests(Framework::GoTest, ".", TaskRole::Contract);
+        assert!(!tests.how_to_test().contains("-tags"));
+        tests.settings = Settings {
+            build_tags: vec!["a".into(), "b".into()],
+            skip_packages: vec!["./e2e/...".into(), "./x".into()],
+        };
+        let text = tests.how_to_test();
+        for part in [
+            "`-tags=a,b`",
+            "match `./e2e/...` or `./x` are compiled but not run",
+        ] {
+            assert!(text.contains(part), "{text}");
         }
     }
 
@@ -296,17 +393,39 @@ mod tests {
             realm: "p".into(),
             commit: "c0".into(),
         };
-        let told = |dir: &str| {
+        let told = |dir: &str, may_change: Option<&[&str]>| {
             let tests = tests(Framework::GoTest, dir, TaskRole::Adapt);
-            tests.how_to_change(run.path(), Some(&fixture))
+            let delegation = may_change.map(|paths| Delegation {
+                audience: mas_trust::Audience::new("x"),
+                realm: "c".into(),
+                grantee: "bob".into(),
+                contract: "k".into(),
+                paths: paths.iter().map(|p| (*p).to_owned()).collect(),
+                expires_at: chrono::Utc::now(),
+            });
+            tests.how_to_change(run.path(), Some(&fixture), delegation.as_ref())
         };
-        assert_eq!(told("."), None);
-        let text = told("op").unwrap();
+        assert_eq!(told(".", None), None);
+        let text = told("op", None).unwrap();
         for part in [
             "The provider has example.com/p and example.com/p/api, which",
             "run `go get example.com/p@c0 example.com/p/api@c0` in op/, then `go mod vendor`. If",
         ] {
             assert!(text.contains(part), "{text}");
+        }
+
+        // Nobody is told to do what somebody else's rules forbid.
+        for enough in [&["op/**"][..], &["op/go.*", "op/vendor/**"]] {
+            assert_eq!(told("op", Some(enough)).unwrap(), text);
+        }
+        for short in [&["op/*.go"][..], &["go.mod", "go.sum"], &["op/go.*"]] {
+            let text = told("op", Some(short)).unwrap();
+            for part in [
+                "You may not change all of op/go.mod, op/go.sum, op/vendor/modules.txt, though",
+                "the owner has to run `go get example.com/p@c0 example.com/p/api@c0` in op/, then",
+            ] {
+                assert!(text.contains(part), "{text}");
+            }
         }
     }
 
@@ -314,8 +433,8 @@ mod tests {
     fn programs_run_without_what_is_not_theirs() {
         std::env::set_var("MAS_FRAMEWORK_TEST", "x");
         std::env::set_var("FRAMEWORK_TEST_TOKEN", "x");
-        let env = environment();
-        let has = |name: &str| env.iter().any(|(n, _)| n == name);
+        let env = for_modules();
+        let has = |name: &str| env.contains_key(name);
         assert!(has("PATH") && !has("MAS_FRAMEWORK_TEST") && !has("FRAMEWORK_TEST_TOKEN"));
     }
 }

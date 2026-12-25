@@ -3,7 +3,12 @@
 mod common;
 
 use common::{adapter, write, World};
-use mas_go::{COMPILES, OWN_GO_MOD};
+use std::os::unix::fs::PermissionsExt;
+
+use mas_go::{Alone, Answer, Mode, COMPILES, NOT_ALONE, NOT_DOWNLOADED, OWN_GO_MOD, TESTS_COMPILE};
+
+/// The test that the provider's module is used, for a consumer of `example.com/prov`.
+const USES: &str = "go.mod takes from the provider: example.com/prov";
 
 /// Requires the provider, uses the old field in one package with tests and in one without,
 /// and has a package that does not care.
@@ -102,7 +107,7 @@ async fn a_removed_field_is_noticed_wherever_it_is_used() {
     let Some(adapter) = adapter().await else {
         return;
     };
-    let world = World::new(adapter, CONSUMER, PROVIDER);
+    let mut world = World::new(adapter, CONSUMER, PROVIDER);
     let mut listed = world.listed();
     listed.sort();
     let expected = [
@@ -110,12 +115,17 @@ async fn a_removed_field_is_noticed_wherever_it_is_used() {
         "/report.TestSetting",
         "/report.TestTotal",
         COMPILES,
+        TESTS_COMPILE,
+        USES,
     ];
     assert_eq!(listed, expected);
+    world.is_the_base();
     world.run("on").all("passed");
     let control = world.run("off");
     assert!(control.done, "{control}");
     control.is(COMPILES, "failed");
+    control.is(TESTS_COMPILE, "failed");
+    control.is(USES, "passed");
     control.is("/report.TestTotal", "failed");
     control.is("/report.TestSetting", "failed");
     control.is("/other.TestOther", "passed");
@@ -132,6 +142,144 @@ async fn a_removed_field_is_noticed_wherever_it_is_used() {
     write(&world.consumer(), &format!("-- cmd{main}"));
     world.run("off").all("passed");
     world.run("on").all("passed");
+
+    // A test that names the field, too, is broken alone: that is not for an agent to mend.
+    write(
+        &world.consumer(),
+        "-- report/item_test.go --\npackage report\n\nimport \"example.com/prov\"\n\n\
+         var item = prov.Item{Qty: 3}\n",
+    );
+    let green = world.run("off");
+    green.is(COMPILES, "passed");
+    green.is(TESTS_COMPILE, "failed");
+    green.is("/report.TestTotal", "failed");
+    assert!(
+        green
+            .log
+            .contains("report/item_test.go:5:22: unknown field Qty"),
+        "{green}"
+    );
+    world.run("on").all("passed");
+}
+
+/// It is the provider's old behaviour that is left out, and nothing of the consumer's. Otherwise
+/// a consumer could be made to look adapted, or fail for a change of its own.
+#[tokio::test]
+async fn the_build_tag_is_for_the_provider_alone() {
+    let Some(adapter) = adapter().await else {
+        return;
+    };
+    let world = World::new(adapter, CONSUMER, PROVIDER);
+    // Everybody else would still build this with the old field.
+    let old = "-- report/report.go --\n//go:build !mas_old_path_off\n\npackage report\n\n\
+               import \"example.com/prov\"\n\nfunc Total(i prov.Item) int { return i.Qty }\n";
+    let new = "-- report/report_new.go --\n//go:build mas_old_path_off\n\npackage report\n\n\
+               import \"example.com/prov\"\n\nfunc Total(i prov.Item) int { return i.Quantity }\n";
+    write(&world.consumer(), ADAPTED);
+    write(&world.consumer(), &format!("{old}{new}"));
+    let report = world.run("off");
+    report.is(COMPILES, "failed");
+    report.is("/report.TestTotal", "failed");
+    assert!(
+        report
+            .log
+            .contains("report/report.go:7:40: i.Qty undefined"),
+        "{report}"
+    );
+
+    // It is a provider itself, in the middle of a change of its own.
+    write(&world.consumer(), ADAPTED);
+    std::fs::remove_file(world.consumer().join("report/report_new.go")).unwrap();
+    write(
+        &world.consumer(),
+        "-- other/sum.go --\n//go:build !mas_old_path_off\n\npackage other\n\n\
+         type Totals struct{ Sum, Total int }\n\
+         -- other/sum_new.go --\n//go:build mas_old_path_off\n\npackage other\n\n\
+         type Totals struct{ Total int }\n\
+         -- other/sum_test.go --\npackage other\n\nimport \"testing\"\n\n\
+         func TestSum(t *testing.T) {\n\tif (Totals{Sum: 1}).Sum != 1 {\n\t\tt.Fail()\n\t}\n}\n",
+    );
+    world.run("off").all("passed");
+    // Its own switch is only used when it is tested for itself.
+    std::fs::remove_dir_all(world.provider()).unwrap();
+    write(
+        &world.consumer(),
+        "-- go.mod --\nmodule example.com/cons\n\ngo 1.24\n",
+    );
+    for dir in ["report", "cmd"] {
+        std::fs::remove_dir_all(world.consumer().join(dir)).unwrap();
+    }
+    world.run("off").is("/other.TestSum", "failed");
+}
+
+/// The files of the provider are read as with the tag, however it is written.
+#[tokio::test]
+async fn constraints_are_simplified_and_lines_stay_where_they_are() {
+    let Some(adapter) = adapter().await else {
+        return;
+    };
+    // Says which of the files are there.
+    let consumer = "-- go.mod --\nmodule example.com/cons\n\ngo 1.24\n\n\
+        require example.com/prov v1.0.0\n\
+        -- a_test.go --\npackage cons\n\nimport (\n\t\"maps\"\n\t\"slices\"\n\t\"strings\"\n\t\"testing\"\n\n\
+        \t\"example.com/prov\"\n)\n\n\
+        func TestFiles(t *testing.T) {\n\
+        \tt.Error(\"has \" + strings.Join(slices.Sorted(maps.Keys(prov.Files)), \" \") + \".\")\n}\n\
+        func TestAssembler(t *testing.T) {\n\tif n := prov.Seven(); n != 7 {\n\t\tt.Error(n)\n\t}\n}\n";
+    let mut provider = "-- go.mod --\nmodule example.com/prov\n\ngo 1.24\n\
+        -- files.go --\npackage prov\n\nvar Files = map[string]bool{}\n"
+        .to_owned();
+    for (name, header) in [
+        ("always", "// Not //go:build mas_old_path_off"),
+        ("on", "//go:build !mas_old_path_off"),
+        ("off", "//go:build mas_old_path_off"),
+        ("other", "//go:build mas_old_path_off && !nothing"),
+        ("not", "//go:build !(mas_old_path_off || nothing)"),
+        (
+            "either",
+            "//go:build nothing || (mas_old_path_off && !nothing)",
+        ),
+        ("neither", "//go:build nothing && mas_old_path_off"),
+        ("plus", "// +build mas_old_path_off\n// +build !nothing"),
+        ("minus", "// +build !nothing,!mas_old_path_off"),
+        (
+            "both",
+            "//go:build mas_old_path_off\n// +build mas_old_path_off",
+        ),
+        (
+            "later",
+            "/* A licence\n//go:build !mas_old_path_off\n*/\n\n//go:build mas_old_path_off",
+        ),
+    ] {
+        provider += &format!(
+            "-- {name}.go --\n{header}\n\npackage prov\n\nfunc init() {{ Files[\"{name}\"] = true }}\n"
+        );
+    }
+    provider += "-- seven.go --\n//go:build !mas_old_path_off\n\npackage prov\n\nfunc Seven() int { return 7 }\n\
+        -- seven_new.go --\n//go:build mas_old_path_off\n\npackage prov\n\nfunc Seven() int\n\
+        -- seven_amd64.s --\n//go:build mas_old_path_off\n\nTEXT \u{b7}Seven(SB), 4, $0-8\n\tMOVQ $7, ret+0(FP)\n\tRET\n\
+        -- seven_arm64.s --\n//go:build mas_old_path_off\n\nTEXT \u{b7}Seven(SB), 4, $0-8\n\tMOVD $7, R0\n\tMOVD R0, ret+0(FP)\n\tRET\n";
+    let world = World::new(adapter, consumer, &provider);
+    let on = world.run("on");
+    assert!(on.log.contains("has always minus not on."), "{on}");
+    on.is(".TestAssembler", "passed");
+    let off = world.run("off");
+    let expected = "has always both either later off other plus.";
+    assert!(off.log.contains(expected), "{off}");
+    off.is(".TestAssembler", "passed");
+
+    // What is wrong with them is said of the files that people know, and of the same lines.
+    write(
+        &world.provider(),
+        "-- off.go --\n//go:build mas_old_path_off\n\npackage prov\n\nvar x int = \"\"\n",
+    );
+    let report = world.run("off");
+    report.is(TESTS_COMPILE, "failed");
+    let says = "../prov/off.go:5:13: cannot use \"\"";
+    assert!(
+        report.log.lines().any(|line| line.starts_with(says)),
+        "{report}"
+    );
 }
 
 /// Whatever a patch does to a module, it fails for it.
@@ -155,7 +303,8 @@ async fn what_breaks_the_build_is_a_failure() {
         ),
         (
             "-- other/o.go --\npackage other\n\nimport _ \"example.com/none/of/these\"\n",
-            "cannot find module providing package example.com/none/of/these",
+            "cannot find module providing package example.com/none/of/these: go.mod does not \
+             require its module",
         ),
         (
             "-- other/o.go --\npackage other\n\nimport _ \"example.com/prov/none\"\n",
@@ -170,7 +319,10 @@ async fn what_breaks_the_build_is_a_failure() {
         write(&world.consumer(), patch);
         let report = world.run("on");
         assert!(report.done, "{patch}{report}");
-        report.is(COMPILES, "failed");
+        // Vet alone does not keep it from compiling.
+        let compiles = says == "wrong type string";
+        report.is(COMPILES, if compiles { "passed" } else { "failed" });
+        report.is(TESTS_COMPILE, "failed");
         report.is("/other.TestOther", "failed");
         report.is("/report.TestTotal", "passed");
         assert!(report.log.contains(says), "{patch}{report}");
@@ -267,7 +419,8 @@ not a go.mod
     off.is("/a.TestA", "failed");
     off.is("/b.TestB", "passed");
     assert!(
-        off.log.contains("build constraints exclude all Go files"),
+        off.log
+            .contains("but does not contain package example.com/prov/api/v1old"),
         "{off}"
     );
 }
@@ -296,7 +449,7 @@ async fn directives_of_go_mod_are_no_obstacle() {
         );
         write(&world.consumer(), &go_mod);
         let listed = world.listed();
-        assert_eq!(listed.len(), 4, "{replace}: {listed:?}");
+        assert_eq!(listed.len(), 6, "{replace}: {listed:?}");
         world.run("on").all("passed");
     }
 
@@ -304,7 +457,7 @@ async fn directives_of_go_mod_are_no_obstacle() {
     let provider = PROVIDER.replace("go 1.24", "go 1.999");
     let world = World::new(adapter, CONSUMER, &provider);
     for report in [world.list(), world.run("on")] {
-        report.broke_off("requires go >= 1.999");
+        report.broke_off("the provider's go.mod asks for Go 1.999, but this machine has Go");
     }
 }
 
@@ -352,7 +505,7 @@ import _ "example.com/dep"
 "#,
     );
     for report in [world.list(), world.run("on"), world.run("off")] {
-        report.broke_off("");
+        report.broke_off(NOT_DOWNLOADED);
         assert!(report.log.contains("GOPROXY=off"), "{report}");
         assert!(report.outcomes.is_empty(), "{report}");
     }
@@ -360,7 +513,7 @@ import _ "example.com/dep"
     let fetched = world.fetch();
     assert!(fetched.done && fetched.success, "{fetched}");
     assert_eq!(fetched.discovered, [""; 0]);
-    assert_eq!(world.listed().len(), 4);
+    assert_eq!(world.listed().len(), 6);
     world.run("on").all("passed");
     let off = world.run("off");
     assert!(off.done, "{off}");
@@ -443,10 +596,18 @@ func TestContract(t *testing.T) {
 }
 "#,
         "-- go.mod --\nmodule example.com/prov\n-- contract --\nqty\n",
-    )
-    .with_own_go_mod();
-    assert_eq!(world.listed(), [COMPILES, ".TestContract"]);
-    world.run("off").all("passed");
+    );
+    let mut world = world;
+    let base = world.is_the_base();
+    let expected = [COMPILES, TESTS_COMPILE, "example.com/cons.TestContract"];
+    assert_eq!(base.discovered, expected);
+    // The dependency cannot be had, so nobody can tell what vendor/ should be. But it builds.
+    let alone = base.alone.unwrap();
+    assert_eq!(alone.answer, Answer::Yes);
+    assert!(alone.vendor_differs, "{}", base.log);
+    let report = world.run("off");
+    report.all("passed");
+    report.is(OWN_GO_MOD, "passed");
 
     // The same for a provider in another language.
     std::fs::remove_file(world.provider().join("go.mod")).unwrap();
@@ -460,47 +621,53 @@ const ITEM_2: &str = "-- go.mod --\nmodule example.com/prov\n\ngo 1.24\n\
     -- item.go --\npackage prov\n\ntype Item struct{ Qty, Quantity int }\n\nconst Old = true\n\n\
     func Get() Item { return Item{5, 5} }\n";
 
+/// Publishes a provider without the new field and one with it.
+fn publish_versions(world: &World) {
+    world.publish("example.com/prov", "v1.0.0", ITEM_1);
+    world.publish("example.com/prov", "v1.1.0", ITEM_2);
+}
+
 /// After the merge nobody replaces anything.
 #[tokio::test]
 async fn a_consumer_must_also_build_with_the_version_it_names() {
     let Some(adapter) = adapter().await else {
         return;
     };
-    let world = World::new(adapter, CONSUMER, PROVIDER)
-        .with_proxy()
-        .with_own_go_mod();
-    world.publish("example.com/prov", "v1.0.0", ITEM_1);
+    let mut world = World::new(adapter, CONSUMER, PROVIDER).with_proxy();
+    publish_versions(&world);
     world.go(&["mod", "tidy"]);
-    std::fs::remove_dir_all(world.path("module-cache/cache/download")).unwrap();
+    let base = world.is_the_base();
+    let yes = Alone {
+        answer: Answer::Yes,
+        text: String::new(),
+        outside: vec![],
+        vendor_differs: false,
+    };
+    assert_eq!(base.alone, Some(yes));
+    // It is no declared test: what a machine can download must not decide about that.
+    assert!(!base.discovered.contains(&OWN_GO_MOD.to_owned()));
+    world.run("on").is(OWN_GO_MOD, "passed");
+    world.run("off").is(OWN_GO_MOD, "passed");
 
-    // Without the module nobody can tell, so it is not asked; and later it is no failure.
-    assert!(!world.listed().contains(&OWN_GO_MOD.to_owned()));
+    // Without the module nobody can tell, and it is no failure.
+    std::fs::remove_dir_all(world.path("module-cache/cache/download")).unwrap();
     let report = world.run("on");
     report.broke_off("the module with its own go.mod needs a module that could not be downloaded");
     report.is("/report.TestTotal", "passed");
-    assert_eq!(report.outcomes.get(OWN_GO_MOD), None);
-
+    assert_eq!(report.outcome(OWN_GO_MOD), None);
     assert!(world.fetch().done);
-    assert!(world.listed().contains(&OWN_GO_MOD.to_owned()));
-    world.run("on").all("passed");
-    world.run("off").is(OWN_GO_MOD, "passed");
 
     // Adapted, but still at the version that lacks the new field.
     write(&world.consumer(), ADAPTED);
     let behind = world.run("off");
     behind.is(COMPILES, "passed");
+    behind.is(TESTS_COMPILE, "passed");
     behind.is("/report.TestTotal", "passed");
     behind.is(OWN_GO_MOD, "failed");
-    assert!(
-        behind.log.contains("does not build with its own go.mod"),
-        "{behind}"
-    );
-    assert!(behind.log.contains("i.Quantity undefined"), "{behind}");
-    // Such a repository has never passed it.
-    assert!(!world.listed().contains(&OWN_GO_MOD.to_owned()));
+    let why = format!("{NOT_ALONE}report/report.go:5:40: i.Quantity undefined");
+    assert!(behind.log.contains(&why), "{behind}");
 
     // The version is named, but go.sum was forgotten.
-    world.publish("example.com/prov", "v1.1.0", ITEM_2);
     world.go(&["mod", "edit", "-require=example.com/prov@v1.1.0"]);
     assert!(world.fetch().done);
     let report = world.run("off");
@@ -512,35 +679,164 @@ async fn a_consumer_must_also_build_with_the_version_it_names() {
     world.run("off").all("passed");
     world.run("on").all("passed");
 
+    // Somebody has invented a hash. The log tells what is wrong with it.
+    let sums = std::fs::read_to_string(world.consumer().join("go.sum")).unwrap();
+    let hash = "h1:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+    let invented: String = sums
+        .lines()
+        .map(
+            |line| match line.starts_with("example.com/prov v1.1.0 h1:") {
+                true => format!("example.com/prov v1.1.0 {hash}\n"),
+                false => format!("{line}\n"),
+            },
+        )
+        .collect();
+    std::fs::write(world.consumer().join("go.sum"), &invented).unwrap();
+    let report = world.run("off");
+    report.is("/report.TestTotal", "passed");
+    report.is(OWN_GO_MOD, "failed");
+    assert!(report.log.contains("checksum mismatch"), "{report}");
+    std::fs::write(world.consumer().join("go.sum"), &sums).unwrap();
+
     // With a checkout beside it, it would build for its author only.
     world.go(&["mod", "edit", "-replace=example.com/prov=../prov"]);
     let report = world.run("on");
     report.is(OWN_GO_MOD, "failed");
     report.is(COMPILES, "passed");
-    let why = "go.mod replaces example.com/prov by ../prov, which is not in this repository";
+    let why = "go.mod has a replace that leads out of this repository: example.com/prov => ../prov";
     assert!(report.log.contains(why), "{report}");
+
+    // Runs that are not to judge the consumer do not look.
+    world.only_with_the_provider();
+    let report = world.run("off");
+    report.all("passed");
+    assert_eq!(report.outcome(OWN_GO_MOD), None);
 }
 
-/// Others build with the vendor directory, so it has to follow.
+/// The runner may have no access to the versions, or the branch may have been broken before.
+#[tokio::test]
+async fn whatever_is_known_of_the_base_no_replace_may_lead_out() {
+    let Some(adapter) = adapter().await else {
+        return;
+    };
+    let sums = "-- go.sum --\n\
+        example.com/prov v1.0.0 h1:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=\n\
+        example.com/prov v1.0.0/go.mod h1:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=\n";
+    let mut world = World::new(adapter, &format!("{CONSUMER}{sums}"), PROVIDER).with_proxy();
+    let base = world.is_the_base().alone.unwrap();
+    assert_eq!(base.answer, Answer::Unknown);
+    assert!(base.text.contains(NOT_DOWNLOADED), "{}", base.text);
+    let report = world.run("on");
+    report.all("passed");
+    assert_eq!(report.outcome(OWN_GO_MOD), None);
+    let why = "Not checked: whether it builds with its own go.mod. Whether it did before the \
+               change is not known: the module with its own go.mod needs a module that could not";
+    assert!(report.log.contains(why), "{report}");
+
+    let go_mod = std::fs::read_to_string(world.consumer().join("go.mod")).unwrap();
+    let with = |replace: &str| {
+        let text = format!("{go_mod}\nreplace example.com/prov => {replace}\n");
+        std::fs::write(world.consumer().join("go.mod"), text).unwrap();
+    };
+    with("../fixture");
+    let report = world.run("off");
+    report.is(OWN_GO_MOD, "failed");
+    report.is(COMPILES, "failed");
+    write(&world.consumer(), ADAPTED);
+    let report = world.run("off");
+    report.is(OWN_GO_MOD, "failed");
+    report.is(COMPILES, "passed");
+    report.is("/report.TestTotal", "passed");
+    // One that leads elsewhere in the repository, or to a version, is no matter of principle.
+    for replace in ["./third/prov", "example.com/fork v1.2.3"] {
+        with(replace);
+        assert_eq!(world.run("on").outcome(OWN_GO_MOD), None);
+    }
+
+    // One that was there before is the owner's own.
+    with("../fixture");
+    let base = world.is_the_base().alone.unwrap();
+    assert_eq!(base.answer, Answer::No);
+    assert_eq!(base.outside, ["example.com/prov => ../fixture"]);
+    let report = world.run("on");
+    report.all("passed");
+    assert_eq!(report.outcome(OWN_GO_MOD), None);
+    assert!(
+        report.log.contains("It did not before the change: "),
+        "{report}"
+    );
+}
+
+/// A consumer that goes by JSON until now builds alone. It must not start to use a version that
+/// nobody has.
+#[tokio::test]
+async fn a_requirement_that_a_change_adds_has_to_be_true() {
+    let Some(adapter) = adapter().await else {
+        return;
+    };
+    let mut world = World::new(
+        adapter,
+        "-- a.go --\npackage cons\n\nvar X = 5\n\
+         -- a_test.go --\npackage cons\n\nimport \"testing\"\n\nfunc TestA(t *testing.T) {}\n",
+        PROVIDER,
+    )
+    .with_proxy();
+    publish_versions(&world);
+    let base = world.is_the_base();
+    assert_eq!(base.uses_provider(), None);
+    assert_eq!(base.alone.unwrap().answer, Answer::Yes);
+    let require = |rest: &str| {
+        let go_mod = "-- go.mod --\nmodule example.com/cons\n\ngo 1.24\n\n";
+        let code = "-- a.go --\npackage cons\n\nimport \"example.com/prov\"\n\n\
+                    var X = prov.Get().Quantity\n";
+        let text = format!("{go_mod}require example.com/prov {rest}\n{code}");
+        write(&world.consumer(), &text);
+    };
+    require("v0.0.0");
+    assert!(world.fetch().done);
+    let report = world.run("off");
+    report.is(COMPILES, "passed");
+    report.is(OWN_GO_MOD, "failed");
+    require("v0.0.0\n\nreplace example.com/prov => ../prov");
+    world.run("off").is(OWN_GO_MOD, "failed");
+    require("v1.1.0");
+    world.go(&["mod", "tidy"]);
+    assert!(world.fetch().done);
+    world.run("off").all("passed");
+}
+
+/// Others build with the vendor directory, so it has to follow, and be what it says it is.
 #[tokio::test]
 async fn a_vendor_directory_is_part_of_what_a_consumer_names() {
     let Some(adapter) = adapter().await else {
         return;
     };
-    let world = World::new(adapter, CONSUMER, PROVIDER)
-        .with_proxy()
-        .with_own_go_mod();
-    world.publish("example.com/prov", "v1.0.0", ITEM_1);
-    world.publish("example.com/prov", "v1.1.0", ITEM_2);
+    let mut world = World::new(adapter, CONSUMER, PROVIDER).with_proxy();
+    publish_versions(&world);
     world.go(&["mod", "tidy"]);
     world.go(&["mod", "vendor"]);
-    assert!(world.fetch().done);
-    assert!(world.listed().contains(&OWN_GO_MOD.to_owned()));
+    let base = world.is_the_base().alone.unwrap();
+    assert_eq!((base.answer, base.vendor_differs), (Answer::Yes, false));
     world.run("on").all("passed");
     // The provider's checkout is used in spite of it.
     world.run("off").is(COMPILES, "failed");
 
+    // The field is only written into it, for the compiler. Nobody would fill it.
     write(&world.consumer(), ADAPTED);
+    let vendored = "vendor/example.com/prov/item.go";
+    let original = std::fs::read_to_string(world.consumer().join(vendored)).unwrap();
+    let patched = original
+        .replace("Qty int", "Qty, Quantity int")
+        .replace("Item{5}", "Item{Qty: 5}");
+    std::fs::write(world.consumer().join(vendored), patched).unwrap();
+    let report = world.run("off");
+    report.is("/report.TestTotal", "passed");
+    report.is(OWN_GO_MOD, "failed");
+    let why = "vendor/example.com/prov/item.go is not what \"go mod vendor\" makes of go.mod: it \
+               has another content";
+    assert!(report.log.contains(why), "{report}");
+    std::fs::write(world.consumer().join(vendored), original).unwrap();
+
     world.go(&["get", "example.com/prov@v1.1.0"]);
     let report = world.run("off");
     report.is(COMPILES, "passed");
@@ -548,4 +844,278 @@ async fn a_vendor_directory_is_part_of_what_a_consumer_names() {
     assert!(report.log.contains("inconsistent vendoring"), "{report}");
     world.go(&["mod", "vendor"]);
     world.run("off").all("passed");
+    write(
+        &world.consumer(),
+        "-- vendor/example.com/prov/more.go --\npackage prov\n",
+    );
+    let report = world.run("off");
+    report.is(OWN_GO_MOD, "failed");
+    assert!(
+        report
+            .log
+            .contains("more.go is not what \"go mod vendor\" makes"),
+        "{report}"
+    );
+
+    // If it was like that before, it is left at that.
+    let base = world.is_the_base();
+    let alone = base.alone.unwrap();
+    assert_eq!((alone.answer, alone.vendor_differs), (Answer::Yes, true));
+    let report = world.run("off");
+    report.is(OWN_GO_MOD, "passed");
+    assert!(
+        report.log.contains("Not checked: whether vendor/ is"),
+        "{report}"
+    );
+    // Doing without it is fine.
+    world.is_the_base();
+    std::fs::remove_dir_all(world.consumer().join("vendor")).unwrap();
+    assert!(world.fetch().done);
+    world.run("off").all("passed");
+}
+
+/// Otherwise a run would be about the published version, and say that it was about the checkout.
+#[tokio::test]
+async fn what_was_taken_from_the_provider_must_still_come_from_there() {
+    let Some(adapter) = adapter().await else {
+        return;
+    };
+    let api = "-- api/go.mod --\nmodule example.com/prov/api\n\ngo 1.24\n";
+    let old = "-- api/prices/p.go --\npackage prices\n\nfunc Of() int { return 5 }\n";
+    let root = "-- go.mod --\nmodule example.com/prov\n\ngo 1.24\n";
+    let consumer = "-- go.mod --\nmodule example.com/cons\n\ngo 1.24\n\n\
+         require example.com/prov/api v1.0.0\n\
+         -- a.go --\npackage cons\n\nimport \"example.com/prov/api/prices\"\n\nvar X = prices.Of()\n\
+         -- a_test.go --\npackage cons\n\nimport \"testing\"\n\nfunc TestA(t *testing.T) {}\n\
+         -- b/b_test.go --\npackage b\n\nimport \"testing\"\n\nfunc TestB(t *testing.T) {}\n";
+    let mut world = World::new(adapter, consumer, &format!("{root}{api}{old}")).with_proxy();
+    let version = "-- go.mod --\nmodule example.com/prov/api\n\ngo 1.24\n\
+                   -- prices/p.go --\npackage prices\n\nfunc Of() int { return 5 }\n";
+    world.publish("example.com/prov/api", "v1.0.0", version);
+    world.go(&["mod", "tidy"]);
+    let uses = "go.mod takes from the provider: example.com/prov/api";
+    let base = world.is_the_base();
+    assert_eq!(base.uses_provider(), Some(uses), "{base}");
+    world.run("on").all("passed");
+
+    // The candidate has folded the module into its root and renamed the function. The consumer
+    // would get the version from before.
+    std::fs::remove_file(world.provider().join("api/go.mod")).unwrap();
+    let renamed = old.replace("Of()", "For()");
+    write(&world.provider(), &renamed);
+    for proxy in [true, false] {
+        // What this machine can download makes no difference.
+        if !proxy {
+            std::fs::remove_dir_all(world.path("module-cache/cache/download")).unwrap();
+        }
+        world.only_with_the_provider();
+        let report = world.run("off");
+        assert!(report.done, "{report}");
+        report.is(uses, "failed");
+        report.is(COMPILES, "failed");
+        report.is(".TestA", "failed");
+        report.is("/b.TestB", "passed");
+        let why = "go.mod requires example.com/prov/api, which the provider no longer has.";
+        assert!(report.log.contains(why), "{report}");
+    }
+
+    // The same with a new major version.
+    write(
+        &world.provider(),
+        &format!("{api}{old}").replace("prov/api\n", "prov/api/v2\n"),
+    );
+    world.run("off").is(uses, "failed");
+
+    // A consumer that copies the provider's code has nothing of it.
+    write(&world.provider(), &format!("{api}{renamed}"));
+    write(
+        &world.consumer(),
+        "-- go.mod --\nmodule example.com/cons\n\ngo 1.24\n\
+         -- a.go --\npackage cons\n\nimport \"example.com/cons/prices\"\n\nvar X = prices.Of()\n\
+         -- prices/p.go --\npackage prices\n\nfunc Of() int { return 5 }\n",
+    );
+    let report = world.run("off");
+    report.is(uses, "failed");
+    report.is(COMPILES, "passed");
+    report.is(".TestA", "passed");
+    let why = "go.mod no longer requires a module of the provider's, so nothing of it was used.";
+    assert!(report.log.contains(why), "{report}");
+
+    // Another one of its modules will do.
+    write(
+        &world.consumer(),
+        "-- go.mod --\nmodule example.com/cons\n\ngo 1.24\n\nrequire example.com/prov v1.0.0\n",
+    );
+    world.run("off").all("passed");
+}
+
+/// In real repositories there are files called go.mod that are none, and copies.
+#[tokio::test]
+async fn odd_modules_of_the_provider_are_left_out() {
+    let Some(adapter) = adapter().await else {
+        return;
+    };
+    let odd = "-- hack/scaffold/go.mod --\nmodule {{ .Repo }}\n\ngo {{ .GoVersion }}\n\
+        -- a/copy/go.mod --\nmodule example.com/prov\n\ngo 1.24\n-- a/copy/c.go --\npackage none\n\
+        -- zsub/go.mod --\nmodule example.com/prov\n\ngo 1.24\n-- zsub/c.go --\npackage none\n\
+        -- foo/go.mod --\nmodule gopkg.in/foo\n\
+        -- v1/go.mod --\nmodule example.com/x/v1\n\
+        -- empty/go.mod --\n\
+        -- newer/go.mod --\nmodule example.com/prov/newer\n\ngo 1.999\n";
+    let mut world = World::new(adapter, CONSUMER, &format!("{PROVIDER}{odd}"));
+    let base = world.is_the_base();
+    assert_eq!(
+        (base.broken.as_deref(), base.uses_provider()),
+        (None, Some(USES)),
+        "{base}"
+    );
+    for said in [
+        "The provider's hack/scaffold/go.mod is left out: ",
+        "The provider has two modules example.com/prov. The one in ",
+        "zsub is left out.",
+        "a/copy is left out.",
+    ] {
+        assert!(base.log.contains(said), "{said}\n{base}");
+    }
+    world.run("on").all("passed");
+
+    // The one at the root is another matter: it is what the provider is.
+    write(&world.provider(), "-- go.mod --\nmodule {{ .Repo }}\n");
+    let report = world.run("on");
+    report.all("failed");
+    assert!(
+        report
+            .log
+            .contains("the provider's go.mod cannot be used: "),
+        "{report}"
+    );
+}
+
+/// Modules of the provider that its others need come from the checkout as well.
+#[tokio::test]
+async fn what_the_providers_modules_require_in_turn_is_replaced() {
+    let Some(adapter) = adapter().await else {
+        return;
+    };
+    let module = |dir: &str, require: &str, code: &str| {
+        let name = dir.trim_end_matches('/');
+        format!(
+            "-- {dir}go.mod --\nmodule example.com/prov/{name}\n\ngo 1.24\n{require}\n\
+             -- {dir}a.go --\npackage {name}\n\n{code}\n"
+        )
+    };
+    let require = |name: &str| {
+        format!("\nrequire example.com/prov/{name} v0.0.0-00010101000000-000000000000\n")
+    };
+    let provider = [
+        module(
+            "one/",
+            &require("two"),
+            "import \"example.com/prov/two\"\n\nconst X = two.X",
+        ),
+        module(
+            "two/",
+            &require("three"),
+            "import \"example.com/prov/three\"\n\nconst X = three.X",
+        ),
+        module("three/", "", "const X = 3"),
+        // Nobody needs it, and it cannot be had.
+        module(
+            "four/",
+            "\nrequire example.com/none v1.0.0\n",
+            "const X = 4",
+        ),
+    ]
+    .concat();
+    let consumer = "-- go.mod --\nmodule example.com/cons\n\ngo 1.24\n\n\
+         require example.com/prov/one v1.0.0\n\
+         -- a_test.go --\npackage cons\n\nimport (\n\t\"testing\"\n\n\t\"example.com/prov/one\"\n)\n\n\
+         func TestA(t *testing.T) {\n\tif one.X != 3 {\n\t\tt.Fail()\n\t}\n}\n";
+    let mut world = World::new(adapter, consumer, &provider);
+    let base = world.is_the_base();
+    let uses = "go.mod takes from the provider: example.com/prov/one";
+    assert_eq!(base.uses_provider(), Some(uses));
+    world.run("on").all("passed");
+}
+
+/// What vanishes from Go's cache during a build is reported at a position in the code. It must
+/// not look like something that a change has broken, or can mend.
+#[tokio::test]
+async fn a_damaged_build_cache_is_no_result() {
+    let Some(adapter) = adapter().await else {
+        return;
+    };
+    let world = World::new(adapter, CONSUMER, PROVIDER);
+    let cache = world.path("build-cache");
+    let world = world.env("GOCACHE", &cache);
+    let mut lost = 0;
+    // Files with what the compiler knows of a package. The go command only looks whether there
+    // is one of the right size.
+    world.run("on").all("passed");
+    for (path, content) in common::files(&cache) {
+        if path.to_string_lossy().ends_with("-d") && content.starts_with(b"!<arch>\n") {
+            std::fs::set_permissions(cache.join(&path), PermissionsExt::from_mode(0o600)).unwrap();
+            std::fs::write(cache.join(&path), vec![b'x'; content.len()]).unwrap();
+            lost += 1;
+        }
+    }
+    assert!(lost > 0);
+    write(
+        &world.consumer(),
+        "-- other/o.go --\npackage other\n\nimport \"fmt\"\n\nvar _ = fmt.Sprint()\n",
+    );
+    let report = world.run("on");
+    assert!(!report.done && !report.success, "{report}");
+    assert!(report.outcomes.is_empty(), "{report}");
+}
+
+/// Build tags of the realm are used in every build.
+#[tokio::test]
+async fn the_realms_build_tags_count_with_a_provider_too() {
+    let Some(adapter) = adapter().await else {
+        return;
+    };
+    let mut world = World::new(adapter, CONSUMER, PROVIDER).with_proxy();
+    publish_versions(&world);
+    world.go(&["mod", "tidy"]);
+    world.settings.build_tags = vec!["special".into()];
+    world.is_the_base();
+    write(
+        &world.consumer(),
+        "-- cmd/special.go --\n//go:build special\n\npackage main\n\nimport \"example.com/prov\"\n\n\
+         var n = prov.Get().Quantity\n",
+    );
+    let report = world.run("on");
+    report.is(COMPILES, "passed");
+    report.is(OWN_GO_MOD, "failed");
+    write(&world.consumer(), ADAPTED);
+    world.settings.build_tags.clear();
+    let report = world.start(Mode::Run, "on", ".");
+    assert!(!report.log.contains("cmd/special.go"), "{report}");
+}
+
+/// What the compiler finds in a consumer is all that is noticed there if no test gets to what the
+/// provider has. Both listings are fine otherwise.
+#[tokio::test]
+async fn tests_that_do_not_get_to_the_provider_are_told_from_those_that_do() {
+    let Some(adapter) = adapter().await else {
+        return;
+    };
+    let mut world = World::new(adapter, CONSUMER, PROVIDER);
+    assert_eq!(world.list().reaches_provider, None, "nobody has asked");
+    assert_eq!(world.is_the_base().reaches_provider, Some(true));
+    // Without the test in its package, only other/ has one. The package uses the provider as
+    // before.
+    std::fs::remove_file(world.consumer().join("report/report_test.go")).unwrap();
+    let base = world.is_the_base();
+    assert_eq!(base.reaches_provider, Some(false), "{base}");
+    // Through a package of its own.
+    write(
+        &world.consumer(),
+        "-- other/more_test.go --\npackage other_test\n\nimport _ \"example.com/cons/report\"\n",
+    );
+    assert_eq!(world.is_the_base().reaches_provider, Some(true));
+    // Nothing is known of tests that are not run.
+    world.settings.skip_packages = vec!["./...".into()];
+    assert_eq!(world.is_the_base().reaches_provider, None);
 }

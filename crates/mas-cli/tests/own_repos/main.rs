@@ -97,15 +97,32 @@ fn from_an_empty_directory_to_the_finished_removal() {
     assert_eq!(code(&again), 1);
     assert!(said(&again).contains("nothing is ever overwritten"));
 
-    // What an agent may use up is said where it can be limited.
-    let agent = std::fs::read_to_string(g.path("setup/people/ann/agent.toml")).unwrap();
-    let limited = agent.split_once("\n# [worker]\n").unwrap().1;
-    let limited = format!("[worker]\n{}", limited.replace("# ", ""));
-    let limited = agent.clone() + &limited;
-    let limited: Profile = toml::from_str(&limited).unwrap();
-    assert_eq!(limited.worker.max_turns, Some(100));
-    let set = (limited.worker.max_wall_clock, limited.worker.max_budget_usd);
+    // What an agent may use up is said where it can be limited, and what tests get where that
+    // can be changed.
+    let with_examples = |file: &str, table: &str| -> Profile {
+        let text = std::fs::read_to_string(g.path(file)).unwrap();
+        let examples = text.split_once(&format!("\n# {table}\n")).unwrap().1;
+        let examples = examples.replace("# ", "");
+        std::fs::write(
+            g.path("setup/example.toml"),
+            format!("{text}\n{table}\n{examples}"),
+        )
+        .unwrap();
+        let path = g.path("setup/example.toml");
+        std::fs::set_permissions(&path, PermissionsExt::from_mode(0o600)).unwrap();
+        let profile = Profile::load(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        profile
+    };
+    let worker = with_examples("setup/people/ann/agent.toml", "[worker]").worker;
+    assert_eq!(worker.max_turns, Some(100));
+    let set = (worker.max_wall_clock, worker.max_budget_usd);
     assert!(matches!(set, (Some(_), Some(_))), "{set:?}");
+    assert!(worker.go.is_some() && worker.test_env.is_some_and(|env| env.len() == 1));
+    let runner = with_examples("setup/runner/runner.toml", "[runner]").runner;
+    assert!(runner.go.is_some() && runner.test_path.is_some() && runner.run_timeout.is_some());
+    let set = [runner.go_env, runner.test_env].map(|env| env.unwrap().len());
+    assert_eq!(set, [1, 1]);
     let owner = std::fs::read_to_string(g.path("setup/people/ann/owner.toml")).unwrap();
     assert!(!owner.contains("[worker]"));
 
@@ -684,6 +701,10 @@ fn a_task_rejected_for_the_last_time_gets_another_round() {
     g.stop_actors();
     let key = open(&g)[0]["key"].as_str().unwrap().to_owned();
     assert!(key.starts_with("price/exhausted:catalog/expand/"), "{key}");
+    let list = |g: &Group| said(&g.run("owner-ann", &["problem", "list"]));
+    let hint = "that helps only if the patches were wrong, and not the test kit: a change pins";
+    let hint = format!("For #{} {hint}", open(&g)[0]["id"]);
+    assert!(list(&g).contains(&hint), "{}", list(&g));
 
     let put_out = g.json("owner-ann", &["problem", "retry", &key]);
     assert!(
@@ -715,6 +736,7 @@ fn a_task_rejected_for_the_last_time_gets_another_round() {
     let problem = open(&g)[0].clone();
     let key = problem["key"].as_str().unwrap();
     assert!(key.starts_with("price/exhausted:shop/adapt/"), "{key}");
+    assert!(!list(&g).contains("not the test kit"), "{}", list(&g));
     let output = g.run("owner-ann", &["problem", "retry", key]);
     assert_eq!(code(&output), 1);
     assert!(
@@ -1046,6 +1068,7 @@ fn repositories_that_cannot_take_part_are_found_out_before() {
     let line = "FAILED   tests of shop with price: 1 fail without any patch: ";
     assert!(said_so.contains(line), "{said_so}");
     assert!(said_so.contains("ShopTest.test_total"), "{said_so}");
+    assert!(said_so.contains("         | AssertionError: "), "{said_so}");
     // The tests of somebody who uses another framework.
     let functions = "def test_total():\n    assert True\n";
     g.commit("shop", "tests/test_shop.py", functions);
@@ -1101,6 +1124,55 @@ fn repositories_that_cannot_take_part_are_found_out_before() {
         "{}",
         said(&refused)
     );
+}
+
+/// What the runner would cut off is cut off here, too. Who does not want to wait leaves nothing.
+#[test]
+fn doctor_does_not_wait_longer_than_the_runner_and_can_be_interrupted() {
+    let mut g = Group::new();
+    let ben = g.own_keys("ben");
+    g.write_manifest(&ben);
+    g.ok(&["init", "space.toml", "--out", "setup"]);
+    g.serve();
+    g.ok(&["apply", "space.toml", "--dir", "setup"]);
+    let running = g.path("running");
+    let slow = format!(
+        "import os, time, unittest\n\nclass T(unittest.TestCase):\n    def test_slow(self):\n\
+         {0}with open({running:?}, \"x\") as f:\n{0}    f.write(str(os.getpid()))\n\
+         {0}time.sleep(120)\n",
+        " ".repeat(8)
+    );
+    g.commit("catalog", "tests/test_slow.py", &slow);
+    let temp = g.path("temp");
+    std::fs::create_dir(&temp).unwrap();
+    let ended = g.interrupt("runner", &["doctor"], &temp, &running);
+    assert_eq!(code(&ended), 1);
+    assert!(
+        said(&ended).contains("doctor was interrupted"),
+        "{}",
+        said(&ended)
+    );
+    assert_eq!(std::fs::read_dir(&temp).unwrap().count(), 0);
+    let pid = std::fs::read_to_string(&running).unwrap();
+    assert!(!std::path::Path::new("/proc").join(pid).join("exe").exists());
+
+    std::fs::remove_file(&running).unwrap();
+    g.append(
+        "setup/runner/runner.toml",
+        "[runner]\nrun_timeout = \"5s\"\n",
+    );
+    let ended = g.run("runner", &["doctor"]);
+    assert_eq!(code(&ended), 1);
+    let says = "done within 5 s, which is what run_timeout in the table [runner] of the profile";
+    for realm in ["catalog", "invoice", "shop"] {
+        let start = format!("tests of {realm} with price: ");
+        let line = said(&ended)
+            .lines()
+            .find(|l| l.contains(&start))
+            .map(String::from);
+        let line = line.unwrap_or_default();
+        assert_eq!(line.contains(says), realm == "catalog", "{}", said(&ended));
+    }
 }
 
 #[test]

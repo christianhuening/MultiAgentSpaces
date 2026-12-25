@@ -19,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::{reason, Checkpoint, Halt, Outcome};
 use crate::rules::Rules;
-use crate::settle::{cut, Refusal};
+use crate::settle::cut;
 use crate::{MergeConfig, MergeError, Report};
 
 /// Most patches considered for one claim.
@@ -386,11 +386,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
     ) -> Result<Outcome, MergeError> {
         match self.judge(rules, patch, held, former, patience).await {
             Ok((rules, intent)) => self.land(&rules, &intent, held).await,
-            Err(Halt::Reject {
-                reason,
-                detail,
-                context,
-            }) => {
+            Err(Halt::Reject(why)) => {
                 // The push of the former decision may have taken effect only now. What is in
                 // the branch cannot be turned down any more.
                 if let Some(intent) = former {
@@ -398,11 +394,6 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
                         return self.complete(rules, intent, held).await;
                     }
                 }
-                let why = Refusal {
-                    reason,
-                    detail,
-                    context,
-                };
                 self.reject(rules, held, former, Some(patch), why).await
             }
             Err(Halt::Defer(why)) => Ok(Outcome::Deferred { why }),
@@ -427,6 +418,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             .verify(&first.verifier)
             .map_err(|e| Halt::reject(reason::BAD_SIGNATURE, e))?;
         let candidate = self.candidate(first, &patch).await?;
+        let mut looked = Instant::now();
 
         let deadline = Instant::now() + patience;
         let any = kinds::Evidence::template_in(&self.config.space)
@@ -459,6 +451,9 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             // Whatever comes after this revision wakes the wait below.
             let seen = self.space.scan(&any, 0).await?.rev;
             let found = self.gather(&rules, plan.questions()).await?;
+            if let Some(halt) = self.hopeless(&rules, &patch, &plan, &found).await? {
+                return Err(halt);
+            }
             let evaluation = found.unproven.is_empty().then(|| {
                 let (policy, extra) = (&rules.policy, &plan.extra);
                 evaluate_with(policy, extra, &plan.context, &found.statements())
@@ -523,17 +518,23 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
                 };
                 return Err(Halt::Defer(missing.missing()));
             }
-            let wait = left.min(self.config.poll);
+            if looked.elapsed() >= self.config.head_every {
+                match self.is_current(&rules, &patch).await {
+                    // Evidence can come all the same, and landing compares once more.
+                    Err(Halt::Fail(e)) => {
+                        tracing::warn!(patch = patch.id(), "looking at the branch: {e}");
+                    }
+                    other => other?,
+                }
+                looked = Instant::now();
+            }
+            let wait = left.min(self.config.poll).min(self.config.head_every);
             self.space.events(&any, seen, EVENTS, wait).await?;
         }
     }
 
-    /// The commit the patch amounts to, provided it is for the head of the branch.
-    async fn candidate(
-        &self,
-        rules: &Rules,
-        patch: &Typed<kinds::Patch>,
-    ) -> Result<Candidate, Halt> {
+    /// Turns a patch down that is not for the head of the branch.
+    async fn is_current(&self, rules: &Rules, patch: &kinds::Patch) -> Result<(), Halt> {
         let realm = &rules.realm;
         let head = self.git.branch_head(&realm.repo_url, &realm.branch);
         let head = self.bounded(head).await?;
@@ -545,7 +546,17 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             let detail = format!("the patch is for {}, the branch is at {head}", patch.base);
             return Err(Halt::reject(reason::STALE_BASE, detail));
         }
+        Ok(())
+    }
 
+    /// The commit the patch amounts to, provided it is for the head of the branch.
+    async fn candidate(
+        &self,
+        rules: &Rules,
+        patch: &Typed<kinds::Patch>,
+    ) -> Result<Candidate, Halt> {
+        self.is_current(rules, patch).await?;
+        let realm = &rules.realm;
         let diff = match self.blobs.get(&patch.diff).await {
             Ok(diff) if Digest::of_bytes(&diff) == patch.diff => diff,
             Ok(_) => return Err(BlobError::Corrupt(patch.diff.clone()).into()),

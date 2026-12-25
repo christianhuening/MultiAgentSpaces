@@ -7,6 +7,9 @@ use mas_harness::Harness;
 use mas_trust::{KeyPair, TaskRole, Verifier};
 use mas_vocab::DEFAULT_SPACE;
 
+/// Where programs look for the cluster to work on.
+const KUBECONFIG: &str = "KUBECONFIG";
+
 /// Who a worker works for, with what, and how patiently.
 #[derive(Clone)]
 pub struct WorkerConfig {
@@ -30,6 +33,15 @@ pub struct WorkerConfig {
     /// The go command, which tasks in realms with tests in Go need unless their agent runs no
     /// programs. A bare name is looked up in `PATH`.
     pub go: PathBuf,
+    /// Variables for the tests besides those that every run has, as a runner has them for its
+    /// own (`test_env` in the table `[runner]` of its profile), such as `KUBEBUILDER_ASSETS`.
+    /// The agent gets them as well, since it may start tests in its own way. `PATH`, `HOME` and
+    /// names beginning with `MAS_` are refused.
+    ///
+    /// Without `KUBECONFIG` among them, it is `/dev/null` for the agent: many tests of
+    /// controllers work on whatever cluster it leads to, and must not get at the person's by
+    /// accident.
+    pub test_env: BTreeMap<String, String>,
     /// Name of the tuple space.
     pub space: String,
     /// Checks who wrote or signed realms, tasks and delegations before the worker relies on
@@ -98,6 +110,7 @@ impl WorkerConfig {
             harness_by_role: BTreeMap::new(),
             workspace_root: workspace_root.into(),
             go: "go".into(),
+            test_env: BTreeMap::new(),
             space: DEFAULT_SPACE.into(),
             verifier: None,
             lease_ttl: Duration::from_secs(120),
@@ -120,6 +133,15 @@ impl WorkerConfig {
     /// The harness for tasks of a role.
     pub(crate) fn harness_for(&self, role: TaskRole) -> &Arc<dyn Harness> {
         self.harness_by_role.get(&role).unwrap_or(&self.harness)
+    }
+
+    /// What an agent has in its environment besides what its harness gives it: also one in
+    /// whose place the worker runs the tests.
+    pub(crate) fn agent_env(&self) -> BTreeMap<String, String> {
+        let mut env = self.test_env.clone();
+        env.entry(KUBECONFIG.into())
+            .or_insert_with(|| "/dev/null".into());
+        env
     }
 
     pub(crate) fn check(&self) -> Result<(), String> {
@@ -146,6 +168,15 @@ impl WorkerConfig {
                 return Err(format!(
                     "the harness for {role:?} tasks has another mode or provider"
                 ));
+            }
+        }
+        for (name, value) in &self.test_env {
+            if name.is_empty() || name.contains(['=', '\0']) || value.contains('\0') {
+                return Err(format!("test_env: {name:?} cannot be a variable"));
+            }
+            // Runs have their own, and an agent finds its programs and its login by them.
+            if matches!(name.as_str(), "PATH" | "HOME") || name.starts_with("MAS_") {
+                return Err(format!("test_env must not have {name}"));
             }
         }
         if self.max_refusals == 0 {

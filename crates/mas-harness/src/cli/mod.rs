@@ -292,6 +292,16 @@ impl Harness for CliHarness {
                  expose a credential of the space"
             )));
         }
+        // That somebody has listed them for the tests is enough for those that only look like
+        // credentials.
+        let refused =
+            |name: &&String| env::is_pinned(name, &self.billing) || env::is_space_variable(name);
+        if let Some(name) = brief.env.keys().find(refused) {
+            return Err(HarnessError::Config(format!(
+                "the brief must not set {name}: it may change the billing path or expose a \
+                 credential of the space"
+            )));
+        }
         let mut env_remove = env::to_strip(&self.billing, &self.env_keep);
         env_remove.extend(self.env_remove.iter().map(Into::into));
 
@@ -323,7 +333,7 @@ impl Harness for CliHarness {
         Job {
             program: self.command.program.clone(),
             args,
-            env: self.env.clone(),
+            env: with_brief(&self.env, &brief),
             env_remove,
             stdin,
             workspace: workspace.to_owned(),
@@ -338,6 +348,16 @@ impl Harness for CliHarness {
         .start((self.mapper)(), emitter)?;
         Ok(stream)
     }
+}
+
+/// The variables a harness was configured with, and on top of them those of a brief.
+pub(crate) fn with_brief(
+    env: &BTreeMap<String, String>,
+    brief: &Brief,
+) -> BTreeMap<String, String> {
+    let mut env = env.clone();
+    env.extend(brief.env.clone());
+    env
 }
 
 /// Says which limits of a brief a harness will not enforce.

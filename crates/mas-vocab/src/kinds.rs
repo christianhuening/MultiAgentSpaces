@@ -24,8 +24,8 @@ use serde_json::Map;
 use crate::field::{enum_field, Field};
 use crate::ident::check_name;
 use crate::{
-    obligation_key, task_key, BranchName, CommitId, FieldArg, FieldReader, Kind, KitSelector,
-    RepoDir, RepoUrl, SignedKind, TemplateOf, VocabError,
+    obligation_key, task_key, BranchName, BuildTag, CommitId, FieldArg, FieldReader, Framework,
+    Kind, KitSelector, PackagePattern, RepoDir, RepoUrl, SignedKind, TemplateOf, VocabError,
 };
 
 /// The names of all kinds, in the order of the specification.
@@ -183,6 +183,8 @@ macro_rules! template_methods {
 
 /// Declares a kind. `names` are string fields that must be valid names, `fields` the other
 /// matchable ones; `payload` members are mandatory, `optional` ones default when missing.
+/// `rare` ones are not even written if they have their default, so that readers that do not know
+/// them can read the others; `check` looks at the whole.
 macro_rules! kind {
     (
         $(#[$doc:meta])*
@@ -191,6 +193,10 @@ macro_rules! kind {
         fields { $($(#[$fd:meta])* $f:ident: $ft:ty),* $(,)? }
         payload { $($(#[$pd:meta])* $p:ident: $pt:ty),* $(,)? }
         optional { $($(#[$od:meta])* $o:ident: $ot:ty),* $(,)? }
+        $(
+            rare { $($(#[$rd:meta])* $r:ident: $rt:ty),* $(,)? }
+            check $check:path
+        )?
     ) => {
         $(#[$doc])*
         #[derive(Debug, Clone, PartialEq)]
@@ -199,6 +205,7 @@ macro_rules! kind {
             $($(#[$fd])* pub $f: $ft,)*
             $($(#[$pd])* pub $p: $pt,)*
             $($(#[$od])* pub $o: $ot,)*
+            $($($(#[$rd])* pub $r: $rt,)*)?
         }
 
         impl Kind for $name {
@@ -212,6 +219,7 @@ macro_rules! kind {
             }
 
             fn to_tuple(&self, space: &str) -> Result<Tuple, VocabError> {
+                $($check(self)?;)?
                 #[allow(unused_mut)]
                 let (mut fields, mut payload) = (Fields::new(), Map::new());
                 $(
@@ -221,6 +229,11 @@ macro_rules! kind {
                 $(put(&mut fields, $kind, stringify!($f), &self.$f)?;)*
                 $(put_payload(&mut payload, $kind, stringify!($p), &self.$p)?;)*
                 $(put_payload(&mut payload, $kind, stringify!($o), &self.$o)?;)*
+                $($(
+                    if self.$r != <$rt>::default() {
+                        put_payload(&mut payload, $kind, stringify!($r), &self.$r)?;
+                    }
+                )*)?
                 Ok(build(space, $kind, fields, payload))
             }
 
@@ -238,9 +251,11 @@ macro_rules! kind {
                     $($f: fields.get(stringify!($f))?,)*
                     $($p: payload.get(stringify!($p))?,)*
                     $($o: payload.opt(stringify!($o))?.unwrap_or_default(),)*
+                    $($($r: payload.opt(stringify!($r))?.unwrap_or_default(),)*)?
                 };
                 fields.finish()?;
                 payload.finish()?;
+                $($check(&item)?;)?
                 Ok(item)
             }
         }
@@ -266,6 +281,34 @@ macro_rules! str_enum {
 
 // --- realms and their rules ---------------------------------------------------------------
 
+/// How the packages of a realm in Go are built and tested.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct GoSettings {
+    /// Build tags that every build of the realm has.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub build_tags: Vec<BuildTag>,
+    /// Packages whose tests are neither declared nor run, because they need a cluster for
+    /// example. They have to compile all the same.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skip_packages: Vec<PackagePattern>,
+}
+
+/// Settings that nobody goes by would only look as if they had an effect.
+fn go_settings_are_for_go(realm: &Realm) -> Result<(), VocabError> {
+    if realm.go == GoSettings::default() || realm.framework == Framework::GoTest.name() {
+        return Ok(());
+    }
+    Err(VocabError::BadPayload {
+        kind: Realm::KIND,
+        why: format!(
+            "\"go\" is only for framework {}, not {}",
+            Framework::GoTest,
+            realm.framework
+        ),
+    })
+}
+
 kind! {
     /// A repository and who answers for it.
     Realm = "realm", dedup |s| Some(s.realm.clone());
@@ -290,6 +333,11 @@ kind! {
         /// Contracts it is the provider of.
         provides: Vec<String>,
     }
+    rare {
+        /// What is special about its tests, if they are in Go.
+        go: GoSettings,
+    }
+    check go_settings_are_for_go
 }
 
 kind! {

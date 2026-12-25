@@ -18,7 +18,9 @@ template a value may also be a constraint in JSON: '{\"in\":[\"b\",\"c\"]}', '{\
 with @ in front are attributes of the envelope: @id, @author, @owner, @role, @provider, \
 @model, @attempt, @leased, @dead.";
 
-const MANIFEST: &str = r#"A manifest, usually called space.toml:
+const MANIFEST: &str = r#"A repository in Go is one module, whose go.mod is in test_dir. Its files that build constraints leave
+out are neither compiled nor tested, unless build_tags has their tag. A manifest, usually called
+space.toml:
 
   space_id = "acme-dev"            # named by all evidence; cannot change
   trust_domain = "acme"            # likewise
@@ -43,6 +45,10 @@ const MANIFEST: &str = r#"A manifest, usually called space.toml:
   name = "shop"
   owner = "ben"
   repo = "ssh://git@git.acme.example/shop.git"
+  framework = "go-test"
+  source_paths = ["pkg/**", "go.mod", "go.sum"]       # and "vendor/**", if there is one
+  # Only for go-test: tags for all builds, and packages whose tests are compiled but not run.
+  go = { build_tags = ["netgo"], skip_packages = ["./test/e2e/..."] }
   consumes = ["price"]
   [realms.policy]                  # all optional
   min_green_runs = 2               # runs that must pass on an adapted realm
@@ -63,7 +69,11 @@ is no confinement: python3 and go can start any program, with all your rights.
 
 Limits for each task go into the table [worker] of the profile: max_wall_clock (60m unless set), \
 max_turns (unless set, 100 with api and no limit with claude) and max_budget_usd (claude only; no \
-limit unless set).";
+limit unless set).
+
+For repositories in Go, the same table has go, the place of Go if it is not in PATH, and test_env, \
+the variables that tests need. ../check/run gives them no others: \
+test_env = { KUBEBUILDER_ASSETS = \"/path/to/assets\" }, for example.";
 
 const KIT: &str = "\
 Python: DIR has the test*.py files themselves. Its content takes the place of test_dir in the \
@@ -71,12 +81,28 @@ provider's repository.
 
 Go: DIR has *_test.go files and testdata directories only, at the places they have in the module: \
 what is to be prices/price_test.go there is DIR/prices/price_test.go. They take the place of all \
-test files of the provider. A new-shape kit that uses what the change is to add does not compile \
-yet, which counts as failing. A removal kit should compile while only the old behaviour is there, \
-or its failing says nothing: look for a field with package reflect, for example.
+test files of the provider, while its testdata directories stay, with those of the kit over them. \
+Files that no build includes are refused, and files in another module than that of test_dir.
 
-The settings python, go, go_env, test_env, test_path and run_timeout in the table [runner] of your \
-profile hold for this, too.";
+A new-shape kit that uses what the change is to add does not compile yet, which counts as failing. \
+It is refused if no change of the provider could mend it, such as a syntax error or a module that \
+go.mod does not require. A removal kit should compile while only the old behaviour is there, or its \
+failing says nothing: look for a field with package reflect, for example.
+
+See from what is printed that the tests fail for the reason you mean. A change pins its kits: a \
+wrong one cannot be exchanged, and blocks the contract.
+
+The tests are run as the runner runs them: they get no variables of your shell, and files of the kit \
+are not executable. The settings python, go, go_env, test_env, test_path, run_timeout and \
+prepare_timeout in the table [runner] of your profile hold for this, too.";
+
+const DELEGATE: &str = "\
+The adaptation of a consumer in Go changes go.mod and go.sum as well, and vendor/ if there is one. \
+Allow them, too: --path 'pkg/**' --path go.mod --path go.sum --path 'vendor/**'.";
+
+const DOCTOR: &str = "\
+The runner's tests are run as it will run them later: with test_path as their PATH, test_env as their \
+other variables, and cut off after run_timeout, all in the table [runner] of the profile.";
 
 const EXIT: &str = "\
 Exit status: 0 on success, 1 on failure, 2 for a wrong command line, 3 if nothing matched in \
@@ -142,6 +168,7 @@ pub enum Command {
     ///
     /// For the runner, this also runs the tests of all repositories once. If they are in Go,
     /// building everything for the first time can take minutes.
+    #[command(after_help = DOCTOR)]
     Doctor(Doctor),
 
     /// Test kits that go with a change of your contract.
@@ -151,6 +178,7 @@ pub enum Command {
     /// a FILE, or from a new version of the contract with --contract and --new.
     Propose(Box<Propose>),
     /// Sign and publish a permission for somebody to offer patches to your realm.
+    #[command(after_help = DELEGATE)]
     Delegate(Delegate),
     /// Take such a permission back.
     Undelegate {

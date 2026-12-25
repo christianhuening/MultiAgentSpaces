@@ -15,7 +15,7 @@ use mas_vocab::{
     Typed, VocabError,
 };
 
-use crate::config::{reason, Checkpoint, Halt, Next, Outcome};
+use crate::config::{reason, Checkpoint, Halt, Next, Outcome, Refusal};
 use crate::evidence::TEST_OUTPUT;
 use crate::plan::{provable, Plan};
 use crate::rules::{newer_than, Rules};
@@ -31,24 +31,6 @@ const UNCOUNTED: usize = 20;
 const MAX_DIFF: usize = 16 * 1024;
 /// Name of the document with it.
 const REJECTED_PATCH: &str = "rejected patch";
-
-/// Why a patch is turned down.
-pub(crate) struct Refusal {
-    pub reason: &'static str,
-    pub detail: String,
-    /// What helps whoever tries again.
-    pub context: Vec<ContextDoc>,
-}
-
-impl Refusal {
-    pub fn new(reason: &'static str, detail: impl ToString) -> Self {
-        Refusal {
-            reason,
-            detail: detail.to_string(),
-            context: Vec::new(),
-        }
-    }
-}
 
 /// Attempts at a step that depends on tuples others may change meanwhile.
 const TRIES: u32 = 20;
@@ -119,6 +101,7 @@ struct Again<'a> {
     reason: &'a str,
     detail: &'a str,
     context: &'a [ContextDoc],
+    at_last: Option<&'a str>,
     head: &'a Option<CommitId>,
 }
 
@@ -617,6 +600,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
                     reason,
                     detail: &detail,
                     context: &context,
+                    at_last: why.at_last.as_deref(),
                     head: &head,
                 };
                 (step, next) = self.follow_up(rules, step, again).await?;
@@ -708,6 +692,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             reason,
             detail,
             context,
+            at_last,
             head,
         } = again;
         let space = &self.config.space;
@@ -734,8 +719,9 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
                 key: kinds::Problem::key_for(&task.contract, &slug),
                 state: IssueState::Open,
                 text: format!(
-                    "Task {} was rejected in its last round ({reason}).\n{detail}",
-                    task.key()
+                    "Task {} was rejected in its last round ({reason}).{}\n{detail}",
+                    task.key(),
+                    at_last.map_or_else(String::new, |more| format!(" {more}")),
                 ),
             };
             // Without a dedup key, under which somebody else may have put up a closed one.

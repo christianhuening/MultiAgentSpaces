@@ -1,13 +1,20 @@
-//! What an agent leaves in its workspace, and getting rid of it. All functions block.
+//! What an agent leaves in its workspace, and getting rid of it. All functions but [`ignored`]
+//! block.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::{self, BufRead, Read};
 use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
 
+use mas_trust::Digest;
 use tempfile::TempDir;
 
 use crate::secrets::contains;
+
+const GO_WORK: &str = "go.work";
+/// What is wrong with one that nobody else can use.
+const LEADS_OUT: &str = "it leads out of the repository";
 
 /// Editor swap files: vim's `.name.swp` (`.swo`, ... down to `.swa`), emacs' lock `.#name`
 /// and auto-save `#name#`.
@@ -21,22 +28,35 @@ fn is_swap(name: &str) -> bool {
     vim || emacs
 }
 
-/// Whether a file is what the go command leaves where it is run: a program it has built, or a
-/// record of what the tests cover. Such files have any name, so the content decides.
-fn is_go_output(path: &Path) -> io::Result<bool> {
+/// What a file is, and the digest of its content, if it is something that the go command leaves
+/// where it is run and that cannot be meant for others. Programs and records of what tests cover
+/// can have any name, so the content decides.
+fn go_leftover(workspace: &Path, relative: &str) -> io::Result<Option<(&'static str, Digest)>> {
+    let path = workspace.join(relative);
     // Opening something else could take for ever.
-    if !fs::symlink_metadata(path)?.is_file() {
-        return Ok(false);
+    if !fs::symlink_metadata(&path)?.is_file() {
+        return Ok(None);
     }
-    let mut file = io::BufReader::new(fs::File::open(path)?);
+    let (dir, name) = relative.rsplit_once('/').unwrap_or(("", relative));
+    let mut file = io::BufReader::new(fs::File::open(&path)?);
     let head = file.fill_buf()?;
-    if !is_program(head) {
-        return Ok(is_coverage(head));
+    let (is_program, is_coverage) = (is_program(head), is_coverage(head));
+    if !is_program && !is_coverage && name != GO_WORK {
+        return Ok(None);
     }
     let mut content = Vec::new();
     file.read_to_end(&mut content)?;
+    let what = if is_coverage {
+        "a record of what tests cover"
     // In front of what "go version" tells about a program.
-    Ok(contains(&content, b"\xff Go buildinf:"))
+    } else if is_program && contains(&content, b"\xff Go buildinf:") {
+        "a program built by Go"
+    } else if name == GO_WORK && leads_out(&String::from_utf8_lossy(&content), Path::new(dir)) {
+        LEADS_OUT
+    } else {
+        return Ok(None);
+    };
+    Ok(Some((what, Digest::of_bytes(&content))))
 }
 
 /// Of Linux and most others, of macOS, or of Windows.
@@ -80,9 +100,9 @@ fn leads_out(go_work: &str, dir: &Path) -> bool {
 /// What is in a workspace.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Contents {
-    /// Swap files and nested `.git` entries. Bytecode is left out by `diff_workspace`
-    /// already, and so is the workspace's own `.git`.
-    junk: BTreeSet<PathBuf>,
+    /// Swap files and nested `.git` entries, and what they are. Bytecode is left out by
+    /// `diff_workspace` already, and so is the workspace's own `.git`.
+    junk: BTreeMap<PathBuf, &'static str>,
     /// Files and directories, relative to the workspace and with `/`.
     paths: HashSet<String>,
 }
@@ -115,7 +135,7 @@ pub(crate) fn contents(workspace: &Path) -> io::Result<Contents> {
             let path = entry.path();
             if name == ".git" {
                 if dir != workspace {
-                    found.junk.insert(path);
+                    found.junk.insert(path, "a repository of its own");
                 }
                 continue;
             }
@@ -126,47 +146,123 @@ pub(crate) fn contents(workspace: &Path) -> io::Result<Contents> {
             if is_dir {
                 dirs.push(path);
             } else if is_swap(&name) {
-                found.junk.insert(path);
+                found.junk.insert(path, "an editor's swap file");
             }
         }
     }
     Ok(found)
 }
 
-/// Deletes the junk that was not there at the beginning. Of what Go leaves behind, that is
-/// only what cannot be meant for others: anything else that is new stays.
-pub(crate) fn remove_junk(workspace: &Path, before: &Contents) -> io::Result<()> {
+/// Files in a Go repository that look like what the go command leaves behind, by digest.
+/// Wherever an agent moves or copies one, the repository has it already.
+pub(crate) fn go_leftovers(workspace: &Path, found: &Contents) -> HashSet<Digest> {
+    let found = found.paths.iter();
+    // Of what cannot be read, there is no saying.
+    let found = found.filter_map(|path| go_leftover(workspace, path).ok()?);
+    found.map(|(_, digest)| digest).collect()
+}
+
+/// Something that does not become part of the patch.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct LeftOut {
+    /// Relative to the workspace.
+    pub(crate) path: String,
+    pub(crate) what: &'static str,
+}
+
+/// Deletes the junk that was not there at the beginning, and tells what that was. `in_go` is what
+/// [`go_leftovers`] found at the beginning, if the repository is in Go: only then is anything
+/// taken for something that the go command has left.
+pub(crate) fn remove_junk(
+    workspace: &Path,
+    before: &Contents,
+    in_go: Option<&HashSet<Digest>>,
+) -> io::Result<Vec<LeftOut>> {
     if !fs::symlink_metadata(workspace)?.is_dir() {
         return Err(io::Error::other("the workspace is no directory any more"));
     }
     let now = contents(workspace)?;
-    for path in now.junk.difference(&before.junk) {
+    let mut left_out = Vec::new();
+    for (path, what) in &now.junk {
+        if before.junk.contains_key(path) {
+            continue;
+        }
         if fs::symlink_metadata(path)?.is_dir() {
             fs::remove_dir_all(path)?;
         } else {
             fs::remove_file(path)?;
         }
+        let relative = path.strip_prefix(workspace).unwrap_or(path);
+        left_out.push(LeftOut {
+            path: relative.to_string_lossy().into_owned(),
+            what,
+        });
     }
-    let is_new = |path: &str| now.paths.contains(path) && !before.paths.contains(path);
-    for relative in now.paths.iter().filter(|p| is_new(p)) {
-        let path = workspace.join(relative);
-        // What cannot be read stays, for git to complain about.
-        if is_go_output(&path).unwrap_or(false) {
-            fs::remove_file(&path)?;
-        }
-        let (dir, name) = relative.rsplit_once('/').unwrap_or(("", relative));
-        if name == "go.work" {
-            let text = fs::read_to_string(&path).unwrap_or_default();
-            if leads_out(&text, Path::new(dir)) {
-                fs::remove_file(&path)?;
-                let sum = format!("{relative}.sum");
-                if is_new(&sum) {
-                    fs::remove_file(workspace.join(sum))?;
-                }
+    if let Some(known) = in_go {
+        let is_new = |path: &str| now.paths.contains(path) && !before.paths.contains(path);
+        for path in now.paths.iter().filter(|path| is_new(path)) {
+            // What cannot be read stays, for git to complain about.
+            let Ok(Some((what, digest))) = go_leftover(workspace, path) else {
+                continue;
+            };
+            if known.contains(&digest) {
+                continue;
+            }
+            fs::remove_file(workspace.join(path))?;
+            left_out.push(LeftOut {
+                path: path.clone(),
+                what,
+            });
+            let sum = format!("{path}.sum");
+            let sum_file = workspace.join(&sum);
+            let is_file = || fs::symlink_metadata(&sum_file).is_ok_and(|m| m.is_file());
+            if what == LEADS_OUT && is_new(&sum) && is_file() {
+                fs::remove_file(&sum_file)?;
             }
         }
     }
-    Ok(())
+    left_out.sort();
+    Ok(left_out)
+}
+
+/// Which of these paths the repository's `.gitignore` files leave out. Asks git from a repository
+/// of its own in `scratch`: the workspace's belongs to the agent, with settings that can start
+/// programs and rules that nobody else would see.
+pub(crate) async fn ignored(
+    scratch: &Path,
+    workspace: &Path,
+    paths: &[&str],
+) -> io::Result<HashSet<String>> {
+    let git_dir = tempfile::Builder::new()
+        .prefix("git-")
+        .tempdir_in(scratch)?;
+    let list = git_dir.path().join("paths");
+    fs::write(&list, paths.join("\0"))?;
+    let git = |args: &[&str]| {
+        let mut git = tokio::process::Command::new("git");
+        git.args(args)
+            .current_dir(workspace)
+            .env_clear()
+            .envs(std::env::var_os("PATH").map(|path| ("PATH", path)))
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_DIR", git_dir.path())
+            .env("GIT_WORK_TREE", workspace)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        git
+    };
+    git(&["init", "--quiet", "--template="]).output().await?;
+    let answer = git(&["-c", "core.excludesFile=/dev/null"])
+        .args(["check-ignore", "--no-index", "--stdin", "-z"])
+        .stdin(fs::File::open(&list)?)
+        .output()
+        .await?;
+    let found = answer.stdout.split(|b| *b == 0).filter(|p| !p.is_empty());
+    Ok(found
+        .map(|path| String::from_utf8_lossy(path).into_owned())
+        .collect())
 }
 
 /// Removes a run's directory, also if the agent took away its own write permission.
@@ -211,6 +307,10 @@ mod tests {
         }
     }
 
+    fn names(left_out: &[LeftOut]) -> Vec<&str> {
+        left_out.iter().map(|l| l.path.as_str()).collect()
+    }
+
     #[test]
     fn removes_new_junk_only() {
         let dir = tempfile::tempdir().unwrap();
@@ -222,38 +322,46 @@ mod tests {
         fs::create_dir_all(path("sub/.git/objects")).unwrap();
         fs::write(path("sub/file"), "").unwrap();
         fs::write(path("sub/.file.swp"), "").unwrap();
-        remove_junk(dir.path(), &before).unwrap();
+        let left_out = remove_junk(dir.path(), &before, None).unwrap();
+        assert_eq!(names(&left_out), ["sub/.file.swp", "sub/.git"]);
         assert_eq!(contents(dir.path()).unwrap().junk, before.junk);
         assert!(path(".git").exists() && path("sub/file").exists());
         assert!(!path("sub/.git").exists());
+    }
+
+    const PROGRAM: &[u8] = b"\x7fELF...\xff Go buildinf:\x08\x02...";
+    const COVERAGE: &[u8] = b"mode: set\nexample.com/x/y.go:3.24,5.2 1 0\n";
+    const OUTSIDE: &[u8] = b"go 1.24\n\nuse (\n\t.\n\t../../fixture\n)\n";
+
+    fn write(dir: &Path, files: &[(&str, &[u8])]) {
+        for (path, content) in files {
+            let path = dir.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        }
     }
 
     /// Whatever the names say. The programs themselves are made by the tests with an agent.
     #[test]
     fn knows_what_go_leaves_behind() {
         let dir = tempfile::tempdir().unwrap();
-        let write = |path: &str, content: &[u8]| {
-            let path = dir.path().join(path);
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(path, content).unwrap();
-        };
-        let program = b"\x7fELF...\xff Go buildinf:\x08\x02...";
-        let coverage = b"mode: set\nexample.com/x/y.go:3.24,5.2 1 0\n";
-        let outside = b"go 1.24\n\nuse (\n\t.\n\t../../fixture\n)\n";
+        let dir = dir.path();
         let old: [(&str, &[u8]); 3] = [
-            ("old", program),
-            ("old.out", coverage),
+            ("old", PROGRAM),
+            ("old.out", COVERAGE),
             ("go.work", b"use ../x"),
         ];
-        for (path, content) in old {
-            write(path, content);
-        }
-        let before = contents(dir.path()).unwrap();
+        write(dir, &old);
+        let before = contents(dir).unwrap();
+        let known = go_leftovers(dir, &before);
+        assert_eq!(known.len(), 3);
+        let other = [COVERAGE, b"example.com/x/z.go:3.24,5.2 1 0\n"].concat();
+        let other_program = [PROGRAM, b"another"].concat();
         let junk: [(&str, &[u8]); 5] = [
-            ("main", program),
             ("bin/main.exe", b"MZ...\xff Go buildinf:"),
-            ("c.txt", coverage),
-            ("op/go.work", outside),
+            ("c.txt", &other),
+            ("main", &other_program),
+            ("op/go.work", OUTSIDE),
             ("op/go.work.sum", b"example.com/x v1.0.0 h1:x=\n"),
         ];
         let kept: [(&str, &[u8]); 7] = [
@@ -265,16 +373,77 @@ mod tests {
             ("a/b/go.work", b"use ..\n"),
             ("a/go.work.sum", b""),
         ];
-        for (path, content) in junk.iter().chain(&kept) {
-            write(path, content);
-        }
-        remove_junk(dir.path(), &before).unwrap();
+        write(dir, &[&junk[..], &kept[..]].concat());
+        let left_out = remove_junk(dir, &before, Some(&known)).unwrap();
+        let said: Vec<_> = left_out.iter().map(|l| (&*l.path, l.what)).collect();
+        let program = "a program built by Go";
+        assert_eq!(
+            said,
+            [
+                ("bin/main.exe", program),
+                ("c.txt", "a record of what tests cover"),
+                ("main", program),
+                ("op/go.work", LEADS_OUT),
+            ]
+        );
         for (path, _) in junk {
-            assert!(!dir.path().join(path).exists(), "{path}");
+            assert!(!dir.join(path).exists(), "{path}");
         }
         for (path, _) in old.into_iter().chain(kept) {
-            assert!(dir.path().join(path).exists(), "{path}");
+            assert!(dir.join(path).exists(), "{path}");
         }
+    }
+
+    /// The repository has it already, so somebody wants it. In a repository that is not in Go,
+    /// nobody has run the go command.
+    #[test]
+    fn what_the_repository_has_may_be_moved_and_copied() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        write(
+            dir,
+            &[("samples/cover.txt", COVERAGE), ("bin/tool", PROGRAM)],
+        );
+        let before = contents(dir).unwrap();
+        let known = go_leftovers(dir, &before);
+        fs::create_dir(dir.join("data")).unwrap();
+        for (from, to) in [("samples/cover.txt", "data/a"), ("bin/tool", "data/b")] {
+            fs::rename(dir.join(from), dir.join(to)).unwrap();
+        }
+        write(dir, &[("data/copy", COVERAGE), ("go.work", OUTSIDE)]);
+        assert_eq!(remove_junk(dir, &before, None).unwrap(), []);
+        let left_out = remove_junk(dir, &before, Some(&known)).unwrap();
+        assert_eq!(names(&left_out), ["go.work"]);
+        for path in ["data/a", "data/b", "data/copy"] {
+            assert!(dir.join(path).exists(), "{path}");
+        }
+    }
+
+    /// Nobody writes to the other end of a FIFO, and a directory cannot be removed as a file.
+    #[cfg(unix)]
+    #[test]
+    fn odd_things_with_the_names_of_go_files_are_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_owned();
+        let before = contents(&root).unwrap();
+        for sub in ["fifo", "link/go.work.sum"] {
+            fs::create_dir_all(root.join(sub)).unwrap();
+        }
+        let made = std::process::Command::new("mkfifo")
+            .arg(root.join("fifo/go.work"))
+            .status();
+        assert!(made.unwrap().success());
+        write(&root, &[("link/go.work", b"use ../..")]);
+        std::os::unix::fs::symlink("/dev/zero", root.join("link/x")).unwrap();
+        let (tell, told) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let left_out = remove_junk(&root, &before, Some(&HashSet::new()));
+            let _ = tell.send(left_out.unwrap());
+        });
+        let left_out = told.recv_timeout(std::time::Duration::from_secs(20));
+        assert_eq!(names(&left_out.expect("it does not end")), ["link/go.work"]);
+        assert!(dir.path().join("fifo/go.work").exists());
+        assert!(dir.path().join("link/go.work.sum").is_dir());
     }
 
     #[test]

@@ -6,7 +6,8 @@ use mas_trust::{
     Audience, HumanApproval, Independence, NonVacuity, OnOff, OracleClass, Phase, Policy,
     Predicate, PublicKey, RequireLine, SignerRule, SubjectSelector, TaskRole, TestResult,
 };
-use mas_vocab::{BranchName, Framework, RelPath, RepoDir, RepoUrl, TestFiles};
+use mas_vocab::kinds::GoSettings;
+use mas_vocab::{BranchName, Framework, IdentError, RelPath, RepoDir, RepoUrl, TestFiles};
 use serde::Deserialize;
 
 use super::Identity;
@@ -103,10 +104,13 @@ pub struct RealmEntry {
     /// that has nothing but tests, `tests` if absent, for `go-test` that of `go.mod`, the root
     /// if absent. See [`Self::tests`].
     #[serde(default)]
-    pub test_dir: Option<RepoDir>,
+    pub test_dir: Option<String>,
     /// The name of a [`Framework`].
     #[serde(default = "default_framework")]
     pub framework: String,
+    /// For `go-test`: how its packages are built and tested. See [`Self::go_settings`].
+    #[serde(default)]
+    pub go: GoEntry,
     /// Contracts it provides.
     #[serde(default)]
     pub provides: Vec<String>,
@@ -122,6 +126,19 @@ pub struct RealmEntry {
     /// Departures from the usual policy.
     #[serde(default)]
     pub policy: PolicySettings,
+}
+
+/// How the packages of a realm in Go are built and tested. It is the same for everybody, so it is
+/// here and not in the profile of whoever runs the tests.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GoEntry {
+    /// Build tags that every build has.
+    pub build_tags: Vec<String>,
+    /// Packages whose tests are not run but only compiled, because they need a cluster for
+    /// example: patterns as the go command takes them, relative to `test_dir`, such as
+    /// `./test/e2e/...`.
+    pub skip_packages: Vec<String>,
 }
 
 fn default_branch() -> BranchName {
@@ -200,7 +217,33 @@ impl RealmEntry {
 
     /// Its tests. Fails if nobody could run them.
     pub fn tests(&self) -> Result<TestFiles> {
-        test_files(&self.framework, self.test_dir.as_ref())
+        let dir = self.test_dir.as_deref().map(RepoDir::new).transpose();
+        let dir = dir.map_err(|e| {
+            Error::new(format!(
+                "test_dir: {e}. Write a path within the repository, such as test_dir = \"svc\", or \
+                 \".\" for the repository itself"
+            ))
+        })?;
+        test_files(&self.framework, dir.as_ref())
+    }
+
+    /// How its packages are built and tested, if it is in Go. Fails if it is not, but says so.
+    pub fn go_settings(&self) -> Result<GoSettings> {
+        if self.go != GoEntry::default() && self.framework != Framework::GoTest.name() {
+            return Err(Error::new(format!(
+                "go is only for framework = {:?}, but this realm has {:?}",
+                Framework::GoTest.name(),
+                self.framework
+            )));
+        }
+        let wrong = |what: &str, e: IdentError| Error::new(format!("go: {what}: {e}"));
+        let (tags, packages) = (&self.go.build_tags, &self.go.skip_packages);
+        let tags = tags.iter().map(|t| t.parse()).collect::<Result<_, _>>();
+        let packages = packages.iter().map(|p| p.parse()).collect::<Result<_, _>>();
+        Ok(GoSettings {
+            build_tags: tags.map_err(|e| wrong("build_tags", e))?,
+            skip_packages: packages.map_err(|e| wrong("skip_packages", e))?,
+        })
     }
 
     /// Everybody who may offer patches without a delegation, the owner first.
@@ -348,6 +391,9 @@ impl Manifest {
                  or leave kits_by_others out"
                     .into(),
             );
+        }
+        if let Err(e) = realm.go_settings() {
+            bad.push(e.to_string());
         }
         match self.policy(realm, 1).map(|policy| policy.validate()) {
             Ok(Ok(())) => {}
@@ -771,7 +817,32 @@ file = "contract/price.json"
             (
                 "\nconsumes",
                 "\ntest_dir = \"../tests\"\nconsumes",
-                "invalid directory",
+                "realm invoice: test_dir: invalid directory \"../tests\": has a \".\" or \"..\"",
+            ),
+            (
+                "\nconsumes",
+                "\nframework = \"go-test\"\ntest_dir = \"./svc\"\nconsumes",
+                "component. Write a path within the repository, such as test_dir = \"svc\", or \".\"",
+            ),
+            (
+                "\nconsumes",
+                "\ngo = { build_tags = [\"e2e\"] }\nconsumes",
+                "go is only for framework = \"go-test\", but this realm has \"python-unittest\"",
+            ),
+            (
+                "\nconsumes",
+                "\nframework = \"go-test\"\ngo = { build_tags = [\"mas_old_path_off\"] }\nconsumes",
+                "go: build_tags: invalid build tag \"mas_old_path_off\": leaves out",
+            ),
+            (
+                "\nconsumes",
+                "\nframework = \"go-test\"\ngo = { skip_packages = [\"test/e2e\"] }\nconsumes",
+                "go: skip_packages: invalid package pattern \"test/e2e\": does not begin with \"./\"",
+            ),
+            (
+                "\nconsumes",
+                "\nframework = \"go-test\"\ngo = { tags = [\"e2e\"] }\nconsumes",
+                "unknown field",
             ),
             (
                 "provides = [\"price\"]",
@@ -820,6 +891,18 @@ file = "contract/price.json"
             assert_eq!(found, dir, "{settings}");
             assert_eq!(forbidden, globs, "{settings}");
         }
+    }
+
+    #[test]
+    fn a_realm_in_go_says_how_it_is_built() {
+        let settings = "framework = \"go-test\"\n\
+                        go = { build_tags = [\"e2e\"], skip_packages = [\"./test/e2e/...\"] }";
+        let text = SPACE.replacen("consumes", &format!("{settings}\nconsumes"), 1);
+        let manifest = Manifest::parse(&text).unwrap();
+        let go = |realm: &str| manifest.realm(realm).unwrap().go_settings().unwrap();
+        assert_eq!(go("invoice").build_tags[0].as_str(), "e2e");
+        assert_eq!(go("invoice").skip_packages[0].as_str(), "./test/e2e/...");
+        assert_eq!(go("shop"), GoSettings::default());
     }
 
     #[test]
