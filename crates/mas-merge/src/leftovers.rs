@@ -22,7 +22,9 @@ struct Work<'a> {
     contract: &'a str,
     target: &'a str,
     role: TaskRole,
-    base: &'a CommitId,
+    /// The head of the branch that it is judged for. `None` if this actor does not know which:
+    /// a patch for a ticket does not say.
+    base: Option<&'a CommitId>,
     /// The commit that it amounts to, if this actor knows it.
     candidate: Option<&'a CommitId>,
 }
@@ -42,11 +44,14 @@ impl Work<'_> {
         let Some(tried) = tried(own, request) else {
             return false;
         };
+        let Some(base) = self.base else {
+            return true;
+        };
         match self.candidate {
-            _ if tried == self.base.as_str() => true,
+            _ if tried == base.as_str() => true,
             Some(candidate) => tried == candidate.as_str(),
             // The base of a consumer's run is the consumer's.
-            None => request.phase == Phase::ProviderVerify || request.base == *self.base,
+            None => request.phase == Phase::ProviderVerify || request.base == *base,
         }
     }
 }
@@ -83,12 +88,14 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             let there = |id: &u64| patches.iter().any(|p| p.id() == *id);
             waiting.candidates.retain(|id, _| there(id));
             for patch in &patches {
+                let known = waiting.candidates.get(&patch.id());
+                let offered = (!patch.role.is_for_ticket()).then_some(&patch.base);
                 let patch = Work {
                     contract: &patch.contract,
                     target: &patch.target,
                     role: patch.role,
-                    base: &patch.base,
-                    candidate: waiting.candidates.get(&patch.id()),
+                    base: known.map(|(base, _)| base).or(offered),
+                    candidate: known.map(|(_, candidate)| candidate),
                 };
                 requests.retain(|r| !patch.needs(own, r));
             }
@@ -103,7 +110,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
                 contract: &intent.contract,
                 target: &intent.target,
                 role: intent.role,
-                base: &intent.base,
+                base: Some(&intent.base),
                 candidate: Some(&intent.candidate),
             };
             if !requests.iter().any(|r| merge.needs(own, r)) {

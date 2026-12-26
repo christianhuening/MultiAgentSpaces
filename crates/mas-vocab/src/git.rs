@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 
 use mas_core::Timestamp;
-use mas_trust::Digest;
+use mas_trust::{Digest, TaskRole};
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
@@ -141,6 +141,33 @@ pub struct Candidate {
     /// The base and the candidate.
     before: Nodes<Blob>,
     after: Nodes<Blob>,
+}
+
+/// The work for a ticket that a commit has, for its message. The message has no text of the
+/// ticket or of an agent: where the branch is hosted, that could close other tickets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TicketWork<'a> {
+    /// Id of the ticket.
+    pub ticket: &'a str,
+    /// The job.
+    pub job: &'a str,
+    /// `test` or `code`; nothing is committed for other roles.
+    pub role: TaskRole,
+}
+
+impl TicketWork<'_> {
+    /// First line of the commit's message.
+    fn title(&self) -> Result<String, GitError> {
+        let what = match self.role {
+            TaskRole::Test => "tests",
+            TaskRole::Code => "code",
+            other => return Err(GitError::Invalid(format!("no commit for role {other:?}"))),
+        };
+        for name in [self.ticket, self.job] {
+            check_name(name).map_err(|why| GitError::Invalid(format!("name {name:?}: {why}")))?;
+        }
+        Ok(format!("{} job {}: {what}", self.ticket, self.job))
+    }
 }
 
 /// A test that a patch changes without touching the test's own path. See
@@ -881,7 +908,7 @@ impl Git {
     }
 
     /// Checks a remote commit out into a new repository at `workspace`, which must be empty
-    /// or not exist. The history is complete, HEAD is detached, and there is no remote:
+    /// or not exist. The commit need not be on a branch; it can be a published candidate. The history is complete, HEAD is detached, and there is no remote:
     /// an agent working there has nothing to push to. Files have the committed bytes; the
     /// repository's `info/attributes` keeps git from converting them. The directories of
     /// submodules are empty. Unlike in an export, all symbolic links are there, wherever they
@@ -1032,6 +1059,37 @@ impl Git {
         diff: &[u8],
         at: Timestamp,
     ) -> Result<Candidate, GitError> {
+        self.build(url, realm, base, diff, at, None).await
+    }
+
+    /// The same for a ticket (section 14.6), with a message that names it and the job.
+    ///
+    /// `base` may be a commit that is only [`Git::publish`]ed as a candidate: code goes on top of
+    /// the commit with its tests, so that one has to be published first. If the branch has moved
+    /// on, both are built again from its new head. [`GitError::DoesNotApply`] is then about the
+    /// diff that was given, so it shows whether the tests or the code are out of date.
+    pub async fn build_for_ticket(
+        &self,
+        url: &RepoUrl,
+        realm: &str,
+        base: &CommitId,
+        diff: &[u8],
+        at: Timestamp,
+        work: TicketWork<'_>,
+    ) -> Result<Candidate, GitError> {
+        let title = work.title()?;
+        self.build(url, realm, base, diff, at, Some(&title)).await
+    }
+
+    async fn build(
+        &self,
+        url: &RepoUrl,
+        realm: &str,
+        base: &CommitId,
+        diff: &[u8],
+        at: Timestamp,
+        title: Option<&str>,
+    ) -> Result<Candidate, GitError> {
         // git would drop these from a name silently, letting two realms look alike.
         if check_name(realm).is_err() || realm.contains(['<', '>']) {
             return Err(GitError::Invalid(format!("unusable realm name {realm:?}")));
@@ -1068,7 +1126,10 @@ impl Git {
         }
         let (before, after) = self.before_and_after(&scratch, base, &tree).await?;
         let who = format!("mas-merge {realm}");
-        let message = format!("{who}: {}", Digest::of_bytes(diff));
+        let mut message = format!("{who}: {}", Digest::of_bytes(diff));
+        if let Some(title) = title {
+            message = format!("{title}\n\n{message}");
+        }
         let call = scratch.command("commit-tree").args([
             tree.as_str(),
             "-p",

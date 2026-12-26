@@ -21,6 +21,9 @@ const MAX_REASON: usize = 1000;
 const OWN_KEY: &str = "this worker's signing key";
 const KEY_FILE: &str = "a private key file";
 
+/// What stands in the place of a secret.
+const MASK: &str = "[redacted]";
+
 /// Hexadecimal digits of a secret key.
 const KEY_DIGITS: usize = 64;
 
@@ -146,7 +149,6 @@ impl Secrets {
 
     /// Replaces every secret in a text.
     pub(crate) fn mask(&self, text: &str) -> String {
-        const MASK: &str = "[redacted]";
         let mut text = self
             .values
             .iter()
@@ -154,6 +156,20 @@ impl Secrets {
             .fold(text.to_owned(), |t, value| t.replace(value, MASK));
         while let Some(at) = self.own_key(&text) {
             text.replace_range(at, MASK);
+        }
+        text
+    }
+
+    /// Replaces every secret in a text of a report, and that in any key file, whosever it is: with
+    /// such a file in it, a patch would be held back, but an agent can copy one into its report.
+    pub(crate) fn mask_report(&self, text: &str) -> String {
+        let mut text = self.mask(text);
+        if has_key_file(text.as_bytes()) {
+            let keys: Vec<_> = file_keys(text.as_bytes()).collect();
+            // From the end, so that the others stay where they are.
+            for at in keys.into_iter().rev() {
+                text.replace_range(at, MASK);
+            }
         }
         text
     }
@@ -265,13 +281,18 @@ fn rows(bytes: &[u8]) -> impl Iterator<Item = Range<usize>> + '_ {
 /// Whether there is something like `"secret": "<64 digits>"` beside a key id, as in the
 /// files `KeyPair::save` writes, whosever key it is.
 fn has_key_file(bytes: &[u8]) -> bool {
-    let is_value = |row: Range<usize>| {
+    file_keys(bytes).next().is_some() && contains(bytes, b"\"ed25519:")
+}
+
+/// Where such digits are.
+fn file_keys(bytes: &[u8]) -> impl Iterator<Item = Range<usize>> + '_ {
+    let is_value = |row: &Range<usize>| {
         let before = bytes[..row.start].strip_suffix(b"\"");
         before
             .and_then(|b| b.trim_ascii_end().strip_suffix(b":"))
             .is_some_and(|b| b.trim_ascii_end().ends_with(b"\"secret\""))
     };
-    rows(bytes).any(is_value) && contains(bytes, b"\"ed25519:")
+    rows(bytes).filter(is_value)
 }
 
 /// Whether a variable probably holds a credential. The same words as in `mas-harness`.
@@ -434,6 +455,9 @@ mod tests {
         assert_eq!(find(&s, &adding(&file)).as_deref(), Some(KEY_FILE));
         let compact: String = file.split_whitespace().collect();
         assert_eq!(find(&s, &adding(&compact)).as_deref(), Some(KEY_FILE));
+        let masked = s.mask_report(&format!("é {file} and {compact}"));
+        assert!(!masked.contains(&"03".repeat(32)), "{masked}");
+        assert_eq!(masked.matches("\"[redacted]\"").count(), 2, "{masked}");
     }
 
     #[test]

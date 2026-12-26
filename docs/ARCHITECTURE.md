@@ -32,6 +32,7 @@ crates/
   mas-flow      deterministic rules: fan-out, stall detection, removal gate
   mas-merge     per-realm merge actor: admission, verification requests, two-phase merge, reconciler
   mas-worker    realm agent: claims tasks, drives a harness, offers patches
+  mas-github    bridge to GitHub: labelled issues in, one status comment, follow-up issues out
   mas-demo      the reference scenario's world: repositories, keys, policies, kits
   mas-cli       the `mas` binary; holds no rules of the protocol. Setup: key | init | reissue |
                 apply | doctor. Hub and actors: serve | run {flow,runner,merge,worker}. Owners:
@@ -1218,7 +1219,8 @@ report.
 - A **ticket id** is a name in the sense of §11.1. For GitHub it is `<owner>.<repository>.<number>`,
   which is unambiguous, as an owner has no dot. If a ticket is started again it is
   `<id>+2`, `<id>+3` and so on.
-- A **job** is a number within its ticket, from `1`, written as a string.
+  Any other ending belongs to the name. `mas ticket new` refuses an id that is the name of a contract.
+- A **job** is a number within its ticket, from `1`, written as a string without leading zeros or sign.
 - Kinds that existed before (`task`, `patch`, `verify-request`, `evidence`, `verdict`,
   `merge-intent`, `merge-record`, `rejection`, `problem`) say in the fields `contract` and
   `target` what a piece of work belongs to. For a ticket these are the ticket id and the job.
@@ -1236,11 +1238,12 @@ report.
 | `tests` | `ticket`, `job`, `realm`, `round`, `base`, `commit`, `diff`, `patch` (id) | `author` (person), `touched` | merge actor |
 | `follow-up` | `ticket` (it was found in), `number`, `realm`, `state` (`wanted` \| `filed`) | `title`, `body`; optional `url` | flow, bridge |
 
-There is exactly one `ticket` tuple per id and one `job` tuple per ticket and number; a change of
-state replaces it in one step. `tests` and `report` are only ever added by their writers; the flow
-takes reports.
+There is exactly one `ticket` tuple per id and one `job` tuple per ticket and number (dedup keys `<ticket>` and `<ticket>/<job>`, for a
+follow-up `<ticket>/<number>`); a change of state replaces it in one step. `tests` and `report` are only ever added by their
+writers and have no such key, as somebody else could occupy it; the flow takes reports. A `ticket` that does not count but
+occupies the key of one is taken away by the bridge before it writes its own.
 
-Role `bridge` is new among the principals. Permissions besides reading: bridge out/take `ticket` and
+Role `bridge` is new among the principals. Permissions besides reading, and raising questions and problems like every role: bridge out/take `ticket` and
 `follow-up`; owner out/take `ticket`; flow out/take `ticket`, `job`, `follow-up` and take `report`;
 agent out `report`; merge actor out `tests`.
 
@@ -1248,8 +1251,10 @@ What counts (§5, "unsigned tuples count by who wrote them"):
 
 - a `ticket` if the bridge, the flow or an owner of its realm wrote it; a `job` or `follow-up` if the
   flow did (a `filed` one also by the bridge);
-- a `report` if the step that wrote it consumed the task it names, by the space's history, and that task was the flow's or the
-  merge actor's. Otherwise the flow takes it away and does nothing;
+- a `report` if the step that wrote it consumed the task it names, by the space's history, that task was the flow's or the realm's
+  merge actor's, `author` is the person the hub saw, `offers` agrees with whether that step offered a patch, it is the first report
+  on the task in that step, and the realm's policy accepts patches from its author (`patch_from`; the realm's owner always counts).
+  Otherwise the flow takes it away and puts the task out again: a stranger to the realm can neither answer nor add work;
 - `tests` if a merge actor of the realm wrote it. The newest that counts is the one in force.
 
 ### 14.4 The flow rules for tickets
@@ -1260,37 +1265,47 @@ run twice.
 1. **Start.** An `open` ticket without a job gets job `1` with the ticket's title, body, realm and
    `wants`, `depth` 0. If its realm is not known (no `realm` by its owner), nothing happens and the status says so.
 2. **Task.** An `open` job without a live task, undecided patch or merge gets the task of its `role`: `test` first if it
-   wants code, else `answer`. When `tests` for the job are there, `role` becomes `code` and the `code`
-   task is put out with `base_hint` = the `commit` of the tests. A rejection puts the next round out itself (§11.6);
-   the flow puts back a task that vanished otherwise.
+   wants code, else `answer`. When there are `tests` for the job that are newer than its last task, `role` becomes `code` and the `code`
+   task is put out with `base_hint` = the `commit` of the tests. A rejection puts the next round out itself (§11.6), for `code` with
+   `T` rebuilt on the present head as `base_hint`; the flow puts back a task that vanished otherwise. Rounds count per role and never start again within a job.
+   If no policy of the realm has a line for `code`, a job that wants code becomes `failed` with that reason.
 3. **Report.** `take(report), take(job) → out(job), out(new jobs)…, out(follow-ups)…`, all in one step:
    - Found work with `needed` becomes a job with `depth` + 1 and `found_by`. If the ticket has a job with the same
      realm, `wants` and title (ignoring case and spacing), that one is meant instead.
-   - Found work without it becomes a follow-up, once per realm and title and ticket.
+   - Found work without it becomes a follow-up, once per realm and title and ticket, and not if a job of the ticket is the same.
    - `outcome: blocked`: the job becomes `waiting` for the found `needed` jobs and those in `needs`. Naming
-     none, or only jobs that are done, counts as a failed round. Jobs that would wait for each
+     none that exists, only itself, or only jobs that are done, counts as a failed round. Jobs that would wait for each
      other in a circle: the reporting job becomes `failed` and says which.
    - `outcome: tests-wrong` (role `code` only): the job goes back to `test`, the reason in the brief, the last tests as a document;
      at most twice, then it becomes `failed`.
    - `outcome: done`: with a patch, the job stays `open` until the patch is decided. For `answer` it is `done`, with the summary as
-     its result. For `test` and `code` without a patch it is `done` if it has waited for other jobs, as
-     those did the work; otherwise it is a failed round.
+     its result. For `test` and `code` without a patch it is `done` if a job it has waited for is done, as that
+     did the work (for `code`, one done after the tests in force were accepted, as those failed with everything before); otherwise it is a failed round.
+   - The summary of every report that counts goes into the job's `result` at once; it is final when the job is done.
    - A **failed round** puts the task out again with `round` + 1 and a document that says what the last agent
      said; after `max_rounds` (3) the job becomes `failed`.
 4. **Go on.** A `waiting` job all of whose `needs` are `done` becomes `open`, and its task goes out again, with a document per
    needed job: title, summary, and the commit that was merged. If one of them `failed`, it keeps waiting.
 5. **Merged.** A valid merge record of role `code` for ticket and job makes the job `done`, with the commit
    and the summary of the report as its result.
-6. **Stuck.** A job becomes `failed` if its task was given up by the space, or the merge actor used up its rounds. The flow raises the
-   problem `<ticket>/failed:<job>#<id of the job tuple>`. When an owner closes it, the job is `open`
-   again and gets one more attempt, at `role` `test` or `answer`, or `code` if there are tests in force.
+6. **Stuck.** A job becomes `failed` if its task was given up by the space, or if the merge actor turned the patch down for its last task and put
+   out no other (rounds used up, `not-in-policy`). Two of its reasons are different: after `tests-do-not-apply` the job goes back to `test`
+   in the same round, at most 10 tests per job; `ticket-withdrawn` needs nothing. If no tests that count are left, as the merge actor's key is no longer trusted, it goes back to `test` too.
+   The flow raises the problem `<ticket>/failed:<job>#<id of the job tuple>`; the merge actor raises none for ticket roles, so that there is one to close. When an owner of the
+   job's realm or of the ticket's closes it, the job is `open` again and gets one more attempt with the owner's note in the brief, at its present `role`, or at `code` if there are
+   tests in force that no `code` task has followed yet.
 7. **Done.** An `open` ticket all of whose jobs are `done`, with no report left, becomes `done`.
 8. **Withdrawn.** The jobs of a `withdrawn` ticket that are not done become `dropped`, their tasks are taken,
-   and `wanted` follow-ups too. What was merged stays. An undecided patch is turned down by the merge actor (`ticket-withdrawn`, no new round).
+   and `wanted` follow-ups too. What was merged stays. An undecided patch is turned down by the merge actor (`ticket-withdrawn`, no new round), also if the ticket is `done`.
+   If the ticket's tuple is missing, a patch waits.
+9. **Lost.** A ticket with unfinished jobs that somebody took, or replaced by one of another realm, is put back from the space's history. Tasks
+   of a ticket role that an owner wrote are taken away, as no report on them would count.
+
+Problems about a ticket (keys that begin with a ticket id) hold up no other work, in particular no removal step of a contract change (§6).
 
 **Limits** (settings of the flow): at most 20 jobs (`max_jobs`), 3 levels (`max_depth`) and 10 follow-ups
-(`max_follow_ups`) per ticket. Needed work beyond the first two makes the reporting job `failed`, with what it found in
-the reason; follow-ups beyond the limit are named in the result of the job. A needed job in a realm the space does
+(`max_follow_ups`) per ticket. `max_depth` is the largest depth a job can have, so there are at most four in a row. If any needed work of a report goes beyond the
+first two, none of it becomes a job and the reporting job becomes `failed`, with what it found in the reason; its follow-ups are kept. Follow-ups beyond the limit are named in the result of the job. A needed job in a realm the space does
 not know does the same; a follow-up in one goes to the realm of the job, and says which was meant.
 
 ### 14.5 The brief and the report
@@ -1307,15 +1322,18 @@ The worker adds how to report, as it reads the result: the agent leaves `MAS_REP
  "found": [{"title": "…", "description": "…", "realm": "pricing", "wants": "code", "needed": true}]}
 ```
 
-Everything is optional; without the file, the outcome is `done` and the summary is the agent's last message. The worker takes
-the file out before it makes the diff. A file that cannot be read, or a repository that has one of that name, fails the attempt with
-the reason. `blocked` and `tests-wrong` offer no patch, whatever was changed. At most 20 found, titles up to 200 characters, texts up to 16 KiB.
+Everything is optional; without the file, the outcome is `done` and the summary is the agent's last message, cut to 16 KiB. The worker takes
+the file out before it makes the diff. It has to be a plain file of at most 1 MiB with these members only; at most 20 found, titles up to 200 characters, texts up to 16 KiB, and
+what is too long is refused, not cut. A file that cannot be read, one below the root, or a `done` `answer` that says nothing fails the attempt with
+the reason. If the repository has a file of that name itself, no agent is started, but the attempt counts, so that people learn of it. `blocked` and `tests-wrong` offer no patch, whatever was changed.
 Texts pass the worker's filter for secrets.
 
-The worker completes with one step: `consume(task lease) → out(report), out(usage), [out(patch)]`. For
-ticket roles it works at `base_hint` if that is there, or else at the head of the branch. `answer` runs in a checkout too, whose changes are
+The worker completes with one step: `consume(task lease) → [out(patch)], out(report), out(usage)`. `done` without any change offers no patch
+(`offers: false`); what follows from that is up to the flow. A `test` task that changed anything but test files, or a `code` task that changed test
+files, fails the attempt with their names. For ticket roles the worker works at `base_hint` if the task has one, or else at the head of the branch. `answer` runs in a checkout too, whose changes are
 thrown away. Neither an undecided patch of the same person nor another worker of theirs in the realm keeps a worker from
-taking a task of a ticket role.
+taking a task of a ticket role, and work for tickets keeps nobody from taking one of a contract role. There is no provider's fixture in work for tickets, so a realm whose tests cannot run without one
+cannot take it.
 
 ### 14.6 Tests first, and how they are judged
 
@@ -1326,26 +1344,30 @@ built by the merge actor and published as candidates (§11.3).
   one of the realm's own test patterns. The runner runs `control` with subject `H` and `tests_from` `T`. `FAILED` with at least one failed test that
   is no `mas-runner:` pseudo-test accepts it: the merge actor's last step consumes the patch and writes `tests`; nothing is pushed to the branch.
   If they pass, the patch is turned down (`tests-pass-already`), and the reason says that either the behaviour is there already or the tests do not show that it is missing.
-- **A `code` patch** may not touch tests (`forbid_paths`, §4.4). It is judged with the tests in force for the job:
+- **A `code` patch** may not touch tests, also not through a symbolic link and whatever `forbid_paths` (§4.4) says. It is judged with the tests in force for the job:
   `control` (subject `H`, `tests_from` `C`) must fail, `green` (subject `C`, `tests_from` `C`) must pass, with every test that failed before,
   and `regression` (subject `C`, `tests_from` `H`) must pass, so the tests that were there still hold. `C` has exactly the tests of `T`; they
   are listed next to the code, as they need not even compile without it.
 - **The branch may move on.** Several jobs work in one repository at the same time. For ticket roles a base that is no longer the head is no
   reason to turn a patch down: the merge actor builds `T` and `C` anew on the head and has them tested there. Evidence always
-  names the head it was made for. Only if a diff no longer applies is the patch turned down (`does-not-apply`), without using a round; if it is that of
-  the tests, the job goes back to `test`. If the branch moves while a patch is being judged or pushed, the patch is given back and judged again.
+  names the head it was made for. Only if a diff no longer applies is the patch turned down. If it is the diff of the code (`does-not-apply`), this uses a round only if the patch was made for the very commit it is
+  applied to. If the tests in force are no use for the patch (`tests-do-not-apply`: their diff no longer applies, they do not fail at the head without the code, their content is gone, or the policy
+  now forbids what they touch), it uses none, and the job goes back to `test`. At most 20 rejections of a task are free. If the branch moves while a patch is being judged or pushed, the patch is given back and judged again.
 - What reaches the branch are the two commits `T` and `C`. Their messages name ticket and job.
-- An open problem holds up no merge of a ticket role.
+- An open problem holds up no merge of a ticket role. A delegation never covers one.
+- **Tests that already fail at `H`.** If all tests that fail with the code fail at `H` without it as well, the merge actor raises `<ticket>/tests-fail-without-patch:<realm>#<id>` and
+  the patch waits, without using a round. If only some of them do, the patch is turned down and the detail names those.
 
 In the policy, `control` and `green` lines for `test` and `code` therefore mean the candidate's tests, and `regression` those of
 the base. `mas init` writes these lines: `control` for `test` and `code`, `green` (twice) and `regression` for
 `code`. If a realm's owner leaves out `regression`, tickets may change what existing tests say. A policy without any line for `code` takes no
 ticket work: the flow marks the job `failed` with that reason. A line without `applies_to` is about the three roles of a contract change only.
 
-The runner does not call a `control` for a ticket role broken if it does not compile: that code is missing is what the tests are to show.
+The runner does not call a `control` for a ticket role broken if it does not compile: that code is missing is what the tests are to show. For Go it lists the tests next to `H`,
+so that a module the code makes up counts against it; for Python next to `C`. Evidence for ticket roles must have no fixture, so a line with `fixture_old_path` cannot be satisfied for them.
 
-What this proves: the tests failed without the change and pass with it, and whoever wrote the code could not change them. Not proven is that
-the tests say what the ticket asks for (premise 1), nor that two different people wrote them: it is two runs of an agent that know nothing of each other.
+What this proves: the tests failed without the change and pass with it, and whoever wrote the code could not change them. Not proven is which of the
+tests are new (one that failed before counts as well), that the tests say what the ticket asks for (premise 1), nor that two different people wrote them: it is two runs of an agent that know nothing of each other.
 An answer is not proven at all.
 
 ### 14.7 The bridge to GitHub (`mas-github`)
@@ -1354,20 +1376,27 @@ A process of its own, as it alone holds the GitHub token (environment variable `
 no state: everything is in the space or in GitHub. Every pass, by default each 30 s, and sooner if the space changes:
 
 1. **Take in.** For each repository: the open issues (no pull requests) with the label. One counts if the newest `labeled` event for the label is by somebody with
-   the permission `triage`, `write`, `maintain` or `admin`; labels that an issue template sets for a stranger do not count. If the issue
-   was changed after that and its author has no such permission, it does not count either until the label is set again, as a stranger could
-   have changed the text that was approved. The id of the event is the `approval`; each approval starts a ticket once. So removing the label and setting it again starts the ticket
-   anew, as `+2`. The text is the issue's, and the comments up to the approval by people with such a permission.
-2. **Withdraw.** An `open` ticket whose issue is closed, or has lost the label, is replaced by a `withdrawn` one.
+   the permission `triage`, `write`, `maintain` or `admin`; labels that an issue template sets for a stranger do not count. If anything about the issue
+   changed more than two seconds after that and its author has no such permission, it does not count either until the label is set again, as a stranger could
+   have changed the text that was approved. GitHub's API does not say what was changed, so a comment is enough; the bridge says so once in a comment. The id of the event is the `approval`; each approval starts
+   a ticket once in the history of the space. So removing the label and setting it again starts the ticket
+   anew, as `+2`. An issue has one open ticket at a time; if it has both labels, the one set last counts. The text is the issue's, and the comments up to the approval by people with such a permission.
+   Text that GitHub hides from readers (HTML comments) is left out, and the ticket says so: agents get what the maintainer saw.
+2. **Withdraw.** An `open` ticket is replaced by a `withdrawn` one if GitHub has a record of it: a `closed`, `unlabeled` or new `labeled` event after the approval, or the answer that
+   the issue was deleted or moved. If it only seems so (not found, a state without an event), it has to seem so in 20 passes in a row.
 3. **Follow-ups.** For each `wanted` one in a repository of the bridge: look for an issue by this account with the hidden mark of the follow-up;
-   if there is none, create one, without the label, naming the ticket it comes from; then replace it by a `filed` one.
+   if there is none, create one, without the label, naming the ticket it comes from; then replace it by a `filed` one. If another issue was recorded meanwhile, the bridge closes its own as not planned. For a withdrawn ticket nothing is filed.
    Whether the fleet works on it is for a maintainer to say, with the label.
 4. **Show.** One comment per ticket, found again by a hidden mark and its author: the state, a checklist of the jobs with realm, state and commit, and the
    follow-ups. It is only written if it differs. A job that is `failed` gets a comment of its own, as an edit notifies nobody: why, and that answering and setting
-   the label again starts anew.
-5. **Close.** When the ticket is `done`: the answer as a comment if it wanted one, the last state, then close the issue as completed.
+   the label again starts anew. The bridge writes nothing on an issue it could not fully look at in this pass, as its comment would void a new approval. Tickets that are over are looked at for seven more days.
+5. **Close.** When the ticket is `done`: the answer as a comment if it wanted one, the last state, then close the issue as completed, if the label is still there and nobody has closed the issue or changed the label since the
+   approval. If somebody opens it again, it stays open.
 
-Text by agents is defused before it goes to GitHub: no mentions, no hidden marks, no closing keywords with a reference, cut to GitHub's limit. The token is sent to the configured host only, over https unless that is this machine, never follows a
+The bridge looks after tickets with an `approval` and the id of an issue in one of its repositories, with that repository's realm. Others, such as those of `mas ticket new`, it
+neither shows nor withdraws nor closes, but it files their follow-ups. It asks GitHub whose token it has; GitHub does not tell Apps, so for them the profile names the `account`, `<app>[bot]`.
+
+Text by agents is defused before it goes to GitHub: no mentions, no hidden marks, no closing keywords with a reference, no lines that begin with a slash command such as `/approve`, cut to GitHub's limit. The token is sent to the configured host only, over https unless that is this machine, never follows a
 redirect elsewhere, and is in no message or log. Rate limits are waited out as GitHub says.
 
 ### 14.8 Setting it up
@@ -1377,17 +1406,18 @@ redirect elsewhere, and is in no message or log. Rate limits are waited out as G
 label = "mas"                    # default
 answer_label = "mas-question"    # default; the ticket wants an answer, not code
 # api = "https://github.example.com/api/v3"
+# account = "my-app[bot]"        # only for the token of a GitHub App
 
 [[realms]]
 name = "shop"
 repo = "https://github.com/acme/shop"   # gives acme/shop; or github = "acme/shop"
 ```
 
-`mas init` and `mas reissue` make the principal and profile of the bridge if `[github]` is there; `mas run bridge` runs it. An agent's profile
+A repository belongs to one realm and a realm to one repository. Ticket ids keep the spelling of the profile. `mas init` and `mas reissue` make the principal and profile of the bridge if `[github]` is there; `mas run bridge` runs it. An agent's profile
 serves every realm whose policy accepts patches from its person.
 
 `mas ticket new --realm R --title T [--body FILE] [--answer] [--id ID]`, `mas ticket withdraw ID` and
-`mas ticket show [ID]` are for owners who do without GitHub. `mas status` shows tickets and their jobs. `mas demo tickets` plays a whole story against a simulated GitHub.
+`mas ticket show [ID]` are for owners who do without GitHub. Closing the problem of a stuck job with a note (`mas problem close`) gives it one more attempt. `mas status` shows tickets and their jobs. `mas demo tickets` plays a whole story against a simulated GitHub.
 
 ### 14.9 What is left out for now
 

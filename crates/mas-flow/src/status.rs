@@ -6,13 +6,16 @@ use std::sync::{Mutex, PoisonError};
 
 use mas_core::{Lease, Space, Timestamp};
 use mas_trust::{Phase, TaskRole, TestExecution, TestResult, Verifier};
-use mas_vocab::kinds::{Evidence, Lineage, Obligation, ObligationState, OpenTo, VerifyRequest};
+use mas_vocab::kinds::{
+    Evidence, Lineage, Obligation, ObligationState, OpenTo, TicketState, VerifyRequest,
+};
 use mas_vocab::{
     in_charge, one_line, scan_kind, CommitId, Field, GivenBack, Kind, Returned, Typed, VocabError,
     DEFAULT_SPACE,
 };
 use serde::Serialize;
 
+use crate::tickets::{tickets, TicketStatus};
 use crate::world::{Blocker, Scanner, Unreadable, Unverified, World};
 
 /// A snapshot of everything about one contract. `Display` prints it for operators.
@@ -54,6 +57,9 @@ pub struct Status {
     /// Merge records, evidence and changes left out, and obligations said to be waived,
     /// because nobody entitled to them vouches for them.
     pub unverified: Vec<Unverified>,
+    /// All tickets of the space that are open, whatever they are about. [`tickets`] has the
+    /// others, too.
+    pub tickets: Vec<TicketStatus>,
 }
 
 /// One change of the contract.
@@ -408,6 +414,9 @@ pub async fn status_in(
         );
     }
 
+    let mut tickets = tickets(space, &verifier, space_name, None).await?.tickets;
+    tickets.retain(|t| t.state == TicketState::Open);
+
     Ok(Status {
         contract: contract.to_owned(),
         rev: world.rev,
@@ -422,6 +431,7 @@ pub async fn status_in(
         problems: world.problems.iter().map(|p| p.key.clone()).collect(),
         unreadable: world.unreadable,
         unverified,
+        tickets,
     })
 }
 
@@ -594,6 +604,7 @@ impl Status {
                 u.kind, u.id, u.author, u.realm, u.error
             ));
         }
+        lines.extend(self.tickets.iter().flat_map(TicketStatus::lines));
         lines
     }
 }

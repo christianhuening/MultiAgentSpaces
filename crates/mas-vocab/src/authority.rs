@@ -6,10 +6,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-use mas_core::{Constraint, Envelope, EventKind, Space};
+use mas_core::{Constraint, Envelope, EventKind, Space, Stored, Template};
 use mas_trust::{Digest, PublicKey, Role, TaskRole, TrustError, TrustedKey, Verifier};
 
-use crate::kinds::{Change, Dependency, MergeIntent, MergeRecord, Realm, TrustPolicy};
+use crate::kinds::{
+    Change, Dependency, FollowUp, FollowUpState, Job, MergeIntent, MergeRecord, Patch, Realm,
+    Report, Task, Tests, Ticket, TrustPolicy,
+};
 use crate::{roles, CommitId, Kind, Typed, VocabError};
 
 /// Events read at a time.
@@ -113,6 +116,108 @@ pub fn in_charge(verifier: &Verifier, envelope: &Envelope, realm: &str) -> bool 
     envelope.role == roles::FLOW
         || written_by_owner(verifier, envelope, realm)
         || written_by_merge_actor(verifier, envelope, realm)
+}
+
+/// Whether a ticket counts: the bridge, the flow rules or an owner of its realm wrote it.
+pub fn ticket_counts(verifier: &Verifier, ticket: &Typed<Ticket>) -> bool {
+    [roles::BRIDGE, roles::FLOW].contains(&ticket.envelope.role.as_str())
+        || written_by_owner(verifier, &ticket.envelope, &ticket.realm)
+}
+
+/// Whether a job counts: only the flow rules write jobs.
+pub fn job_counts(job: &Typed<Job>) -> bool {
+    job.envelope.role == roles::FLOW
+}
+
+/// Whether a follow-up counts: the flow rules wrote it, or the bridge that has filed it.
+pub fn follow_up_counts(follow_up: &Typed<FollowUp>) -> bool {
+    let role = follow_up.envelope.role.as_str();
+    role == roles::FLOW || role == roles::BRIDGE && follow_up.state == FollowUpState::Filed
+}
+
+/// The tests that code for a job has to pass: the newest that the merge actor of the job's
+/// realm has written for it. In a task or a patch, `contract` and `target` name ticket and job.
+///
+/// Nobody takes older ones away. If a job has gone back to writing tests, only some that are
+/// newer than the job's tuple are what it waits for.
+pub fn tests_in_force<'a>(
+    verifier: &Verifier,
+    tests: impl IntoIterator<Item = &'a Typed<Tests>>,
+    realm: &str,
+    ticket: &str,
+    job: &str,
+) -> Option<&'a Typed<Tests>> {
+    let of_job = tests.into_iter().filter(|t| {
+        (&*t.realm, &*t.ticket, &*t.job) == (realm, ticket, job)
+            && written_by_merge_actor(verifier, &t.envelope, &t.realm)
+    });
+    of_job.max_by_key(|t| t.id())
+}
+
+/// The tasks that were consumed by the very step that wrote a tuple, by the space's history. That
+/// a tuple merely names a task says nothing: anybody can write that.
+///
+/// Whether a task counts is another question, see [`in_charge`].
+pub async fn consumed_tasks<T>(
+    space: &(impl Space + ?Sized),
+    written: &Typed<T>,
+) -> Result<Vec<Typed<Task>>, VocabError> {
+    let taken = in_same_step::<Task, T>(space, written, EventKind::Taken).await?;
+    Ok(readable(taken))
+}
+
+/// The task that a report is about, if the report counts. It does if
+///
+/// - the step that wrote it consumed that task, and the flow rules or the merge actor of the
+///   realm had put it out;
+/// - it is by the person it names, and says truly whether that step offered a patch for the task;
+/// - it is the first in that step about this task. Several would multiply what an agent finds.
+///
+/// Otherwise it is to be taken away, and nothing follows from it.
+pub async fn answered_task(
+    space: &(impl Space + ?Sized),
+    verifier: &Verifier,
+    report: &Typed<Report>,
+) -> Result<Option<Typed<Task>>, VocabError> {
+    if report.envelope.owner.as_ref() != Some(&report.author) {
+        return Ok(None);
+    }
+    let task = consumed_tasks(space, report).await?.into_iter().find(|t| {
+        t.key() == report.task
+            && (t.envelope.role == roles::FLOW
+                || written_by_merge_actor(verifier, &t.envelope, &t.realm))
+    });
+    let Some(task) = task else {
+        return Ok(None);
+    };
+    let patches = in_same_step::<Patch, _>(space, report, EventKind::Out).await?;
+    let offers = |p: &Stored| p.tuple.get_str("task") == Some(&report.task);
+    let reports = in_same_step::<Report, _>(space, report, EventKind::Out).await?;
+    let same = readable::<Report>(reports).into_iter();
+    let first = same.filter(|r| r.task == report.task).map(|r| r.id()).min();
+    let counts = patches.iter().any(offers) == report.offers && first == Some(report.id());
+    Ok(counts.then_some(task))
+}
+
+/// What happened to tuples of kind `K` in the step that wrote a tuple.
+async fn in_same_step<K: Kind, T>(
+    space: &(impl Space + ?Sized),
+    written: &Typed<T>,
+    what: EventKind,
+) -> Result<Vec<Stored>, VocabError> {
+    let (template, rev) = (Template::new(&written.space, K::KIND), written.envelope.rev);
+    // One step is one revision, and these are never split, so this gets all of it.
+    let batch = space
+        .events(&template, rev.saturating_sub(1), 1, Duration::ZERO)
+        .await?;
+    let events = batch.events.into_iter();
+    let events = events.filter(|e| e.rev == rev && e.kind == what);
+    Ok(events.map(|e| e.tuple).collect())
+}
+
+fn readable<T: Kind>(tuples: Vec<Stored>) -> Vec<Typed<T>> {
+    let tuples = tuples.into_iter();
+    tuples.filter_map(|t| t.try_into().ok()).collect()
 }
 
 /// The realm called `name`: the first tuple about it that its owner wrote.

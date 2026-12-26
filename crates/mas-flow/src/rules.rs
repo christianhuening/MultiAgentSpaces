@@ -10,10 +10,13 @@ use mas_core::{
 };
 use mas_trust::{FixtureRef, TaskRole, Verifier};
 use mas_vocab::kinds::{
-    Change, Dependency, IssueState, MergeIntent, MergeRecord, Obligation, ObligationState, OpenTo,
-    Problem, Question, Realm, Rejection, Task, TrustPolicy,
+    Change, Dependency, FollowUp, IssueState, Job, JobState, MergeIntent, MergeRecord, Obligation,
+    ObligationState, OpenTo, Problem, Question, Realm, Rejection, Report, Task, Tests, Ticket,
+    TicketState, TrustPolicy,
 };
-use mas_vocab::{one_line, roles, Kind, StepExt, Typed, VocabError, DEFAULT_SPACE, FIRST_ROUND};
+use mas_vocab::{
+    one_line, roles, BlobStore, Kind, StepExt, Typed, VocabError, DEFAULT_SPACE, FIRST_ROUND,
+};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
@@ -24,7 +27,7 @@ use crate::world::{Blocker, Duty, Unreadable, Unverified, World, NO_CONSUMER};
 const NOW: Duration = Duration::ZERO;
 
 /// Changes to these kinds can give the rules something to do.
-const WATCHED: [&str; 11] = [
+const WATCHED: [&str; 16] = [
     // Can make a merge record or change count, or no longer count.
     TrustPolicy::KIND,
     Realm::KIND,
@@ -37,8 +40,14 @@ const WATCHED: [&str; 11] = [
     Task::KIND,
     Question::KIND,
     Problem::KIND,
-    // Then the obligation of a realm that has withdrawn can go.
+    // Then the obligation of a realm that has withdrawn can go. A job for which there is no
+    // other round goes on, too.
     Rejection::KIND,
+    Ticket::KIND,
+    Job::KIND,
+    Report::KIND,
+    Tests::KIND,
+    FollowUp::KIND,
 ];
 
 /// Settings of [`Rules`].
@@ -55,16 +64,30 @@ pub struct FlowConfig {
     pub resync: Duration,
     /// How long [`Rules::run`] pauses after the space could not be reached.
     pub retry_pause: Duration,
+    /// Most jobs of a ticket.
+    pub max_jobs: usize,
+    /// How many jobs can lead to another one by one, see [`Job::depth`]. The first has depth 0.
+    pub max_depth: u32,
+    /// Most follow-ups of a ticket.
+    pub max_follow_ups: usize,
+    /// After which round without a result a job of a ticket has failed. To be the same as that of
+    /// the merge actors, which count the patches they turn down.
+    pub max_rounds: u32,
 }
 
 impl Default for FlowConfig {
-    /// Space `dev`; stalled after 30 minutes, resync every 30 seconds, retry after one.
+    /// Space `dev`; stalled after 30 minutes, resync every 30 seconds, retry after one. Tickets
+    /// have 20 jobs in 3 levels and 10 follow-ups at most, and jobs 3 rounds.
     fn default() -> Self {
         FlowConfig {
             space: DEFAULT_SPACE.into(),
             stall_after: Duration::from_secs(30 * 60),
             resync: Duration::from_secs(30),
             retry_pause: Duration::from_secs(1),
+            max_jobs: 20,
+            max_depth: 3,
+            max_follow_ups: 10,
+            max_rounds: 3,
         }
     }
 }
@@ -76,12 +99,12 @@ pub struct Tick {
     pub rev: u64,
     /// Keys of the obligations created, each with its adapt task.
     pub fanned_out: Vec<String>,
-    /// Keys of the obligations and tasks put back that somebody took whose business it was
-    /// not.
+    /// Keys of the obligations, tasks and tickets put back that somebody took whose business it
+    /// was not.
     pub restored: Vec<String>,
     /// Keys of the obligations and tasks withdrawn: because nobody in charge of the realm had
     /// written them, because the realm no longer depends on the contract, or because the work
-    /// has merged.
+    /// has merged. Those of tasks and follow-ups for a ticket that has no use for them any more.
     pub withdrawn: Vec<String>,
     /// Keys of the tasks opened to delegates, including those created again because the
     /// owner's had been given up after too many failed attempts.
@@ -91,8 +114,19 @@ pub struct Tick {
     pub removals: Vec<String>,
     /// Keys of the problems raised: about dependencies that came too late, about removals
     /// that no consumer is left to prove, and about tasks given up for which nobody else is
-    /// left, neither delegates nor another realm.
+    /// left, neither delegates nor another realm, and about jobs that have failed.
     pub problems: Vec<String>,
+    /// Tickets that have come to an end.
+    pub tickets: Vec<(String, TicketState)>,
+    /// Keys of the jobs of tickets that are new or have changed, with their state now.
+    pub jobs: Vec<(String, JobState)>,
+    /// Keys of the tasks put out for them.
+    pub ticket_tasks: Vec<String>,
+    /// Keys of the follow-ups wanted.
+    pub follow_ups: Vec<String>,
+    /// What reports were about from which nothing followed, because they do not count or their
+    /// job is not open.
+    pub discarded: Vec<String>,
     /// What could not be done for a reason of its own, e.g. a brief over the size limit.
     /// The rest of the pass went on.
     pub failures: Vec<String>,
@@ -114,11 +148,19 @@ impl Tick {
             && self.stalled.is_empty()
             && self.removals.is_empty()
             && self.problems.is_empty()
+            && self.tickets.is_empty()
+            && self.jobs.is_empty()
+            && self.ticket_tasks.is_empty()
+            && self.follow_ups.is_empty()
+            && self.discarded.is_empty()
     }
 }
 
 impl fmt::Display for Tick {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fn with_state<S: fmt::Display>(all: &[(String, S)]) -> Vec<String> {
+            all.iter().map(|(key, s)| format!("{key} {s}")).collect()
+        }
         let mut any = false;
         for (what, keys) in [
             ("new obligation", &self.fanned_out),
@@ -127,6 +169,11 @@ impl fmt::Display for Tick {
             ("stalled", &self.stalled),
             ("removal task", &self.removals),
             ("problem", &self.problems),
+            ("ticket", &with_state(&self.tickets)),
+            ("job", &with_state(&self.jobs)),
+            ("task", &self.ticket_tasks),
+            ("follow-up", &self.follow_ups),
+            ("ignored report on", &self.discarded),
             ("failed", &self.failures),
         ] {
             for key in keys {
@@ -171,12 +218,21 @@ fn is_temporary(e: &VocabError) -> bool {
 ///
 /// Several copies may run at the same time, preferably under the same principal: the key
 /// that keeps a removal task from ever being created twice is scoped to it.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Rules<S> {
-    space: S,
+    pub(crate) space: S,
     /// Shared, so that no clone goes back to an older trust policy.
     verifier: Arc<Mutex<Verifier>>,
-    config: FlowConfig,
+    pub(crate) config: FlowConfig,
+    pub(crate) blobs: Option<Arc<dyn BlobStore>>,
+}
+
+impl<S: fmt::Debug> fmt::Debug for Rules<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut shown = f.debug_struct("Rules");
+        let shown = shown.field("space", &self.space);
+        shown.field("config", &self.config).finish_non_exhaustive()
+    }
 }
 
 impl<S: Space> Rules<S> {
@@ -188,7 +244,15 @@ impl<S: Space> Rules<S> {
             space,
             verifier: Arc::new(Mutex::new(verifier)),
             config,
+            blobs: None,
         }
+    }
+
+    /// Where the diffs of tests are. An agent that is to write the tests for a job anew then gets
+    /// to see the last ones; without this, only which files they touch.
+    pub fn with_blobs(mut self, blobs: Arc<dyn BlobStore>) -> Self {
+        self.blobs = Some(blobs);
+        self
     }
 
     /// The settings.
@@ -251,7 +315,7 @@ impl<S: Space> Rules<S> {
     }
 
     /// One pass over everything: tidying up, fan-out, then the removal gates, then lost and
-    /// stalled tasks.
+    /// stalled tasks, then the tickets.
     /// Never waits. What a pass creates is taken up by the next one, so repeat it until
     /// [`Tick::is_idle`] to reach a fixed point.
     pub async fn tick(&self) -> Result<Tick, VocabError> {
@@ -277,7 +341,8 @@ impl<S: Space> Rules<S> {
             }
             // Perhaps the old behaviour is gone. Then nobody can adapt to that any more, and
             // the merge actor would have to show that the removal works for the newcomers.
-            if world.is_in_doubt(&change.realm, TaskRole::Contract, change) {
+            let (contract, target) = (&change.contract, &change.to);
+            if world.is_in_doubt(&change.realm, TaskRole::Contract, contract, target) {
                 continue;
             }
             for dependency in world.consumers(&change.contract) {
@@ -299,10 +364,11 @@ impl<S: Space> Rules<S> {
             )?;
         }
         self.stall(&world, &mut tick).await?;
+        self.tend_tickets(&world, &mut tick).await?;
         Ok(tick)
     }
 
-    async fn step(&self, step: &Step) -> Result<Option<Commit>, VocabError> {
+    pub(crate) async fn step(&self, step: &Step) -> Result<Option<Commit>, VocabError> {
         Ok(self.space.step(step, NOW).await?)
     }
 
@@ -801,7 +867,7 @@ impl<S: Space> Rules<S> {
 
 /// Adds a problem to a step, without a dedup key: whatever somebody else had put up under it
 /// before would swallow this one.
-fn out_problem(step: Step, space: &str, problem: &Problem) -> Result<Step, VocabError> {
+pub(crate) fn out_problem(step: Step, space: &str, problem: &Problem) -> Result<Step, VocabError> {
     Ok(step.out_with(problem.to_tuple(space)?, OutOpts::new()))
 }
 
@@ -831,7 +897,11 @@ fn provable<'a>(world: &'a World, task: &Task) -> Option<&'a Typed<Obligation>> 
 }
 
 /// Keeps an error with one item from stopping the pass.
-fn note(tick: &mut Tick, what: String, done: Result<(), VocabError>) -> Result<(), VocabError> {
+pub(crate) fn note(
+    tick: &mut Tick,
+    what: String,
+    done: Result<(), VocabError>,
+) -> Result<(), VocabError> {
     match done {
         Err(e) if !is_general(&e) => {
             warn!(error = %e, "{what} failed");

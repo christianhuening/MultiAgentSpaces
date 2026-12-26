@@ -6,13 +6,13 @@ use std::time::Duration;
 
 use mas_core::{Claimed, Constraint, MetaKey, Range, Space, SpaceError, Stored, Template, Value};
 use mas_trust::{
-    evaluate_with, forbidden_paths, is_patch_author_admitted, Admission, Digest, KeyPair,
-    PublicKey, VerifiedStatement, Verifier,
+    evaluate_with, forbidden_paths, is_patch_author_admitted, Admission, KeyPair, PublicKey,
+    TaskRole, VerifiedStatement, Verifier,
 };
 use mas_vocab::kinds::{self, VerifyRequest};
 use mas_vocab::{
-    written_by_owner, BlobError, BlobStore, Candidate, CommitId, Framework, Git, GitError, Kind,
-    RepoUrl, TestBehindLink, TestFiles, Typed,
+    written_by_owner, BlobError, BlobStore, CommitId, Framework, Git, GitError, Kind, RepoUrl,
+    TestBehindLink, TestFiles, Typed,
 };
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -21,6 +21,7 @@ use crate::config::{reason, Checkpoint, Halt, Outcome};
 use crate::evidence::Gathered;
 use crate::rules::Rules;
 use crate::settle::cut;
+use crate::ticket::{is_unfit, Built};
 use crate::waiting::Waiting;
 use crate::{MergeConfig, MergeError, Report};
 
@@ -39,6 +40,19 @@ const OVERTAKEN: u32 = 20;
 /// How long what is under way may still take after cancellation. A space that hangs would
 /// otherwise keep the actor from stopping.
 const LAST_CALLS: Duration = Duration::from_secs(5);
+
+/// Why a patch for a ticket is given back, or a merge is not carried out. Neither is lost.
+pub(crate) fn has_moved(from: &CommitId, to: &CommitId) -> String {
+    format!("the branch has moved from {from} to {to}; the patch is judged again there")
+}
+
+/// What the judgement of a patch comes to.
+enum Decision {
+    /// To be merged, by these rules.
+    Merge(Box<(Rules, Typed<kinds::MergeIntent>)>),
+    /// There is nothing more to do.
+    Done(Outcome),
+}
 
 type Hook = Arc<dyn Fn(Checkpoint) -> ControlFlow<()> + Send + Sync>;
 
@@ -223,7 +237,11 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
     /// Once a patch is decided on, nobody waits for what was still to be run for it, unless
     /// another one needs the same.
     pub(crate) async fn decided(&self, patch: u64, outcome: &Outcome, cancel: &CancellationToken) {
-        if matches!(outcome, Outcome::Merged { .. } | Outcome::Rejected { .. }) {
+        let over = matches!(
+            outcome,
+            Outcome::Merged { .. } | Outcome::TestsAccepted { .. } | Outcome::Rejected { .. }
+        );
+        if over {
             let work = async {
                 self.waits_no_more(patch).await?;
                 self.take_leftovers(&self.rules().await?).await
@@ -404,7 +422,8 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         patience: Duration,
     ) -> Result<Outcome, MergeError> {
         match self.judge(rules, patch, held, former, patience).await {
-            Ok((rules, intent)) => self.land(&rules, &intent, held).await,
+            Ok(Decision::Merge(merge)) => self.land(&merge.0, &merge.1, held).await,
+            Ok(Decision::Done(outcome)) => Ok(outcome),
             Err(Halt::Reject(why)) => {
                 // The push of the former decision may have taken effect only now. What is in
                 // the branch cannot be turned down any more.
@@ -420,8 +439,8 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         }
     }
 
-    /// Steps 2 to 8 of the loop: from the patch to the verdict and the merge intent.
-    /// Returns the rules the decision was made by.
+    /// Steps 2 to 8 of the loop: from the patch to the verdict and the merge intent. Tests for a
+    /// ticket are put into force instead.
     async fn judge(
         &self,
         first: &Rules,
@@ -429,16 +448,17 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         held: Option<&Claimed>,
         former: Option<&Typed<kinds::MergeIntent>>,
         patience: Duration,
-    ) -> Result<(Rules, Typed<kinds::MergeIntent>), Halt> {
+    ) -> Result<Decision, Halt> {
         let patch = Typed::<kinds::Patch>::try_from(offered.clone())
             .map_err(|e| Halt::reject(reason::BAD_SIGNATURE, e))?;
         // Again below; here it keeps unsigned diffs away from git.
         patch
             .verify(&first.verifier)
             .map_err(|e| Halt::reject(reason::BAD_SIGNATURE, e))?;
-        let candidate = self.candidate(first, &patch).await?;
-        let commit = candidate.commit.clone();
-        self.waiting().candidates.insert(patch.id(), commit);
+        let built = self.build(first, &patch).await?;
+        let candidate = &built.candidate;
+        let commits = (built.base.clone(), candidate.commit.clone());
+        self.waiting().candidates.insert(patch.id(), commits);
         let mut looked = Instant::now();
 
         let deadline = Instant::now() + patience;
@@ -461,10 +481,11 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             patch
                 .verify(&rules.verifier)
                 .map_err(|e| Halt::reject(reason::BAD_SIGNATURE, e))?;
-            self.admit(&rules, &patch, &candidate).await?;
-            let plan = self.plan(&rules, &patch, &candidate.commit, false).await?;
+            self.admit(&rules, &patch, &built).await?;
+            let commits = (&built.base, &candidate.commit);
+            let plan = self.plan(&rules, &patch, commits, false).await?;
             if !published {
-                self.bounded(self.git.publish(&candidate)).await?;
+                self.bounded(self.git.publish(candidate)).await?;
                 published = true;
                 self.checkpoint(Checkpoint::Published)?;
             }
@@ -527,19 +548,27 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
                     let blame = self.blame(&rules, &patch, &plan, &found, &controls, why);
                     return Err(blame.await?);
                 }
-                let intent = self
-                    .decide(
-                        &rules,
-                        (held, former),
-                        &patch,
-                        &plan,
-                        &evaluation,
-                        &candidate.commit,
-                    )
-                    .await?;
-                if let Some(intent) = intent {
-                    self.checkpoint(Checkpoint::Decided)?;
-                    return Ok((rules, intent));
+                if patch.role == TaskRole::Test {
+                    let accepted =
+                        self.accept_tests(&rules, held, &patch, &plan, &evaluation, candidate);
+                    if let Some(outcome) = accepted.await? {
+                        return Ok(Decision::Done(outcome));
+                    }
+                } else {
+                    let intent = self
+                        .decide(
+                            &rules,
+                            (held, former),
+                            &patch,
+                            &plan,
+                            &evaluation,
+                            &candidate.commit,
+                        )
+                        .await?;
+                    if let Some(intent) = intent {
+                        self.checkpoint(Checkpoint::Decided)?;
+                        return Ok(Decision::Merge(Box::new((rules, intent))));
+                    }
                 }
                 overtaken += 1;
                 if overtaken >= OVERTAKEN {
@@ -557,7 +586,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
                 return Err(Halt::Defer(missing.missing()));
             }
             if looked.elapsed() >= self.config.head_every {
-                match self.is_current(&rules, &patch).await {
+                match self.is_current(&rules, patch.role, &built.base).await {
                     // Evidence can come all the same, and landing compares once more.
                     Err(Halt::Fail(e)) => {
                         tracing::warn!(patch = patch.id(), "looking at the branch: {e}");
@@ -571,33 +600,40 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         }
     }
 
-    /// Turns a patch down that is not for the head of the branch.
-    async fn is_current(&self, rules: &Rules, patch: &kinds::Patch) -> Result<(), Halt> {
+    /// Head of the realm's branch.
+    pub(crate) async fn head(&self, rules: &Rules) -> Result<CommitId, MergeError> {
         let realm = &rules.realm;
         let head = self.git.branch_head(&realm.repo_url, &realm.branch);
-        let head = self.bounded(head).await?;
-        let Some(head) = head else {
+        self.bounded(head).await?.ok_or_else(|| {
             let why = format!("the repository has no branch {}", realm.branch);
-            return Err(MergeError::NotReady(why).into());
-        };
-        if head != patch.base {
-            let detail = format!("the patch is for {}, the branch is at {head}", patch.base);
-            return Err(Halt::reject(reason::STALE_BASE, detail));
-        }
-        Ok(())
+            MergeError::NotReady(why)
+        })
     }
 
-    /// The commit the patch amounts to, provided it is for the head of the branch.
-    async fn candidate(
-        &self,
-        rules: &Rules,
-        patch: &Typed<kinds::Patch>,
-    ) -> Result<Candidate, Halt> {
-        self.is_current(rules, patch).await?;
+    /// Turns a patch down that is not for the head of the branch. One for a ticket is only given
+    /// back, to be built on the new head.
+    async fn is_current(&self, rules: &Rules, role: TaskRole, base: &CommitId) -> Result<(), Halt> {
+        let head = self.head(rules).await?;
+        if head == *base {
+            return Ok(());
+        }
+        if role.is_for_ticket() {
+            return Err(Halt::Defer(has_moved(base, &head)));
+        }
+        let detail = format!("the patch is for {base}, the branch is at {head}");
+        Err(Halt::reject(reason::STALE_BASE, detail))
+    }
+
+    /// The commit the patch amounts to, provided it is for the head of the branch, or for a
+    /// ticket.
+    async fn build(&self, rules: &Rules, patch: &Typed<kinds::Patch>) -> Result<Built, Halt> {
+        if patch.role.is_for_ticket() {
+            return self.build_for_ticket(rules, patch).await;
+        }
+        self.is_current(rules, patch.role, &patch.base).await?;
         let realm = &rules.realm;
-        let diff = match self.blobs.get(&patch.diff).await {
-            Ok(diff) if Digest::of_bytes(&diff) == patch.diff => diff,
-            Ok(_) => return Err(BlobError::Corrupt(patch.diff.clone()).into()),
+        let diff = match self.diff(&patch.diff).await {
+            Ok(diff) => diff,
             Err(e @ BlobError::NotFound(_)) => {
                 return Err(Halt::reject(reason::DOES_NOT_APPLY, e));
             }
@@ -610,11 +646,17 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             &diff,
             patch.envelope.created_at,
         );
-        self.bounded(candidate).await.map_err(|e| match e {
-            GitError::DoesNotApply(_) | GitError::EmptyDiff | GitError::Unsupported { .. } => {
-                Halt::reject(reason::DOES_NOT_APPLY, e)
-            }
-            e => e.into(),
+        let candidate = self
+            .bounded(candidate)
+            .await
+            .map_err(|e| match is_unfit(&e) {
+                true => Halt::reject(reason::DOES_NOT_APPLY, e),
+                false => e.into(),
+            })?;
+        Ok(Built {
+            base: patch.base.clone(),
+            candidate,
+            tests: None,
         })
     }
 
@@ -653,14 +695,19 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         &self,
         rules: &Rules,
         patch: &Typed<kinds::Patch>,
-        candidate: &Candidate,
+        built: &Built,
     ) -> Result<(), Halt> {
+        let candidate = &built.candidate;
         let touched = &candidate.touched;
-        let mut forbidden = forbidden_paths(&rules.policy, touched)?;
         let (realm, dir) = (&rules.realm, rules.realm.test_dir.clone());
         // No runner takes a realm whose tests are not like that.
         let tests = Framework::named(&realm.framework)
             .and_then(|framework| TestFiles::new(framework, dir).ok());
+        if patch.role.is_for_ticket() {
+            self.admit_paths_for_ticket(rules, patch.role, built, tests.as_ref())?;
+            return self.admit_author(rules, patch, touched).await;
+        }
+        let mut forbidden = forbidden_paths(&rules.policy, touched)?;
         let behind = tests.map(|tests| candidate.tests_behind_links(&tests));
         let behind = behind.transpose();
         let behind = behind.map_err(|e| Halt::reject(reason::DOES_NOT_APPLY, e))?;
@@ -674,7 +721,20 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             let detail = format!("the policy forbids touching {}", forbidden.join(", "));
             return Err(Halt::reject(reason::FORBIDDEN_PATH, detail));
         }
-        let (delegations, ignored) = self.delegations(rules, &patch.author).await?;
+        self.admit_author(rules, patch, touched).await
+    }
+
+    async fn admit_author(
+        &self,
+        rules: &Rules,
+        patch: &Typed<kinds::Patch>,
+        touched: &[String],
+    ) -> Result<(), Halt> {
+        // One is for a contract, and never for a ticket.
+        let (delegations, ignored) = match patch.role.is_for_ticket() {
+            true => (Vec::new(), Vec::new()),
+            false => self.delegations(rules, &patch.author).await?,
+        };
         // The hub's time of the offer, not this machine's.
         let Some(offered) = patch.observed().time else {
             let why = "the patch has no usable time";
@@ -690,7 +750,9 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         ) {
             Admission::Refused(why) => {
                 let mut detail = format!("{} is not in patch_from", patch.author);
-                if why.is_empty() {
+                if patch.role.is_for_ticket() {
+                    detail.push_str(", and no delegation is about tickets");
+                } else if why.is_empty() {
                     detail.push_str(" and holds no delegation");
                 }
                 for (digest, refusal) in why {

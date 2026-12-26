@@ -1,0 +1,436 @@
+//! Where tickets stand, for people: what the command line and the bridge show.
+
+use std::fmt;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use mas_core::{Constraint, EventKind, Space, Timestamp};
+use mas_trust::{TaskRole, Verifier};
+use mas_vocab::kinds::{
+    FollowUpState, IssueState, Job, JobState, Patch, Problem, Rejection, Task, TicketState, Wants,
+};
+use mas_vocab::{
+    one_line, roles, scan_kind, written_by_merge_actor, CommitId, Field, Kind, Returned, Typed,
+    VocabError,
+};
+use serde::Serialize;
+
+use super::board::{Board, Desk};
+use super::text::title;
+use crate::world::World;
+
+/// Events read at a time.
+const EVENTS: usize = 100;
+/// How much of a reason or a summary `Display` prints. All of it is in the fields.
+const SHOWN: usize = 400;
+
+/// The tickets of a space. `Display` prints them for operators.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Tickets {
+    /// Revision of the first read. Whatever is watched from here on misses nothing.
+    pub rev: u64,
+    /// By their ids. Only those that count, see [`mas_vocab::ticket_counts`].
+    pub tickets: Vec<TicketStatus>,
+}
+
+/// A ticket with its jobs. Titles, texts and reasons are as people and agents have written them:
+/// what shows them has to make them safe for where it does.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TicketStatus {
+    /// Its id.
+    pub ticket: String,
+    /// How people call it, if that is not the id.
+    pub shown: Option<String>,
+    /// Where people read it.
+    pub url: Option<String>,
+    /// Realm it is about.
+    pub realm: String,
+    /// Where it stands.
+    pub state: TicketState,
+    /// What it is to lead to.
+    pub wants: Wants,
+    /// What it is about, in one line.
+    pub title: String,
+    /// Which act of approval has started it, and whose.
+    pub approval: Option<String>,
+    /// See `approval`.
+    pub approved_by: Option<String>,
+    /// Whether its realm is known. If not, nothing happens until an owner declares it.
+    pub realm_is_known: bool,
+    /// Its jobs by their numbers. There are none until the rules have seen the ticket.
+    pub jobs: Vec<JobStatus>,
+    /// Work that was found with it and that it does not need, by its numbers.
+    pub follow_ups: Vec<FollowUpStatus>,
+}
+
+/// A job of a ticket.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct JobStatus {
+    /// Its number within the ticket.
+    pub job: String,
+    /// Realm to work in.
+    pub realm: String,
+    /// Where it stands.
+    pub state: JobState,
+    /// What it is to lead to.
+    pub wants: Wants,
+    /// Role of its present task, or of its last.
+    pub role: TaskRole,
+    /// What it is about, in one line.
+    pub title: String,
+    /// The job whose agent found that it is needed.
+    pub found_by: Option<String>,
+    /// The jobs that it still waits for, if it is `waiting`.
+    pub waits_for: Vec<String>,
+    /// What is under way for it. `None` if the job is not open, or the rules are about to go on.
+    pub activity: Option<Activity>,
+    /// What went wrong last with the work that is under way: why a task was given back or a patch
+    /// turned down.
+    pub last_failure: Option<String>,
+    /// What the last agent said about it. If it is `done`, this is its result.
+    pub summary: Option<String>,
+    /// The commit that was merged.
+    pub commit: Option<CommitId>,
+    /// Why it has failed, if it has.
+    pub why: Option<String>,
+    /// Key of the open problem about that. A failed job gets another attempt when an owner closes
+    /// it.
+    pub problem: Option<String>,
+}
+
+/// What is under way for a job.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Activity {
+    /// Nobody has taken its task yet, or somebody has given it back.
+    Unclaimed {
+        /// Key of the task.
+        task: String,
+        /// Which attempt.
+        round: u32,
+        /// Since when, by the hub's clock.
+        since: Timestamp,
+    },
+    /// An agent works on it.
+    Working {
+        /// Key of the task.
+        task: String,
+        /// Which attempt.
+        round: u32,
+        /// Name of the principal that has the task.
+        by: String,
+        /// Since when, by the hub's clock.
+        since: Timestamp,
+    },
+    /// A patch is with the runner and the merge actor.
+    Judged {
+        /// Id of the patch.
+        patch: u64,
+        /// Which attempt.
+        round: u32,
+        /// Person whose agent wrote it.
+        author: String,
+        /// Since when, by the hub's clock.
+        since: Timestamp,
+    },
+}
+
+/// Work that a ticket does without.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct FollowUpStatus {
+    /// Its number within the ticket.
+    pub number: u32,
+    /// Realm it is for.
+    pub realm: String,
+    /// Whether there is a ticket for it.
+    pub state: FollowUpState,
+    /// What it is about, in one line.
+    pub title: String,
+    /// Where the ticket for it is.
+    pub url: Option<String>,
+}
+
+/// All tickets of the named space, or the one with this id if it is there. Only reads. Signatures
+/// are checked by `verifier`, or by the newest trust policy in the space if its root signed a
+/// newer one.
+pub async fn tickets(
+    space: &(impl Space + ?Sized),
+    verifier: &Verifier,
+    space_name: &str,
+    ticket: Option<&str>,
+) -> Result<Tickets, VocabError> {
+    let verifier = Mutex::new(verifier.clone());
+    let world = World::read(space, space_name, ticket, &verifier).await?;
+    let board = Board::read(space, &world, ticket).await?;
+    let mut tickets = Vec::new();
+    for desk in board.desks(&world) {
+        tickets.push(ticket_status(space, &desk).await?);
+    }
+    Ok(Tickets {
+        rev: world.rev,
+        tickets,
+    })
+}
+
+async fn ticket_status(
+    space: &(impl Space + ?Sized),
+    desk: &Desk<'_>,
+) -> Result<TicketStatus, VocabError> {
+    let ticket = &desk.ticket.item;
+    let mut jobs = Vec::new();
+    for job in &desk.jobs {
+        jobs.push(job_status(space, desk, job).await?);
+    }
+    let follow_ups = desk.follow_ups().map(|f| FollowUpStatus {
+        number: f.number,
+        realm: f.realm.clone(),
+        state: f.state,
+        title: f.title.clone(),
+        url: f.url.clone(),
+    });
+    Ok(TicketStatus {
+        ticket: ticket.ticket.clone(),
+        shown: ticket.shown.clone(),
+        url: ticket.url.clone(),
+        realm: ticket.realm.clone(),
+        state: ticket.state,
+        wants: ticket.wants,
+        title: ticket.title.clone(),
+        approval: ticket.approval.clone(),
+        approved_by: ticket.approved_by.clone(),
+        realm_is_known: desk.world.realm(&ticket.realm).is_some(),
+        jobs,
+        follow_ups: follow_ups.collect(),
+    })
+}
+
+async fn job_status(
+    space: &(impl Space + ?Sized),
+    desk: &Desk<'_>,
+    job: &Typed<Job>,
+) -> Result<JobStatus, VocabError> {
+    let is_open = job.state == JobState::Open;
+    let (task, patch) = match is_open {
+        true => (desk.task(job), desk.patch(job)),
+        false => (None, None),
+    };
+    let mut activity = None;
+    if let Some(patch) = patch {
+        activity = Some(Activity::Judged {
+            patch: patch.id(),
+            round: patch.round,
+            author: patch.author.clone(),
+            since: patch.envelope.created_at,
+        });
+    }
+    if let Some(task) = task {
+        activity = Some(on_task(space, task).await?);
+    }
+    let waits_for = match job.state {
+        JobState::Waiting => desk.undone(&job.needs),
+        _ => Vec::new(),
+    };
+    let problem = Problem::job_failed(job);
+    let is_known =
+        desk.world.problems.iter().any(|p| {
+            p.key == problem && p.state == IssueState::Open && p.envelope.role == roles::FLOW
+        });
+    let result = job.result.as_ref();
+    Ok(JobStatus {
+        job: job.job.clone(),
+        realm: job.realm.clone(),
+        state: job.state,
+        wants: job.wants,
+        role: job.role,
+        title: job.title.clone(),
+        found_by: job.found_by.clone(),
+        waits_for,
+        activity,
+        last_failure: match is_open {
+            true => last_failure(space, desk, job, task, patch).await?,
+            false => None,
+        },
+        summary: result.map(|r| r.summary.clone()),
+        commit: result.and_then(|r| r.commit.clone()),
+        why: job.why.clone(),
+        problem: is_known.then_some(problem),
+    })
+}
+
+/// Who has a task since when. The lease only says until when.
+async fn on_task(
+    space: &(impl Space + ?Sized),
+    task: &Typed<Task>,
+) -> Result<Activity, VocabError> {
+    let (key, round) = (task.key(), task.round);
+    // Since when it is free, or else has its present holder.
+    let mut last = task.envelope.created_at;
+    let (this, mut since) = (task.this(), task.envelope.rev);
+    loop {
+        let batch = space.events(&this, since, EVENTS, Duration::ZERO).await?;
+        if batch.events.is_empty() {
+            break;
+        }
+        since = batch.next_rev;
+        let mut turns = batch.events.iter();
+        if let Some(turn) = turns.rfind(|e| e.kind != EventKind::Dead) {
+            last = turn.at;
+        }
+    }
+    Ok(match &task.envelope.lease {
+        Some(lease) => Activity::Working {
+            task: key,
+            round,
+            by: lease.holder.clone(),
+            since: last,
+        },
+        None => Activity::Unclaimed {
+            task: key,
+            round,
+            since: last,
+        },
+    })
+}
+
+/// What went wrong last with the present task or patch, or in the round before.
+async fn last_failure(
+    space: &(impl Space + ?Sized),
+    desk: &Desk<'_>,
+    job: &Typed<Job>,
+    task: Option<&Typed<Task>>,
+    patch: Option<&Typed<Patch>>,
+) -> Result<Option<String>, VocabError> {
+    let given_back = match (task, patch) {
+        (Some(task), _) => given_back(space, task, desk.id()).await?,
+        (None, Some(patch)) => given_back(space, patch, desk.id()).await?,
+        (None, None) => None,
+    };
+    if given_back.is_some() {
+        return Ok(given_back);
+    }
+    let role = job.role.to_value().unwrap_or_else(|_| "".into());
+    let role = role.as_str().unwrap_or_default();
+    let tasks = format!("{}/{role}/{}/{}/", job.realm, job.ticket, job.job);
+    let rejections = Rejection::template_in(&desk.world.space).realm(&job.realm);
+    let rejections = rejections.task(Constraint::Prefix(tasks));
+    let rejections = scan_kind(space, &rejections, usize::MAX).await?.items;
+    let mut rejections = rejections.into_iter().rev();
+    let last =
+        rejections.find(|r| written_by_merge_actor(&desk.world.verifier, &r.envelope, &r.realm));
+    Ok(last.map(|r| format!("{}: {}", r.reason, r.detail)))
+}
+
+async fn given_back<T: Kind>(
+    space: &(impl Space + ?Sized),
+    tuple: &Typed<T>,
+    ticket: &str,
+) -> Result<Option<String>, VocabError> {
+    let mut returned = Returned::default();
+    let since = tuple.envelope.rev;
+    returned
+        .read::<T>(space, &tuple.space, ticket, since)
+        .await?;
+    Ok(returned.of(tuple.id()).map(|g| g.to_string()))
+}
+
+impl TicketStatus {
+    /// How people call it.
+    pub fn name(&self) -> &str {
+        self.shown.as_deref().unwrap_or(&self.ticket)
+    }
+
+    pub(crate) fn lines(&self) -> Vec<String> {
+        let mut lines = vec![format!(
+            "ticket {}, realm {}, {}: {}",
+            self.ticket, self.realm, self.state, self.title
+        )];
+        if let Some(shown) = &self.shown {
+            let url = self.url.as_deref().unwrap_or("no address");
+            lines.push(format!("  is {shown}, {url}"));
+        }
+        if !self.realm_is_known {
+            let realm = &self.realm;
+            lines.push(format!(
+                "  nothing happens: no owner has declared a realm {realm}"
+            ));
+        }
+        for job in &self.jobs {
+            job.add_lines(&mut lines);
+        }
+        for f in &self.follow_ups {
+            let url = f.url.as_ref().map_or_else(String::new, |u| format!(" {u}"));
+            lines.push(format!(
+                "  follow-up {}, realm {}, {}{url}: {}",
+                f.number, f.realm, f.state, f.title
+            ));
+        }
+        lines
+    }
+}
+
+impl JobStatus {
+    fn add_lines(&self, lines: &mut Vec<String>) {
+        let mut line = format!("  job {}, realm {}, {}", self.job, self.realm, self.state);
+        if !self.waits_for.is_empty() {
+            line.push_str(&format!(" for job {}", self.waits_for.join(", ")));
+        }
+        if let Some(commit) = &self.commit {
+            let commit = commit.as_str();
+            line.push_str(&format!(
+                ", merged as {}",
+                commit.get(..10).unwrap_or(commit)
+            ));
+        }
+        lines.push(format!("{line}: {}", self.title));
+        if let Some(activity) = &self.activity {
+            lines.push(format!("    {}: {activity}", role(self.role)));
+        }
+        if let Some(failure) = &self.last_failure {
+            lines.push(format!("    last failure: {}", title(failure, SHOWN)));
+        }
+        if let Some(why) = &self.why {
+            lines.push(format!("    why: {}", title(why, SHOWN)));
+        }
+        if let Some(problem) = &self.problem {
+            lines.push(format!("    open problem {problem}"));
+        }
+        if let Some(summary) = self.summary.as_ref().filter(|s| !s.trim().is_empty()) {
+            lines.push(format!("    last said: {}", title(summary, SHOWN)));
+        }
+    }
+}
+
+/// The word for a role, as it stands in tuples.
+fn role(role: TaskRole) -> String {
+    role.to_value().map_or_else(|e| e, |v| v.to_string())
+}
+
+impl fmt::Display for Activity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Activity::Unclaimed { round, .. } => {
+                write!(f, "round {round}, nobody has the task")
+            }
+            Activity::Working { round, by, .. } => write!(f, "round {round}, {by} works on it"),
+            Activity::Judged {
+                patch,
+                round,
+                author,
+                ..
+            } => write!(
+                f,
+                "round {round}, patch #{patch} by {author} is being judged"
+            ),
+        }
+    }
+}
+
+impl fmt::Display for Tickets {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Most of it was written by people outside of the space and by agents.
+        for line in self.tickets.iter().flat_map(TicketStatus::lines) {
+            writeln!(f, "{}", one_line(&line))?;
+        }
+        Ok(())
+    }
+}

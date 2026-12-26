@@ -20,7 +20,8 @@ pub struct EvaluationContext {
     pub realm: String,
     /// What kind of work the patch does; selects lines with `applies_to`.
     pub role: TaskRole,
-    /// Commit the patch applies to.
+    /// Commit the patch applies to. For a ticket it is the head of the branch, also for role
+    /// `code`, whose patch applies to the commit with the tests on top of that.
     pub base: String,
     /// The patched commit.
     pub candidate: String,
@@ -28,12 +29,12 @@ pub struct EvaluationContext {
     pub patch_author: String,
     /// Obligation the patch would discharge, if any. If given, evidence must name it.
     pub obligation: Option<String>,
-    /// Contract and target version the work is for.
+    /// Contract and target version the work is for, or ticket and job.
     pub lineage: Lineage,
     /// Provider commit that evidence with a fixture must have run against. With `None`,
     /// lines that set `fixture_old_path` cannot be satisfied, and for other lines a
     /// fixture is neither needed nor checked. Not used for `provider-verify`, where the
-    /// fixture is this realm itself.
+    /// fixture is this realm itself, nor for tickets, where there must be no fixture.
     pub fixture: Option<FixtureRef>,
     /// Merged consumers, each of which every `provider-verify` line must cover.
     pub consumers: Vec<ConsumerRef>,
@@ -161,6 +162,9 @@ pub enum Reason {
     /// `pre-existing` tests that were not taken from the base commit.
     #[error("pre-existing tests are from commit {actual:?}, not from base {expected:?}")]
     TestsNotFromBase { expected: String, actual: String },
+    /// Tests for a ticket that were not taken from the candidate, which has the new ones.
+    #[error("tests are from commit {actual:?}, not from candidate {expected:?}")]
+    TestsNotFromCandidate { expected: String, actual: String },
     /// `pre-existing` tests of a consumer that were not taken from its merged commit
     /// (`provider-verify` only).
     #[error(
@@ -183,6 +187,10 @@ pub enum Reason {
         expected: FixtureRef,
         actual: FixtureRef,
     },
+    /// The run was against a provider, which work for a ticket has nothing to do with. What
+    /// failed there may have failed because of it.
+    #[error("a provider fixture was used, and there is none in work for a ticket")]
+    FixtureUnexpected,
     /// The line does not accept this oracle class.
     #[error("oracle class {actual:?} is not accepted by this line")]
     OracleNotAccepted { actual: OracleClass },
@@ -207,6 +215,9 @@ pub enum Reason {
     /// The statement's own counts do not bear out its result in every run.
     #[error("run and test counts do not consistently show {result}")]
     InconsistentResult { result: TestResult },
+    /// The new tests are to fail, and only pseudo-tests of the runner did (role `test` only).
+    #[error("no test failed, only the run as a whole: {}", failed.join(", "))]
+    NoTestFailed { failed: Vec<String> },
     /// The listed test ids do not account for the executed tests, each exactly once.
     #[error("{listed} distinct tests listed in {entries} entries, but {executed} executed")]
     TestIdsDisagree {
@@ -328,6 +339,13 @@ impl std::fmt::Display for LineFailure {
 /// If there is no such green line at all, the control line cannot be satisfied
 /// ([`LineFailure::NoGreenLine`]); [`Policy::validate`] refuses a policy like that.
 ///
+/// Work for a ticket is judged by the tests that come with it. For the roles `test` and `code`
+/// the tests of `control` and `green` lines must be those of the candidate, and those of
+/// `regression` lines the ones that were there before, at the base. A `test` patch has no
+/// `green` line, as nothing makes its tests pass yet: a `control` that expects `FAILED` stands
+/// by itself, provided that a test failed and not only a pseudo-test of the runner's
+/// ([`Reason::NoTestFailed`]).
+///
 /// A `provider-verify` line must be satisfied once per consumer in the context. A failing
 /// statement does not cancel a fitting one.
 pub fn evaluate(
@@ -400,7 +418,9 @@ pub fn evaluate_with(
                 outcome: evaluate_line(policy, line, context, evidence),
             })
             .collect();
-        pair_controls_with_greens(policy, context, evidence, &mut results, answering);
+        if context.role != TaskRole::Test {
+            pair_controls_with_greens(policy, context, evidence, &mut results, answering);
+        }
         results
     };
     let lines = judge(&policy.require, &[]);
@@ -427,10 +447,8 @@ fn evaluate_line(
     context: &EvaluationContext,
     evidence: &[VerifiedStatement],
 ) -> LineOutcome {
-    if let Some(roles) = &line.applies_to {
-        if !roles.contains(&context.role) {
-            return LineOutcome::NotApplicable;
-        }
+    if !line.applies(context.role) {
+        return LineOutcome::NotApplicable;
     }
     let targets: Vec<Option<&ConsumerRef>> = if line.phase == Phase::ProviderVerify {
         context.consumers.iter().map(Some).collect()
@@ -602,6 +620,8 @@ fn evaluate_target(
 /// the ones seen to pass on the candidate, with the old path set the same way. Without this
 /// the two could be about unrelated tests or differ in more than the patch, and nothing
 /// would show that the patch made a difference.
+///
+/// Not for role `test`, whose tests nothing can pass yet.
 ///
 /// Without any green line that could answer it, a control line cannot be satisfied. Pairs
 /// are formed only once all green lines are satisfied, so that missing green evidence is
@@ -824,7 +844,8 @@ fn mismatches(
         });
     }
     // `pre-existing` means the tests of the base commit or, in provider-verify, those of
-    // the consumer's merged commit. What that commit was based on does not matter there.
+    // the consumer's merged commit. What that commit was based on does not matter there. For
+    // tickets it also means the new tests, which are in the candidate.
     let pre_existing = run.kit.oracle == OracleClass::PreExisting;
     // Never missing where it is looked at: the verifier insists on it.
     let actual = run.tests.source_commit.as_deref().unwrap_or_default();
@@ -842,7 +863,15 @@ fn mismatches(
                 actual: run.base.commit.clone(),
             });
         }
-        if pre_existing && actual != context.base {
+        let are_new =
+            context.role.brings_tests() && matches!(line.phase, Phase::Control | Phase::Green);
+        if pre_existing && are_new && actual != context.candidate {
+            why.push(Reason::TestsNotFromCandidate {
+                expected: context.candidate.clone(),
+                actual: actual.into(),
+            });
+        }
+        if pre_existing && !are_new && actual != context.base {
             why.push(Reason::TestsNotFromBase {
                 expected: context.base.clone(),
                 actual: actual.into(),
@@ -863,6 +892,8 @@ fn mismatches(
                 why.push(Reason::FixtureMissing);
             }
         }
+        // Anybody who may ask for runs can ask for one with a fixture.
+        Some(_) if context.role.is_for_ticket() => why.push(Reason::FixtureUnexpected),
         Some(fixture) => {
             if let Some(expected) = line.fixture_old_path {
                 if fixture.old_path != expected {
@@ -936,6 +967,13 @@ fn mismatches(
     };
     if !consistent {
         why.push(Reason::InconsistentResult { result: run.result });
+    }
+    let has_failed = !run.failed_tests.is_empty();
+    let is_for_new_tests = context.role == TaskRole::Test && line.is_control();
+    if is_for_new_tests && has_failed && !run.has_failed_test() {
+        why.push(Reason::NoTestFailed {
+            failed: run.failed_tests.clone(),
+        });
     }
     let counts = &run.non_vacuity;
     let entries = run.passed_tests.len() + run.failed_tests.len();

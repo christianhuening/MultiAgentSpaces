@@ -144,6 +144,9 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
 
     /// Finishes the merge an intent announced, or decides on the patch anew if nothing has
     /// come of the intent yet. Then it waits for evidence as long as `patience` says.
+    ///
+    /// If the branch went elsewhere, that is the end of the patch, unless it is for a ticket:
+    /// that is judged anew on what the branch is now.
     pub(crate) async fn resolve(
         &self,
         rules: &Rules,
@@ -152,12 +155,16 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         patience: Duration,
     ) -> Result<Outcome, MergeError> {
         let realm = &rules.realm;
-        let head = self.git.branch_head(&realm.repo_url, &realm.branch);
-        let Some(head) = self.bounded(head).await? else {
-            let why = format!("the repository has no branch {}", realm.branch);
-            return Err(MergeError::NotReady(why));
-        };
-        if head == intent.base {
+        let head = self.head(rules).await?;
+        let is_there = head == intent.base;
+        if !is_there {
+            let landed = self.git.contains(&realm.repo_url, &head, &intent.candidate);
+            if self.bounded(landed).await? {
+                return self.complete(rules, intent, held).await;
+            }
+        }
+        let for_ticket = intent.role.is_for_ticket();
+        if is_there || for_ticket {
             // It may be long since the decision, and what it rests on may be different now:
             // keys, consumers' branches, questions.
             let given_up;
@@ -173,6 +180,9 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
                     .settle(rules, patch, held, Some(intent), patience)
                     .await;
             }
+            if for_ticket {
+                return self.lost(rules, intent).await;
+            }
             let mut why = format!(
                 "patch {} is gone, and the branch is where it was",
                 intent.patch
@@ -183,11 +193,23 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             }
             return Ok(Outcome::Deferred { why });
         }
-        let landed = self.git.contains(&realm.repo_url, &head, &intent.candidate);
-        if !self.bounded(landed).await? {
-            return self.overtaken(rules, intent, held, &head).await;
-        }
-        self.complete(rules, intent, held).await
+        self.overtaken(rules, intent, held, &head).await
+    }
+
+    /// Withdraws an intent for a ticket whose patch is gone and not in the branch either, and
+    /// has the work done again.
+    async fn lost(
+        &self,
+        rules: &Rules,
+        intent: &Typed<kinds::MergeIntent>,
+    ) -> Result<Outcome, MergeError> {
+        let patch = self.former_patch(intent.patch).await?;
+        let why = Refusal::new(
+            reason::GIVEN_UP,
+            "the patch is gone from the space, and the branch does not have it",
+        );
+        self.reject(rules, None, Some(intent), patch.as_ref(), why)
+            .await
     }
 
     /// Whether the branch contains by now what an intent announced.

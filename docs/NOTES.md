@@ -157,6 +157,16 @@ Honest limits recorded by the red team:
 | D85 | Requests that nobody waits for | The merge actor takes them back, with a new permission | The runner went on testing patches that were decided, before those that were not | Keep |
 | D86 | Nothing to adapt, because the provider forgot the switch | That open problem does not hold up another first patch of the provider for the same version | It is what mends the cause; closing the problem first had the consumer tested against the same commit again | A command that puts the provider's task out again; today `mas out task` |
 | D87 | What tests leave running | Ended by where it works or what it runs, too, not only by group and variable | A server that a test had started with an environment of its own went on writing into the checkout of a later run, whose test then passed for a patch that crashes | A container per run, which ends everything |
+| D88 | What MAS is for | Work for tickets, whatever it is about, is the core (`ARCHITECTURE.md` §14); the change of a contract is one recipe beside it | The author, 2026-12-26: it is odd to be "so obsessed with the shared field use case"; MAS should take a ticket, let agents work on it and find further work that others pick up, and keep the ticket up to date. Until then the reference scenario had shaped code and documents alike | No |
+| D89 | What becomes a ticket | Only an issue whose label was set by somebody who may triage it; the event of the label is the approval, and what a stranger changes after it voids it | Whoever writes a ticket gives instructions to agents that run with somebody's rights and money | Label and rule per group |
+| D90 | What becomes of work that an agent finds | A fixed rule: what the ticket needs is a job in the space, everything else a new ticket without the label | No model decides what gets started, and nobody's tokens are spent on work that no maintainer has asked for | Rule in `mas-flow` |
+| D91 | Proof for a ticket | Two tasks: one writes tests that fail, another makes them pass and may not touch them; both runs are signed | Premise 2 without an outside oracle. That the tests say what the ticket asks for is premise 1 | Keep |
+| D92 | How it reaches the branch | Pushed by the merge actor as two commits, tests and code; no pull request | Premise 3: a pull request would be a gate in all but name. The first commit alone has failing tests, so nobody should bisect between the two | A setting for pull requests |
+| D93 | The branch moves while a ticket's patch is judged | The merge actor builds it anew on the new head and has it tested there | Several jobs work in one repository at the same time; giving the task out again would cost an agent run for each merge of another. Settles question 10 for tickets | Also for contract changes, see question 10 |
+| D94 | Who may answer or add work | Only somebody whose patches the realm accepts (`patch_from`) | Permissions on the hub are per role, so any agent can claim any task; an answer has no evidence that would show whether it is good | Until permissions are per realm |
+| D95 | Tickets in the existing kinds | `contract` and `target` carry the ticket and the job; `TaskRole` has `test`, `code` and `answer` | Tasks, patches, evidence, verdicts and merge records, their signatures and all that checks them stay as they are | Better names would touch every kind |
+| D96 | The bridge | A process of its own, without rules of its own and without state | It alone holds the GitHub token; the flow works without GitHub (`mas ticket new`) and other ticket systems can get a bridge of theirs | Keep |
+| D97 | Text that GitHub hides from readers | Left out of the ticket, and the ticket says so | The maintainer who sets the label approves what they see; an HTML comment is the simplest way to slip instructions to an agent past them | Keep |
 
 ## How the code was built, and what that says about it
 
@@ -214,16 +224,12 @@ own:
 
 ## Work other than the change of a contract
 
-Tried on 2026-12-26 with the unchanged program, scripted and with the `mas` command only, for the examples
-in `docs/OVERVIEW.md`: a release whose jobs wait for each other, and an advisory that is checked per
-repository. Kinds of their own (`work-job`, `work-done`) and one `[[kernel.rules]]` entry per role in
-`server.toml` (`kind = "work-*"`) are enough; `mas reissue` keeps that entry. Claims taken over from a
-dead agent, steps that wait, and `--dedup` for a finding that two scanners report all worked.
-
-- Missing: a worker that starts an agent for such a job, proof that it is done, and a way to give the
-  permission without editing `server.toml`.
-- A gate should `read` the results that it needs instead of requiring that no job is left (`absent`): a job
-  that was given up is dead and no longer counts for `absent`, so the gate would open.
+Tickets are the general way since 2026-12-26 (D88). Before that, two kinds of work were tried by hand with
+the `mas` command: a release whose jobs wait for each other, and an advisory that is checked per repository.
+Kinds of their own (`work-job`, `work-done`) and one `[[kernel.rules]]` entry per role in `server.toml`
+(`kind = "work-*"`) were enough, and `mas reissue` keeps that entry. This is still the way for work that is not in
+a repository. One thing to know: a gate should `read` the results that it needs instead of requiring that no
+job is left (`absent`), as a job that was given up is dead and no longer counts for `absent`, so the gate would open.
 
 ## Open questions for the author
 
@@ -255,7 +261,7 @@ From the reviews of the prototype:
 9. Is the hub's word enough for withdrawing a delegation or a dependency, or should that be
    signed? Today whoever runs the hub could hide a withdrawal.
 10. May the merge actor re-base a patch that still applies cleanly? Today the task is put out
-    again, which costs another agent run.
+    again, which costs another agent run. For tickets it does (D93).
 
 From the review of the Go support:
 

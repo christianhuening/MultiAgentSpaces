@@ -373,6 +373,75 @@ fn assert_told(prompt: &Mutex<String>, texts: &[&str]) {
     }
 }
 
+/// A consumer that has its provider's code in `vendor`, as nobody gives it a checkout: work for a
+/// ticket is not about the provider.
+#[tokio::test(flavor = "multi_thread")]
+async fn tests_and_code_for_a_ticket_need_no_provider() {
+    if !has_go() {
+        return;
+    }
+    let vendored = [
+        ("vendor/example.com/inventory.git/item.go", PROVIDER[1].1),
+        (
+            "vendor/modules.txt",
+            "# example.com/inventory.git v1.0.0\n## explicit; go 1.24\nexample.com/inventory.git\n",
+        ),
+    ];
+    let g = GoSetup::new(&[CONSUMER, &vendored].concat()).await;
+    g.s.out(&ticket_task("b", "1", TaskRole::Test, None)).await;
+    let script = "
+        test ! -e ../fixture
+        ../check/run > ../said || { cat ../said; exit 1; }
+        cat > count_test.go <<'END'
+package report
+
+import \"testing\"
+
+func TestCount(t *testing.T) {
+	if Count() != 2 {
+		t.Fail()
+	}
+}
+END
+        if ../check/run > ../said; then exit 1; fi
+        grep -q 'undefined: Count' ../said; grep -q 'some tests failed' ../said
+        grep -q 'FAILED example.com/report.TestCount' ../said";
+    let (harness, prompt) = agent(script, &[]);
+    assert_patched(&g.work(g.s.config("bob", harness)).await);
+    assert_eq!(g.touched().await, ["count_test.go"]);
+    assert_told(
+        &prompt,
+        &[
+            "which are those that match `**/*_test.go` or `**/testdata/**`",
+            "- To test your change, run `../check/run`.",
+        ],
+    );
+    for other in ["MAS_OLD_PATH", "mas_old_path_off", "MAS_FIXTURE_DIR"] {
+        assert!(!prompt.lock().unwrap().contains(other), "{other}");
+    }
+
+    let tests = g.s.all::<Patch>().await.remove(0);
+    let with_tests = g.s.publish_tests(&tests).await;
+    let code = ticket_task("b", "1", TaskRole::Code, Some(with_tests));
+    g.s.out(&code).await;
+    let script = "
+        if ../check/run > ../said; then exit 1; fi
+        cat > count.go <<'END'
+package report
+
+import inventory \"example.com/inventory.git\"
+
+func Count() int { return len(inventory.Stock()) }
+END
+        ../check/run > ../said || { cat ../said; exit 1; }
+        grep -q 'all passed' ../said";
+    let (harness, _) = agent(script, &[]);
+    assert_patched(&g.work(g.s.config("bob", harness)).await);
+    let mut patches = g.s.all::<Patch>().await;
+    patches.retain(|p| p.role == TaskRole::Code);
+    assert_eq!(patches[0].touched, ["count.go"]);
+}
+
 /// The program sees what the compiler does: that a field is gone. What the agent and the go
 /// command have left lying around does not get into the patch.
 #[tokio::test(flavor = "multi_thread")]

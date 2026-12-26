@@ -620,6 +620,154 @@ fn work_kinds() {
 }
 
 #[test]
+fn ticket_kinds() {
+    let ticket = Ticket {
+        ticket: "acme.shop.12".into(),
+        realm: "shop".into(),
+        state: TicketState::Open,
+        wants: Wants::Code,
+        title: "Discounts".into(),
+        body: "Show them.".into(),
+        url: Some("https://github.com/acme/shop/issues/12".into()),
+        shown: Some("acme/shop#12".into()),
+        approved_by: Some("ann".into()),
+        approval: Some("991".into()),
+    };
+    // Whatever becomes of it, there is one tuple per id.
+    let withdrawn = ticket.with_state(TicketState::Withdrawn);
+    assert_eq!(withdrawn.dedup_key(), ticket.dedup_key());
+    check(
+        ticket,
+        "ticket",
+        &["ticket", "realm", "state", "wants"],
+        Some("acme.shop.12"),
+        Ticket::template()
+            .ticket("acme.shop.12")
+            .realm("shop")
+            .state(TicketState::Open)
+            .wants(Wants::Code),
+    );
+    let job = Job {
+        ticket: "acme.shop.12".into(),
+        job: "2".into(),
+        realm: "pricing".into(),
+        state: JobState::Done,
+        wants: Wants::Code,
+        role: TaskRole::Code,
+        depth: 1,
+        title: "Serve discounts".into(),
+        description: "As a list.".into(),
+        found_by: Some("1".into()),
+        needs: vec!["3".into()],
+        result: Some(JobResult {
+            summary: "served".into(),
+            commit: Some(commit('c')),
+        }),
+        why: None,
+    };
+    let failed = job.with_state(JobState::Failed);
+    assert_eq!(failed.dedup_key(), job.dedup_key());
+    check(
+        job,
+        "job",
+        &["ticket", "job", "realm", "state", "wants", "role", "depth"],
+        Some("acme.shop.12/2"),
+        Job::template()
+            .ticket("acme.shop.12")
+            .job("2")
+            .realm("pricing")
+            .state(JobState::Done)
+            .wants(Wants::Code)
+            .role(TaskRole::Code)
+            .depth(1),
+    );
+    check(
+        Report {
+            ticket: "acme.shop.12".into(),
+            job: "1".into(),
+            realm: "shop".into(),
+            author: "bob".into(),
+            role: TaskRole::Code,
+            round: 2,
+            task: "shop/code/acme.shop.12/1/2".into(),
+            outcome: ReportOutcome::TestsWrong,
+            offers: false,
+            summary: "They ask for euros.".into(),
+            needs: vec!["2".into()],
+            found: vec![Found {
+                title: "Say which currency".into(),
+                description: String::new(),
+                realm: Some("pricing".into()),
+                wants: Wants::Answer,
+                needed: true,
+            }],
+        },
+        "report",
+        &[
+            "ticket", "job", "realm", "author", "role", "round", "task", "outcome", "offers",
+        ],
+        None,
+        Report::template()
+            .ticket("acme.shop.12")
+            .job("1")
+            .realm("shop")
+            .author("bob")
+            .role(TaskRole::Code)
+            .round(2)
+            .task("shop/code/acme.shop.12/1/2")
+            .outcome(ReportOutcome::TestsWrong)
+            .offers(false),
+    );
+    check(
+        Tests {
+            ticket: "acme.shop.12".into(),
+            job: "1".into(),
+            realm: "shop".into(),
+            round: 1,
+            base: commit('a'),
+            commit: commit('b'),
+            diff: Digest::of_bytes("diff"),
+            patch: 9,
+            author: "bob".into(),
+            touched: vec!["tests/test_x.py".into()],
+        },
+        "tests",
+        &[
+            "ticket", "job", "realm", "round", "base", "commit", "diff", "patch",
+        ],
+        None,
+        Tests::template()
+            .ticket("acme.shop.12")
+            .job("1")
+            .realm("shop")
+            .round(1)
+            .base(commit('a'))
+            .commit(commit('b'))
+            .diff(Digest::of_bytes("diff"))
+            .patch(9),
+    );
+    check(
+        FollowUp {
+            ticket: "acme.shop.12".into(),
+            realm: "pricing".into(),
+            number: 3,
+            state: FollowUpState::Wanted,
+            title: "Round prices".into(),
+            body: "Half up.".into(),
+            url: None,
+        },
+        "follow-up",
+        &["ticket", "realm", "number", "state"],
+        Some("acme.shop.12/3"),
+        FollowUp::template()
+            .ticket("acme.shop.12")
+            .realm("pricing")
+            .number(3)
+            .state(FollowUpState::Wanted),
+    );
+}
+
+#[test]
 fn verification_kinds() {
     let k = keys();
     let item = kit(&k);

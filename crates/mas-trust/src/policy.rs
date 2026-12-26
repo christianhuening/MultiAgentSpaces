@@ -88,7 +88,7 @@ pub struct RequireLine {
     /// Least number of repetitions.
     #[serde(default = "one")]
     pub min_runs: u32,
-    /// Roles of work the line applies to; omitted means all. Lets a provider demand
+    /// Roles of work the line applies to; see [`RequireLine::applies`]. Lets a provider demand
     /// `provider-verify` of its `contract` patch only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub applies_to: Option<Vec<TaskRole>>,
@@ -110,9 +110,14 @@ impl RequireLine {
         }
     }
 
-    /// Whether the line is about patches of this role.
-    fn applies(&self, role: TaskRole) -> bool {
-        self.applies_to.as_ref().map_or(true, |r| r.contains(&role))
+    /// Whether the line is about patches of this role. One without `applies_to` is about all
+    /// roles of a contract change, but about none for tickets, where `control` and `green` run
+    /// other tests: those that come with the patch.
+    pub fn applies(&self, role: TaskRole) -> bool {
+        match &self.applies_to {
+            Some(roles) => roles.contains(&role),
+            None => !role.is_for_ticket(),
+        }
     }
 
     /// Whether the line asks for tests that fail before the patch, which some other line
@@ -204,7 +209,8 @@ impl Policy {
     /// take effect, and those by which patches of some role could never land because a
     /// `control` line applies to them that no `green` line can answer: one that asks for a
     /// pass on the candidate and leaves room for the same kit and the same setting of the
-    /// old path.
+    /// old path. Patches of role `test` need no such line, as nothing makes their tests pass
+    /// yet.
     pub fn validate(&self) -> Result<(), TrustError> {
         let bad = |why: &str| {
             Err(TrustError::Invalid {
@@ -227,7 +233,7 @@ impl Policy {
         if let Some(why) = self.require.iter().find_map(RequireLine::defect) {
             return bad(why);
         }
-        for role in [TaskRole::Expand, TaskRole::Adapt, TaskRole::Contract] {
+        for role in TaskRole::ALL.into_iter().filter(|r| *r != TaskRole::Test) {
             let lines = || self.require.iter().filter(|l| l.applies(role));
             let answered = |control: &RequireLine| lines().any(|l| l.may_answer(control));
             if lines().any(|l| l.is_control() && !answered(l)) {

@@ -237,6 +237,10 @@ impl Runner {
             false => self.source(request, kit, provider, lack).await,
         };
         let within = in_words(self.config.version_patience);
+        let without_it = |asks: &str| match request.fixture {
+            Some(_) => format!("Neither the realm's branch nor the provider {asks}s"),
+            None => format!("The realm's branch does not {asks}"),
+        };
         let (yet, at_last) = match source {
             Source::Elsewhere => return Err(refused(format!("no result: {lack}"))),
             Source::NoSuchVersion => (
@@ -251,11 +255,12 @@ impl Runner {
                     lack.named()
                 ),
                 format!(
-                    "Neither the realm's branch nor the provider asks for it, but the patch does. The \
+                    "{} for it, but the patch does. The \
                      runner has waited {within} for a newer Go.\nThe go directive in go.mod, or the \
                      module that needs this, has to be one that does with the runner's Go. If the \
                      patch cannot do without it, whoever runs the runner has to install a newer one \
-                     first."
+                     first.",
+                    without_it("ask")
                 ),
             ),
             Source::Patch => (
@@ -267,10 +272,11 @@ impl Runner {
                     lack.named()
                 ),
                 format!(
-                    "Neither the realm's branch nor the provider names this, but the patch does. The \
+                    "{} this, but the patch does. The \
                      runner has tried to get it for {within}.\nIf it does not exist, take it out of \
                      the code and of go.mod. If it does, whoever runs the runner has to give it access \
-                     first."
+                     first.",
+                    without_it("name")
                 ),
             ),
         };
@@ -481,9 +487,16 @@ impl Runner {
         let staging = pristine.staging()?;
         let staged = staging.path().to_owned();
         git.export_tests(url, source, &tests, &staged).await?;
-        // Listed next to the tests of the commit that they come from.
+        // Listed next to the code of the commit that they come from. For a ticket that has the
+        // change already. Tests in Go are read from their source, which does not take the code:
+        // next to the one without the change, a go.mod with a module that does not exist keeps
+        // no test from being listed, and fails the runs instead.
+        let beside = match tests.framework() {
+            Framework::GoTest if request.role.is_for_ticket() => &request.base,
+            _ => source,
+        };
         let plain = pristine.dir.path().join("listing");
-        git.export_commit(url, source, &plain).await?;
+        git.export_commit(url, beside, &plain).await?;
         let (tree, archive, contents) = blocking({
             let (tests, subject, plain) = (tests.clone(), pristine.subject(), plain.clone());
             move || {
@@ -522,7 +535,10 @@ impl Runner {
             )),
             other => other.into(),
         })?;
-        listing.broken.take_if(|_| request.phase != Phase::Control);
+        // The tests for a ticket can use what the change is to add. So they are run, and those
+        // that do not compile without it have failed.
+        let can_be_broken = request.phase == Phase::Control && !request.role.is_for_ticket();
+        listing.broken.take_if(|_| !can_be_broken);
         if let (Some(broken), Some(_)) = (&mut listing.broken, &fixture) {
             // Only now, as it takes long, it matters whether that is the provider's fault.
             match list(true).await {

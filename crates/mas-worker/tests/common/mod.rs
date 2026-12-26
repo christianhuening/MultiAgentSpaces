@@ -15,9 +15,10 @@ use mas_harness::{
 };
 use mas_kernel::{Handle, Kernel};
 use mas_trust::{Digest, FixtureRef, TaskRole};
-use mas_vocab::kinds::{Capacity, OpenTo, Task, TaskBrief};
+use mas_vocab::kinds::{Capacity, Job, JobState, OpenTo, Patch, Realm, Task, TaskBrief, Wants};
 use mas_vocab::{
-    obligation_key, out_kind, scan_kind, BlobError, BlobStore, Kind, Typed, DEFAULT_SPACE,
+    obligation_key, out_kind, scan_kind, BlobError, BlobStore, CommitId, Git, Kind, TicketWork,
+    Typed, DEFAULT_SPACE,
 };
 use mas_worker::{test_env, Worker, WorkerConfig};
 use tempfile::TempDir;
@@ -188,6 +189,24 @@ impl Setup {
         }
     }
 
+    /// Publishes the commit with the tests that are in a patch, as the merge actor does.
+    pub async fn publish_tests(&self, tests: &Patch) -> CommitId {
+        let mut realms = self.all::<Realm>().await;
+        realms.retain(|r| r.realm == tests.realm);
+        let url = &realms[0].repo_url;
+        let diff = self.blobs().get(&tests.diff).await.unwrap();
+        let what = TicketWork {
+            ticket: &tests.contract,
+            job: &tests.target,
+            role: tests.role,
+        };
+        let git = Git::new();
+        let built = git.build_for_ticket(url, &tests.realm, &tests.base, &diff, Timestamp(0), what);
+        let built = built.await.unwrap();
+        git.publish(&built).await.unwrap();
+        built.commit
+    }
+
     /// Lets a program edit a realm's repository, whoever may do that, and returns the commit.
     pub fn push(&self, realm: &str, program: &Path) -> String {
         let url = self.world.realm(realm).unwrap().tuple.repo_url.to_string();
@@ -272,6 +291,36 @@ impl Setup {
         let url = self.world.realm(realm).unwrap().tuple.repo_url.to_string();
         git_ok(self.dir.path(), &["ls-remote", &url])
     }
+}
+
+pub const TICKET: &str = "acme.shop.12";
+
+/// The task that the flow rules put out for a job of [`TICKET`].
+pub fn ticket_task(realm: &str, job: &str, role: TaskRole, base_hint: Option<CommitId>) -> Task {
+    let wants = match role {
+        TaskRole::Answer => Wants::Answer,
+        _ => Wants::Code,
+    };
+    let job = Job {
+        ticket: TICKET.into(),
+        job: job.into(),
+        realm: realm.into(),
+        state: JobState::Open,
+        wants,
+        role,
+        depth: 0,
+        title: "Count the items".into(),
+        description: String::new(),
+        found_by: None,
+        needs: Vec::new(),
+        result: None,
+        why: None,
+    };
+    let brief = TaskBrief {
+        objective: "Count the items.".into(),
+        ..TaskBrief::default()
+    };
+    job.task(1, brief, base_hint)
 }
 
 pub fn token() -> CancellationToken {

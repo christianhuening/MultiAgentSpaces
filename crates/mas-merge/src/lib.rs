@@ -1,4 +1,4 @@
-//! The merge actor of one realm (sections 6 step 5, 11.3, 11.4 and 11.6 of the
+//! The merge actor of one realm (sections 6 step 5, 11.3, 11.4, 11.6 and 14.6 of the
 //! architecture).
 //!
 //! It is the only writer to the realm's repository and holds the realm's merge-actor key.
@@ -29,6 +29,21 @@
 //! satisfy, the actor decides nothing and says which one it is. It does not go back to an
 //! older one, which may be laxer.
 //!
+//! # Tickets
+//!
+//! Work on a ticket comes in two patches, first tests and then code. Several jobs share a
+//! branch, so such a patch is built on the head of the branch, whatever it was made for, and
+//! never stale: if the branch moves before the push, the patch is given back and judged again.
+//! Tests that fail without the code are not merged but come into force, by one step that
+//! consumes the patch and writes `tests` ([`Outcome::TestsAccepted`]). The merge of the code
+//! brings both to the branch, as two commits.
+//!
+//! What a rejection leads to is up to the flow rules if nobody else puts work out
+//! ([`Next::Nothing`]): after [`reason::TESTS_DO_NOT_APPLY`] a job begins again with tests, and
+//! after [`reason::NOT_IN_POLICY`] it has failed.
+//!
+//! # What is trusted
+//!
 //! What the space says without a signature is trusted as far as the hub's stamp goes: the
 //! `realm` and `change` tuples must have been written by an owner of the realm they speak
 //! for, and a merge intent by the principal that is to carry it out. **A merge actor's
@@ -57,6 +72,7 @@ mod reasons;
 mod reconcile;
 mod rules;
 mod settle;
+mod ticket;
 mod waiting;
 
 pub use actor::MergeActor;

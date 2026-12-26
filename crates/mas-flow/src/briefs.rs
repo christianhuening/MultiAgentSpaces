@@ -5,7 +5,8 @@ use mas_trust::FixtureRef;
 use mas_vocab::kinds::{Change, ContextDoc, MergeRecord, Realm, TaskBrief};
 use mas_vocab::{Framework, TestFiles, OLD_PATH_OFF_TAG};
 
-const SCOPE: &str = "Change only what this task needs; keep all unrelated behaviour as it is.";
+pub(crate) const SCOPE: &str =
+    "Change only what this task needs; keep all unrelated behaviour as it is.";
 
 fn framework(realm: Option<&Realm>) -> Option<Framework> {
     Framework::named(&realm?.framework)

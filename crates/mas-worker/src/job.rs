@@ -1,4 +1,4 @@
-//! One claimed task from preparation to patch.
+//! One claimed task from preparation to patch or report.
 
 use std::collections::HashSet;
 use std::future::Future;
@@ -8,10 +8,10 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use mas_core::{OutOpts, SpaceError, Step};
+use mas_core::{Commit, OutOpts, SpaceError, Step};
 use mas_harness::{Brief, ContextDoc, HarnessEvent, Limits};
 use mas_trust::{sign_statement, Delegation, FixtureRef, Statement, TaskRole};
-use mas_vocab::kinds::{IssueState, Patch, Problem, Realm, Usage};
+use mas_vocab::kinds::{Found, IssueState, Patch, Problem, Realm, Report, ReportOutcome, Usage};
 use mas_vocab::{
     realm_by_owner, scan_pages, CommitId, Git, Kind, NothingToAdapt, StepExt, TestsUseWhatIsGone,
     VocabError,
@@ -23,6 +23,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::framework::{Tests, FIXTURE, NOTHING_TESTED, WORKSPACE};
 use crate::secrets::{clip, Secrets};
+use crate::ticket::{self, ReportFile, REPORT_FILE};
 use crate::worker::{mode, Claim, Outcome};
 use crate::workspace::{self, LeftOut};
 use crate::{Worker, COULD_NOT_WORK};
@@ -54,11 +55,15 @@ const GIT_ANSWERS: Duration = Duration::from_secs(10);
 const MAX_LINES: usize = 10;
 const MAX_LINE: usize = 300;
 
-/// Why there is no patch.
+/// Why the task was not done.
 enum End {
     /// The worker is cancelled or the lease lost.
     Stopped,
     Failed(String),
+    /// No agent has run, as the repository would have made its work worthless. That stays so
+    /// however often it is tried, so the attempt counts: in the end the space gives the task up,
+    /// and people get to know.
+    InVain(String),
     /// The model did nothing, which is not the task's fault.
     Unavailable(String),
     Limit(Option<chrono::DateTime<chrono::Utc>>),
@@ -92,12 +97,6 @@ enum Unchanged {
     UsesGone(String),
     /// They fail, as they should.
     Fails,
-}
-
-struct Offered {
-    patch: u64,
-    diff: mas_trust::Digest,
-    rev: u64,
 }
 
 pub(crate) struct Job<'a> {
@@ -153,15 +152,7 @@ impl<'a> Job<'a> {
         };
         let task = self.key.clone();
         let end = match result {
-            Ok(Offered { patch, diff, rev }) => {
-                let patched = Outcome::Patched {
-                    task,
-                    patch,
-                    diff,
-                    rev,
-                };
-                return (patched, true);
-            }
+            Ok(outcome) => return (outcome, true),
             Err(end) => end,
         };
 
@@ -193,6 +184,11 @@ impl<'a> Job<'a> {
                 } else {
                     self.release(&reason).await;
                 }
+                Outcome::Failed { task, reason }
+            }
+            End::InVain(reason) => {
+                let reason = self.secrets.reason(&reason);
+                self.fail(&reason).await;
                 Outcome::Failed { task, reason }
             }
             End::Unavailable(reason) => {
@@ -410,7 +406,7 @@ impl<'a> Job<'a> {
         }
     }
 
-    async fn attempt(&self, usage: &mut Option<Usage>) -> Result<Offered, End> {
+    async fn attempt(&self, usage: &mut Option<Usage>) -> Result<Outcome, End> {
         let dir = self.run_dir()?;
         let result = self.work_in(dir.path(), usage).await;
         self.clear(dir).await;
@@ -439,7 +435,7 @@ impl<'a> Job<'a> {
         }
     }
 
-    async fn work_in(&self, dir: &Path, usage: &mut Option<Usage>) -> Result<Offered, End> {
+    async fn work_in(&self, dir: &Path, usage: &mut Option<Usage>) -> Result<Outcome, End> {
         let config = &self.worker.config;
         let deadline = self.claim.since + config.max_wall_clock;
         let task = &self.claim.task;
@@ -449,11 +445,7 @@ impl<'a> Job<'a> {
         let tests = Tests::of(&realm, task.role);
         let runs_programs = config.harness_for(task.role).caps().runs_programs;
         let git = Git::new();
-        let head = git.branch_head(&realm.repo_url, &realm.branch);
-        let base = self
-            .step("reading the branch", deadline, head)
-            .await?
-            .ok_or_else(|| End::failed("realm", format!("no branch {}", realm.branch)))?;
+        let base = self.base(&git, &realm, deadline).await?;
         let mut seconds = None;
         if let Some(tests) = tests.as_ref().filter(|_| runs_programs) {
             // Before the rest, which would be in vain without the framework on this machine.
@@ -476,7 +468,19 @@ impl<'a> Job<'a> {
             Arc::new(self.step("listing the workspace", deadline, list).await?)
         };
 
+        let is_for_ticket = task.role.is_for_ticket();
+        if is_for_ticket && before.0.has(REPORT_FILE) {
+            return Err(End::InVain(format!(
+                "the repository has {REPORT_FILE} of its own, where agents leave their report"
+            )));
+        }
+
         let mut brief = self.brief();
+        if is_for_ticket {
+            let files = tests.as_ref().and_then(Tests::files);
+            let told = ticket::instructions(task.role, files.as_ref());
+            brief.constraints.extend(told);
+        }
         brief.constraints.extend(before.0.about());
         let delegation = self.claim.delegation.as_ref();
         brief.constraints.extend(delegation.map(allowed_paths));
@@ -510,9 +514,26 @@ impl<'a> Job<'a> {
             });
             self.step("cleaning up", until, clean).await?
         };
+        let report = match is_for_ticket {
+            true => Some(self.report(&checkout, &summary, until).await?),
+            false => None,
+        };
+        if let Some(report) = report.as_ref().filter(|r| !may_offer(r)) {
+            return self.tell(report, usage.as_ref(), until).await;
+        }
         let left_out = self.about(left_out, dir, &checkout).await;
         let diff = git.diff_workspace(&checkout, &base);
         let diff = self.step("computing the diff", until, diff).await?;
+        if let Some(report) = &report {
+            if diff.diff.is_empty() {
+                // Perhaps because others have done the work: the flow rules know that.
+                return self.tell(report, usage.as_ref(), until).await;
+            }
+            let files = tests.as_ref().and_then(Tests::files);
+            if let Some(why) = ticket::out_of_place(task.role, files.as_ref(), &diff.touched) {
+                return Err(End::Failed(why));
+            }
+        }
         if diff.diff.is_empty() {
             // For the person alone: the space gets what an agent says only with a patch.
             tracing::warn!(
@@ -549,11 +570,91 @@ impl<'a> Job<'a> {
         }
 
         let digest = self.store(&diff.diff, until).await?;
-        let summary = with_note(&self.secrets.mask(&summary), &left_out);
+        let report = report.map(|report| Report {
+            offers: true,
+            ..report
+        });
+        let summary = match &report {
+            Some(report) => report.summary.clone(),
+            None => self.secrets.mask(&summary),
+        };
         let patch = self
-            .sign(&base, digest, summary, diff.touched.clone())
+            .sign(
+                &base,
+                digest,
+                with_note(&summary, &left_out),
+                diff.touched.clone(),
+            )
             .map_err(|e| End::failed("signing the patch", e))?;
-        self.offer(&patch, usage.as_ref(), until).await
+        self.offer(&patch, report.as_ref(), usage.as_ref(), until)
+            .await
+    }
+
+    /// The commit that the agent begins with: the head of the branch, unless the task is for a
+    /// ticket and names another. That one has the tests for the job and is not on the branch.
+    async fn base(&self, git: &Git, realm: &Realm, until: Instant) -> Result<CommitId, End> {
+        let task = &self.claim.task;
+        if let Some(commit) = task
+            .base_hint
+            .as_ref()
+            .filter(|_| task.role.is_for_ticket())
+        {
+            return Ok(commit.clone());
+        }
+        let head = git.branch_head(&realm.repo_url, &realm.branch);
+        self.step("reading the branch", until, head)
+            .await?
+            .ok_or_else(|| End::failed("realm", format!("no branch {}", realm.branch)))
+    }
+
+    /// Takes the agent's report on work for a ticket out of its workspace. What it does not say
+    /// is in `said`, the agent's last message. As yet, the report offers nothing.
+    async fn report(&self, checkout: &Path, said: &str, until: Instant) -> Result<Report, End> {
+        let workspace = checkout.to_owned();
+        let read = blocking(move || Ok(ReportFile::take(&workspace)));
+        let read = self.step("reading the report", until, read).await?;
+        let ReportFile {
+            outcome,
+            summary,
+            needs,
+            found,
+        } = read.map_err(End::Failed)?;
+        let mask = |text: String| self.secrets.mask_report(&text);
+        let summary = match summary {
+            Some(summary) => mask(summary),
+            // Not written as a report, so it need not have the size of one.
+            None => clip(&self.secrets.mask_report(said), Report::MAX_TEXT_BYTES),
+        };
+        let found = found.into_iter().map(|found| Found {
+            title: mask(found.title),
+            description: mask(found.description),
+            realm: found.realm.map(mask),
+            ..found
+        });
+        let task = &self.claim.task;
+        let report = Report {
+            ticket: task.contract.clone(),
+            job: task.target.clone(),
+            realm: task.realm.clone(),
+            author: self.worker.config.person.clone(),
+            role: task.role,
+            round: task.round,
+            task: self.key.clone(),
+            outcome: outcome.unwrap_or(ReportOutcome::Done),
+            offers: false,
+            summary,
+            needs: needs.into_iter().map(mask).collect(),
+            found: found.collect(),
+        };
+        // Refuses what is too long or too much, which the space would not take later either.
+        report
+            .to_tuple(&self.worker.config.space)
+            .map_err(|e| End::failed("the agent's report cannot be used", e))?;
+        let is_answer = report.role == TaskRole::Answer && report.outcome == ReportOutcome::Done;
+        if is_answer && report.summary.trim().is_empty() {
+            return Err(End::Failed("the agent gave no answer".into()));
+        }
+        Ok(report)
     }
 
     /// Puts the program that runs the tests into a run directory. Returns how many seconds each step
@@ -686,16 +787,12 @@ impl<'a> Job<'a> {
             return String::new();
         }
         let named = missed.iter().take(MAX_NAMED);
-        let mut named: Vec<_> = named
-            .map(|l| {
-                let path = self.secrets.mask(&l.path);
-                format!("{} ({})", clip(&path, MAX_PATH), l.what)
-            })
-            .collect();
-        if missed.len() > named.len() {
-            named.push(format!("and {} more", missed.len() - named.len()));
-        }
-        let text = format!("Left out of the patch: {}.", named.join(", "));
+        let named = named.map(|l| {
+            let path = self.secrets.mask(&l.path);
+            format!("{} ({})", clip(&path, MAX_PATH), l.what)
+        });
+        let named = ticket::listed(named.collect(), missed.len());
+        let text = format!("Left out of the patch: {named}.");
         tracing::info!(task = %self.key, "{text}");
         text
     }
@@ -891,27 +988,77 @@ impl<'a> Job<'a> {
         })
     }
 
-    /// Trades the task for the patch in one step. Not interrupted by cancellation: it is
-    /// either made or not. The fence keeps a worker that lost its lease from making it.
+    /// Trades the task for the patch, and the report on it if there is one.
     async fn offer(
         &self,
         patch: &Patch,
+        report: Option<&Report>,
         usage: Option<&Usage>,
         until: Instant,
-    ) -> Result<Offered, End> {
-        let failed = |e: VocabError| End::failed("offering the patch", e);
+    ) -> Result<Outcome, End> {
+        let what = "offering the patch";
         let space = &self.worker.config.space;
-        let (id, fence) = (self.claim.task.id(), self.claim.fence);
         // An `out` under a taken key would be dropped silently and the task with it.
         let same = Patch::template_in(space)
             .realm(patch.realm.as_str())
             .base(&patch.base)
             .diff(&patch.diff);
-        let mut step = Step::new()
-            .consume(id, fence)
+        let step = self
+            .consume()
             .absent(same.into())
             .out_kind(space, patch)
-            .map_err(failed)?;
+            .map_err(|e| End::failed(what, e))?;
+        let commit = self.hand_in(what, step, report, usage, until).await?;
+        let commit =
+            commit.ok_or_else(|| End::Failed("the same patch is already on offer".into()))?;
+        Ok(Outcome::Patched {
+            task: self.key.clone(),
+            patch: first_out(&commit)?,
+            diff: patch.diff.clone(),
+            rev: commit.rev,
+        })
+    }
+
+    /// Trades the task for a report alone.
+    async fn tell(
+        &self,
+        report: &Report,
+        usage: Option<&Usage>,
+        until: Instant,
+    ) -> Result<Outcome, End> {
+        let commit = self
+            .hand_in("reporting", self.consume(), Some(report), usage, until)
+            .await?
+            .ok_or_else(|| End::Failed("the space took no report".into()))?;
+        Ok(Outcome::Reported {
+            task: self.key.clone(),
+            outcome: report.outcome,
+            report: first_out(&commit)?,
+            rev: commit.rev,
+        })
+    }
+
+    /// The beginning of the step that ends the task. The fence keeps a worker that lost its lease
+    /// from making it.
+    fn consume(&self) -> Step {
+        Step::new().consume(self.claim.task.id(), self.claim.fence)
+    }
+
+    /// Makes the step that ends the task, with the report and the usage. Not interrupted by
+    /// cancellation: it is either made or not. Returns `None` if one of its guards does not hold.
+    async fn hand_in(
+        &self,
+        what: &str,
+        mut step: Step,
+        report: Option<&Report>,
+        usage: Option<&Usage>,
+        until: Instant,
+    ) -> Result<Option<Commit>, End> {
+        let failed = |e: VocabError| End::failed(what, e);
+        let space = &self.worker.config.space;
+        if let Some(report) = report {
+            step = step.out_kind(space, report).map_err(failed)?;
+        }
         if let Some(usage) = usage {
             let tuple = usage.to_tuple(space).map_err(failed)?;
             step = step.out_with(tuple, self.usage_opts());
@@ -919,11 +1066,11 @@ impl<'a> Job<'a> {
         let step = step.idem(self.name("offer"));
         let mut until = until;
         let (mut last, mut told) = (false, false);
-        let commit = loop {
+        loop {
             let made = self.worker.space.step(&step, Duration::ZERO);
             // Whether it was made is unknown; the idempotency key makes it safe to ask.
             let why = match tokio::time::timeout_at(until, made).await {
-                Ok(Ok(commit)) => break commit,
+                Ok(Ok(commit)) => return Ok(commit),
                 Ok(Err(e)) if is_passing(&e) => e.to_string(),
                 Err(_) => "no answer".to_owned(),
                 Ok(Err(SpaceError::LeaseLost { .. })) => {
@@ -933,11 +1080,10 @@ impl<'a> Job<'a> {
                 Ok(Err(e)) => return Err(failed(e.into())),
             };
             if last {
-                let what = "offering the patch, with unknown result";
-                return Err(End::failed(what, why));
+                return Err(End::failed(&format!("{what}, with unknown result"), why));
             }
             if !std::mem::replace(&mut told, true) {
-                tracing::warn!(task = %self.key, %why, "waiting for the space, to offer the patch");
+                tracing::warn!(task = %self.key, %why, "waiting for the space while {what}");
             }
             if Instant::now() + RETRY >= until {
                 // One more try, with time of its own, before calling it a failure.
@@ -945,19 +1091,21 @@ impl<'a> Job<'a> {
                 until = Instant::now() + self.worker.config.finish_timeout;
             }
             tokio::time::sleep(RETRY).await;
-        };
-        let commit =
-            commit.ok_or_else(|| End::Failed("the same patch is already on offer".into()))?;
-        let out = commit
-            .outs
-            .first()
-            .ok_or_else(|| End::Failed("the commit has no patch".into()))?;
-        Ok(Offered {
-            patch: out.tuple.id(),
-            diff: patch.diff.clone(),
-            rev: commit.rev,
-        })
+        }
     }
+}
+
+/// Whether changes can go with the report. An answer has none, nor has work that is not done.
+fn may_offer(report: &Report) -> bool {
+    report.outcome == ReportOutcome::Done && report.role != TaskRole::Answer
+}
+
+/// Id of the tuple that a step has put out first.
+fn first_out(commit: &Commit) -> Result<u64, End> {
+    let first = commit.outs.first();
+    first
+        .map(|out| out.tuple.id())
+        .ok_or_else(|| End::Failed("the step has put out nothing".into()))
 }
 
 async fn blocking<T: Send + 'static>(

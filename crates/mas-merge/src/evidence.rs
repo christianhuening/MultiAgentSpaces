@@ -216,10 +216,17 @@ pub(crate) fn without_patch(
             commit: base.to_owned(),
             old_path: OnOff::Off,
         }),
+        TaskRole::Test | TaskRole::Code | TaskRole::Answer => None,
+    };
+    // The branch as it is, with the tests that it has.
+    let tests_from = match role.is_for_ticket() {
+        true => request.base.clone(),
+        false => request.tests_from.clone(),
     };
     Some(VerifyRequest {
         subject: request.base.clone(),
         phase: Phase::Regression,
+        tests_from,
         fixture,
         ..request.clone()
     })
@@ -459,7 +466,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
     ) -> Vec<VerifyRequest> {
         let mut controls = Vec::new();
         for (request, _) in self.off(rules, plan, found) {
-            if let Some(control) = without_patch(request, patch.role, patch.base.as_str()) {
+            if let Some(control) = without_patch(request, patch.role, plan.base.as_str()) {
                 if !controls.contains(&control) {
                     controls.push(control);
                 }

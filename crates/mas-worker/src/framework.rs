@@ -12,7 +12,7 @@ use mas_go::{
 use mas_harness::exit_status;
 use mas_trust::{Delegation, FixtureRef, TaskRole};
 use mas_vocab::kinds::Realm;
-use mas_vocab::{CommitId, Framework, RepoDir};
+use mas_vocab::{CommitId, Framework, RepoDir, TestFiles};
 
 use crate::secrets::looks_secret;
 use crate::{go_mod, WorkerConfig};
@@ -68,12 +68,22 @@ impl Tests {
         self.framework == Framework::GoTest
     }
 
+    /// Which files of the repository they are.
+    pub(crate) fn files(&self) -> Option<TestFiles> {
+        TestFiles::new(self.framework, self.dir.clone()).ok()
+    }
+
     /// The provider's checkout in the run directory, and the settings of `MAS_OLD_PATH` that
-    /// are judged. A provider is its own.
+    /// are judged. A provider is its own. So is a repository with work for a ticket, as a runner
+    /// has it: there is no other then, and no old behaviour to do without.
     fn setting(&self) -> (&'static str, &'static [&'static str]) {
         match self.role {
             TaskRole::Adapt => (FIXTURE, &["on", "off"]),
-            TaskRole::Expand | TaskRole::Contract => (WORKSPACE, &["on"]),
+            TaskRole::Expand
+            | TaskRole::Contract
+            | TaskRole::Test
+            | TaskRole::Code
+            | TaskRole::Answer => (WORKSPACE, &["on"]),
         }
     }
 
@@ -188,6 +198,19 @@ impl Tests {
             (TaskRole::Contract, _) => {
                 "It runs this repository's tests the way they will be judged.".to_owned()
             }
+            (TaskRole::Test, _) => {
+                "It runs all of this repository's tests the way they will be judged. Your new ones \
+                 have to be among those that fail, so \"some tests failed\" is how it should end. \
+                 Of the others, none may fail but those that cannot be compiled or imported without \
+                 the code that the new ones need."
+                    .to_owned()
+            }
+            (TaskRole::Code, _) => {
+                "It runs all of this repository's tests the way they will be judged, those for \
+                 this job included. None may fail."
+                    .to_owned()
+            }
+            (TaskRole::Answer, _) => "It runs all of this repository's tests.".to_owned(),
         };
         let mut more = match self.framework {
             Framework::PythonUnittest => String::new(),
@@ -197,10 +220,15 @@ impl Tests {
             // Many agents give up on a program after two.
             more += &format!(" A step is cut off after {seconds} s, not before.");
         }
-        format!(
-            "To test your change, run `{run}`. {what}{more} The variables MAS_FIXTURE_DIR and \
-             MAS_OLD_PATH are set for you; do not set them yourself."
-        )
+        if !self.role.is_for_ticket() {
+            more += " The variables MAS_FIXTURE_DIR and MAS_OLD_PATH are set for you; do not set \
+                     them yourself.";
+        }
+        let begin = match self.role {
+            TaskRole::Answer => "If you want to run the tests",
+            _ => "To test your change",
+        };
+        format!("{begin}, run `{run}`. {what}{more}")
     }
 
     /// What an agent has to know of the realm's settings if it calls the go command itself.
@@ -237,7 +265,8 @@ impl Tests {
     ) -> Option<String> {
         const TAG: &str = OLD_PATH_OFF_TAG;
         match (self.framework, self.role) {
-            (Framework::PythonUnittest, _) => None,
+            (Framework::PythonUnittest, _)
+            | (_, TaskRole::Test | TaskRole::Code | TaskRole::Answer) => None,
             (Framework::GoTest, TaskRole::Adapt) => {
                 go_requirement(&self.dir, run_dir, fixture?, delegation)
             }
@@ -377,6 +406,25 @@ mod tests {
             let has = |text: &str| all.contains(text);
             assert_eq!(has("the build tag mas_old_path_off"), is_provider, "{all}");
             assert!(is_provider || !has("mas_old_path_off"), "{all}");
+        }
+    }
+
+    /// Work for a ticket has neither, and an agent that reads of them looks for them.
+    #[test]
+    fn tickets_know_of_no_provider_and_no_old_behaviour() {
+        for role in [TaskRole::Test, TaskRole::Code, TaskRole::Answer] {
+            for framework in Framework::ALL {
+                let tests = tests(framework, "tests", role);
+                assert_eq!(tests.setting(), (WORKSPACE, &["on"][..]));
+                assert_eq!(tests.how_to_change(Path::new("/"), None, None), None);
+                let text = tests.how_to_test(Some(300));
+                assert!(text.contains("after 300 s"), "{text}");
+                for word in ["MAS_", "provider", "old behaviour", "mas_old_path_off"] {
+                    assert!(!text.contains(word), "{text}");
+                }
+                let must_fail = text.contains("have to be among those that fail");
+                assert_eq!(must_fail, role == TaskRole::Test, "{text}");
+            }
         }
     }
 

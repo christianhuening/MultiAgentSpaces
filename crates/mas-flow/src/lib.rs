@@ -1,7 +1,7 @@
-//! The flow rules of `docs/ARCHITECTURE.md` section 6: they decide what work exists. No
-//! model takes part and nothing is signed here.
+//! The flow rules of `docs/ARCHITECTURE.md` sections 6 and 14.4: they decide what work exists.
+//! No model takes part and nothing is signed here.
 //!
-//! [`Rules`] applies them to a space:
+//! [`Rules`] applies them to a space. For a change of a contract:
 //!
 //! 1. **Fan-out.** Once the provider's expand patch has merged, every dependency on the
 //!    contract gets an obligation and an adapt task, in one step.
@@ -20,6 +20,31 @@
 //! one obligation per contract.
 //!
 //! [`status`] says where a contract change stands and what holds the removal back.
+//!
+//! # Tickets
+//!
+//! A ticket becomes a job, and a job a task for an agent: one that writes tests, then one that
+//! writes the code, or one that finds an answer. The rules go by what comes back:
+//!
+//! - **Reports.** Work that the agent found becomes a further job if the ticket needs it, or else
+//!   a follow-up. A job waits for those it cannot go on without, and then goes on with their
+//!   results. If a round has led to nothing, there is another one, up to a limit.
+//! - **The merge actor's word.** With accepted tests a job goes on to the code, and with a merge
+//!   it is done. What becomes of a patch is not for the rules to say.
+//! - **People.** A job that cannot go on has failed, and a problem says why. When an owner
+//!   closes that, the job gets one more attempt. A ticket that is withdrawn takes its open jobs
+//!   and tasks along.
+//!
+//! A ticket is done when all its jobs are. [`tickets`] says where they stand, for whatever shows
+//! it to people; [`Status::tickets`] has those that are still open.
+//!
+//! Only the rules write jobs. A report counts if its step consumed the task that it is about, by
+//! the space's history; others are taken away, and the task that such a step may have consumed
+//! is put out again. As every change of a job is a new tuple, each step can check that no job of
+//! the ticket is newer than those it has read. A ticket gets one step further in a pass. What an
+//! agent has said goes to the next one as a quotation.
+//!
+//! # Changes of a contract
 //!
 //! The hub's permissions know roles, not realms, so any owner or merge actor can write tuples
 //! about any realm. The rules go by those that count, as [`mas_vocab::Merges`] and
@@ -77,6 +102,7 @@
 mod briefs;
 mod rules;
 mod status;
+mod tickets;
 mod world;
 
 #[doc(no_inline)]
@@ -86,4 +112,5 @@ pub use status::{
     status, status_in, ChangeStatus, EvidenceStatus, ObligationStatus, PatchStatus, RealmStatus,
     Removal, RequestStatus, Status, TaskStatus,
 };
+pub use tickets::{tickets, Activity, FollowUpStatus, JobStatus, TicketStatus, Tickets};
 pub use world::{Blocker, Unreadable, Unverified};

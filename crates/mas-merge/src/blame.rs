@@ -103,6 +103,11 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         controls: &Gathered<'_>,
         why: String,
     ) -> Result<Halt, MergeError> {
+        if patch.role.is_for_ticket() {
+            return self
+                .blame_for_ticket(rules, plan, found, controls, why)
+                .await;
+        }
         let off = self.off(rules, plan, found);
         // Runs without the patch, which the policy itself asks for.
         let own = off.iter().filter(|(r, _)| {
@@ -120,28 +125,10 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             return self.unusable_tests(rules, request, answer).await;
         }
         let mut refusal = Refusal::new(reason::POLICY_UNSATISFIED, "");
-        let (detail, context) = (&mut refusal.detail, &mut refusal.context);
         for (request, answer) in &off {
-            let run = format!(
-                "{:?} run of realm {} at {}",
-                request.phase, request.realm, request.subject
-            );
-            detail.push_str(&format!("log of the {run}: blob {}", answer.log));
-            let failed = answer.run().map(failed_in).unwrap_or_default();
-            if !failed.is_empty() {
-                detail.push_str(&format!("; failed: {failed}"));
-            }
-            detail.push('\n');
-            let log = self.log(answer).await;
-            if let Some(log) = &log {
-                for line in reasons(answer, log, self.framework(rules, answer).await?) {
-                    detail.push_str(&format!("  {line}\n"));
-                }
-            }
-            if let Some(log) = log.filter(|_| context.len() < LOGS) {
-                context.push(for_the_next(&run, &log));
-            }
+            self.tell_run(rules, &mut refusal, request, answer).await?;
         }
+        let detail = &mut refusal.detail;
         let consumers = off
             .iter()
             .filter(|(r, _)| r.kit == KitSelector::PreExisting && r.phase == Phase::ProviderVerify);
@@ -175,6 +162,122 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
                 Some(other) => format!("{other} {pinned}"),
                 None => pinned,
             });
+        }
+        refusal.detail.push_str(&why);
+        Ok(Halt::Reject(refusal))
+    }
+
+    /// Adds to a refusal what a run shows, and the end of its log for whoever tries again.
+    async fn tell_run(
+        &self,
+        rules: &Rules,
+        refusal: &mut Refusal,
+        request: &VerifyRequest,
+        answer: &Answer,
+    ) -> Result<(), MergeError> {
+        let (detail, context) = (&mut refusal.detail, &mut refusal.context);
+        let run = format!(
+            "{:?} run of realm {} at {}",
+            request.phase, request.realm, request.subject
+        );
+        detail.push_str(&format!("log of the {run}: blob {}", answer.log));
+        let failed = answer.run().map(failed_in).unwrap_or_default();
+        if !failed.is_empty() {
+            detail.push_str(&format!("; failed: {failed}"));
+        }
+        detail.push('\n');
+        let log = self.log(answer).await;
+        if let Some(log) = &log {
+            for line in reasons(answer, log, self.framework(rules, answer).await?) {
+                detail.push_str(&format!("  {line}\n"));
+            }
+        }
+        if let Some(log) = log.filter(|_| context.len() < LOGS) {
+            context.push(for_the_next(&run, &log));
+        }
+        Ok(())
+    }
+
+    /// The same as [`Self::blame`] for work on a ticket.
+    ///
+    /// The new tests have to fail at the head of the branch, which takes nothing that a person
+    /// could mend there. If they do not, they show nothing, and others have to be written. Any
+    /// other run that failed speaks against the patch, unless all that failed in it fails in the
+    /// branch as it is, too.
+    async fn blame_for_ticket(
+        &self,
+        rules: &Rules,
+        plan: &Plan,
+        found: &Gathered<'_>,
+        controls: &Gathered<'_>,
+        why: String,
+    ) -> Result<Halt, MergeError> {
+        let (role, base) = (plan.context.role, &plan.base);
+        let fails = |a: &Answer| {
+            a.shows(TestResult::Failed, &rules.policy)
+                && a.run().is_some_and(TestExecution::has_failed_test)
+        };
+        let useless = found.own(|r| r.phase == Phase::Control && r.subject == *base);
+        if let Some((request, answer)) = useless.filter(|(_, a)| !fails(a)) {
+            let mut refusal = match (role, answer.is_green()) {
+                (TaskRole::Test, true) => Refusal::new(
+                    reason::TESTS_PASS_ALREADY,
+                    format!(
+                        "All tests pass at {base}, the head of the branch, although nobody has \
+                         written the code yet. Either the behaviour is there already, or the tests \
+                         do not show that it is missing.\n"
+                    ),
+                ),
+                (TaskRole::Test, false) => Refusal::new(
+                    reason::POLICY_UNSATISFIED,
+                    format!(
+                        "No test has failed at {base}, the head of the branch, but the run did not \
+                         come to a proper end. So it shows nothing.\n"
+                    ),
+                ),
+                (_, green) => Refusal::new(
+                    reason::TESTS_DO_NOT_APPLY,
+                    format!(
+                        "The tests of the job do not show any more that anything is missing: \
+                         without the code, at {base}, which is the head of the branch by now, {}. \
+                         That is not the fault of the code.\n",
+                        match green {
+                            true => "they pass",
+                            false => "their run does not come to a proper end",
+                        }
+                    ),
+                ),
+            };
+            self.tell_run(rules, &mut refusal, request, answer).await?;
+            return Ok(Halt::Reject(refusal));
+        }
+
+        let off = self.off(rules, plan, found);
+        let without: Vec<_> = controls
+            .answered
+            .iter()
+            .filter(|(_, a)| !a.shows(TestResult::Passed, &rules.policy))
+            .collect();
+        let ended = |a: &Answer| !a.run().is_some_and(TestExecution::was_cut_short);
+        let failed = |a: &Answer| a.run().map_or(Vec::new(), |run| run.failed_tests.clone());
+        let before: BTreeSet<String> = without.iter().flat_map(|(_, a)| failed(a)).collect();
+        let with_patch: BTreeSet<String> = off.iter().flat_map(|(_, a)| failed(a)).collect();
+        if let Some((request, answer)) = without.first() {
+            if !ended(answer) || with_patch.is_subset(&before) {
+                return self.unusable_tests(rules, request, answer).await;
+            }
+        }
+        let mut refusal = Refusal::new(reason::POLICY_UNSATISFIED, "");
+        for (request, answer) in &off {
+            self.tell_run(rules, &mut refusal, request, answer).await?;
+        }
+        let mut both = with_patch.intersection(&before).peekable();
+        if both.peek().is_some() {
+            refusal.detail.push_str(&format!(
+                "Of these, the following fail without the patch as well, so it is not the patch \
+                 that does it: {}\n",
+                listed(both)
+            ));
         }
         refusal.detail.push_str(&why);
         Ok(Halt::Reject(refusal))
@@ -319,6 +422,10 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         plan: &Plan,
         found: &Gathered<'_>,
     ) -> Result<Option<Halt>, MergeError> {
+        if patch.role.is_for_ticket() {
+            // Nothing is adapted there, and tests that do not compile have failed.
+            return Ok(None);
+        }
         let broken = found.answered.iter().find(|(_, a)| a.was_broken());
         if let Some((request, answer)) = broken {
             let halt = self.broken(rules, patch, plan, found, request, answer);
@@ -767,6 +874,10 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             return Ok(Halt::Defer(why));
         };
         let (own, contract) = (&self.config.realm, &intent.contract);
+        let waits = match intent.role.is_for_ticket() {
+            true => "the job of the ticket is not done",
+            false => "no later change of the contract goes on",
+        };
         let problem = Problem {
             key: answer_key(request, NOT_VOUCHED, answer),
             state: IssueState::Open,
@@ -775,7 +886,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
                     "Commit {} is in the branch of realm {own:?}, but the key that vouched for \
                      its merge has been revoked, and what the tests show does not satisfy the \
                      policy, {:?} work on {contract}. Until it does, the merge is not on record, \
-                     and no later change of the contract goes on. Look first at the {:?} run of \
+                     and {waits}. Look first at the {:?} run of \
                      realm {:?} at {}, log: blob {}. If the reason is gone, close this problem: \
                      the tests are then run again. Otherwise the owner of realm {own:?} can \
                      publish a policy that the merge satisfies, or take the commit out of the \

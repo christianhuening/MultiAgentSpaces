@@ -13,7 +13,8 @@ use mas_vocab::kinds::{
 };
 use mas_vocab::{
     adopt, check_change, in_charge, is_passing, roles, scan_kind, written_by_merge_actor,
-    written_by_owner, Announced, Dependencies, Kind, Merges, TemplateOf, Typed, VocabError,
+    written_by_owner, Announced, Dependencies, Field, Kind, Merges, TemplateOf, Typed, VocabError,
+    EXHAUSTED, JOB_FAILED,
 };
 use serde::Serialize;
 use tracing::debug;
@@ -178,19 +179,19 @@ pub(crate) enum Duty<'a> {
 /// obligations, so that an obligation seen here is there for good, and everything is read
 /// before the steps that build on it.
 pub(crate) struct World {
-    space: String,
+    pub space: String,
     /// Revision of the first scan; nothing that happens later is missed by watching from
     /// here.
     pub rev: u64,
     /// Under the newest trust policy there was.
-    verifier: Verifier,
+    pub verifier: Verifier,
     /// As their owners declared them.
     pub realms: Vec<Typed<Realm>>,
     /// Those that count, in the order they were proposed.
     pub changes: Vec<Typed<Change>>,
     pub merges: Merges,
     /// Id of the last merge record seen, valid or not.
-    last_merge: u64,
+    pub last_merge: u64,
     /// By the merge actors of the realms they are about, whatever has become of their keys.
     /// Only read if there are merge records that do not count.
     intents: Vec<Typed<MergeIntent>>,
@@ -206,13 +207,13 @@ pub(crate) struct World {
     /// Whoever wrote them. Includes dead-lettered ones.
     pub tasks: Vec<Typed<Task>>,
     /// Id of the last task seen, readable or not.
-    last_task: u64,
+    pub last_task: u64,
     /// Undecided, whoever wrote them. Includes dead-lettered ones until the merge actor has
     /// turned them down or merged them after all. They cannot be taken, so they stay in the
     /// space after that.
     pub patches: Vec<Typed<Patch>>,
     /// Id of the last patch seen, readable or not.
-    last_patch: u64,
+    pub last_patch: u64,
     /// Open ones.
     pub questions: Vec<Typed<Question>>,
     /// Open ones, about any contract.
@@ -247,7 +248,7 @@ impl<S: Space + ?Sized> Scanner<'_, S> {
     }
 
     /// The highest id among these tuples and the unreadable ones of their kind.
-    fn last<T: Kind>(&self, items: &[Typed<T>]) -> u64 {
+    pub fn last<T: Kind>(&self, items: &[Typed<T>]) -> u64 {
         let malformed = self.malformed.iter().filter(|m| m.tuple.kind == T::KIND);
         let ids = items.iter().map(Typed::id).chain(malformed.map(Stored::id));
         ids.max().unwrap_or(0)
@@ -269,23 +270,60 @@ fn is_for(obligation: &Obligation, change: &Change) -> bool {
 /// Slug of the problem that nobody uses a contract, up to the version.
 pub const NO_CONSUMER: &str = "no-consumer/";
 
+/// Whether a problem is that work on a ticket got stuck: a job has failed, or the rounds of a task
+/// with a ticket role are used up.
+fn is_about_a_ticket(problem: &Typed<Problem>) -> bool {
+    let role = |task: &str| {
+        let role = task.split('/').nth(1)?;
+        <TaskRole as Field>::from_value(&role.into()).ok()
+    };
+    problem.slug().is_some_and(|slug| {
+        let exhausted = slug.strip_prefix(EXHAUSTED).and_then(role);
+        exhausted.is_some_and(TaskRole::is_for_ticket)
+            || problem.envelope.role == roles::FLOW && slug.starts_with(JOB_FAILED)
+    })
+}
+
 /// Whether the removal for a change has to wait for an open problem. That the rules found no
-/// consumer of another contract says nothing about this one, and that a runner is in trouble
-/// nothing about any.
+/// consumer of another contract says nothing about this one, and that a runner is in trouble or
+/// that a ticket is stuck nothing about any.
 fn concerns(problem: &Typed<Problem>, change: &Change) -> bool {
     let elsewhere = problem.envelope.role == roles::FLOW
         && problem.key.split_once('/').is_some_and(|(contract, slug)| {
             contract != change.contract && slug.starts_with(NO_CONSUMER)
         });
-    !elsewhere && !is_passing(problem)
+    !elsewhere && !is_passing(problem) && !is_about_a_ticket(problem)
 }
 
 /// Matches tuples created after the one with this id.
-fn after(id: u64) -> Constraint {
+pub(crate) fn after(id: u64) -> Constraint {
     Constraint::Range(Range {
         min: Some(i64::try_from(id).unwrap_or(i64::MAX).saturating_add(1)),
         max: None,
     })
+}
+
+/// The last tuple of its kind written after revision `since` that `counts`.
+pub(crate) async fn last_out<T: Kind>(
+    space: &(impl Space + ?Sized),
+    template: &Template,
+    mut since: u64,
+    counts: impl Fn(&Typed<T>) -> bool,
+) -> Result<Option<Typed<T>>, VocabError> {
+    let mut last = None;
+    loop {
+        let batch = space
+            .events(template, since, EVENTS, Duration::ZERO)
+            .await?;
+        if batch.events.is_empty() {
+            return Ok(last);
+        }
+        since = batch.next_rev;
+        let outs = batch.events.into_iter();
+        let outs = outs.filter(|event| event.kind == EventKind::Out);
+        let outs = outs.filter_map(|event| Typed::try_from(event.tuple).ok());
+        last = outs.filter(|t| counts(t)).last().or(last);
+    }
 }
 
 impl World {
@@ -509,7 +547,7 @@ impl World {
     fn removed_at(&self, change: &Change) -> Option<u64> {
         let role = TaskRole::Contract;
         let stands = self.provider_merge(change, role)?;
-        let mut before = self.merged_before(&change.realm, role, change);
+        let mut before = self.merged_before(&change.realm, role, &change.contract, &change.to);
         let earlier = before.find(|m| m.candidate == stands.candidate);
         Some(earlier.map_or(stands.envelope.rev, |m| {
             m.envelope.rev.min(stands.envelope.rev)
@@ -604,25 +642,10 @@ impl World {
         space: &(impl Space + ?Sized),
         template: &Template,
         realm: &str,
-        mut since: u64,
+        since: u64,
     ) -> Result<Option<Typed<T>>, VocabError> {
-        let mut last = None;
-        loop {
-            let batch = space
-                .events(template, since, EVENTS, Duration::ZERO)
-                .await?;
-            if batch.events.is_empty() {
-                return Ok(last);
-            }
-            since = batch.next_rev;
-            for event in batch.events {
-                if event.kind == EventKind::Out
-                    && in_charge(&self.verifier, &event.tuple.envelope, realm)
-                {
-                    last = Typed::try_from(event.tuple).ok().or(last);
-                }
-            }
-        }
+        let counts = |t: &Typed<T>| in_charge(&self.verifier, &t.envelope, realm);
+        last_out(space, template, since, counts).await
     }
 
     /// Whether a change comes before another version of the contract.
@@ -922,20 +945,20 @@ impl World {
         &'a self,
         realm: &'a str,
         role: TaskRole,
-        change: &'a Change,
+        contract: &'a str,
+        target: &'a str,
     ) -> impl Iterator<Item = &'a Typed<MergeRecord>> {
         let before = self.verifier.without_revocations();
         let records = self.merges.rejected.iter().map(|(m, _)| m);
         records.filter(move |m| {
-            (m.realm.as_str(), m.role, &m.contract, &m.target)
-                == (realm, role, &change.contract, &change.to)
+            (&*m.realm, m.role, &*m.contract, &*m.target) == (realm, role, contract, target)
                 && m.verify(&before).is_ok()
         })
     }
 
     /// Whether the realm once had adapted to a change by a merge that counts no more.
     pub fn had_adapted(&self, realm: &str, change: &Change) -> bool {
-        let mut merged = self.merged_before(realm, TaskRole::Adapt, change);
+        let mut merged = self.merged_before(realm, TaskRole::Adapt, &change.contract, &change.to);
         merged.next().is_some()
     }
 
@@ -943,9 +966,9 @@ impl World {
     /// has yet to see what is in the branch. If the merge is, it records it again under its
     /// new key. If not, it withdraws the merge intent, and the work is to be done again. A
     /// record without an intent was not written by the merge actor but with its stolen key.
-    pub fn is_in_doubt(&self, realm: &str, role: TaskRole, change: &Change) -> bool {
-        let recorded = self.merged(realm, role, &change.contract, &change.to);
-        let mut merged = self.merged_before(realm, role, change);
+    pub fn is_in_doubt(&self, realm: &str, role: TaskRole, contract: &str, target: &str) -> bool {
+        let recorded = self.merged(realm, role, contract, target);
+        let mut merged = self.merged_before(realm, role, contract, target);
         recorded.is_none()
             && merged.any(|m| {
                 let mut intents = self.intents.iter();
@@ -976,7 +999,7 @@ impl World {
         let judged = self.patches.iter().any(|p| {
             (p.realm.as_str(), p.role, &p.contract, &p.target) == (realm, role, contract, target)
         });
-        if waiting || judged || self.is_in_doubt(realm, role, change) {
+        if waiting || judged || self.is_in_doubt(realm, role, contract, target) {
             return Ok(None);
         }
         let tasks = Task::template_in(&self.space)

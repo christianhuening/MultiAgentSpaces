@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use mas_trust::Digest;
 
-use crate::ident::RepoDir;
+use crate::ident::{RelPath, RepoDir};
 use crate::links::{join, Node, Nodes, Place, MAX_LINKS};
 use crate::tree::{
     io_error, is_ignored, list, make_dirs, prepare_empty_dir, write_new, TreeError, MAX_PATH_BYTES,
@@ -116,6 +116,27 @@ impl TestFiles {
             Framework::PythonUnittest => true,
             Framework::GoTest => name.ends_with("_test.go") || is_testdata(dirs),
         }
+    }
+
+    /// Whether a patch that touches `path`, relative to the repository, touches a test. What
+    /// tree digests ignore is none: the evidence would not show it, and nobody would see it.
+    pub fn is_test(&self, path: &str) -> bool {
+        let below = match self.dir.below_root() {
+            None => Some(path),
+            Some(dir) => path.strip_prefix(dir).and_then(|p| p.strip_prefix('/')),
+        };
+        RelPath::new(path).is_ok() && below.is_some_and(|p| self.takes(p))
+    }
+
+    /// Those of a policy's `forbid_paths` that are not in [`Self::globs`]. They bind a patch that
+    /// writes tests, too; the others only say that no other patch may touch these.
+    ///
+    /// Patterns are compared as they are written: what matches the same files and is written in
+    /// another way is the owner's own rule.
+    pub fn other_globs(&self, forbid_paths: &[String]) -> Vec<String> {
+        let own = self.globs();
+        let others = forbid_paths.iter().filter(|glob| !own.contains(glob));
+        others.cloned().collect()
     }
 
     /// Whether the link at `path` stands for test files. The go command does not look for tests where
@@ -687,6 +708,55 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Who writes tests for a ticket may touch tests only, and who writes the code no test.
+    #[test]
+    fn a_path_is_a_test_or_not() {
+        for (tests, path, is_test) in [
+            (python("tests").unwrap(), "tests/test_a.py", true),
+            (python("tests").unwrap(), "tests/data/a.json", true),
+            (python("tests").unwrap(), "tests", false),
+            (python("tests").unwrap(), "tests2/test_a.py", false),
+            (python("tests").unwrap(), "app/tests/test_a.py", false),
+            // Not in the digest of the tests, so nobody would know.
+            (python("tests").unwrap(), "tests/__pycache__/a.pyc", false),
+            (go("."), "a/x_test.go", true),
+            (go("."), "a/testdata/x", true),
+            (go("."), "a/x.go", false),
+            (go("op"), "op/x_test.go", true),
+            (go("op"), "x_test.go", false),
+            (go("op"), "opx_test.go", false),
+            // What git does not give, but somebody may claim.
+            (python("tests").unwrap(), "tests/../app/main.py", false),
+            (python("tests").unwrap(), "/tests/test_a.py", false),
+            (go("."), "../x_test.go", false),
+            (go("."), "", false),
+        ] {
+            assert_eq!(tests.is_test(path), is_test, "{path:?} {tests:?}");
+        }
+    }
+
+    #[test]
+    fn what_else_a_policy_forbids_binds_authors_of_tests() {
+        let tests = go("op");
+        let mut forbid = tests.globs();
+        assert_eq!(tests.other_globs(&forbid), Vec::<String>::new());
+        // These hold for test files, too.
+        forbid.insert(1, ".github/**".into());
+        forbid.push("op/golden_test.go".into());
+        let others = tests.other_globs(&forbid);
+        assert_eq!(others, [".github/**", "op/golden_test.go"]);
+        let refused = |path: &str| {
+            let policy = forbidding(others.clone());
+            !mas_trust::forbidden_paths(&policy, &[path])
+                .unwrap()
+                .is_empty()
+        };
+        assert!(!refused("op/x_test.go"));
+        assert!(refused("op/golden_test.go"));
+        // Another realm's tests are not its own.
+        assert_eq!(go(".").other_globs(&forbid), forbid);
     }
 
     fn forbidding(forbid_paths: Vec<String>) -> mas_trust::Policy {

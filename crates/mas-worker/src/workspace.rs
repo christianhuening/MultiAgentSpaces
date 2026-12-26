@@ -119,6 +119,11 @@ pub(crate) struct Contents {
 }
 
 impl Contents {
+    /// Whether there is a file, a directory or a link at this path.
+    pub(crate) fn has(&self, path: &str) -> bool {
+        self.paths.contains(path)
+    }
+
     /// The part of a path that does not exist here: without the directories that do, and
     /// `None` if all of it does.
     pub(crate) fn new_part<'a>(&self, path: &'a str) -> Option<&'a str> {

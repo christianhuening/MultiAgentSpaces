@@ -641,7 +641,8 @@ pub enum OnOff {
     Off,
 }
 
-/// Role of the work a patch does within a contract change.
+/// What kind of work a task asks for: a step of a contract change, or, for the ticket roles,
+/// work on a job of a ticket (section 14).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum TaskRole {
@@ -651,6 +652,40 @@ pub enum TaskRole {
     Adapt,
     /// Provider removes the old shape.
     Contract,
+    /// Write tests that fail, as what they ask for is not there yet.
+    Test,
+    /// Make these tests pass.
+    Code,
+    /// Find something out. There is no patch, so no policy is asked about it.
+    Answer,
+}
+
+impl TaskRole {
+    /// All of them.
+    pub const ALL: [TaskRole; 6] = [
+        TaskRole::Expand,
+        TaskRole::Adapt,
+        TaskRole::Contract,
+        TaskRole::Test,
+        TaskRole::Code,
+        TaskRole::Answer,
+    ];
+
+    /// Whether the work belongs to a ticket and not to a contract change. In its lineage the
+    /// ticket then stands for the contract and the job for the target, and it has neither an
+    /// obligation nor a provider to run against.
+    pub fn is_for_ticket(self) -> bool {
+        match self {
+            TaskRole::Test | TaskRole::Code | TaskRole::Answer => true,
+            TaskRole::Expand | TaskRole::Adapt | TaskRole::Contract => false,
+        }
+    }
+
+    /// Whether the tests that a patch of this role is judged by come with it. Those of a
+    /// contract change were there before the patch.
+    pub(crate) fn brings_tests(self) -> bool {
+        matches!(self, TaskRole::Test | TaskRole::Code)
+    }
 }
 
 /// The runner's signed account of one test execution (section 4.3).
@@ -696,6 +731,9 @@ pub struct TestExecution {
 }
 
 impl TestExecution {
+    /// Begins the ids of pseudo-tests: what a runner has to say about a run beside the results
+    /// of the tests.
+    pub const PSEUDO: &'static str = "mas-runner:";
     /// The failed pseudo-test in [`Self::failed_tests`] that stands for a run killed at the
     /// runner's time limit.
     pub const TIMED_OUT: &'static str = "mas-runner:timeout";
@@ -721,6 +759,13 @@ impl TestExecution {
     /// says nothing about the change, and running the tests again does not help.
     pub fn was_broken(&self) -> bool {
         self.failed_tests.iter().any(|t| t == Self::BROKEN)
+    }
+
+    /// Whether a test has failed, and not only a pseudo-test. A run without that says nothing
+    /// about what the tests ask for.
+    pub fn has_failed_test(&self) -> bool {
+        let is_test = |t: &String| !t.starts_with(Self::PSEUDO);
+        self.failed_tests.iter().any(is_test)
     }
 
     /// Whether a run ended before its tests did. That may be the fault of the code tested, or
@@ -793,8 +838,9 @@ pub struct KitRef {
 pub struct TestsRef {
     /// Digest of the test tree.
     pub tree_digest: Digest,
-    /// Commit the tests of a `pre-existing` kit were taken from: the base commit or, in
-    /// `provider-verify`, the consumer's merged commit, i.e. the subject itself. Mandatory
+    /// Commit the tests of a `pre-existing` kit were taken from: the base commit; in
+    /// `provider-verify` the consumer's merged commit, i.e. the subject itself; and in
+    /// `control` and `green` runs for a ticket the candidate, which has the new tests. Mandatory
     /// for this class and not allowed for the others, whose tests come from a published
     /// archive that `tree_digest` identifies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -823,7 +869,8 @@ pub struct FixtureRun {
     pub old_path: OnOff,
 }
 
-/// Contract and target version.
+/// Contract and target version. For work on a ticket, `contract` is the id of the ticket and
+/// `target` the job.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Lineage {
@@ -1007,7 +1054,7 @@ pub struct MergeRecord {
     pub observed_ref: String,
     /// What kind of work was merged.
     pub role: TaskRole,
-    /// Contract and version the work was for.
+    /// Contract and version the work was for, or ticket and job.
     pub lineage: Lineage,
 }
 

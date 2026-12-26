@@ -5,9 +5,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use mas_core::Timestamp;
+use mas_trust::TaskRole;
 use mas_vocab::{
-    tree_digest, Advance, BranchName, CommitId, Framework, Git, GitError, RelPath, RepoDir,
-    RepoUrl, TestFiles,
+    tree_digest, Advance, BranchName, Candidate, CommitId, Framework, Git, GitError, RelPath,
+    RepoDir, RepoUrl, TestFiles, TicketWork,
 };
 use tempfile::TempDir;
 
@@ -103,6 +104,29 @@ impl Repo {
         Git.clone_at(&self.url, &self.base, &ws).await.unwrap();
         edit(&ws);
         Git.diff_workspace(&ws, &self.base).await.unwrap()
+    }
+
+    /// The diff of an edit made on top of `base`, wherever that commit can be found.
+    async fn diff_on(&self, base: &CommitId, name: &str, files: &[(&str, &[u8])]) -> Vec<u8> {
+        let ws = self.path(name);
+        Git.clone_at(&self.url, base, &ws).await.unwrap();
+        write(&ws, files);
+        Git.diff_workspace(&ws, base).await.unwrap().diff
+    }
+
+    async fn for_ticket(
+        &self,
+        base: &CommitId,
+        diff: &[u8],
+        role: TaskRole,
+    ) -> Result<Candidate, GitError> {
+        let work = TicketWork {
+            ticket: "acme.shop.12+2",
+            job: "3",
+            role,
+        };
+        Git.build_for_ticket(&self.url, "B", base, diff, AT, work)
+            .await
     }
 
     async fn candidate(&self, name: &str, content: &[u8]) -> CommitId {
@@ -243,6 +267,150 @@ async fn candidates_are_reproducible() {
         format!("mas-merge B|mas-merge B|1700000000|1700000000|{}", r.base)
     );
     assert_eq!(git(&bare, &["rev-parse", "main"]), r.base.as_str());
+}
+
+const NEW_TEST: &[(&str, &[u8])] = &[("tests/test_b.py", b"import app.b\n")];
+const NEW_CODE: &[(&str, &[u8])] = &[("app/b.py", b"b = 1\n")];
+
+/// The tests are committed first and the code on top of them, before the branch has either.
+#[tokio::test]
+async fn code_is_built_on_tests_that_are_on_no_branch() {
+    let r = Repo::new().await;
+    let tests = r.diff_on(&r.base, "tests", NEW_TEST).await;
+    let t = r.for_ticket(&r.base, &tests, TaskRole::Test).await.unwrap();
+    assert_eq!(t.touched, ["tests/test_b.py"]);
+    // Nobody can begin with a commit that has not been published.
+    let early = Git.clone_at(&r.url, &t.commit, &r.path("early")).await;
+    assert!(matches!(early, Err(GitError::CommitNotFound(c)) if c == t.commit));
+    let code = r.diff_on(&r.base, "code-on-base", NEW_CODE).await;
+    let early = r.for_ticket(&t.commit, &code, TaskRole::Code).await;
+    assert!(matches!(early, Err(GitError::CommitNotFound(c)) if c == t.commit));
+    Git.publish(&t).await.unwrap();
+
+    // The worker of the code finds the tests in its checkout, and its diff is without them.
+    let code = r.diff_on(&t.commit, "code", NEW_CODE).await;
+    assert!(r.path("code").join("tests/test_b.py").exists());
+    let c = r
+        .for_ticket(&t.commit, &code, TaskRole::Code)
+        .await
+        .unwrap();
+    assert_eq!(c.touched, ["app/b.py"]);
+    Git.publish(&c).await.unwrap();
+    assert_eq!(
+        git(&r.bare(), &["log", "--format=%H", c.commit.as_str()]),
+        format!("{}\n{}\n{}", c.commit, t.commit, r.base)
+    );
+
+    // Whoever builds them again gets the same two, and other roles or jobs give others.
+    let again = r.for_ticket(&r.base, &tests, TaskRole::Test).await.unwrap();
+    assert_eq!(again.commit, t.commit);
+    let again = r
+        .for_ticket(&t.commit, &code, TaskRole::Code)
+        .await
+        .unwrap();
+    assert_eq!(again.commit, c.commit);
+    let other = r.for_ticket(&r.base, &tests, TaskRole::Code).await.unwrap();
+    assert_ne!(other.commit, t.commit);
+
+    // The branch gets both at once.
+    let head = || async { Git.branch_head(&r.url, &r.main).await.unwrap().unwrap() };
+    assert_eq!(head().await, r.base);
+    let moved = Git.advance_branch(&r.url, &r.main, &r.base, &c.commit);
+    assert_eq!(moved.await.unwrap(), Advance::Moved);
+    assert_eq!(head().await, c.commit);
+}
+
+/// Both diffs are built again on what others have merged since.
+#[tokio::test]
+async fn tests_and_code_follow_the_branch_or_say_which_does_not() {
+    let r = Repo::new().await;
+    let tests = r.diff_on(&r.base, "tests", NEW_TEST).await;
+    let t = r.for_ticket(&r.base, &tests, TaskRole::Test).await.unwrap();
+    Git.publish(&t).await.unwrap();
+    let code = r.diff_on(&t.commit, "code", NEW_CODE).await;
+
+    let others = |files: &'static [(&'static str, &'static [u8])]| {
+        let (r, name) = (&r, files[0].0.replace('/', "-"));
+        async move {
+            let diff = r.diff_on(&r.base, &name, files).await;
+            let head = Git.build_candidate(&r.url, "B", &r.base, &diff, AT).await;
+            let head = head.unwrap();
+            Git.publish(&head).await.unwrap();
+            head.commit
+        }
+    };
+    let head = others(&[("app/main.py", b"qty = 2\n")]).await;
+    let new_t = r.for_ticket(&head, &tests, TaskRole::Test).await.unwrap();
+    Git.publish(&new_t).await.unwrap();
+    let new_c = r.for_ticket(&new_t.commit, &code, TaskRole::Code).await;
+    let new_c = new_c.unwrap();
+    Git.publish(&new_c).await.unwrap();
+    let show = |path: &str| {
+        let at = format!("{}:{path}", new_c.commit);
+        git(&r.bare(), &["show", &at])
+    };
+    assert_eq!(show("app/main.py"), "qty = 2");
+    assert_eq!(show("app/b.py"), "b = 1");
+    assert_eq!(show("tests/test_b.py"), "import app.b");
+    assert_ne!((&new_t.commit, &new_c.commit), (&t.commit, &head));
+
+    let head = others(&[("tests/test_b.py", b"pass\n")]).await;
+    let stale = r.for_ticket(&head, &tests, TaskRole::Test).await;
+    assert!(matches!(stale, Err(GitError::DoesNotApply(_))), "{stale:?}");
+    let head = others(&[("app/b.py", b"b = 2\n")]).await;
+    let new_t = r.for_ticket(&head, &tests, TaskRole::Test).await.unwrap();
+    Git.publish(&new_t).await.unwrap();
+    let stale = r.for_ticket(&new_t.commit, &code, TaskRole::Code).await;
+    assert!(matches!(stale, Err(GitError::DoesNotApply(_))), "{stale:?}");
+}
+
+/// Hosts act on what a message says, "fixes #1" for instance, and commits without a ticket have to
+/// stay the ones they have always been.
+#[tokio::test]
+async fn a_message_names_the_ticket_and_nothing_that_somebody_wrote() {
+    let r = Repo::new().await;
+    let diff = r.diff_on(&r.base, "ws", NEW_TEST).await;
+    let message = |c: Candidate| {
+        let bare = r.bare();
+        async move {
+            Git.publish(&c).await.unwrap();
+            git(&bare, &["show", "-s", "--format=%B", c.commit.as_str()])
+        }
+    };
+    let digest = mas_trust::Digest::of_bytes(&diff);
+    let plain = Git.build_candidate(&r.url, "B", &r.base, &diff, AT).await;
+    let plain = message(plain.unwrap()).await;
+    assert_eq!(plain, format!("mas-merge B: {digest}"));
+    for (role, what) in [(TaskRole::Test, "tests"), (TaskRole::Code, "code")] {
+        let c = r.for_ticket(&r.base, &diff, role).await.unwrap();
+        assert_eq!(
+            message(c).await,
+            format!("acme.shop.12+2 job 3: {what}\n\nmas-merge B: {digest}")
+        );
+    }
+    let good = TicketWork {
+        ticket: "t",
+        job: "1",
+        role: TaskRole::Code,
+    };
+    for work in [
+        TicketWork {
+            ticket: "t\n\nfixes #1",
+            ..good
+        },
+        TicketWork { job: "", ..good },
+        TicketWork {
+            role: TaskRole::Answer,
+            ..good
+        },
+        TicketWork {
+            role: TaskRole::Adapt,
+            ..good
+        },
+    ] {
+        let built = Git.build_for_ticket(&r.url, "B", &r.base, &diff, AT, work);
+        assert!(matches!(built.await, Err(GitError::Invalid(_))), "{work:?}");
+    }
 }
 
 /// A manual clock often starts at 0, and git reads small numbers as something else than

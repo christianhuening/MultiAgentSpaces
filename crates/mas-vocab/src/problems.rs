@@ -3,7 +3,7 @@
 
 use mas_trust::Verifier;
 
-use crate::kinds::{IssueState, Problem, Task};
+use crate::kinds::{IssueState, Job, Problem, Task};
 use crate::{roles, written_by_merge_actor, CommitId, Typed};
 
 /// Begins the slug of a problem that a realm has nothing to adapt; the key of the task follows.
@@ -17,6 +17,9 @@ pub const RUNNER_CANNOT_RUN: &str = "runner-cannot-run:";
 /// Begins the slug of a problem that the rounds of a task are used up; the key of the task
 /// follows.
 pub const EXHAUSTED: &str = "exhausted:";
+/// Begins the slug of a problem that a job of a ticket has failed; the number of the job follows,
+/// and the id of its tuple.
+pub const JOB_FAILED: &str = "failed:";
 
 impl Problem {
     /// Key of the problem that there is nothing to adapt, see [`NothingToAdapt`].
@@ -44,6 +47,16 @@ impl Problem {
     pub fn tests_use_what_is_gone(contract: &str, realm: &str, target: &str) -> String {
         let slug = format!("{TESTS_USE_WHAT_IS_GONE}{realm}/{target}");
         Problem::key_for(contract, &slug)
+    }
+
+    /// Key of the problem that a job has failed: `<ticket>/failed:<job>#<id of the tuple>`. The
+    /// tuple is the one in state `failed`, so a job that fails again has another problem, and
+    /// that somebody closed the first says nothing about the second.
+    pub fn job_failed(job: &Typed<Job>) -> String {
+        Problem::key_for(
+            &job.ticket,
+            &format!("{JOB_FAILED}{}#{}", job.job, job.id()),
+        )
     }
 
     /// The part of the key after the contract. `None` if it does not name one.

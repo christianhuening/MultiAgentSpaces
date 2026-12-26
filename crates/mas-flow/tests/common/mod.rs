@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use mas_core::{Claimed, OutOpts, OutResult, Space, Step};
+use mas_core::{Claimed, OutOpts, OutResult, Principal, Space, Step};
 use mas_demo::{names, repo_fixtures_dir, DemoOptions, DemoWorld, CONTRACT};
 use mas_flow::{FlowConfig, Rules, Tick};
 use mas_kernel::{Handle, Kernel, Location, ManualClock};
@@ -13,13 +13,15 @@ use mas_trust::{
 };
 use mas_vocab::kinds::*;
 use mas_vocab::{
-    out_kind, scan_kind, task_key, transition, CommitId, Kind, StepExt, Typed, DEFAULT_SPACE,
-    FIRST_ROUND,
+    out_kind, roles, scan_kind, task_key, transition, CommitId, Kind, StepExt, Typed,
+    DEFAULT_SPACE, FIRST_ROUND,
 };
 use tempfile::TempDir;
 
 pub const NOW: Duration = Duration::ZERO;
 pub const STALL: Duration = Duration::from_secs(600);
+/// Principal that tickets come from.
+pub const BRIDGE: &str = "bridge";
 
 pub struct Setup {
     pub dir: TempDir,
@@ -43,8 +45,12 @@ impl Setup {
         let world = DemoWorld::create(&repo_fixtures_dir(), dir.path(), options)
             .await
             .unwrap();
-        let config = world.kernel_config();
+        let mut config = world.kernel_config();
         assert!(!config.open_mode);
+        if config.principals.iter().all(|p| p.name != BRIDGE) {
+            let bridge = Principal::new(BRIDGE, roles::BRIDGE);
+            config.principals.push(bridge);
+        }
         let clock = Arc::new(ManualClock::new(1_800_000_000_000));
         let kernel = Kernel::open_with_clock(&Location::Memory, config, clock.clone()).unwrap();
         world.seed(|p| kernel.handle(p)).await.unwrap();
@@ -102,7 +108,9 @@ impl Setup {
     }
 
     pub async fn all<T: Kind>(&self) -> Vec<Typed<T>> {
-        let found = scan_kind(&self.flow(), &T::template(), 100).await.unwrap();
+        let found = scan_kind(&self.flow(), &T::template(), usize::MAX)
+            .await
+            .unwrap();
         assert!(found.malformed.is_empty());
         found.items
     }

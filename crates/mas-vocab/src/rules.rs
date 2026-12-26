@@ -17,11 +17,13 @@ pub mod roles {
     pub const MERGE_ACTOR: &str = "merge-actor";
     /// The deterministic flow rules.
     pub const FLOW: &str = "flow";
+    /// The bridge to where tickets come from.
+    pub const BRIDGE: &str = "bridge";
     /// All of them.
-    pub const ALL: [&str; 6] = [ADMIN, OWNER, AGENT, RUNNER, MERGE_ACTOR, FLOW];
+    pub const ALL: [&str; 7] = [ADMIN, OWNER, AGENT, RUNNER, MERGE_ACTOR, FLOW, BRIDGE];
 }
 
-/// Who may do what in `space`: the "Written by" columns of section 5 and the loops of
+/// Who may do what in `space`: the "Written by" columns of sections 5 and 14.3 and the loops of
 /// sections 6 and 11.5 to 11.7.
 ///
 /// Every role may read everything and raise questions and problems. The kernel knows
@@ -40,6 +42,10 @@ pub mod roles {
 ///   behaviour, and `proven` counts only together with a valid merge record of the realm. A
 ///   dependency goes by the space's history, see [`crate::Dependencies`]: that somebody else
 ///   took it withdraws nothing.
+/// - Nor are those about tickets. [`crate::ticket_counts`], [`crate::job_counts`],
+///   [`crate::follow_up_counts`], [`crate::answered_task`] and [`crate::tests_in_force`] say
+///   which count. Nobody claims any of them: whoever acts on one replaces or takes it in the
+///   step that does so.
 /// - A tuple that is taken by somebody whose business it is not is gone all the same. The
 ///   flow rules put obligations and tasks back that disappeared like that. An open problem
 ///   holds up a removal only as long as no owner or merge actor takes it; what the tests of a
@@ -94,6 +100,13 @@ pub fn standard_rules(space: &str) -> Vec<Rule> {
         (MERGE_ACTOR, &[Take], &["verify-request"]),
         (FLOW, &[Out, Take], &["obligation", "task"]),
         (FLOW, &[Out], &["verify-request"]),
+        // Tickets. Each of the three brings their state further.
+        (BRIDGE, &[Out, Take], &["ticket", "follow-up"]),
+        (OWNER, &[Out, Take], &["ticket"]),
+        (FLOW, &[Out, Take], &["ticket", "job", "follow-up"]),
+        (AGENT, &[Out], &["report"]),
+        (FLOW, &[Take], &["report"]),
+        (MERGE_ACTOR, &[Out], &["tests"]),
     ];
 
     let mut rules = Vec::new();
@@ -125,7 +138,7 @@ mod tests {
         &'static [&'static str],
     );
 
-    /// Per kind: who may out, take and claim it. Mirrors sections 5 and 11.2.
+    /// Per kind: who may out, take and claim it. Mirrors sections 5, 11.2 and 14.3.
     #[test]
     fn every_kind_has_exactly_the_intended_writers() {
         use roles::*;
@@ -163,6 +176,16 @@ mod tests {
             ("supersede", &[OWNER], &[], &[]),
             ("capacity", &[AGENT], &[AGENT], &[]),
             ("usage", &[AGENT], &[], &[]),
+            (
+                "ticket",
+                &[OWNER, FLOW, BRIDGE],
+                &[OWNER, FLOW, BRIDGE],
+                &[],
+            ),
+            ("job", &[FLOW], &[FLOW], &[]),
+            ("report", &[AGENT], &[FLOW], &[]),
+            ("tests", &[MERGE_ACTOR], &[], &[]),
+            ("follow-up", &[FLOW, BRIDGE], &[FLOW, BRIDGE], &[]),
         ];
         assert_eq!(want.iter().map(|w| w.0).collect::<Vec<_>>(), kinds::ALL);
 

@@ -1,4 +1,4 @@
-//! What the actors of MultiAgentSpaces share (`docs/ARCHITECTURE.md` sections 5 and 11):
+//! What the actors of MultiAgentSpaces share (`docs/ARCHITECTURE.md` sections 5, 11 and 14):
 //! typed tuple kinds, identifiers, the standard permission table, the blob store, tree
 //! digests and kit archives, and git helpers.
 //!
@@ -12,7 +12,9 @@
 //! - [`standard_rules`] is the default permission table. It keeps order among roles;
 //!   [`check_change`], [`Dependencies`], [`Announced`], [`Merges`], [`in_charge`],
 //!   [`written_by_owner`] and [`written_by_merge_actor`] say which of the tuples it lets
-//!   through count.
+//!   through count. For tickets, [`ticket_counts`], [`job_counts`], [`follow_up_counts`],
+//!   [`answered_task`] and [`tests_in_force`] do.
+//! - [`GithubIssue`], [`split_run`] and [`with_run`] make the ids of tickets and take them apart.
 //! - [`NothingToAdapt`], [`TestsUseWhatIsGone`], [`holds_back`] and [`is_passing`] are what
 //!   several actors have to agree on about problems; [`Returned`] says what was given back.
 //! - [`BlobStore`] holds what is too large for a tuple.
@@ -48,21 +50,25 @@ mod problems;
 mod rules;
 mod test_files;
 mod text;
+mod ticket_id;
 mod tree;
 
 pub use authority::{
-    adopt, check_change, decided_at, in_charge, realm_by_owner, verifier_from,
+    adopt, answered_task, check_change, consumed_tasks, decided_at, follow_up_counts, in_charge,
+    job_counts, realm_by_owner, tests_in_force, ticket_counts, verifier_from,
     written_by_merge_actor, written_by_owner, Announced, Dependencies, Merges,
 };
 pub use blob::{BlobError, BlobStore, FsBlobStore, MemBlobStore};
 pub use field::{Field, FieldArg, FieldReader};
 pub use git::{
-    Advance, Candidate, Git, GitError, TestBehindLink, WorkspaceDiff, CANDIDATE_REF_PREFIX,
+    Advance, Candidate, Git, GitError, TestBehindLink, TicketWork, WorkspaceDiff,
+    CANDIDATE_REF_PREFIX,
 };
 pub use given_back::{GivenBack, Returned};
 pub use ident::{
-    check_name, obligation_key, task_key, BranchName, BuildTag, CommitId, IdentError, KitSelector,
-    PackagePattern, RelPath, RepoDir, RepoUrl, FIRST_ROUND, NONE, OLD_PATH_OFF_TAG, PRE_EXISTING,
+    check_name, job_key, job_number, obligation_key, task_key, BranchName, BuildTag, CommitId,
+    IdentError, KitSelector, PackagePattern, RelPath, RepoDir, RepoUrl, FIRST_ROUND, NONE,
+    OLD_PATH_OFF_TAG, PRE_EXISTING,
 };
 pub use kind::{
     out_kind, out_kind_with, rd_kind, scan_kind, scan_pages, transition, Kind, Malformed,
@@ -70,10 +76,11 @@ pub use kind::{
 };
 pub use links::{copy_checkout, Missing, MissingLink};
 pub use problems::{
-    holds_back, is_passing, NothingToAdapt, TestsUseWhatIsGone, EXHAUSTED, NOTHING_TO_ADAPT,
-    RUNNER_CANNOT_RUN, TESTS_USE_WHAT_IS_GONE,
+    holds_back, is_passing, NothingToAdapt, TestsUseWhatIsGone, EXHAUSTED, JOB_FAILED,
+    NOTHING_TO_ADAPT, RUNNER_CANNOT_RUN, TESTS_USE_WHAT_IS_GONE,
 };
 pub use rules::{roles, standard_rules};
 pub use test_files::{Framework, KitFiles, TestFiles};
 pub use text::{block, one_line};
+pub use ticket_id::{split_run, with_run, GithubIssue};
 pub use tree::{pack_dir, tree_digest, unpack_archive, TreeError};

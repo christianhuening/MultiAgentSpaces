@@ -24,7 +24,8 @@ pub struct MergeConfig {
     /// [`MergeConfig::poll`].
     pub evidence_timeout: Duration,
     /// While waiting for evidence: how often to see whether the branch is still where the patch
-    /// begins. If it is not, the patch is turned down at once, for no evidence can help it.
+    /// begins. If it is not, the patch is turned down at once, for no evidence can help it. One
+    /// for a ticket is given back instead, and judged on what the branch is then.
     pub head_every: Duration,
     /// Limit on each git operation.
     pub git_timeout: Duration,
@@ -39,7 +40,8 @@ pub struct MergeConfig {
     /// rejected for what they are. The last rejection exhausts the work instead of reopening
     /// it. A patch turned down for something its author could not help, such as a branch that
     /// has moved on, or because its author had no business offering it, opens the same round
-    /// again, within reason.
+    /// again, within reason. Nothing follows if the work itself has to begin anew, as with code
+    /// for a ticket whose tests do not apply any more: that is for the flow rules to arrange.
     pub max_rounds: u32,
     /// People are told of a run that this actor waits for if runners have given it back for so
     /// long and
@@ -108,6 +110,11 @@ pub enum Outcome {
         /// The candidate commit.
         candidate: CommitId,
     },
+    /// The tests for a job of a ticket are in force. They go to the branch with the code.
+    TestsAccepted {
+        /// The commit with them, which is published but not in the branch.
+        commit: CommitId,
+    },
     /// Turned down for good; a `rejection` says so.
     Rejected {
         /// Code, see [`reason`].
@@ -135,6 +142,9 @@ impl fmt::Display for Outcome {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Outcome::Merged { candidate } => write!(f, "merged as {candidate}"),
+            Outcome::TestsAccepted { commit } => {
+                write!(f, "accepted: the tests, as {commit}, wait for the code")
+            }
             Outcome::Rejected {
                 reason,
                 detail,
@@ -166,7 +176,8 @@ pub enum Next {
     /// That was the last round: a problem is open and the obligation, if any, exhausted.
     Exhausted,
     /// Nothing: offering the patch consumed no task, another patch answers for that task,
-    /// or the obligation is settled or in another round.
+    /// or the obligation is settled or in another round. Or the ticket is over, or its job has to
+    /// begin anew, see [`reason::TESTS_DO_NOT_APPLY`] and [`reason::NOT_IN_POLICY`].
     Nothing,
 }
 
@@ -266,6 +277,8 @@ pub(crate) struct Refusal {
     /// Text of the problem that has to be closed before anybody tries again: that there is
     /// nothing to adapt.
     pub until_closed: Option<String>,
+    /// Whether it costs no round, whatever the reason: the branch has moved on.
+    pub is_free: bool,
 }
 
 impl Refusal {
@@ -277,6 +290,7 @@ impl Refusal {
             at_last: None,
             is_last: false,
             until_closed: None,
+            is_free: false,
         }
     }
 }

@@ -1,0 +1,38 @@
+[package]
+name = "mas-github"
+description = "The bridge between the issues of GitHub and the tickets of a space"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[features]
+# A simulated GitHub, for tests and the demo.
+fake = ["dep:axum", "tokio/net", "tokio/rt"]
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "query", "tokio"], optional = true }
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+mas-core = { path = "../mas-core", version = "0.1.0" }
+mas-trust = { path = "../mas-trust", version = "0.1.0" }
+mas-vocab = { path = "../mas-vocab", version = "0.1.0" }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "sync", "time"] }
+tokio-util = "0.7"
+tracing = "0.1"
+
+[dev-dependencies]
+async-trait = "0.1"
+# With itself, so that its own tests have the simulated GitHub.
+mas-github = { path = ".", features = ["fake"] }
+mas-kernel = { path = "../mas-kernel", version = "0.1.0" }
+tokio = { version = "1", features = ["macros", "net", "rt", "test-util"] }

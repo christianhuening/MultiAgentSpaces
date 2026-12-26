@@ -32,7 +32,7 @@ pub struct IdentError {
 }
 
 impl IdentError {
-    fn new(what: &'static str, value: &str, why: &'static str) -> Self {
+    pub(crate) fn new(what: &'static str, value: &str, why: &'static str) -> Self {
         // Errors end up in logs, so what may be a password in a URL must not be in them.
         let shown = match (value.split_once("://"), value.rfind('@')) {
             (Some((scheme, _)), Some(at)) if at > scheme.len() => {
@@ -356,11 +356,24 @@ pub fn obligation_key(contract: &str, realm: &str) -> String {
     format!("{contract}/{realm}")
 }
 
+/// `<ticket>/<job>`: names a job of a ticket.
+pub fn job_key(ticket: &str, job: &str) -> String {
+    format!("{ticket}/{job}")
+}
+
+/// The number of a job, which stands in fields and keys as a string; `None` if this is no such
+/// string. There is one way to write each number, so equal jobs have equal names.
+pub fn job_number(job: &str) -> Option<u32> {
+    let number = job.parse().ok().filter(|n| *n > 0)?;
+    (u32::to_string(&number) == job).then_some(number)
+}
+
 /// The round of the first attempt at a piece of work. A limit of `n` rounds hence allows
 /// exactly `n` attempts.
 pub const FIRST_ROUND: u32 = 1;
 
-/// `<realm>/<role>/<contract>/<target>/<round>`: names a task.
+/// `<realm>/<role>/<contract>/<target>/<round>`: names a task. One for a ticket has the ticket in
+/// the place of the contract and the job in that of the target.
 pub fn task_key(realm: &str, role: TaskRole, contract: &str, target: &str, round: u32) -> String {
     let role = crate::field::enum_str(&role);
     format!("{realm}/{role}/{contract}/{target}/{round}")
@@ -547,5 +560,29 @@ mod tests {
             task_key("B", TaskRole::Adapt, "inventory", "d1", 2),
             "B/adapt/inventory/d1/2"
         );
+        assert_eq!(
+            task_key("shop", TaskRole::Code, "acme.shop.12+2", "3", 1),
+            "shop/code/acme.shop.12+2/3/1"
+        );
+    }
+
+    #[test]
+    fn a_job_has_one_name() {
+        assert_eq!(job_number("1"), Some(1));
+        assert_eq!(job_number("20"), Some(20));
+        for bad in [
+            "",
+            "0",
+            "01",
+            "+1",
+            "-1",
+            " 1",
+            "1 ",
+            "1.0",
+            "x",
+            "4294967296",
+        ] {
+            assert_eq!(job_number(bad), None, "{bad:?}");
+        }
     }
 }

@@ -1,6 +1,6 @@
-//! A person's realm agent (`docs/ARCHITECTURE.md` section 11.7): claims tasks, lets a
+//! A person's realm agent (`docs/ARCHITECTURE.md` sections 11.7 and 14.5): claims tasks, lets a
 //! [`Harness`](mas_harness::Harness) work on them in a throwaway checkout and offers the
-//! result as a signed `patch`.
+//! result as a signed `patch`, and for tickets with a `report`.
 //!
 //! It only ever fetches from repositories and never talks to a model itself. What it
 //! offers is a claim of authorship; the realm's merge actor decides.
@@ -23,6 +23,12 @@
 //! waits for as long as the merge actor holds the patch, and otherwise for
 //! [`WorkerConfig::patch_wait`]. For the same reason only one worker of a person at a time
 //! works in a realm, so several pay off for people with several realms.
+//!
+//! None of that is so for tasks of the ticket roles (`test`, `code` and `answer`). The merge actor
+//! puts a patch for a ticket on top of whatever the branch has by then, so several workers of a
+//! person can do such tasks in one realm at a time, and none waits for a verdict. Each worker still
+//! does one task after the other. These tasks are only for owners, and only those count that the
+//! flow rules or the realm's merge actor wrote.
 //!
 //! # Layout of a run
 //!
@@ -49,6 +55,20 @@
 //! each of its steps may take [`WorkerConfig::run_timeout`]. The directory holds nothing else: no
 //! keys, no credentials. It is removed when the run ends, however it ends, unless the process is
 //! killed.
+//!
+//! # Work for tickets
+//!
+//! The agent of a `test` or `code` task begins at the commit that the task names as `base_hint`, which
+//! has the tests that code is to be written for and is on no branch, or else at the head of the
+//! branch. There is no provider and no old behaviour, neither in the brief nor for the program that
+//! runs the tests. Agents are told what their role is to do, that whoever writes the tests may change
+//! only test files and whoever writes the code none of them, and how to report.
+//!
+//! The report is the file `MAS_REPORT.json` at the root of the workspace. It is taken out before
+//! the diff is made. Without one, the work is done and the agent's last message is its summary. It is
+//! read as the work of a stranger: something other than a plain file is refused, as is one that is too
+//! large, has members that nobody knows, or exceeds the limits of [`mas_vocab::kinds::Report`]. A
+//! repository that has such a file itself cannot take work for tickets.
 //!
 //! # What agents are told besides the task's brief
 //!
@@ -90,13 +110,18 @@
 //! [`WorkerConfig::test_env`] included, or one of [`WorkerConfig::secrets`]. What the diff's
 //! removed or context lines contain as well does not count, since the repository has it already.
 //! The worker's own key is recognised as raw bytes, in hexadecimal and in base64, all others only
-//! as they are. This catches accidents, not an agent that hides what it gives away.
+//! as they are. This catches accidents, not an agent that hides what it gives away. In summaries and
+//! all other texts of a report, these values are replaced; in those of a report, the secret in any key
+//! file is as well.
 //!
 //! # Failure
 //!
 //! | The run ends with | Task | Also |
 //! |---|---|---|
-//! | patch | consumed in the step that outs `patch` and `usage` | |
+//! | patch | consumed in the step that outs `patch` and `usage`, and `report` if it is for a ticket | |
+//! | for a ticket: an answer, no changes, or a report that the agent is blocked or the tests are wrong | consumed in the step that outs `report` and `usage` | |
+//! | for a ticket: a report that cannot be used, no answer, or changes of files that are not for this role | failed with the reason: **counts as an attempt** | `usage` |
+//! | for a ticket: the repository has a file `MAS_REPORT.json`, so no agent is started | failed with the reason: **counts as an attempt**, as trying again does not help | |
 //! | the agent ran, but there is no patch: it failed, changed nothing, reached the wall-clock limit or added a secret | failed with the reason: **counts as an attempt** | `usage` |
 //! | the agent changed nothing, and the realm's tests show why: without the provider's old behaviour they pass as they are, or the code compiles as it is and only the tests do not, because they use what is gone | released with the reason | `usage`, `problem` |
 //! | failure before the agent's model did anything: no repository, no Go for a realm that needs it, provider out of reach, login expired ([`HarnessEvent::Unavailable`](mas_harness::HarnessEvent::Unavailable)) | released with the reason | |
@@ -128,6 +153,7 @@ mod framework;
 mod go_mod;
 mod job;
 mod secrets;
+mod ticket;
 mod worker;
 mod workspace;
 
@@ -142,11 +168,16 @@ pub use worker::{Outcome, Worker, WorkerError};
 /// Environment for the harness's child in tasks of a role, with which tests run as section
 /// 11.5 describes: where the provider is, relative to the workspace, and whether it shows its
 /// old behaviour. A consumer has to do without that; the provider is its own provider, and
-/// has it until it is removed.
+/// has it until it is removed. Work for a ticket has no provider, for which the runner puts the
+/// repository itself in that place.
 pub fn test_env(role: TaskRole) -> [(&'static str, &'static str); 2] {
     let (provider, old_path) = match role {
         TaskRole::Adapt => ("../fixture", "off"),
-        TaskRole::Expand | TaskRole::Contract => (".", "on"),
+        TaskRole::Expand
+        | TaskRole::Contract
+        | TaskRole::Test
+        | TaskRole::Code
+        | TaskRole::Answer => (".", "on"),
     };
     [("MAS_FIXTURE_DIR", provider), ("MAS_OLD_PATH", old_path)]
 }

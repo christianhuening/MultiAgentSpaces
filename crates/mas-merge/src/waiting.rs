@@ -34,8 +34,9 @@ pub(crate) struct Waiting {
     returned: BTreeMap<String, Returned>,
     /// Whether the space has refused to let a problem go.
     refused: bool,
-    /// The commits that patches amount to, by the id of the patch.
-    pub(crate) candidates: BTreeMap<u64, CommitId>,
+    /// The commits that patches amount to, each with the head of the branch it was built for, by
+    /// the id of the patch.
+    pub(crate) candidates: BTreeMap<u64, (CommitId, CommitId)>,
     /// Whether the space has refused to let a request go.
     pub(crate) may_not_take: bool,
 }

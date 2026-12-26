@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use mas_core::Space;
+use mas_core::{Space, Step, Template};
 use mas_trust::{
     ConsumerRef, EvaluationContext, FixtureRef, FixtureRun, Lineage, OnOff, OracleClass, Phase,
     RequireLine, Role, SubjectSelector, TaskRole, TestResult, Verifier,
@@ -21,12 +21,16 @@ use crate::MergeActor;
 pub(crate) struct Plan {
     pub requests: Vec<VerifyRequest>,
     /// What the line behind each request expects.
-    expects: Vec<TestResult>,
+    pub expects: Vec<TestResult>,
     /// Id of the last dependency on the contract that was looked at, if consumers matter.
     pub last_dependency: Option<u64>,
     pub context: EvaluationContext,
     /// Lines the change adds to the policy.
     pub extra: Vec<RequireLine>,
+    /// Head of the branch that the evidence is about.
+    pub base: CommitId,
+    /// The ticket that it is for, as it must still be when the decision is written.
+    pub ticket: Option<Template>,
 }
 
 impl Plan {
@@ -34,6 +38,14 @@ impl Plan {
     pub fn questions(&self) -> Vec<(&VerifyRequest, TestResult)> {
         let expected = self.expects.iter().copied();
         self.requests.iter().zip(expected).collect()
+    }
+
+    /// Makes a step depend on the ticket being as it was.
+    pub fn rest_on_ticket(&self, step: Step) -> Step {
+        match &self.ticket {
+            Some(ticket) => step.read(ticket.clone()),
+            None => step,
+        }
     }
 
     /// The result a request must have.
@@ -50,10 +62,6 @@ struct Consumer {
     realm: String,
     /// Head of its branch.
     head: CommitId,
-}
-
-fn applies(line: &RequireLine, role: TaskRole) -> bool {
-    line.applies_to.as_ref().map_or(true, |r| r.contains(&role))
 }
 
 /// States in which an obligation can still be proven.
@@ -75,9 +83,26 @@ fn old_path(line: &RequireLine, role: TaskRole) -> Option<OnOff> {
     }
 }
 
+/// Defers if nothing that a runner signs can satisfy the policy.
+pub(crate) fn check_signers(rules: &Rules) -> Result<(), Halt> {
+    let signers = &rules.policy.signers;
+    if signers.threshold > 1 {
+        // A request is consumed by the runner that answers it.
+        return Err(Halt::Defer(format!(
+            "the policy wants {} signers per line, but each request gets one answer",
+            signers.threshold
+        )));
+    }
+    if !signers.roles.contains(&Role::Runner) {
+        let why = "the policy does not accept the signature of a runner";
+        return Err(Halt::Defer(why.into()));
+    }
+    Ok(())
+}
+
 /// A deferral because of a line that no request can answer. Judging a patch by it would turn
 /// down every patch, whatever its author does.
-fn unanswerable(name: &str, why: impl std::fmt::Display) -> Halt {
+pub(crate) fn unanswerable(name: &str, why: impl std::fmt::Display) -> Halt {
     Halt::Defer(format!("{name} cannot be answered: {why}"))
 }
 
@@ -95,9 +120,24 @@ fn unreadable(realm: &str, why: impl std::fmt::Display) -> Halt {
     ))
 }
 
+/// Defers if a line does not take tests of this class.
+pub(crate) fn check_oracle(
+    rules: &Rules,
+    name: &str,
+    line: &RequireLine,
+    oracle: OracleClass,
+) -> Result<(), Halt> {
+    let excluded = &rules.policy.independence.exclude_oracles;
+    if !line.oracle.contains(&oracle) || excluded.contains(&oracle) {
+        let why = format!("the policy does not accept the oracle class {oracle:?} there");
+        return Err(unanswerable(name, why));
+    }
+    Ok(())
+}
+
 /// Every `control` line needs a `green` line (section 4.4): one whose run differs from its
 /// own in nothing but the patch. This compares the runs that will be asked for.
-fn check_pairs(controls: &[Line], greens: &[Line], role: TaskRole) -> Result<(), Halt> {
+pub(crate) fn check_pairs(controls: &[Line], greens: &[Line], role: TaskRole) -> Result<(), Halt> {
     let is_control =
         |l: &&Line| l.line.phase == Phase::Control && l.line.expect == TestResult::Failed;
     let is_green = |l: &&Line| {
@@ -123,12 +163,11 @@ fn check_pairs(controls: &[Line], greens: &[Line], role: TaskRole) -> Result<(),
     Ok(())
 }
 
+/// Requests with what is expected of each.
+pub(crate) type Requests = (Vec<VerifyRequest>, Vec<TestResult>);
+
 /// Adds a request, or raises the runs of the one that asks for the same.
-fn add(
-    (requests, expects): &mut (Vec<VerifyRequest>, Vec<TestResult>),
-    new: VerifyRequest,
-    expect: TestResult,
-) {
+pub(crate) fn add((requests, expects): &mut Requests, new: VerifyRequest, expect: TestResult) {
     let same = requests.iter_mut().find(|r| {
         let runs = r.runs;
         **r == VerifyRequest {
@@ -147,13 +186,17 @@ fn add(
 
 /// A line that applies to the patch, with a name for messages.
 #[derive(Clone)]
-struct Line<'a> {
-    name: String,
-    line: &'a RequireLine,
+pub(crate) struct Line<'a> {
+    pub name: String,
+    pub line: &'a RequireLine,
 }
 
-fn applicable<'a>(what: &str, lines: &'a [RequireLine], role: TaskRole) -> Vec<Line<'a>> {
-    let lines = lines.iter().enumerate().filter(|(_, l)| applies(l, role));
+pub(crate) fn applicable<'a>(
+    what: &str,
+    lines: &'a [RequireLine],
+    role: TaskRole,
+) -> Vec<Line<'a>> {
+    let lines = lines.iter().enumerate().filter(|(_, l)| l.applies(role));
     lines
         .map(|(i, line)| Line {
             name: format!("{what} [{i}] ({:?})", line.phase),
@@ -166,15 +209,19 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
     /// Turns every applicable line of the policy and the change into requests. Defers if
     /// there is a line that evidence cannot satisfy.
     ///
-    /// `landed` says that the branch has the candidate already, so that the obligation may
-    /// be settled.
+    /// The commits are the head of the branch and the candidate on top. `landed` says that the
+    /// branch has the candidate already, so that the obligation may be settled.
     pub(crate) async fn plan(
         &self,
         rules: &Rules,
         patch: &kinds::Patch,
-        candidate: &CommitId,
+        (base, candidate): (&CommitId, &CommitId),
         landed: bool,
     ) -> Result<Plan, Halt> {
+        if patch.role.is_for_ticket() {
+            let commits = (base, candidate);
+            return self.plan_for_ticket(rules, patch, commits, landed).await;
+        }
         let own = &self.config.realm;
         let (contract, target) = (&patch.contract, &patch.target);
         let Some(change) = self.change(&rules.verifier, contract, target).await? else {
@@ -202,18 +249,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
                 ));
             }
         }
-        let signers = &rules.policy.signers;
-        if signers.threshold > 1 {
-            // A request is consumed by the runner that answers it.
-            return Err(Halt::Defer(format!(
-                "the policy wants {} signers per line, but each request gets one answer",
-                signers.threshold
-            )));
-        }
-        if !signers.roles.contains(&Role::Runner) {
-            let why = "the policy does not accept the signature of a runner";
-            return Err(Halt::Defer(why.into()));
-        }
+        check_signers(rules)?;
 
         // The provider commit evidence must be about. The provider's own patches are judged
         // with the candidate as the provider.
@@ -291,7 +327,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             }
             let kit = self.kit(rules, &change, name, line).await?;
             let subject = match line.subject {
-                SubjectSelector::Base => &patch.base,
+                SubjectSelector::Base => base,
                 SubjectSelector::Candidate => candidate,
             };
             // Tests of the realm itself, as of the base.
@@ -300,8 +336,8 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
                 subject: subject.clone(),
                 phase: line.phase,
                 kit,
-                tests_from: patch.base.clone(),
-                base: patch.base.clone(),
+                tests_from: base.clone(),
+                base: base.clone(),
                 fixture: None,
                 contract: contract.clone(),
                 target: target.clone(),
@@ -347,7 +383,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             space_id: self.config.space_id.clone(),
             realm: own.clone(),
             role: patch.role,
-            base: patch.base.to_string(),
+            base: base.to_string(),
             candidate: candidate.to_string(),
             patch_author: patch.author.clone(),
             obligation,
@@ -371,6 +407,8 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             last_dependency,
             context,
             extra,
+            base: base.clone(),
+            ticket: None,
         })
     }
 
@@ -458,11 +496,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
                 (KitSelector::Manifest(digest.clone()), OracleClass::Provider)
             }
         };
-        let excluded = &rules.policy.independence.exclude_oracles;
-        if !line.oracle.contains(&oracle) || excluded.contains(&oracle) {
-            let why = format!("the policy does not accept the oracle class {oracle:?} there");
-            return Err(unanswerable(name, why));
-        }
+        check_oracle(rules, name, line, oracle)?;
         Ok(kit)
     }
 

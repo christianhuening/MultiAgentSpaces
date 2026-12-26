@@ -64,6 +64,8 @@
 //!   `mas-runner:builds-with-its-own-versions`: it passes if everything is in order without
 //!   the provider's checkout, with the version that `go.mod` names, fails if it is not, and is left
 //!   out if nobody can tell here. All other runs are as usual.
+//!   Nor is a `control` run for a ticket ever broken: its tests are written before the code, so they
+//!   are run, and those that do not compile have failed.
 //! - A run without the old behaviour in which only tests do not compile, as they use what the
 //!   provider has no longer, also fails `mas-runner:tests-use-what-is-gone`, and its log has the
 //!   compiler's lines. No patch can mend that, as it cannot change tests.
@@ -124,6 +126,11 @@
 //! depend on the subject: `control`, `green` and `regression` share it, and a patch cannot
 //! influence what it is expected to run. (Tests whose ids differ from one listing to the
 //! next, because they contain a temporary path or a random number, fail for that reason.)
+//!
+//! For a ticket the tests of `control` and `green` come from a commit that has the code as well,
+//! as in Python tests can only be named if they can be imported. In Go they are read from
+//! their source, and listed next to the commit before the change. So a module that the code
+//! makes up fails the runs, and does not keep the tests from being listed for ever.
 //!
 //! In `provider-verify` the fixture is the patch being judged. There the tests are listed
 //! next to the commit in the provider's `merge-record` of its expand patch, which is the

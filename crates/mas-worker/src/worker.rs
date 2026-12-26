@@ -8,12 +8,12 @@ use mas_core::{Constraint, MetaKey, OutOpts, Space, SpaceError, Step, Template, 
 use mas_harness::{Caps, Mode};
 use mas_trust::{Digest, Role, TaskRole, Verifier};
 use mas_vocab::kinds::{
-    Capacity, CapacityState, Delegation, IssueState, OpenTo, Patch, Policy, Problem, Task,
-    TrustPolicy,
+    Capacity, CapacityState, Delegation, IssueState, OpenTo, Patch, Policy, Problem, ReportOutcome,
+    Task, TrustPolicy,
 };
 use mas_vocab::{
-    adopt, holds_back, in_charge, scan_kind, scan_pages, written_by_owner, BlobStore, Kind,
-    TemplateOf, Typed, VocabError,
+    adopt, holds_back, in_charge, roles, scan_kind, scan_pages, written_by_merge_actor,
+    written_by_owner, BlobStore, Kind, TemplateOf, Typed, VocabError,
 };
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -96,14 +96,25 @@ pub enum Outcome {
         /// Revision of the commit that consumed the task.
         rev: u64,
     },
-    /// The attempt failed. If the agent worked, the space counted it, and may have given up
-    /// the task; if it could not even start, its model was out of reach or there turned out
-    /// to be nothing to do, the task was released.
+    /// The task, which was for a ticket, was consumed and reported on, without a patch.
+    Reported {
+        /// The task.
+        task: String,
+        /// How the work ended, in the words of the agent.
+        outcome: ReportOutcome,
+        /// Id of the `report` tuple.
+        report: u64,
+        /// Revision of the commit that consumed the task.
+        rev: u64,
+    },
+    /// The attempt failed. If the agent worked, or the repository can take no work for tickets,
+    /// the space counted it, and may have given up the task; if the agent could not even start,
+    /// its model was out of reach or there turned out to be nothing to do, the task was released.
     Failed {
         /// The task.
         task: String,
-        /// What went wrong, as told to the space. If the space did not confirm the patch
-        /// in time, it says that the result is unknown: the patch may be on offer.
+        /// What went wrong, as told to the space. If the space did not confirm the patch or
+        /// the report in time, it says that the result is unknown: it may be there.
         reason: String,
     },
     /// A limit of the account or provider ended the run; the task was released.
@@ -141,6 +152,15 @@ impl fmt::Display for Outcome {
             Outcome::Patched {
                 task, patch, diff, ..
             } => write!(f, "offered patch #{patch} for {task} (diff {diff})"),
+            Outcome::Reported {
+                task,
+                outcome,
+                report,
+                ..
+            } => write!(
+                f,
+                "handed in report #{report} on {task}, without a patch: {outcome}"
+            ),
             Outcome::Failed { task, reason } => write!(f, "no patch for {task}: {reason}"),
             Outcome::LimitHit { task, until } => {
                 write!(f, "hit a usage limit on {task}, {pause} {until}")
@@ -285,7 +305,8 @@ impl Worker {
                 let mut taken = BTreeSet::new();
                 for found in tasks {
                     let task = &found.task;
-                    if taken.contains(&task.realm) {
+                    let has_turns = takes_turns(task);
+                    if has_turns && taken.contains(&task.realm) {
                         continue;
                     }
                     let claim = self.claim(found, cancel).await?;
@@ -296,7 +317,9 @@ impl Worker {
                         }
                         // Two workers of a person that look at the same moment find different
                         // tasks free. If the space cannot tell, work done twice is the worst.
-                        Some(claim) if self.is_second(&claim).await.unwrap_or(false) => {
+                        Some(claim)
+                            if has_turns && self.is_second(&claim).await.unwrap_or(false) =>
+                        {
                             let why = "another worker of the same person is at work in the realm";
                             self.give_back(&claim, why).await;
                             taken.insert(task.realm.clone());
@@ -470,9 +493,7 @@ impl Worker {
             }
             for task in snapshot.items {
                 seen.insert(task.id());
-                let genuine = verifier
-                    .as_ref()
-                    .map_or(true, |v| in_charge(v, &task.envelope, &task.realm));
+                let genuine = verifier.as_ref().map_or(true, |v| counts(v, &task));
                 if !genuine {
                     tracing::debug!(id = task.id(), "ignoring a task written by a stranger");
                 } else if task.envelope.lease.is_none() && !self.is_left_alone(task.id()) {
@@ -481,7 +502,7 @@ impl Worker {
                 }
             }
         }
-        tasks.retain(|found| !busy.contains(&found.task.realm));
+        tasks.retain(|Found { task, .. }| !takes_turns(task) || !busy.contains(&task.realm));
         if !tasks.is_empty() {
             let open = self.open_problems().await?;
             let (person, verifier) = (&self.config.person, verifier.as_ref());
@@ -832,6 +853,24 @@ impl Returned {
             retry_at: Instant::now() + pause,
         }
     }
+}
+
+/// Whether workers of one person do this one at a time in a realm, and wait for the verdict on a
+/// patch before the next. What was begun at an older head of the branch than that of the merge
+/// would have to be done again. Not so with tickets: the merge actor puts their patches on top of
+/// whatever is there by then.
+fn takes_turns(task: &Task) -> bool {
+    !task.role.is_for_ticket()
+}
+
+/// Whether anybody will look at what comes of a task. A report on one for a ticket counts only if
+/// the flow rules or the merge actor have put that task out, an owner's word is not enough.
+fn counts(verifier: &Verifier, task: &Typed<Task>) -> bool {
+    let (envelope, realm) = (&task.envelope, &task.realm);
+    if task.role.is_for_ticket() {
+        return envelope.role == roles::FLOW || written_by_merge_actor(verifier, envelope, realm);
+    }
+    in_charge(verifier, envelope, realm)
 }
 
 /// Saves the person from working for nothing. The merge actor is what enforces delegations.

@@ -1,4 +1,4 @@
-//! One struct per tuple kind (sections 5 and 11.2).
+//! One struct per tuple kind (sections 5, 11.2 and 14.3).
 //!
 //! Names (realms, contracts, versions, persons and other parts of keys) are plain strings
 //! that must be non-empty, at most 200 bytes and free of `/` and control characters; this
@@ -24,12 +24,13 @@ use serde_json::Map;
 use crate::field::{enum_field, Field};
 use crate::ident::check_name;
 use crate::{
-    obligation_key, task_key, BranchName, BuildTag, CommitId, FieldArg, FieldReader, Framework,
-    Kind, KitSelector, PackagePattern, RepoDir, RepoUrl, SignedKind, TemplateOf, VocabError,
+    job_key, job_number, obligation_key, task_key, BranchName, BuildTag, CommitId, FieldArg,
+    FieldReader, Framework, Kind, KitSelector, PackagePattern, RepoDir, RepoUrl, SignedKind,
+    TemplateOf, VocabError,
 };
 
 /// The names of all kinds, in the order of the specification.
-pub const ALL: [&str; 22] = [
+pub const ALL: [&str; 27] = [
     Realm::KIND,
     TrustPolicy::KIND,
     Policy::KIND,
@@ -52,6 +53,11 @@ pub const ALL: [&str; 22] = [
     Supersede::KIND,
     Capacity::KIND,
     Usage::KIND,
+    Ticket::KIND,
+    Job::KIND,
+    Report::KIND,
+    Tests::KIND,
+    FollowUp::KIND,
 ];
 
 // --- machinery -------------------------------------------------------------------------
@@ -423,12 +429,12 @@ pub struct ChangeRequire {
 }
 
 impl ChangeRequire {
-    /// The lines for a role; none for `adapt`.
+    /// The lines for a role; none for `adapt`, nor for tickets, which have no change.
     pub fn lines(&self, role: TaskRole) -> &[RequireLine] {
         match role {
             TaskRole::Expand => &self.expand,
             TaskRole::Contract => &self.contract,
-            TaskRole::Adapt => &[],
+            TaskRole::Adapt | TaskRole::Test | TaskRole::Code | TaskRole::Answer => &[],
         }
     }
 }
@@ -595,14 +601,14 @@ pub struct TaskBrief {
 }
 
 kind! {
-    /// Work for an agent.
+    /// Work for an agent. [`Job::task`] makes one for a ticket.
     Task = "task", dedup |s| Some(s.key());
     names {
         /// Realm to work in.
         realm,
-        /// Contract the work is about.
+        /// Contract the work is about, or the ticket.
         contract,
-        /// Version aimed at.
+        /// Version aimed at, or the job.
         target,
     }
     fields {
@@ -620,7 +626,8 @@ kind! {
         brief: TaskBrief,
     }
     optional {
-        /// Head of the realm's branch when the task was written.
+        /// Head of the realm's branch when the task was written; for role `code` the commit with
+        /// the tests, [`Tests::commit`].
         base_hint: Option<CommitId>,
         /// Provider commit to work against.
         fixture: Option<FixtureRef>,
@@ -1151,6 +1158,16 @@ pub mod reason {
     pub const STALE_BASE: &str = "stale-base";
     /// The diff does not apply, changes nothing or adds unsupported entries.
     pub const DOES_NOT_APPLY: &str = "does-not-apply";
+    /// A patch with code for a ticket whose tests do not apply to the branch any more. The code
+    /// may be all right; the tests have to be written anew.
+    pub const TESTS_DO_NOT_APPLY: &str = "tests-do-not-apply";
+    /// The tests in a patch for a ticket pass although nobody has written the code yet.
+    pub const TESTS_PASS_ALREADY: &str = "tests-pass-already";
+    /// The ticket was withdrawn. The work is not reopened.
+    pub const TICKET_WITHDRAWN: &str = "ticket-withdrawn";
+    /// The realm's policy has no line for work of this role on tickets, so nobody can merge any.
+    /// The work is not reopened: it takes the owner of the realm to change that.
+    pub const NOT_IN_POLICY: &str = "not-in-policy";
     /// The evidence does not satisfy the policy.
     pub const POLICY_UNSATISFIED: &str = "policy-unsatisfied";
 }
@@ -1332,6 +1349,474 @@ kind! {
     optional {
         /// Cost if known; an estimate on a subscription.
         cost_usd: Option<f64>,
+    }
+}
+
+// --- tickets ------------------------------------------------------------------------------------
+
+str_enum! {
+    /// State of a [`Ticket`].
+    TicketState {
+        /// To be worked on.
+        Open,
+        /// All its jobs are done.
+        Done,
+        /// Not wanted any more.
+        Withdrawn,
+    }
+}
+
+str_enum! {
+    /// What a [`Ticket`] or a [`Job`] is to lead to.
+    Wants {
+        /// A change of the realm's code, tests first.
+        Code,
+        /// Something to know. Nothing is merged.
+        Answer,
+    }
+}
+
+impl Wants {
+    /// The role of the first task.
+    pub fn first_role(self) -> TaskRole {
+        match self {
+            Wants::Code => TaskRole::Test,
+            Wants::Answer => TaskRole::Answer,
+        }
+    }
+
+    /// Whether tasks of this role lead there.
+    fn allows(self, role: TaskRole) -> bool {
+        match self {
+            Wants::Code => matches!(role, TaskRole::Test | TaskRole::Code),
+            Wants::Answer => role == TaskRole::Answer,
+        }
+    }
+}
+
+kind! {
+    /// Something that somebody wants done, from outside of the space.
+    ///
+    /// There is one per id, which a successor in another state takes over in one step. The key
+    /// can be taken by a tuple that does not count, see [`crate::ticket_counts`]: who finds
+    /// that when putting out a ticket takes that one away.
+    Ticket = "ticket", dedup |s| Some(s.ticket.clone());
+    names {
+        /// Its id, see [`crate::GithubIssue`] and [`crate::with_run`].
+        ticket,
+        /// Realm that it is about.
+        realm,
+    }
+    fields {
+        /// Where it stands.
+        state: TicketState,
+        /// What it is to lead to.
+        wants: Wants,
+    }
+    payload {
+        /// What it is about, in one line. Not by anybody of the space, like `body`.
+        title: String,
+        /// All of it.
+        body: String,
+    }
+    optional {
+        /// Where people read it.
+        url: Option<String>,
+        /// How people call it, `acme/shop#12`; the id if this is missing.
+        shown: Option<String>,
+        /// Who has said that the space is to work on it.
+        approved_by: Option<String>,
+        /// Which act of theirs that was. One approval starts a ticket once.
+        approval: Option<String>,
+    }
+}
+
+impl Ticket {
+    /// The successor in another state.
+    pub fn with_state(&self, state: TicketState) -> Self {
+        Ticket {
+            state,
+            ..self.clone()
+        }
+    }
+}
+
+str_enum! {
+    /// State of a [`Job`].
+    JobState {
+        /// Somebody works on it or is to.
+        Open,
+        /// It goes on when all jobs in [`Job::needs`] are done.
+        Waiting,
+        /// Finished.
+        Done,
+        /// Agents get no further; a person has to look.
+        Failed,
+        /// Its ticket was withdrawn before it was done.
+        Dropped,
+    }
+}
+
+/// What came out of a [`Job`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JobResult {
+    /// In the words of the last report: a claim, or the answer.
+    pub summary: String,
+    /// The commit that was merged, if one was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<CommitId>,
+}
+
+fn job_numbers<'a>(
+    kind: &'static str,
+    member: &str,
+    jobs: impl IntoIterator<Item = &'a String>,
+) -> Result<(), VocabError> {
+    let mut jobs = jobs.into_iter();
+    match jobs.find(|job| job_number(job).is_none()) {
+        None => Ok(()),
+        Some(job) => Err(VocabError::BadPayload {
+            kind,
+            why: format!("{member:?}: {job:?} is not the number of a job"),
+        }),
+    }
+}
+
+fn numbered(kind: &'static str, job: &str) -> Result<(), VocabError> {
+    let why = "is not a number from 1, written without anything else";
+    job_number(job)
+        .map(|_| ())
+        .ok_or_else(|| VocabError::field(kind, "job", why))
+}
+
+fn check_job(job: &Job) -> Result<(), VocabError> {
+    numbered(Job::KIND, &job.job)?;
+    if !job.wants.allows(job.role) {
+        let why = format!("does not lead to what is wanted, {}", job.wants);
+        return Err(VocabError::field(Job::KIND, "role", why));
+    }
+    job_numbers(Job::KIND, "found_by", &job.found_by)?;
+    job_numbers(Job::KIND, "needs", &job.needs)
+}
+
+kind! {
+    /// A piece of the work on a [`Ticket`], in one realm.
+    Job = "job", dedup |s| Some(s.key());
+    names {
+        /// Id of the ticket.
+        ticket,
+        /// Its number within the ticket, from 1, see [`job_number`].
+        job,
+        /// Realm to work in.
+        realm,
+    }
+    fields {
+        /// Where it stands.
+        state: JobState,
+        /// What it is to lead to.
+        wants: Wants,
+        /// Role of its present task, or of its last.
+        role: TaskRole,
+        /// How many jobs led to it one by one; 0 for the first of the ticket.
+        depth: u32,
+    }
+    payload {
+        /// What it is about, in one line.
+        title: String,
+        /// All of it.
+        description: String,
+    }
+    optional {
+        /// The job whose agent found that this is needed.
+        found_by: Option<String>,
+        /// The jobs that it waits for, or has waited for.
+        needs: Vec<String>,
+        /// What came out, once it is done.
+        result: Option<JobResult>,
+        /// Why it has failed, if it has.
+        why: Option<String>,
+    }
+    rare {}
+    check check_job
+}
+
+impl Job {
+    /// `<ticket>/<job>`.
+    pub fn key(&self) -> String {
+        job_key(&self.ticket, &self.job)
+    }
+
+    /// The successor in another state.
+    pub fn with_state(&self, state: JobState) -> Self {
+        Job {
+            state,
+            ..self.clone()
+        }
+    }
+
+    /// The task for its present role: about the ticket instead of a contract and the job
+    /// instead of a version, with neither an obligation nor a provider, and for the owner's
+    /// agents only. `base_hint` is the commit with the tests if there are any.
+    pub fn task(&self, round: u32, brief: TaskBrief, base_hint: Option<CommitId>) -> Task {
+        Task {
+            realm: self.realm.clone(),
+            contract: self.ticket.clone(),
+            target: self.job.clone(),
+            role: self.role,
+            round,
+            open_to: OpenTo::Owner,
+            obligation: None,
+            brief,
+            base_hint,
+            fixture: None,
+        }
+    }
+}
+
+str_enum! {
+    /// How the work on a task ended, in the words of the agent.
+    ReportOutcome {
+        /// It did what was asked.
+        Done,
+        /// It cannot go on before other jobs are done.
+        Blocked,
+        /// The tests that it is to make pass ask for the wrong thing.
+        TestsWrong,
+    }
+}
+
+/// Other work that an agent came across. Agents write this JSON themselves, so whatever has a
+/// sensible meaning if it is missing may be left out.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Found {
+    /// What is to be done, in one line.
+    pub title: String,
+    /// All that somebody has to know who has not seen the work it was found in.
+    #[serde(default)]
+    pub description: String,
+    /// Realm it is for; that of the job if this is missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub realm: Option<String>,
+    /// What it is to lead to; code if this is missing.
+    #[serde(default = "code")]
+    pub wants: Wants,
+    /// Whether the ticket needs it. Otherwise it becomes a [`FollowUp`].
+    #[serde(default)]
+    pub needed: bool,
+}
+
+fn code() -> Wants {
+    Wants::Code
+}
+
+fn check_report(report: &Report) -> Result<(), VocabError> {
+    let bad = |field, why: &str| Err(VocabError::field(Report::KIND, field, why));
+    let Report {
+        ticket,
+        job,
+        realm,
+        role,
+        round,
+        ..
+    } = report;
+    numbered(Report::KIND, job)?;
+    if !role.is_for_ticket() {
+        return bad("role", "is not one for tickets");
+    }
+    // An agent has one task, and must not report on the job of another.
+    if report.task != task_key(realm, *role, ticket, job, *round) {
+        return bad(
+            "task",
+            "is not about this realm, role, ticket, job and round",
+        );
+    }
+    let is_done = report.outcome == ReportOutcome::Done;
+    if report.offers && (!is_done || *role == TaskRole::Answer) {
+        return bad("offers", "there is no patch with this role and outcome");
+    }
+    if report.outcome == ReportOutcome::TestsWrong && *role != TaskRole::Code {
+        return bad("outcome", "only role code is given tests");
+    }
+    job_numbers(Report::KIND, "needs", &report.needs)?;
+    report.check_texts().map_err(|why| VocabError::BadPayload {
+        kind: Report::KIND,
+        why,
+    })
+}
+
+kind! {
+    /// What an agent says about its work on a task for a ticket, written by the step that
+    /// consumes the task.
+    ///
+    /// There is no dedup key: every agent may write one, so a stranger could occupy it, and the
+    /// genuine report would vanish without a word. [`crate::answered_task`] says which counts.
+    Report = "report", dedup |_s| None;
+    names {
+        /// Id of the ticket.
+        ticket,
+        /// The job.
+        job,
+        /// Realm worked in.
+        realm,
+        /// Person whose agent it is.
+        author,
+    }
+    fields {
+        /// Role of the task.
+        role: TaskRole,
+        /// Round of the task.
+        round: u32,
+        /// Key of the task.
+        task: String,
+        /// How it ended.
+        outcome: ReportOutcome,
+        /// Whether the same step offered a patch.
+        offers: bool,
+    }
+    payload {
+        /// What was done, or the answer.
+        summary: String,
+    }
+    optional {
+        /// Jobs that were there already and have to be done before.
+        needs: Vec<String>,
+        /// Other work.
+        found: Vec<Found>,
+    }
+    rare {}
+    check check_report
+}
+
+impl Report {
+    /// Most entries in [`Self::found`].
+    pub const MAX_FOUND: usize = 20;
+    /// Most characters in the title of one.
+    pub const MAX_TITLE_CHARS: usize = 200;
+    /// Most bytes in a summary or a description.
+    pub const MAX_TEXT_BYTES: usize = 16 << 10;
+
+    /// The limits of section 14.5. The reason is for the agent, too.
+    fn check_texts(&self) -> Result<(), String> {
+        let fits = |what: &str, text: &str| match text.len() {
+            n if n <= Self::MAX_TEXT_BYTES => Ok(()),
+            n => Err(format!(
+                "{what} has {n} bytes, at most {} are allowed",
+                Self::MAX_TEXT_BYTES
+            )),
+        };
+        fits("the summary", &self.summary)?;
+        if self.found.len() > Self::MAX_FOUND {
+            return Err(format!(
+                "{} pieces of work found, at most {} are allowed",
+                self.found.len(),
+                Self::MAX_FOUND
+            ));
+        }
+        for (i, found) in self.found.iter().enumerate() {
+            let which = format!("in entry {} of \"found\"", i + 1);
+            let chars = found.title.chars().count();
+            if found.title.trim().is_empty() {
+                return Err(format!("{which} the title is empty"));
+            }
+            if chars > Self::MAX_TITLE_CHARS {
+                let most = Self::MAX_TITLE_CHARS;
+                return Err(format!(
+                    "{which} the title has {chars} characters, at most {most} are allowed"
+                ));
+            }
+            fits(&format!("{which} the description"), &found.description)?;
+            if let Some(realm) = &found.realm {
+                check_name(realm).map_err(|why| format!("{which} the realm {why}"))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+kind! {
+    /// Tests for a job that failed without the code they ask for, as signed evidence has shown.
+    ///
+    /// There is no dedup key, as for the other records of a merge actor: that of another realm
+    /// could occupy it. [`crate::tests_in_force`] says which count.
+    Tests = "tests", dedup |_s| None;
+    names {
+        /// Id of the ticket.
+        ticket,
+        /// The job.
+        job,
+        /// The realm.
+        realm,
+    }
+    fields {
+        /// Round of the task in which they were written.
+        round: u32,
+        /// Head of the branch they were tried at.
+        base: CommitId,
+        /// That with the tests on top. It is published as a candidate, not on the branch.
+        commit: CommitId,
+        /// Blob with the diff between the two.
+        diff: Digest,
+        /// Id of the patch tuple they came with.
+        patch: u64,
+    }
+    payload {
+        /// Person whose agent wrote them.
+        author: String,
+        /// Paths they touch.
+        touched: Vec<String>,
+    }
+    optional {}
+    rare {}
+    check check_tests
+}
+
+fn check_tests(tests: &Tests) -> Result<(), VocabError> {
+    numbered(Tests::KIND, &tests.job)
+}
+
+str_enum! {
+    /// State of a [`FollowUp`].
+    FollowUpState {
+        /// There is no ticket for it yet.
+        Wanted,
+        /// There is one, at [`FollowUp::url`].
+        Filed,
+    }
+}
+
+kind! {
+    /// Work that was found with a ticket, which does not need it itself.
+    FollowUp = "follow-up", dedup |s| Some(s.key());
+    names {
+        /// Id of the ticket it was found with.
+        ticket,
+        /// Realm it is for.
+        realm,
+    }
+    fields {
+        /// Its number within that ticket, from 1.
+        number: u32,
+        /// Where it stands.
+        state: FollowUpState,
+    }
+    payload {
+        /// What is to be done, in one line.
+        title: String,
+        /// All of it.
+        body: String,
+    }
+    optional {
+        /// Where the new ticket is.
+        url: Option<String>,
+    }
+}
+
+impl FollowUp {
+    /// `<ticket>/<number>`.
+    pub fn key(&self) -> String {
+        format!("{}/{}", self.ticket, self.number)
     }
 }
 

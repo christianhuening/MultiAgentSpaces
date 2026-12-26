@@ -9,12 +9,15 @@ use mas_trust::{
     evaluate_with, sign_statement, verdict_statement, Audience, Evaluation, Lineage, Statement,
     TaskRole, Verifier,
 };
-use mas_vocab::kinds::{self, ContextDoc, IssueState, Obligation, ObligationState, Task};
+use mas_vocab::kinds::{
+    self, ContextDoc, IssueState, Obligation, ObligationState, Task, TicketState,
+};
 use mas_vocab::{
     in_charge, written_by_merge_actor, BlobStore, CommitId, GitError, Kind, StepExt, TemplateOf,
     Typed, VocabError, EXHAUSTED, FIRST_ROUND,
 };
 
+use crate::actor::has_moved;
 use crate::blame::TEST_OUTPUT;
 use crate::config::{reason, Checkpoint, Halt, Next, Outcome, Refusal};
 use crate::evidence::Gathered;
@@ -29,6 +32,15 @@ const MAX_DETAIL: usize = 16 * 1024;
 /// How often a rejection that is not the patch's fault opens the same round again. Then it
 /// counts like any other, so that nothing goes on for ever.
 const UNCOUNTED: usize = 20;
+/// Reasons after which this actor does not put the work out again.
+const NOTHING_FOLLOWS: [&str; 5] = [
+    reason::ALREADY_REMOVED,
+    reason::DEPENDENCY_WITHDRAWN,
+    reason::TICKET_WITHDRAWN,
+    // The job has to begin anew, with tests.
+    reason::TESTS_DO_NOT_APPLY,
+    reason::NOT_IN_POLICY,
+];
 /// Most of a rejected diff passed on to the next round.
 const MAX_DIFF: usize = 16 * 1024;
 /// Name of the document with it.
@@ -106,7 +118,8 @@ struct Again<'a> {
     at_last: Option<&'a str>,
     /// See [`Refusal::is_last`].
     is_last: bool,
-    head: &'a Option<CommitId>,
+    /// The commit to begin with.
+    hint: &'a Option<CommitId>,
 }
 
 impl<S: Space, B: BlobStore> MergeActor<S, B> {
@@ -128,7 +141,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             realm: patch.realm.clone(),
             contract: patch.contract.clone(),
             target: patch.target.clone(),
-            base: patch.base.clone(),
+            base: plan.base.clone(),
             candidate: candidate.clone(),
             role: patch.role,
             patch: patch.id(),
@@ -149,9 +162,12 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             same,
             format!("candidate {candidate} is being merged for another patch"),
         )];
-        let problems = self.blocking_problems(patch).await?;
-        let open = |problem| (problem, format!("a problem is open for {contract}"));
-        blocking.extend(problems.into_iter().map(open));
+        // Those of a ticket are for people to see to, and keep nobody from merging the rest.
+        if !patch.role.is_for_ticket() {
+            let problems = self.blocking_problems(patch).await?;
+            let open = |problem| (problem, format!("a problem is open for {contract}"));
+            blocking.extend(problems.into_iter().map(open));
+        }
         if let Some(last) = plan.last_dependency {
             let dependencies = kinds::Dependency::template_in(space).contract(contract);
             blocking.push((
@@ -185,6 +201,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         for (template, _) in &blocking {
             step = step.absent(template.clone());
         }
+        step = plan.rest_on_ticket(step);
         let verdict = self.verdict(rules, plan, evaluation, candidate)?;
         let stands = match former {
             Some(former) if former.item == intent => self.is_given(rules, &verdict).await?,
@@ -233,7 +250,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
     }
 
     /// What an evaluation comes to, signed.
-    fn verdict(
+    pub(crate) fn verdict(
         &self,
         rules: &Rules,
         plan: &Plan,
@@ -269,7 +286,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
 
     /// Adds the verdict to a step, on condition that the rules it goes by are still in force
     /// and that no other instance of this actor was faster.
-    async fn out_verdict(
+    pub(crate) async fn out_verdict(
         &self,
         mut step: Step,
         rules: &Rules,
@@ -343,7 +360,8 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             return Err(Halt::Defer(why));
         };
         let patch = Typed::<kinds::Patch>::try_from(patch)?;
-        let plan = self.plan(rules, &patch, &intent.candidate, true).await?;
+        let commits = (&intent.base, &intent.candidate);
+        let plan = self.plan(rules, &patch, commits, true).await?;
         let (found, none) = self.gather(rules, plan.questions(), &[]).await?;
         self.wait_for(rules, &patch, intent.patch, true, [&found, &none])
             .await?;
@@ -401,7 +419,8 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
 
     /// Second and third phase, for an intent with a valid verdict: advances the branch
     /// unless that has happened, and records it. If the branch went elsewhere, rejects the
-    /// patch and withdraws the intent.
+    /// patch and withdraws the intent. For a ticket both stay, and the next attempt judges the
+    /// patch anew.
     pub(crate) async fn land(
         &self,
         rules: &Rules,
@@ -423,6 +442,10 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
                 // Somebody may have built on the candidate before its merge was recorded.
                 let built_on = self.git.contains(&realm.repo_url, &head, &intent.candidate);
                 if !self.bounded(built_on).await? {
+                    if intent.role.is_for_ticket() {
+                        let why = has_moved(&intent.base, &head);
+                        return Ok(Outcome::Deferred { why });
+                    }
                     return self.overtaken(rules, intent, held, &head).await;
                 }
             }
@@ -592,13 +615,17 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
                 .map_or(mas_vocab::NONE.into(), kinds::Task::key),
             detail: detail.clone(),
         };
-        let head = self
-            .git
-            .branch_head(&rules.realm.repo_url, &rules.realm.branch);
-        let head = self.bounded(head).await.ok().flatten();
-
+        let hint = match &task {
+            Some(task) if !NOTHING_FOLLOWS.contains(&reason) => {
+                self.to_begin_with(rules, task).await
+            }
+            _ => None,
+        };
         let counts = match (&task, patch) {
-            (Some(task), Some(patch)) => self.counts(rules, task, patch, reason).await?,
+            (Some(task), Some(patch)) => {
+                let free = why.is_free || self.is_free(rules, task, patch, reason).await?;
+                !free || self.has_been_free_too_often(rules, task).await?
+            }
             _ => true,
         };
 
@@ -629,7 +656,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
                     context: &context,
                     at_last: why.at_last.as_deref(),
                     is_last: why.is_last,
-                    head: &head,
+                    hint: &hint,
                 };
                 (step, next) = self.follow_up(rules, step, again).await?;
                 if let Some(text) = why.until_closed.as_ref().filter(|_| next != Next::Nothing) {
@@ -709,31 +736,49 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         Ok((found.iter().any(own), last))
     }
 
-    /// Whether a rejection uses up a round. It does not if the branch has moved on, if the
+    /// The commit that work on a task put out again begins with, if that can be told now: the
+    /// head of the branch, and for code the one with the tests on top.
+    async fn to_begin_with(&self, rules: &Rules, task: &Task) -> Option<CommitId> {
+        let head = self.head(rules).await.ok()?;
+        if task.role != TaskRole::Code {
+            return Some(head);
+        }
+        let tests = self.tests_on(rules, &task.contract, &task.target, &head);
+        tests.await.ok().map(|tests| tests.commit)
+    }
+
+    /// Whether a rejection uses up no round. That is so if the branch has moved on, if the
     /// space gave the patch up, if there was nothing to adapt, or if somebody who has no
     /// business in the realm offered it: any agent may claim any task, and must not be able to
     /// use up the work of others.
-    async fn counts(
+    async fn is_free(
         &self,
         rules: &Rules,
         task: &Task,
         patch: &Stored,
         why: &str,
     ) -> Result<bool, MergeError> {
-        let free = match why {
+        Ok(match why {
             reason::STALE_BASE
             | reason::GIVEN_UP
             | reason::BAD_SIGNATURE
             | reason::NOTHING_TO_ADAPT => true,
             reason::AUTHOR_NOT_ADMITTED => {
                 let author = patch.tuple.get_str("author").unwrap_or_default();
-                author != rules.realm.owner && self.delegations(rules, author).await?.0.is_empty()
+                author != rules.realm.owner
+                    && (task.role.is_for_ticket()
+                        || self.delegations(rules, author).await?.0.is_empty())
             }
             _ => false,
-        };
-        if !free {
-            return Ok(true);
-        }
+        })
+    }
+
+    /// See [`UNCOUNTED`].
+    async fn has_been_free_too_often(
+        &self,
+        rules: &Rules,
+        task: &Task,
+    ) -> Result<bool, MergeError> {
         let mut earlier = self.all(&self.rejections().task(task.key())).await?;
         earlier.retain(|r| written_by_merge_actor(&rules.verifier, &r.envelope, &r.realm));
         Ok(earlier.len() >= UNCOUNTED)
@@ -771,11 +816,21 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             context,
             at_last,
             is_last,
-            head,
+            hint,
         } = again;
         let space = &self.config.space;
-        if [reason::ALREADY_REMOVED, reason::DEPENDENCY_WITHDRAWN].contains(&reason) {
+        if NOTHING_FOLLOWS.contains(&reason) {
             return Ok((step, Next::Nothing));
+        }
+        if task.role.is_for_ticket() {
+            // The flow rules end what is out by now, but not what comes later.
+            match self.ticket(rules, &task.contract).await? {
+                Some(ticket) if ticket.state != TicketState::Open => {
+                    return Ok((step, Next::Nothing));
+                }
+                Some(ticket) => step = step.read(ticket.this()),
+                None => {}
+            }
         }
         let obligation = match task.role {
             TaskRole::Adapt => self.obligation(&rules.verifier, &task.contract).await?,
@@ -832,8 +887,8 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         });
         again.brief.context.push(rejection);
         again.brief.context.extend_from_slice(context);
-        if head.is_some() {
-            again.base_hint.clone_from(head);
+        if hint.is_some() {
+            again.base_hint.clone_from(hint);
         }
         Ok((step.out_kind(space, &again)?, Next::Reopened { round }))
     }
@@ -897,7 +952,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
     }
 
     /// A patch that is no longer alive, as it was offered.
-    async fn former_patch(&self, id: u64) -> Result<Option<Stored>, MergeError> {
+    pub(crate) async fn former_patch(&self, id: u64) -> Result<Option<Stored>, MergeError> {
         let template = Template::new(&self.config.space, kinds::Patch::KIND).id(id);
         let batch = self.space.events(&template, 0, 1, Duration::ZERO).await?;
         Ok(batch.events.into_iter().next().map(|e| e.tuple))

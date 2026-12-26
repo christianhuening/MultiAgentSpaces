@@ -1268,6 +1268,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "mas-github"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "chrono",
+ "futures-util",
+ "mas-core",
+ "mas-github",
+ "mas-kernel",
+ "mas-trust",
+ "mas-vocab",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "mas-go"
 version = "0.1.0"
 dependencies = [
@@ -1438,6 +1460,7 @@ dependencies = [
  "mas-server",
  "mas-trust",
  "mas-vocab",
+ "serde",
  "serde_json",
  "tempfile",
  "thiserror",
