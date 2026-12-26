@@ -40,6 +40,14 @@ pub const LIMITS: [&str; 7] = [
     "What each repository's main branch is at today is not looked at.",
 ];
 
+/// What it does not show besides if the merges were for a ticket. Printed with such a report.
+pub const TICKET_LIMITS: [&str; 2] = [
+    "The tests failed without the code and pass with it. Which of them are new, and whether they \
+     say what the ticket asks for, is not shown.",
+    "The tests and the code are from separate tasks. That two people's agents did them is not shown: \
+     the same one may have done both.",
+];
+
 /// A test run that a merge relies on.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Run {
@@ -81,7 +89,7 @@ pub struct Merge {
     pub realm: String,
     /// What kind of work.
     pub role: TaskRole,
-    /// Version arrived at.
+    /// Version arrived at, or the job of the ticket.
     pub target: String,
     /// The commit before.
     pub base: String,
@@ -110,8 +118,10 @@ pub struct Report {
     pub verified: bool,
     /// The space, as named in everything the owners, runners and merge actors have signed.
     pub space_id: String,
-    /// The contract.
+    /// The contract, or the id of the ticket.
     pub contract: String,
+    /// Whether it is a ticket.
+    pub is_ticket: bool,
     /// The newest trust policy in the bundle.
     pub trust_policy: Option<u64>,
     /// Number of signed tuples whose signature holds.
@@ -264,6 +274,7 @@ pub fn verify(bundle: &Bundle, root: &PublicKey) -> Report {
         verified: false,
         space_id: bundle.space_id.clone(),
         contract: bundle.contract.clone(),
+        is_ticket: false,
         trust_policy: None,
         signed: 0,
         merges: Vec::new(),
@@ -314,6 +325,8 @@ pub fn verify(bundle: &Bundle, root: &PublicKey) -> Report {
         }
     }
     report.signed = trust.len() + contents.signed_count();
+    let mut records = contents.records.iter();
+    report.is_ticket = records.any(|(r, _)| r.role.is_for_ticket());
 
     if contents.records.is_empty() {
         report
@@ -341,8 +354,9 @@ fn check_merge(
 ) -> Result<Merge, String> {
     let (realm, contract, target) = (&record.realm, &record.contract, &record.target);
     if *contract != bundle.contract {
-        return Err(format!("it is about the contract {contract}"));
+        return Err(format!("it is about {contract}"));
     }
+    let for_ticket = record.role.is_for_ticket();
 
     // Who wrote it, and whether he may.
     let patch = contents.patches.iter().find(|(p, _)| {
@@ -351,7 +365,8 @@ fn check_merge(
             && p.role == record.role
             && p.contract == *contract
             && p.target == *target
-            && p.base == record.base
+            // For a ticket the merge actor applies a patch to the head of the branch.
+            && (for_ticket || p.base == record.base)
     });
     let (patch, _) = patch.ok_or("the bundle does not have its signed patch")?;
 
@@ -388,6 +403,8 @@ fn check_merge(
     let delegations: Vec<VerifiedStatement> = contents
         .delegations
         .iter()
+        // None covers work for a ticket.
+        .filter(|_| !for_ticket)
         // Whoever puts a withdrawn delegation up again does not renew it.
         .filter(|(d, _)| written_by_owner(verifier, &d.envelope, &d.realm))
         .filter(|(d, _)| d.envelope.rev <= verdict.envelope.rev)
@@ -426,9 +443,12 @@ fn check_merge(
     let change = contents
         .changes
         .iter()
-        .filter(|c| c.to == *target)
-        .find(|c| check_change(verifier, c, &contents.realms).is_ok())
-        .ok_or("the bundle has no change to this version by the owner of the contract")?;
+        .filter(|c| !for_ticket && c.to == *target)
+        .find(|c| check_change(verifier, c, &contents.realms).is_ok());
+    let change = change.map(|c| &c.item);
+    if !for_ticket && change.is_none() {
+        return Err("the bundle has no change to this version by the owner of the contract".into());
+    }
     for digest in &named {
         let found = contents
             .evidence
@@ -450,7 +470,7 @@ fn check_merge(
     };
 
     // The policy, once more.
-    let extra = change.require.lines(record.role);
+    let extra = change.map_or(&[][..], |c| c.require.lines(record.role));
     let mut last = None;
     for context in contexts(
         bundle, verifier, contents, record, patch, change, &consumers,
@@ -494,10 +514,11 @@ fn check_merge(
     })
 }
 
-/// Checks the kit behind a piece of evidence and sums the evidence up.
+/// Checks the kit behind a piece of evidence and sums the evidence up. `change` is what the
+/// evidence is for, unless that is a ticket.
 fn check_run(
     contents: &Contents,
-    change: &Change,
+    change: Option<&Change>,
     evidence: &Typed<Evidence>,
     statement: &VerifiedStatement,
 ) -> Result<Run, String> {
@@ -521,10 +542,11 @@ fn check_run(
         ));
     }
     // The same rule as the merge actor's: the statement tells only the class.
-    if kit.oracle == OracleClass::Provider && kit.realm != change.realm {
+    if kit.oracle == OracleClass::Provider && !change.is_some_and(|c| kit.realm == c.realm) {
         return Err(format!(
             "the evidence {digest} is about a test kit of realm {}, which does not provide {}",
-            kit.realm, change.contract
+            kit.realm,
+            change.map_or("anything here", |c| &c.contract)
         ));
     }
     Ok(Run {
@@ -604,14 +626,15 @@ fn consumers(
 }
 
 /// The circumstances under which the policy may have been evaluated. For an adaptation the
-/// provider may have merged more than once before; every such merge is a genuine one.
+/// provider may have merged more than once before; every such merge is a genuine one. Only for a
+/// ticket there is no `change`, and no provider either.
 fn contexts(
     bundle: &Bundle,
     verifier: &Verifier,
     contents: &Contents,
     record: &Typed<MergeRecord>,
     patch: &Typed<Patch>,
-    change: &Change,
+    change: Option<&Change>,
     consumers: &[Consumer],
 ) -> Result<Vec<EvaluationContext>, String> {
     let (realm, contract) = (&record.realm, &record.contract);
@@ -619,28 +642,33 @@ fn contexts(
         realm: realm.clone(),
         commit: record.candidate.to_string(),
     };
-    let (fixtures, obligation) = if record.role == TaskRole::Adapt {
-        let provider = contents.earlier(verifier, record, &change.realm, TaskRole::Expand);
-        if provider.is_empty() {
-            return Err(format!(
-                "the bundle has no earlier merge of the provider {}",
-                change.realm
-            ));
-        }
-        let fixtures = provider.iter().map(|r| FixtureRef {
-            realm: r.realm.clone(),
-            commit: r.candidate.to_string(),
-        });
-        (fixtures.collect(), Some(obligation_key(contract, realm)))
-    } else {
-        if change.realm != *realm {
-            return Err(format!(
-                "realm {realm} is not the provider of {contract}, but {} is",
-                change.realm
-            ));
-        }
-        (vec![own], None)
-    };
+    let (fixtures, obligation) =
+        if let Some(change) = change.filter(|_| record.role == TaskRole::Adapt) {
+            let provider = contents.earlier(verifier, record, &change.realm, TaskRole::Expand);
+            if provider.is_empty() {
+                return Err(format!(
+                    "the bundle has no earlier merge of the provider {}",
+                    change.realm
+                ));
+            }
+            let fixtures = provider.iter().map(|r| {
+                Some(FixtureRef {
+                    realm: r.realm.clone(),
+                    commit: r.candidate.to_string(),
+                })
+            });
+            (fixtures.collect(), Some(obligation_key(contract, realm)))
+        } else if let Some(change) = change {
+            if change.realm != *realm {
+                return Err(format!(
+                    "realm {realm} is not the provider of {contract}, but {} is",
+                    change.realm
+                ));
+            }
+            (vec![Some(own)], None)
+        } else {
+            (vec![None], None)
+        };
 
     let consumers: Vec<ConsumerRef> = consumers
         .iter()
@@ -663,7 +691,7 @@ fn contexts(
                 contract: contract.clone(),
                 target: record.target.clone(),
             },
-            fixture: Some(fixture),
+            fixture,
             consumers: consumers.clone(),
         })
         .collect())
@@ -693,12 +721,13 @@ impl fmt::Display for Report {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut lines = Vec::new();
         let verdict = format!(
-            "{}: contract {} in space {}",
+            "{}: {} {} in space {}",
             if self.verified {
                 "VERIFIED"
             } else {
                 "NOT VERIFIED"
             },
+            if self.is_ticket { "ticket" } else { "contract" },
             self.contract,
             self.space_id
         );
@@ -719,7 +748,10 @@ impl fmt::Display for Report {
         }
         for (target, merges) in self.by_target() {
             lines.push(String::new());
-            lines.push(format!("Towards version {target}:"));
+            lines.push(match self.is_ticket {
+                true => format!("Job {target}:"),
+                false => format!("Towards version {target}:"),
+            });
             for merge in merges {
                 merge.describe(&mut lines);
             }
@@ -737,7 +769,9 @@ impl fmt::Display for Report {
         }
         lines.push(String::new());
         lines.push("What this does not prove:".into());
-        lines.extend(LIMITS.iter().map(|limit| format!("  - {limit}")));
+        let of_tickets = TICKET_LIMITS.iter().filter(|_| self.is_ticket);
+        let limits = LIMITS.iter().chain(of_tickets);
+        lines.extend(limits.map(|limit| format!("  - {limit}")));
         lines.push(String::new());
         lines.push(verdict);
         for line in lines {
@@ -773,6 +807,11 @@ impl Merge {
                 None => "",
             };
             let tests = match r.oracle {
+                OracleClass::PreExisting
+                    if self.role.is_for_ticket() && r.phase != Phase::Regression =>
+                {
+                    "the tests with those written for the ticket".into()
+                }
                 OracleClass::PreExisting => "the tests it had before the patch".into(),
                 class => format!("kit {} (class {})", r.kit, word(&class)),
             };

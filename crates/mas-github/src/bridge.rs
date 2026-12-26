@@ -13,8 +13,8 @@ use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
+use crate::account::Account;
 use crate::client::{Github, Issue};
-use crate::config::same;
 use crate::world::World;
 use crate::{BridgeConfig, BridgeError, GithubError, Repository, Token};
 
@@ -109,6 +109,8 @@ pub(crate) struct Place<'a> {
     pub labelled: BTreeMap<u64, Issue>,
     /// Issues that could not be looked at in this pass.
     pub unsure: BTreeSet<u64>,
+    /// The newest event of each issue that was looked at in this pass.
+    pub seen: BTreeMap<u64, u64>,
 }
 
 /// The bridge between the issues of GitHub and the tickets of a space (section 14.7), to be run
@@ -122,7 +124,7 @@ pub struct Bridge<S> {
     verifier: Arc<Mutex<Verifier>>,
     pub(crate) config: BridgeConfig,
     pub(crate) github: Github,
-    account: OnceCell<String>,
+    account: OnceCell<Account>,
     /// Tickets that seem not to be wanted any more, without a record of who said so, and for how
     /// many passes that has been so.
     pub(crate) doubts: Mutex<BTreeMap<String, u32>>,
@@ -171,11 +173,13 @@ impl<S: Space> Bridge<S> {
                     if !pass.is_idle() {
                         info!(rev = pass.rev, "{pass}");
                     }
-                    // If the answer to a change was lost, GitHub gets the time to show it.
-                    let is_whole = pass.failures.is_empty();
                     trouble.extend(pass.failures);
                     trouble.extend(pass.ignored);
-                    is_whole.then_some(pass.rev).ok_or(poll)
+                    // If the answer to a change was lost, GitHub gets the time to show it.
+                    match self.github.is_unsure() {
+                        true => Err(poll),
+                        false => Ok(pass.rev),
+                    }
                 }
                 Err(e) => {
                     trouble.insert(e.to_string());
@@ -233,15 +237,46 @@ impl<S: Space> Bridge<S> {
             ..Pass::default()
         };
         let mut places = Vec::new();
+        let mut paths = BTreeMap::new();
         for repository in &self.config.repositories {
-            let place = self.take_in(repository, account, &world, &mut pass).await;
-            places.extend(pass.note(repository, place)?);
+            self.github.next_repository();
+            let place = self.place(repository, &mut paths).await;
+            let Some(mut place) = pass.note(repository, place)? else {
+                continue;
+            };
+            let done = self.take_in(&mut place, account, &world, &mut pass).await;
+            if pass.note(repository, done)?.is_some() {
+                places.push(place);
+            }
         }
         let mut world = self.read().await?;
         self.file_follow_ups(&places, account, &mut world, &mut pass)
             .await?;
         self.show_all(&places, account, &world, &mut pass).await?;
         Ok(pass)
+    }
+
+    /// Asks GitHub for a repository. `paths` has those of this pass by their present names.
+    async fn place<'a>(
+        &self,
+        repository: &'a Repository,
+        paths: &mut BTreeMap<String, &'a Repository>,
+    ) -> Result<Place<'a>, BridgeError> {
+        let repo = self.github.repository(&repository.to_string()).await?;
+        if let Some(why) = repo.trouble() {
+            return Err(BridgeError::Trouble(why.to_owned()));
+        }
+        if let Some(other) = paths.insert(repo.full_name.clone(), repository) {
+            paths.insert(repo.full_name, other);
+            return Err(BridgeError::Trouble(same_repository(&other.to_string())));
+        }
+        Ok(Place {
+            repository,
+            path: repo.full_name,
+            labelled: BTreeMap::new(),
+            unsure: BTreeSet::new(),
+            seen: BTreeMap::new(),
+        })
     }
 
     async fn read(&self) -> Result<World, BridgeError> {
@@ -253,34 +288,13 @@ impl<S: Space> Bridge<S> {
         Ok(World::read(&self.space, space, repositories, &self.verifier).await?)
     }
 
-    /// Name of the account under which the bridge writes. By it and a mark it finds again what it
-    /// has written.
-    async fn account(&self) -> Result<&str, BridgeError> {
-        let ask = async {
-            let named = self.config.account.as_deref();
-            match (self.github.account().await, named) {
-                (Ok(user), Some(name)) if !same(&user.login, name) => {
-                    Err(wrong_account(&user.login, name))
-                }
-                (Ok(user), _) => Ok(user.login),
-                (Err(GithubError::Refused { .. }), Some(name)) => Ok(name.to_owned()),
-                (Err(e @ GithubError::Refused { .. }), None) => Err(BridgeError::Config(format!(
-                    "GitHub does not tell whose token this is, as with all GitHub Apps ({e}). Enter \
-                     the name of the account, for an App <its name>[bot]"
-                ))),
-                (Err(e), _) => Err(e.into()),
-            }
-        };
-        self.account.get_or_try_init(|| ask).await.map(|a| &**a)
+    async fn account(&self) -> Result<&Account, BridgeError> {
+        let find = || Account::find(&self.github, &self.config);
+        self.account.get_or_try_init(find).await
     }
 }
 
-/// The bridge must stop at this: it would not find what it has written, and write it again in
-/// each pass.
-pub(crate) fn wrong_account(is: &str, named: &str) -> BridgeError {
-    BridgeError::Config(format!(
-        "the token belongs to the account {}, not to {}",
-        one_line(is),
-        one_line(named)
-    ))
+/// Why a repository is of no use if another in the settings has led to it.
+pub(crate) fn same_repository(other: &str) -> String {
+    format!("it is the same repository as {other}, which has another name now")
 }

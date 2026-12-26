@@ -18,7 +18,12 @@ template a value may also be a constraint in JSON: '{\"in\":[\"b\",\"c\"]}', '{\
 with @ in front are attributes of the envelope: @id, @author, @owner, @role, @provider, \
 @model, @attempt, @leased, @dead.";
 
-const MANIFEST: &str = r#"A repository in Go is one module, whose go.mod is in test_dir. Its files that build constraints leave
+const MANIFEST: &str = r#"Most work comes as tickets: issues on GitHub with a label, if there is a table [github], or "mas
+ticket new". Agents write tests that fail and then the code that makes them pass, in as many of the
+repositories as it takes. Contracts are an extra, for what one repository provides and others depend
+on: with them, everybody adapts to a breaking change before the old behaviour goes.
+
+A repository in Go is one module, whose go.mod is in test_dir. Its files that build constraints leave
 out are neither compiled nor tested, unless build_tags has their tag. A manifest, usually called
 space.toml:
 
@@ -27,6 +32,11 @@ space.toml:
   [hub]
   url = "https://hub.acme.example" # how everybody reaches the hub
   listen = "127.0.0.1:7300"        # what the hub listens on
+  [github]                         # leave it out to do without GitHub
+  label = "mas"                    # default; has an issue worked on
+  answer_label = "mas-question"    # default; has a question in an issue answered
+  # api = "https://github.acme.example/api/v3"        # if it is not github.com
+  # account = "my-app[bot]"        # only for the token of a GitHub App
   [[people]]
   name = "ann"
   [[people]]
@@ -35,32 +45,50 @@ space.toml:
   [[realms]]
   name = "catalog"
   owner = "ann"
-  repo = "ssh://git@git.acme.example/catalog.git"
+  repo = "https://github.com/acme/catalog"            # takes the tickets of acme/catalog
   branch = "main"                  # default
   framework = "python-unittest"    # default; or "go-test"
   test_dir = "tests"               # default; for go-test the directory of go.mod, by default "."
-  source_paths = ["catalog/**"]    # what "mas delegate --manifest" opens
-  provides = ["price"]
+  [realms.policy]                  # all optional
+  patch_from = ["ben"]             # whose agents may work here, besides the owner's
+  min_green_runs = 2               # runs in which the new tests must pass with the code
+  max_skipped = 0
+  forbid_paths = ["ci/**"]         # besides the tests, which only a task to write tests may touch
   [[realms]]
   name = "shop"
   owner = "ben"
   repo = "ssh://git@git.acme.example/shop.git"
+  github = "acme/shop"             # if repo does not say; "" for none
   framework = "go-test"
-  source_paths = ["pkg/**", "go.mod", "go.sum"]       # and "vendor/**", if there is one
   # Only for go-test: tags for all builds, and packages whose tests are compiled but not run.
   go = { build_tags = ["netgo"], skip_packages = ["./test/e2e/..."] }
-  consumes = ["price"]
-  [realms.policy]                  # all optional
-  min_green_runs = 2               # runs that must pass on an adapted realm
-  max_skipped = 0
+  [realms.policy]
   kits_by_others = true            # who signed for the tests did not write the patch
-  forbid_paths = ["ci/**"]         # besides the tests
-  patch_from = ["ann"]             # besides the owner
+  # From here on it is about contracts. provides and consumes can stand with the rest of a realm.
+  [[realms]]
+  name = "pricing"
+  owner = "ann"
+  repo = "https://github.com/acme/pricing"
+  provides = ["price"]
+  source_paths = ["pricing/**"]    # what "mas delegate --manifest" opens
+  [[realms]]
+  name = "invoice"
+  owner = "ben"
+  repo = "https://github.com/acme/invoice"
+  source_paths = ["pkg/**", "go.mod", "go.sum"]       # and "vendor/**", if there is one
+  framework = "go-test"
+  consumes = ["price"]
   [contracts.price]
   file = "contract/price.json"     # its SHA-256 names the version; or: version = "v1"
 "#;
 
 const WORKER: &str = "\
+The worker takes tasks for all realms in the profile, which are those whose policy accepts patches \
+from its person. For tickets they are: test, to write tests that fail; code, to make them pass; \
+answer, to find something out. For a change of a contract: expand, to add the new behaviour beside \
+the old; adapt, to move a consumer to it; contract, to remove the old. An agent for a ticket reads how \
+to report what it found, and which other work it needs, in its task.
+
 What follows -- depends on the harness. command: the program with its arguments, for all tasks \
 without a program of their own. claude: arguments for the CLI, instead of --add-dir .. \
 --permission-mode acceptEdits --allowedTools \
@@ -102,6 +130,9 @@ The adaptation of a consumer in Go changes go.mod and go.sum as well, and vendor
 Allow them, too: --path 'pkg/**' --path go.mod --path go.sum --path 'vendor/**'.";
 
 const DOCTOR: &str = "\
+For the bridge, it asks GitHub about the token, the repositories and the labels, with the token from \
+the environment as \"mas run bridge\" has it. It changes nothing there.
+
 The runner's tests are run as it will run them later: with test_path as their PATH, test_env as their \
 other variables, and cut off after run_timeout, all in the table [runner] of the profile.";
 
@@ -172,6 +203,24 @@ pub enum Command {
     #[command(after_help = DOCTOR)]
     Doctor(Doctor),
 
+    /// Work for agents: start it, see where it stands, withdraw it. Issues on GitHub become
+    /// tickets by themselves, see "mas run bridge".
+    #[command(subcommand)]
+    Ticket(Ticket),
+    /// Problems that wait for a person.
+    #[command(subcommand)]
+    Problem(Problem),
+    /// Where all the work stands and what it waits for: tickets first, then changes of contracts.
+    Status {
+        /// Only this ticket, or only the change of this contract.
+        name: Option<String>,
+    },
+    /// Who worked for whom and on whose account, as the workers report it.
+    Ledger {
+        /// Only the work for this ticket or contract.
+        name: Option<String>,
+    },
+
     /// Test kits that go with a change of your contract.
     #[command(subcommand)]
     Kit(Kit),
@@ -191,9 +240,6 @@ pub enum Command {
         #[arg(long)]
         contract: String,
     },
-    /// Problems that hold a change up.
-    #[command(subcommand)]
-    Problem(Problem),
     /// Raise a question about a contract. It holds back the removal of old behaviour.
     Ask {
         /// The contract.
@@ -213,13 +259,6 @@ pub enum Command {
         answer: String,
     },
 
-    /// Where the change of a contract stands and what it waits for.
-    Status {
-        /// The contract.
-        contract: String,
-    },
-    /// Who worked for whom and on whose account, as the workers report it.
-    Ledger,
     /// Signed evidence for people without access to the hub.
     #[command(subcommand)]
     Evidence(Evidence),
@@ -436,18 +475,24 @@ pub enum Run {
     /// Execute test requests and sign the results. Runs code from the repositories: use an
     /// isolated machine or container for code you do not trust.
     Runner(#[command(flatten)] Length),
-    /// Apply the flow rules: obligations, stalled tasks, the removal.
+    /// Apply the flow rules: the jobs of tickets and their tasks, and what follows from changes of
+    /// contracts.
     Flow(#[command(flatten)] Length),
     /// Judge patches for the realms of the profile and merge those that are proven.
     Merge(#[command(flatten)] Length),
     /// Work on tasks with an agent, on the account of the profile's person.
-    Worker(Worker),
+    Worker(Box<Worker>),
+    /// Make tickets of the issues on GitHub that have the label, and write there what becomes of
+    /// them. The token comes from the environment variable that the profile names,
+    /// MAS_GITHUB_TOKEN unless the manifest says otherwise.
+    Bridge(#[command(flatten)] Length),
 }
 
 #[allow(missing_docs)]
 #[derive(Debug, Clone, Args)]
 pub struct Length {
-    /// Do one piece of work, then end. For flow: one pass over the rules.
+    /// Do one piece of work, then end. For flow: one pass over the rules. For bridge: one over the
+    /// issues.
     #[arg(long)]
     pub once: bool,
     /// With --once: give up if nothing turns up for this long, or the hub does not, with exit
@@ -481,6 +526,15 @@ pub struct Worker {
     /// What kind of agent to drive.
     #[arg(long, value_enum)]
     pub harness: HarnessKind,
+    /// command: program for tasks of the role test.
+    #[arg(long, value_name = "PROGRAM")]
+    pub test: Option<PathBuf>,
+    /// command: program for tasks of the role code.
+    #[arg(long, value_name = "PROGRAM")]
+    pub code: Option<PathBuf>,
+    /// command: program for tasks of the role answer.
+    #[arg(long, value_name = "PROGRAM")]
+    pub answer: Option<PathBuf>,
     /// command: program for tasks of the role expand.
     #[arg(long, value_name = "PROGRAM")]
     pub expand: Option<PathBuf>,
@@ -554,7 +608,7 @@ pub struct Reissue {
     #[arg(long, value_name = "FILE")]
     pub root_key: Option<PathBuf>,
     /// Trust this key no longer and withdraw the token: agent-NAME, owner-NAME, merge-REALM,
-    /// runner or the id of a key. If it still has a place in the manifest, it gets new ones.
+    /// runner, bridge or the id of a key. If it still has a place in the manifest, it gets new ones.
     /// The id of a key that is revoked already distrusts it from an earlier revision on, and
     /// changes nothing else. May be repeated.
     #[arg(long, value_name = "WHO", requires = "from_rev")]
@@ -596,6 +650,46 @@ pub struct Doctor {
     pub key_env: String,
 }
 
+#[allow(missing_docs)]
+#[derive(Debug, Subcommand)]
+pub enum Ticket {
+    /// Say what you want done in a realm of yours. Prints the id of the ticket.
+    ///
+    /// However much or little you say: the agents get the title and the text, and find out the
+    /// rest. If work in other repositories turns out to be needed, it becomes part of the ticket.
+    New(NewTicket),
+    /// Take back a ticket of a realm of yours. What is merged already stays.
+    Withdraw {
+        /// The ticket, by its id or as on GitHub: acme/shop#12.
+        ticket: String,
+    },
+    /// Where a ticket stands, with its text; or all tickets, the open ones first.
+    Show {
+        /// The ticket, by its id or as on GitHub: acme/shop#12.
+        ticket: Option<String>,
+    },
+}
+
+#[allow(missing_docs)]
+#[derive(Debug, Args)]
+pub struct NewTicket {
+    /// Your realm that it is about.
+    #[arg(long)]
+    pub realm: String,
+    /// What you want, in one line.
+    #[arg(long)]
+    pub title: String,
+    /// File with all there is to say about it; - for standard input.
+    #[arg(long, value_name = "FILE")]
+    pub body: Option<String>,
+    /// You want an answer. Nothing is changed in any repository.
+    #[arg(long)]
+    pub answer: bool,
+    /// Its id, for commands and commit messages. Made from the title if omitted.
+    #[arg(long)]
+    pub id: Option<String>,
+}
+
 /// What a kit is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum KitRole {
@@ -634,24 +728,25 @@ pub enum Kit {
 #[allow(missing_docs)]
 #[derive(Debug, Subcommand)]
 pub enum Problem {
-    /// Show open problems.
+    /// Show open problems, and what can be done about them.
     List {
-        /// Only those with this contract.
-        #[arg(long)]
+        /// Only those of this ticket or contract.
+        #[arg(long, value_name = "NAME", visible_alias = "ticket")]
         contract: Option<String>,
         /// Closed ones, too.
         #[arg(long)]
         all: bool,
     },
-    /// Close a problem that is settled.
+    /// Close a problem that is settled. If it says that a job of a ticket has failed, the job gets
+    /// one more attempt by that.
     Close {
         /// Its number or key.
         problem: String,
-        /// How it was settled.
+        /// How it was settled. The next agent of a job that has failed gets to read it.
         #[arg(long)]
         note: Option<String>,
     },
-    /// Put a task out again that was given up, and close the problem that says so.
+    /// Have work go on that was given up, and close the problem that says so.
     Retry {
         /// Number or key of the problem.
         problem: String,
@@ -728,9 +823,10 @@ pub struct Delegate {
 #[allow(missing_docs)]
 #[derive(Debug, Subcommand)]
 pub enum Evidence {
-    /// Write everything behind the merges for a contract to one file.
+    /// Write everything behind the merges for a ticket or a contract to one file.
     Export {
-        /// The contract.
+        /// The id of the ticket, or the contract.
+        #[arg(value_name = "NAME")]
         contract: String,
         /// The file to write; - for standard output.
         #[arg(short, long, value_name = "FILE")]
@@ -819,12 +915,25 @@ mod tests {
 
     #[test]
     fn the_example_in_the_help_is_a_manifest() {
-        let example = super::MANIFEST.split_once("\n\n").unwrap().1;
+        let example = super::MANIFEST.rsplit_once("\n\n").unwrap().1;
         let key = mas_trust::KeyPair::from_seed([1; 32]).public().to_hex();
         let example = example.replace("<64 hex digits>", &key);
         let manifest = Manifest::parse(&example).unwrap();
-        assert_eq!(manifest.realms.len(), 2);
+        assert_eq!(manifest.realms.len(), 4);
         assert_eq!(manifest.warnings(), Vec::<String>::new());
+        let repositories = manifest.repositories();
+        assert_eq!(repositories["catalog"], "acme/catalog");
+        assert_eq!(repositories["shop"], "acme/shop");
+        // Those that say so have the default, which the comment beside them claims.
+        let usual = Manifest::parse(
+            &example
+                .replace("  label =", "# ")
+                .replace("  answer_label =", "# "),
+        );
+        assert_eq!(usual.unwrap().github, manifest.github);
+        // Without the part about contracts it is one, too.
+        let (tickets, _) = example.split_once("  # From here on").unwrap();
+        assert_eq!(Manifest::parse(tickets).unwrap().realms.len(), 2);
     }
 
     #[test]

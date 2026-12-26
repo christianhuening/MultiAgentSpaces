@@ -32,8 +32,8 @@ pub struct Exported {
     pub at_ms: i64,
 }
 
-/// The tuples behind the merges for one contract, as the hub has them, envelopes included:
-/// trust policies, realms, realm policies, delegations, the change, dependencies,
+/// The tuples behind the merges for one contract or one ticket, as the hub has them, envelopes
+/// included: trust policies, realms, realm policies, delegations, the change, dependencies,
 /// obligations, test kits, patches, evidence, verdicts and merge records.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -43,7 +43,7 @@ pub struct Bundle {
     /// Identifier of the space, which policies, delegations, evidence, verdicts and merge
     /// records name.
     pub space_id: String,
-    /// The contract.
+    /// The contract, or the id of the ticket.
     pub contract: String,
     /// When this was taken from the hub.
     pub exported: Exported,
@@ -144,7 +144,7 @@ impl Collector<'_> {
     }
 }
 
-/// Collects what is behind the merges for `contract`. The second part of the result names
+/// Collects what is behind the merges for `contract`, which can be the id of a ticket. The second part of the result names
 /// the tuples left out because they are malformed or not validly signed.
 pub async fn export(p: &Participant, contract: &str) -> Result<(Bundle, Vec<String>)> {
     let verifier = p.require_verifier().await?;

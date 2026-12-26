@@ -12,8 +12,9 @@
 //! - [`standard_rules`] is the default permission table. It keeps order among roles;
 //!   [`check_change`], [`Dependencies`], [`Announced`], [`Merges`], [`in_charge`],
 //!   [`written_by_owner`] and [`written_by_merge_actor`] say which of the tuples it lets
-//!   through count. For tickets, [`ticket_counts`], [`job_counts`], [`follow_up_counts`],
-//!   [`answered_task`] and [`tests_in_force`] do.
+//!   through count. For tickets, [`ticket_counts`], [`ticket_in_force`],
+//!   [`job_counts`], [`follow_up_counts`], [`answered_task`] and [`tests_in_force`] do. [`newest_policy`] is what a realm's owner
+//!   accepts, and [`takes_tickets`] whether any work on tickets can satisfy it.
 //! - [`GithubIssue`], [`split_run`] and [`with_run`] make the ids of tickets and take them apart.
 //! - [`NothingToAdapt`], [`TestsUseWhatIsGone`], [`holds_back`] and [`is_passing`] are what
 //!   several actors have to agree on about problems; [`Returned`] says what was given back.
@@ -51,12 +52,13 @@ mod rules;
 mod test_files;
 mod text;
 mod ticket_id;
+mod ticket_policy;
 mod tree;
 
 pub use authority::{
     adopt, answered_task, check_change, consumed_tasks, decided_at, follow_up_counts, in_charge,
-    job_counts, realm_by_owner, tests_in_force, ticket_counts, verifier_from,
-    written_by_merge_actor, written_by_owner, Announced, Dependencies, Merges,
+    job_counts, newest_policy, realm_by_owner, tests_in_force, ticket_counts, ticket_in_force,
+    verifier_from, written_by_merge_actor, written_by_owner, Announced, Dependencies, Merges,
 };
 pub use blob::{BlobError, BlobStore, FsBlobStore, MemBlobStore};
 pub use field::{Field, FieldArg, FieldReader};
@@ -83,4 +85,5 @@ pub use rules::{roles, standard_rules};
 pub use test_files::{Framework, KitFiles, TestFiles};
 pub use text::{block, one_line};
 pub use ticket_id::{split_run, with_run, GithubIssue};
+pub use ticket_policy::{takes_tickets, takes_tickets_for};
 pub use tree::{pack_dir, tree_digest, unpack_archive, TreeError};

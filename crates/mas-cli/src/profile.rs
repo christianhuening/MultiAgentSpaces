@@ -89,6 +89,55 @@ pub struct Profile {
     /// Settings for `mas run flow`.
     #[serde(default, skip_serializing_if = "is_default")]
     pub flow: FlowTuning,
+    /// What `mas run bridge` needs, from the manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bridge: Option<BridgeSettings>,
+}
+
+/// The environment variable with the token of the bridge unless the manifest names another.
+pub const TOKEN_ENV: &str = "MAS_GITHUB_TOKEN";
+
+/// Which issues on GitHub become tickets; see `mas_github::BridgeConfig`. The token is not in
+/// here.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BridgeSettings {
+    /// Label by which a maintainer has an issue worked on.
+    pub label: String,
+    /// Label for an issue that wants an answer and no code.
+    pub answer_label: String,
+    /// Where the REST API is.
+    pub api: String,
+    /// Name of the account that the token belongs to, where GitHub does not tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    /// Name of the environment variable that has the token.
+    pub token_env: String,
+    /// How often GitHub is asked if nothing changes in the space.
+    pub poll: Span,
+    /// The repositories by realm, such as `shop = "acme/shop"`.
+    pub repositories: BTreeMap<String, String>,
+}
+
+/// Refuses what is no name of an environment variable. It is not repeated, for it may be the token
+/// itself, in the wrong place.
+pub(crate) fn check_token_env(name: &str) -> Result<(), String> {
+    let known = ["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"];
+    if known.iter().any(|begin| name.starts_with(begin)) {
+        return Err(
+            "token_env is the token itself, as it seems. It takes the name of the environment \
+             variable that has it. Withdraw this token on GitHub if anybody else can read the file"
+                .into(),
+        );
+    }
+    let first = |c: char| c.is_ascii_alphabetic() || c == '_';
+    let plain = |c: char| first(c) || c.is_ascii_digit();
+    if !name.starts_with(first) || !name.chars().all(plain) || name.len() > 100 {
+        return Err(format!(
+            "token_env takes the name of an environment variable, such as {TOKEN_ENV}"
+        ));
+    }
+    Ok(())
 }
 
 fn default_space() -> String {
@@ -219,6 +268,15 @@ tuning! {
         resync: Span,
         /// Pause after the hub could not be reached.
         retry_pause: Span,
+        /// Most jobs of a ticket.
+        max_jobs: usize,
+        /// How many jobs can lead to another one by one after the first.
+        max_depth: u32,
+        /// Most follow-ups of a ticket in other repositories.
+        max_follow_ups: usize,
+        /// Rounds of a job before a person has to look at it. To be the same as that of the merge
+        /// actors.
+        max_rounds: u32,
     }
 }
 
@@ -335,6 +393,7 @@ mod tests {
             },
             merge: MergeTuning::default(),
             flow: FlowTuning::default(),
+            bridge: None,
         }
     }
 

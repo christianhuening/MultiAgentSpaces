@@ -1,6 +1,6 @@
 //! What the rules and the status function read, and the questions both ask of it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
@@ -8,13 +8,13 @@ use std::time::Duration;
 use mas_core::{Constraint, EventKind, Guard, MetaKey, Range, Space, Step, Stored, Template};
 use mas_trust::{TaskRole, Verifier};
 use mas_vocab::kinds::{
-    Change, Dependency, IssueState, MergeIntent, MergeRecord, Obligation, ObligationState, Patch,
-    Problem, Question, Realm, Rejection, Task, TrustPolicy,
+    Change, Dependency, IssueState, Job, MergeIntent, MergeRecord, Obligation, ObligationState,
+    Patch, Problem, Question, Realm, Rejection, Task, Ticket, TrustPolicy,
 };
 use mas_vocab::{
-    adopt, check_change, in_charge, is_passing, roles, scan_kind, written_by_merge_actor,
-    written_by_owner, Announced, Dependencies, Field, Kind, Merges, TemplateOf, Typed, VocabError,
-    EXHAUSTED, JOB_FAILED,
+    adopt, check_change, in_charge, is_passing, job_counts, roles, scan_kind, ticket_counts,
+    written_by_merge_actor, written_by_owner, Announced, Dependencies, Kind, Merges, TemplateOf,
+    Typed, VocabError,
 };
 use serde::Serialize;
 use tracing::debug;
@@ -124,7 +124,7 @@ pub enum Blocker {
     /// `absent(question{contract, open})`: the loci of the open questions.
     OpenQuestions(Vec<String>),
     /// `absent(problem{open})`: the keys of the open problems, about any contract. That another
-    /// one has no consumer is not among them.
+    /// one has no consumer is not among them, nor is any about a ticket.
     OpenProblems(Vec<String>),
 }
 
@@ -219,6 +219,8 @@ pub(crate) struct World {
     /// Open ones, about any contract.
     pub problems: Vec<Typed<Problem>>,
     last_problem: u64,
+    /// The tickets that open problems are about, by their ids. Never a name that is a contract's.
+    tickets: BTreeSet<String>,
     pub unreadable: Vec<Unreadable>,
     /// The same tuples in full.
     malformed: Vec<Stored>,
@@ -270,29 +272,9 @@ fn is_for(obligation: &Obligation, change: &Change) -> bool {
 /// Slug of the problem that nobody uses a contract, up to the version.
 pub const NO_CONSUMER: &str = "no-consumer/";
 
-/// Whether a problem is that work on a ticket got stuck: a job has failed, or the rounds of a task
-/// with a ticket role are used up.
-fn is_about_a_ticket(problem: &Typed<Problem>) -> bool {
-    let role = |task: &str| {
-        let role = task.split('/').nth(1)?;
-        <TaskRole as Field>::from_value(&role.into()).ok()
-    };
-    problem.slug().is_some_and(|slug| {
-        let exhausted = slug.strip_prefix(EXHAUSTED).and_then(role);
-        exhausted.is_some_and(TaskRole::is_for_ticket)
-            || problem.envelope.role == roles::FLOW && slug.starts_with(JOB_FAILED)
-    })
-}
-
-/// Whether the removal for a change has to wait for an open problem. That the rules found no
-/// consumer of another contract says nothing about this one, and that a runner is in trouble or
-/// that a ticket is stuck nothing about any.
-fn concerns(problem: &Typed<Problem>, change: &Change) -> bool {
-    let elsewhere = problem.envelope.role == roles::FLOW
-        && problem.key.split_once('/').is_some_and(|(contract, slug)| {
-            contract != change.contract && slug.starts_with(NO_CONSUMER)
-        });
-    !elsewhere && !is_passing(problem) && !is_about_a_ticket(problem)
+/// The contract or ticket that the key of a problem names.
+fn subject(key: &str) -> Option<&str> {
+    key.split_once('/').map(|(name, _)| name)
 }
 
 /// Matches tuples created after the one with this id.
@@ -323,6 +305,48 @@ pub(crate) async fn last_out<T: Kind>(
         let outs = outs.filter(|event| event.kind == EventKind::Out);
         let outs = outs.filter_map(|event| Typed::try_from(event.tuple).ok());
         last = outs.filter(|t| counts(t)).last().or(last);
+    }
+}
+
+/// How many tuples of a kind that `count` were written after revision `since`.
+pub(crate) async fn times_out<T: Kind>(
+    space: &(impl Space + ?Sized),
+    template: &Template,
+    mut since: u64,
+    counts: impl Fn(&Typed<T>) -> bool,
+) -> Result<usize, VocabError> {
+    let mut times = 0;
+    loop {
+        let batch = space
+            .events(template, since, EVENTS, Duration::ZERO)
+            .await?;
+        if batch.events.is_empty() {
+            return Ok(times);
+        }
+        since = batch.next_rev;
+        let outs = batch.events.into_iter();
+        let outs = outs.filter(|event| event.kind == EventKind::Out);
+        let outs = outs.filter_map(|event| Typed::try_from(event.tuple).ok());
+        times += outs.filter(|t| counts(t)).count();
+    }
+}
+
+/// The name of whoever took this tuple out of the space, or consumed it.
+pub(crate) async fn taken_by<T: Kind>(
+    space: &(impl Space + ?Sized),
+    tuple: &Typed<T>,
+) -> Result<Option<String>, VocabError> {
+    let (this, mut since) = (tuple.this(), tuple.envelope.rev);
+    loop {
+        let batch = space.events(&this, since, EVENTS, Duration::ZERO).await?;
+        if batch.events.is_empty() {
+            return Ok(None);
+        }
+        since = batch.next_rev;
+        let mut events = batch.events.into_iter();
+        if let Some(event) = events.find(|e| e.kind == EventKind::Taken) {
+            return Ok(event.principal);
+        }
     }
 }
 
@@ -479,6 +503,33 @@ impl World {
             .all(Problem::template_in(name).state(IssueState::Open))
             .await?;
         let last_problem = scan.last(&problems);
+
+        // By the key of a problem alone, a ticket is no different from a contract. Anybody who may
+        // write a ticket could name it like a contract, and that contract's problems would hold
+        // nothing up any more: so a name that anything says to be a contract's is one.
+        let mut contracts: BTreeSet<&str> = contract.into_iter().collect();
+        contracts.extend(realms.iter().flat_map(|r| &r.provides).map(String::as_str));
+        contracts.extend(changes.iter().map(|c| c.contract.as_str()));
+        contracts.extend(obligations.iter().map(|o| o.contract.as_str()));
+        let used = dependencies.in_force.iter();
+        contracts.extend(used.map(|d| d.contract.as_str()));
+        let unreadable = scan.malformed.iter();
+        let unreadable = unreadable.filter(|m| m.tuple.kind == Problem::KIND);
+        let keys = problems.iter().map(|p| p.key.as_str());
+        let keys = keys.chain(unreadable.filter_map(|m| m.tuple.get_str("key")));
+        let mut tickets: BTreeSet<_> = keys.filter_map(subject).map(str::to_owned).collect();
+        tickets.retain(|name| !contracts.contains(name.as_str()));
+        if !tickets.is_empty() {
+            let there = scan_kind(space, &Ticket::template_in(name), usize::MAX).await?;
+            let there = there.items.into_iter();
+            let there = there.filter(|t| ticket_counts(&verifier, t));
+            let mut known: BTreeSet<_> = there.map(|t| t.item.ticket).collect();
+            // Somebody may have taken the ticket.
+            let jobs = scan_kind(space, &Job::template_in(name), usize::MAX).await?;
+            let jobs = jobs.items.into_iter().filter(job_counts);
+            known.extend(jobs.map(|j| j.item.ticket));
+            tickets.retain(|name| known.contains(name));
+        }
         Ok(World {
             space: name.to_owned(),
             rev: scan.rev.unwrap_or(0),
@@ -500,6 +551,7 @@ impl World {
             questions,
             problems,
             last_problem,
+            tickets,
             unreadable: scan.unreadable,
             malformed: scan.malformed,
         })
@@ -694,6 +746,23 @@ impl World {
         }
     }
 
+    /// Whether the key of a problem begins with the id of a ticket. It is then for people to see
+    /// to, whoever has raised it and about what.
+    fn is_about_a_ticket(&self, key: &str) -> bool {
+        subject(key).is_some_and(|name| self.tickets.contains(name))
+    }
+
+    /// Whether the removal for a change has to wait for an open problem. That the rules found no
+    /// consumer of another contract says nothing about this one, and that a runner is in trouble or
+    /// that something is wrong with a ticket nothing about any.
+    fn concerns(&self, problem: &Typed<Problem>, change: &Change) -> bool {
+        let elsewhere = problem.envelope.role == roles::FLOW
+            && problem.key.split_once('/').is_some_and(|(contract, slug)| {
+                contract != change.contract && slug.starts_with(NO_CONSUMER)
+            });
+        !elsewhere && !is_passing(problem) && !self.is_about_a_ticket(&problem.key)
+    }
+
     /// Everything that keeps the removal gate for this change shut, as of the scans.
     pub fn blockers(&self, change: &Change) -> Vec<Blocker> {
         if !change.breaking {
@@ -726,7 +795,10 @@ impl World {
                     .any(|g| matches!(g, Guard::Absent(t) if t.matches(m)))
         };
         let unknown = |m: &&Stored| match m.tuple.kind.as_str() {
-            Problem::KIND => true,
+            Problem::KIND => !m
+                .tuple
+                .get_str("key")
+                .is_some_and(|k| self.is_about_a_ticket(k)),
             Dependency::KIND | Obligation::KIND => {
                 m.tuple.get_str("contract") == Some(&change.contract)
             }
@@ -778,7 +850,7 @@ impl World {
         if !questions.is_empty() {
             found.push(Blocker::OpenQuestions(questions));
         }
-        let problems = self.problems.iter().filter(|p| concerns(p, change));
+        let problems = self.problems.iter().filter(|p| self.concerns(p, change));
         let problems: Vec<_> = problems.map(|p| p.key.clone()).collect();
         if !problems.is_empty() {
             found.push(Blocker::OpenProblems(problems));

@@ -126,6 +126,8 @@ pub struct CliHarness {
     env: BTreeMap<String, String>,
     env_remove: Vec<String>,
     env_keep: Vec<String>,
+    /// Whether the CLI reads the prompt from stdin if it is not among the arguments.
+    reads_stdin: bool,
 }
 
 impl CliHarness {
@@ -145,11 +147,13 @@ impl CliHarness {
             env: BTreeMap::new(),
             env_remove: Vec::new(),
             env_keep: Vec::new(),
+            reads_stdin: false,
         }
     }
 
     /// Claude Code: `claude -p <prompt> --output-format stream-json --verbose
-    /// --setting-sources user`.
+    /// --setting-sources user`. A prompt that is too long for an argument, as the documents of a
+    /// ticket can make it, goes through stdin.
     ///
     /// The last option keeps the CLI from loading the settings, hooks and MCP servers of
     /// the repository. Those come from everybody who can write to it, take effect without
@@ -163,7 +167,7 @@ impl CliHarness {
         let path = billing.path();
         let bearer = matches!(&billing, CliBilling::ApiKey { key_env }
             if key_env == "ANTHROPIC_AUTH_TOKEN");
-        Self::new(
+        let harness = Self::new(
             "anthropic",
             CommandTemplate {
                 program: program.into(),
@@ -192,7 +196,11 @@ impl CliHarness {
                     mapper
                 })
             }),
-        )
+        );
+        Self {
+            reads_stdin: true,
+            ..harness
+        }
     }
 
     /// Appends arguments to the command.
@@ -211,7 +219,7 @@ impl CliHarness {
         self
     }
 
-    /// Sends the prompt through stdin, for prompts too long for an argument or not meant
+    /// Always sends the prompt through stdin, for prompts too long for an argument or not meant
     /// to be visible in the process list.
     #[must_use]
     pub fn prompt_on_stdin(mut self) -> Self {
@@ -309,6 +317,9 @@ impl Harness for CliHarness {
 
         let prompt = brief.render_prompt();
         let mut args = self.command.args.clone();
+        if self.reads_stdin && prompt.len() > MAX_PROMPT_ARG {
+            args.retain(|arg| arg != PROMPT_PLACEHOLDER);
+        }
         let mut stdin = Some(prompt.clone());
         for arg in args.iter_mut().filter(|arg| *arg == PROMPT_PLACEHOLDER) {
             if prompt.len() > MAX_PROMPT_ARG {
@@ -381,7 +392,8 @@ pub(crate) fn unenforced_limits(limits: &Limits, turns: bool, budget: bool) -> V
 }
 
 /// Mapper for a CLI that prints plain text: lines become `Progress`, the exit status
-/// decides the outcome, and the last line is the summary. It reports no usage.
+/// decides the outcome, and the last line is the summary, as nothing tells where the last message
+/// begins. An answer of several lines has to be left in a file. It reports no usage.
 #[derive(Debug, Default)]
 pub struct PlainTextMapper {
     last_line: String,

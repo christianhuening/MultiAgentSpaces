@@ -30,17 +30,20 @@
 //!   a follow-up. A job waits for those it cannot go on without, and then goes on with their
 //!   results. If a round has led to nothing, there is another one, up to a limit.
 //! - **The merge actor's word.** With accepted tests a job goes on to the code, and with a merge
-//!   it is done. What becomes of a patch is not for the rules to say.
+//!   it is done. If the tests turn out to be of no use for the code, or none that count are left,
+//!   others are written. What becomes of a patch is not for the rules to say.
 //! - **People.** A job that cannot go on has failed, and a problem says why. When an owner
 //!   closes that, the job gets one more attempt. A ticket that is withdrawn takes its open jobs
-//!   and tasks along.
+//!   and tasks along. Problems about tickets hold no contract change back.
 //!
 //! A ticket is done when all its jobs are. [`tickets`] says where they stand, for whatever shows
 //! it to people; [`Status::tickets`] has those that are still open.
 //!
 //! Only the rules write jobs. A report counts if its step consumed the task that it is about, by
-//! the space's history; others are taken away, and the task that such a step may have consumed
-//! is put out again. As every change of a job is a new tuple, each step can check that no job of
+//! the space's history, and if the realm accepts work from its author, see
+//! [`mas_vocab::answered_task`]. Others are taken away, and the task that such a step may have
+//! consumed is put out again, a few times. Nothing begins that has to be merged in a realm whose
+//! policy no work on a ticket can satisfy, see [`mas_vocab::takes_tickets`]. As every change of a job is a new tuple, each step can check that no job of
 //! the ticket is newer than those it has read. A ticket gets one step further in a pass. What an
 //! agent has said goes to the next one as a quotation.
 //!

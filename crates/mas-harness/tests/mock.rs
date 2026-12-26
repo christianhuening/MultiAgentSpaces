@@ -38,6 +38,25 @@ async fn command_runs_in_the_workspace() {
     assert_eq!(made, "two\n");
 }
 
+/// Work for a ticket can be anything, so a script has to learn what it is to do. One that knows
+/// already may leave the brief alone, however long that is.
+#[tokio::test]
+async fn the_command_can_read_the_brief() {
+    let dir = tempfile::tempdir().unwrap();
+    let brief = Brief::new(format!("Round prices up.\n{}", "x".repeat(300_000)));
+    let mock = MockHarness::command("sh", ["-c", "cat > brief.txt; echo read"]);
+    let events = run(&mock, brief.clone(), dir.path()).await;
+    let summary = "read".into();
+    assert_eq!(events.last(), Some(&HarnessEvent::Done { summary }));
+    let read = std::fs::read_to_string(dir.path().join("brief.txt")).unwrap();
+    assert_eq!(read, brief.render_prompt());
+
+    let mock = MockHarness::command("sh", ["-c", "echo knows"]);
+    let events = run(&mock, brief, dir.path()).await;
+    let summary = "knows".into();
+    assert_eq!(events.last(), Some(&HarnessEvent::Done { summary }));
+}
+
 /// Like a real CLI, and unless the test or demo says so.
 #[tokio::test]
 async fn the_command_inherits_no_credentials() {

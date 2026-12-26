@@ -10,15 +10,16 @@ use mas_vocab::kinds::{
     Evidence, Lineage, Obligation, ObligationState, OpenTo, TicketState, VerifyRequest,
 };
 use mas_vocab::{
-    in_charge, one_line, scan_kind, CommitId, Field, GivenBack, Kind, Returned, Typed, VocabError,
+    in_charge, scan_kind, CommitId, Field, GivenBack, Kind, Returned, Typed, VocabError,
     DEFAULT_SPACE,
 };
 use serde::Serialize;
 
-use crate::tickets::{tickets, TicketStatus};
+use crate::tickets::{lasted, tickets, Lines, TicketStatus};
 use crate::world::{Blocker, Scanner, Unreadable, Unverified, World};
 
-/// A snapshot of everything about one contract. `Display` prints it for operators.
+/// A snapshot of everything about one contract. `Display` prints it for operators, and
+/// [`Status::at`] says besides how old things are.
 ///
 /// Merges and test results are reported only as far as signatures vouch for them, and changes
 /// only if an owner of a realm that provides the contract proposed them. Whatever claims to be
@@ -49,8 +50,8 @@ pub struct Status {
     pub evidence: Vec<EvidenceStatus>,
     /// Loci of open questions on the contract.
     pub questions: Vec<String>,
-    /// Keys of all open problems, about any contract: the removal waits for every one, except
-    /// that another contract has no consumer.
+    /// Keys of all open problems, about any contract or ticket. The removal waits for those about
+    /// contracts, except that another one has no consumer.
     pub problems: Vec<String>,
     /// Tuples left out because they do not follow the vocabulary.
     pub unreadable: Vec<Unreadable>,
@@ -160,6 +161,8 @@ pub struct TaskStatus {
     pub round: u32,
     /// Who may claim it.
     pub open_to: OpenTo,
+    /// When it was put out, by the hub's clock.
+    pub put_out_at: Timestamp,
     /// Who holds it, until when.
     pub lease: Option<Lease>,
     /// How many attempts at it have failed or ended with an expired lease.
@@ -345,6 +348,7 @@ pub async fn status_in(
         target: t.target.clone(),
         round: t.round,
         open_to: t.open_to,
+        put_out_at: t.envelope.created_at,
         lease: t.envelope.lease.clone(),
         attempt: t.envelope.attempt,
         max_attempts: t.envelope.max_attempts,
@@ -474,16 +478,23 @@ impl fmt::Display for Removal {
 
 impl fmt::Display for Status {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Anybody can choose most of the names and texts, so none may break its line.
-        for line in self.lines() {
-            writeln!(f, "{}", one_line(&line))?;
-        }
-        Ok(())
+        Lines(self.lines(None)).fmt(f)
     }
 }
 
 impl Status {
-    fn lines(&self) -> Vec<String> {
+    /// The same as `Display`, and how long ago each task was put out and each patch offered; for
+    /// tickets see [`Tickets::at`](crate::Tickets::at). `now` is by the hub's clock, or one that
+    /// is close.
+    pub fn at(&self, now: Timestamp) -> impl fmt::Display {
+        Lines(self.lines(Some(now)))
+    }
+
+    fn lines(&self, now: Option<Timestamp>) -> Vec<String> {
+        let ago = |what: &str, at: Timestamp| {
+            let age = now.map(|now| format!(", {what} {} ago", lasted(now.since(at))));
+            age.unwrap_or_default()
+        };
         let head = self.head.as_deref().map_or("unknown", short);
         let mut lines = vec![format!(
             "contract {}: head {head} (rev {})",
@@ -526,7 +537,7 @@ impl Status {
                 (None, _) => "unclaimed".into(),
             };
             lines.push(format!(
-                "  task {} {} {} round {}: open to {}, attempt {}/{}, {state}{}",
+                "  task {} {} {} round {}: open to {}, attempt {}/{}, {state}{}{}",
                 t.realm,
                 word(&t.role),
                 short(&t.target),
@@ -534,6 +545,7 @@ impl Status {
                 t.open_to,
                 t.attempt,
                 t.max_attempts,
+                ago("put out", t.put_out_at),
                 also(&t.given_back),
             ));
         }
@@ -544,13 +556,14 @@ impl Status {
                 (None, None) => format!("no merge actor of {} has taken it yet", p.realm),
             };
             lines.push(format!(
-                "  patch #{} {} {} {} round {} by {}: {state}{}",
+                "  patch #{} {} {} {} round {} by {}: {state}{}{}",
                 p.id,
                 p.realm,
                 word(&p.role),
                 short(&p.target),
                 p.round,
                 p.author,
+                ago("offered", p.offered_at),
                 also(&p.given_back),
             ));
         }
@@ -604,7 +617,7 @@ impl Status {
                 u.kind, u.id, u.author, u.realm, u.error
             ));
         }
-        lines.extend(self.tickets.iter().flat_map(TicketStatus::lines));
+        lines.extend(self.tickets.iter().flat_map(|t| t.lines(now)));
         lines
     }
 }

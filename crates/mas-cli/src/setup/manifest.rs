@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
+use mas_github::{BridgeConfig, Repository};
 use mas_trust::{
     Audience, HumanApproval, Independence, NonVacuity, OnOff, OracleClass, Phase, Policy,
     Predicate, PublicKey, RequireLine, SignerRule, SubjectSelector, TaskRole, TestResult,
@@ -11,7 +12,8 @@ use mas_vocab::{BranchName, Framework, IdentError, RelPath, RepoDir, RepoUrl, Te
 use serde::Deserialize;
 
 use super::Identity;
-use crate::profile::without_values;
+use crate::profile::{check_token_env, without_values, BridgeSettings, TOKEN_ENV};
+use crate::span::Span;
 use crate::{Error, Result};
 
 /// Longest name of a person, realm or contract. They are parts of file names and keys.
@@ -36,6 +38,9 @@ pub struct Manifest {
     /// The runner's key, if it is made elsewhere.
     #[serde(default)]
     pub runner_key: Option<KeySource>,
+    /// GitHub, if its issues are to become tickets.
+    #[serde(default)]
+    pub github: Option<GithubEntry>,
     /// Who takes part.
     pub people: Vec<Person>,
     /// The repositories.
@@ -58,6 +63,98 @@ pub struct Hub {
 
 fn default_listen() -> SocketAddr {
     (Ipv4Addr::LOCALHOST, 7_300).into()
+}
+
+/// Which issues on GitHub become tickets, for `mas run bridge`. The token of the bridge is not in
+/// here.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GithubEntry {
+    /// Label by which a maintainer has an issue worked on.
+    pub label: String,
+    /// Label for an issue that wants an answer and no code.
+    pub answer_label: String,
+    /// Where the REST API is: `https://github.example.com/api/v3` for an enterprise server.
+    pub api: String,
+    /// Name of the account that the token belongs to. Only GitHub Apps need it: `my-app[bot]`.
+    pub account: Option<String>,
+    /// Name of the environment variable that has the token where `mas run bridge` runs.
+    pub token_env: String,
+    /// How often GitHub is asked if nothing changes in the space.
+    pub poll: Span,
+}
+
+impl Default for GithubEntry {
+    fn default() -> Self {
+        let usual = BridgeConfig::default();
+        GithubEntry {
+            label: usual.label,
+            answer_label: usual.answer_label,
+            api: usual.api,
+            account: None,
+            token_env: TOKEN_ENV.into(),
+            poll: Span(usual.poll),
+        }
+    }
+}
+
+impl GithubEntry {
+    /// The host of the repositories that belong to the API. `None` if its address has none.
+    fn host(&self) -> Option<&str> {
+        let (_, rest) = self.api.split_once("://")?;
+        let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+        let host = without_port(authority);
+        // An enterprise server has its API at a path. Elsewhere it has a name of its own.
+        let host = match path.trim_end_matches('/').is_empty() {
+            true => host.strip_prefix("api.").unwrap_or(host),
+            false => host,
+        };
+        (!host.is_empty()).then_some(host)
+    }
+
+    /// What is wrong. Quotes nothing that could be a secret in the wrong place.
+    fn problems(&self) -> Vec<String> {
+        let mut bad = Vec::new();
+        for (what, label) in [("label", &self.label), ("answer_label", &self.answer_label)] {
+            let odd = |c: char| c.is_control() || c == ',' || c == '`';
+            if label.trim().is_empty() || label.contains(odd) {
+                bad.push(format!(
+                    "{what} is {label:?}, but a label is not empty and has no comma, backtick or \
+                     control character"
+                ));
+            }
+        }
+        // GitHub does not tell labels apart by their capitals.
+        if self.label.to_lowercase() == self.answer_label.to_lowercase() {
+            bad.push(format!(
+                "label and answer_label are both {:?}, so nobody could tell whether code or an \
+                 answer is wanted",
+                self.label
+            ));
+        }
+        if let Err(why) = check_api(&self.api) {
+            bad.push(format!("api {why}"));
+        }
+        let odd = |c: char| c.is_control() || c.is_whitespace();
+        if self
+            .account
+            .as_ref()
+            .is_some_and(|a| a.is_empty() || a.contains(odd))
+        {
+            bad.push(
+                "account must be the name of the account that the token belongs to, such as \
+                 my-app[bot]"
+                    .into(),
+            );
+        }
+        if let Err(why) = check_token_env(&self.token_env) {
+            bad.push(why);
+        }
+        if self.poll.0.is_zero() {
+            bad.push("poll must be longer than nothing, such as 30s".into());
+        }
+        bad
+    }
 }
 
 /// A key that its holder made with `mas key new` and that never leaves the holder's
@@ -97,6 +194,11 @@ pub struct RealmEntry {
     pub owner: String,
     /// Where it is fetched from and pushed to; see [`RepoUrl`].
     pub repo: String,
+    /// The repository on GitHub whose issues become tickets of this realm: `acme/shop`. Taken
+    /// from `repo` if absent and that is on GitHub; empty for a realm that takes none. See
+    /// [`Manifest::repositories`].
+    #[serde(default)]
+    pub github: Option<String>,
     /// The branch that patches are merged into.
     #[serde(default = "default_branch")]
     pub branch: BranchName,
@@ -155,7 +257,8 @@ fn default_framework() -> String {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PolicySettings {
-    /// How often the tests of an adapted realm must have passed.
+    /// How often the tests of an adapted realm must have passed, and the tests for a ticket
+    /// with the code that was written for them.
     pub min_green_runs: u32,
     /// Most tests that may have been skipped.
     pub max_skipped: u32,
@@ -261,6 +364,24 @@ impl RealmEntry {
         let usual = self.provides.is_empty();
         self.policy.kits_by_others.unwrap_or(usual)
     }
+
+    /// The repository whose issues are tickets, if it has one there: what `github` says, or what
+    /// `repo` is on `host`.
+    fn on_github(&self, host: Option<&str>) -> Result<Option<String>, String> {
+        if let Some(name) = &self.github {
+            return match name.as_str() {
+                "" => Ok(None),
+                _ => check_repository(name, &self.name).map(|()| Some(name.clone())),
+            };
+        }
+        let Some(path) = host.and_then(|host| path_on(&self.repo, host)) else {
+            return Ok(None);
+        };
+        let name = path.trim_matches('/');
+        let name = name.strip_suffix(".git").unwrap_or(name);
+        check_repository(name, &self.name)?;
+        Ok(Some(name.to_owned()))
+    }
 }
 
 impl Manifest {
@@ -337,8 +458,90 @@ impl Manifest {
                 )),
             }
         }
+        bad.extend(self.github_problems());
         bad.extend(self.key_problems());
         bad
+    }
+
+    fn github_problems(&self) -> Vec<String> {
+        let Some(github) = &self.github else {
+            let named = self.realms.iter().filter(|r| r.github.is_some());
+            return named
+                .map(|realm| {
+                    format!(
+                        "realm {}: github names a repository, but there is no table [github], \
+                         which has the issues of GitHub become tickets. Add it, even if it is \
+                         empty",
+                        realm.name
+                    )
+                })
+                .collect();
+        };
+        let mut bad = github.problems();
+        let mut seen: BTreeMap<String, (&str, String)> = BTreeMap::new();
+        for realm in &self.realms {
+            let name = match realm.on_github(github.host()) {
+                Ok(name) => name,
+                Err(why) => {
+                    bad.push(format!("realm {}: {why}", realm.name));
+                    continue;
+                }
+            };
+            // GitHub does not tell its names apart by their capitals.
+            let Some(name) = name else { continue };
+            match seen.get(&name.to_lowercase()) {
+                Some((other, _)) => bad.push(format!(
+                    "the realms {other} and {} both have the repository {name} on GitHub, so \
+                     nobody could tell whose its issues are. Write github = \"\" for the one that \
+                     takes no tickets from there",
+                    realm.name
+                )),
+                None => {
+                    seen.insert(name.to_lowercase(), (&realm.name, name));
+                }
+            }
+        }
+        if seen.is_empty() && bad.is_empty() {
+            let host = github.host().unwrap_or("github.com");
+            bad.push(format!(
+                "there is a table [github], but no realm has a repository on {host}. Write which \
+                 one it is under [[realms]], such as github = \"acme/shop\""
+            ));
+        }
+        bad.into_iter()
+            .map(|why| match why.starts_with("realm") {
+                true => why,
+                false => format!("github: {why}"),
+            })
+            .collect()
+    }
+
+    /// The repositories on GitHub whose issues become tickets, by realm: what a realm says under
+    /// `github`, or what its `repo` is if that is on the host that `[github]` is about. None if
+    /// there is no such table.
+    pub fn repositories(&self) -> BTreeMap<String, String> {
+        let Some(github) = &self.github else {
+            return BTreeMap::new();
+        };
+        let named = self.realms.iter().filter_map(|realm| {
+            let name = realm.on_github(github.host()).ok()??;
+            Some((realm.name.clone(), name))
+        });
+        named.collect()
+    }
+
+    /// What the profile of the bridge says, if there is one.
+    pub(super) fn bridge(&self) -> Option<BridgeSettings> {
+        let github = self.github.as_ref()?;
+        Some(BridgeSettings {
+            label: github.label.clone(),
+            answer_label: github.answer_label.clone(),
+            api: github.api.clone(),
+            account: github.account.clone(),
+            token_env: github.token_env.clone(),
+            poll: github.poll,
+            repositories: self.repositories(),
+        })
     }
 
     fn realm_problems(&self, realm: &RealmEntry) -> Vec<String> {
@@ -512,6 +715,12 @@ impl Manifest {
                 ..without_key(Identity::Runner)
             },
         ];
+        if self.github.is_some() {
+            parts.push(Part {
+                realms: self.repositories().into_keys().collect(),
+                ..without_key(Identity::Bridge)
+            });
+        }
         for realm in &self.realms {
             parts.push(Part {
                 identity: Identity::Merge(realm.name.clone()),
@@ -551,7 +760,10 @@ impl Manifest {
     ///   old behaviour switched off, pass with it, and pass with the old behaviour on;
     /// - of the provider's own patches: its own tests pass;
     /// - of a removal, besides: the tests of all consumers pass;
-    /// - of all: the tests are not touched.
+    /// - of tests for a ticket: they fail without the code;
+    /// - of code for a ticket: those tests failed before it and pass with it, and so do the
+    ///   tests there were;
+    /// - of all but the tests for a ticket: the tests are not touched.
     ///
     /// Fails if nobody could run the tests.
     pub fn policy(&self, realm: &RealmEntry, version: u64) -> Result<Policy> {
@@ -569,6 +781,8 @@ impl Manifest {
         };
         let adapt = [TaskRole::Adapt];
         let own = [TaskRole::Expand, TaskRole::Contract];
+        let ticket = [TaskRole::Test, TaskRole::Code];
+        let code = [TaskRole::Code];
         let (on, off) = (Some(OnOff::On), Some(OnOff::Off));
         let mut forbid_paths = realm.tests()?.globs();
         forbid_paths.extend(realm.policy.forbid_paths.iter().cloned());
@@ -592,6 +806,12 @@ impl Manifest {
                     Passed,
                     &[TaskRole::Contract],
                 ),
+                line(Phase::Control, Base, None, Failed, &ticket),
+                RequireLine {
+                    min_runs: realm.policy.min_green_runs,
+                    ..line(Phase::Green, Candidate, None, Passed, &code)
+                },
+                line(Phase::Regression, Candidate, None, Passed, &code),
             ],
             non_vacuity: NonVacuity {
                 max_skipped: realm.policy.max_skipped,
@@ -687,6 +907,54 @@ fn check_hub_url(url: &str) -> Result<(), String> {
     mas_client::Client::new(url, "none")
         .map(drop)
         .map_err(|e| e.to_string())
+}
+
+/// Refuses an address that the bridge would not send its token to. It is not repeated, as it could
+/// have a password.
+fn check_api(api: &str) -> Result<(), &'static str> {
+    if !(api.starts_with("https://") || api.starts_with("http://") && is_loopback(api)) {
+        return Err(
+            "must begin with https://, as the token is sent there: https://api.github.com, or \
+             https://HOST/api/v3 for an enterprise server",
+        );
+    }
+    let odd = |c: char| c.is_control() || c.is_whitespace() || "@?#".contains(c);
+    let (_, rest) = api.split_once("://").unwrap_or_default();
+    if api.contains(odd) || rest.is_empty() || rest.starts_with(['/', ':']) {
+        return Err("must be an address without credentials, query and fragment");
+    }
+    Ok(())
+}
+
+/// Refuses what is no name of a repository on GitHub.
+fn check_repository(name: &str, realm: &str) -> Result<(), String> {
+    Repository::new(name, realm).map(drop).map_err(|e| {
+        let why = match e {
+            mas_github::BridgeError::Config(why) => why,
+            e => e.to_string(),
+        };
+        format!(
+            "{name:?} is no repository on GitHub: {why}. Write github = \"OWNER/NAME\", such as \
+             \"acme/shop\", or github = \"\" for a realm that takes no tickets from there"
+        )
+    })
+}
+
+/// The path of the repository at `url` if it is on `host`, reached by https or ssh.
+fn path_on<'a>(url: &'a str, host: &str) -> Option<&'a str> {
+    let (_, rest) = url.split_once("://")?;
+    let (authority, path) = rest.split_once('/')?;
+    let its = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    without_port(its).eq_ignore_ascii_case(host).then_some(path)
+}
+
+fn without_port(authority: &str) -> &str {
+    match authority.rsplit_once(':') {
+        Some((host, port)) if port.bytes().all(|b| b.is_ascii_digit()) => host,
+        _ => authority,
+    }
 }
 
 /// Whether a URL is about this machine.
@@ -938,5 +1206,178 @@ file = "contract/price.json"
         assert!(warnings[1].contains("nobody consumes"), "{warnings:?}");
         assert!(is_loopback("http://127.0.0.1:1/x") && is_loopback("http://[::1]"));
         assert!(!is_loopback("http://127.0.0.1.example"));
+    }
+
+    /// The same group with issues on GitHub: `github` is what `[github]` says.
+    fn on_github(github: &str) -> String {
+        let text = SPACE.replace("git.example/", "github.com/acme/");
+        text.replacen("[[people]]", &format!("[github]\n{github}\n[[people]]"), 1)
+    }
+
+    #[test]
+    fn issues_belong_to_the_realm_whose_repository_they_are_in() {
+        let repositories = |text: &str| {
+            let manifest = Manifest::parse(text).unwrap();
+            let of_bridge = manifest.bridge().map(|b| b.repositories);
+            assert_eq!(of_bridge.unwrap_or_default(), manifest.repositories());
+            let found = manifest.repositories().into_iter();
+            let found: Vec<String> = found
+                .map(|(realm, name)| format!("{realm} {name}"))
+                .collect();
+            found.join(", ")
+        };
+        let usual = on_github("");
+        assert_eq!(repositories(&usual), "invoice acme/invoice, shop acme/shop");
+        assert_eq!(repositories(&usual.replace("[github]\n", "")), "");
+        // One of another realm, one that a realm names itself, and one of a realm without tickets.
+        let owner = "owner = \"ann\"";
+        for (says, found) in [
+            (
+                "github = \"acme/list\"",
+                "catalog acme/list, invoice acme/invoice, shop acme/shop",
+            ),
+            ("github = \"\"", "invoice acme/invoice, shop acme/shop"),
+        ] {
+            let text = usual.replacen(owner, &format!("{owner}\n{says}"), 1);
+            assert_eq!(repositories(&text), found);
+        }
+        for (api, host, is_found) in [
+            ("https://api.github.com/", "github.com", true),
+            ("https://api.github.com", "GitHub.com:443", true),
+            ("https://api.github.com", "github.com.example", false),
+            ("https://git.example:8443/api/v3", "git.example", true),
+            ("https://git.example/api/v3", "github.com", false),
+            ("https://api.git.example/api/v3", "git.example", false),
+            // With a path the name is that of the server itself.
+            ("https://api.git.example/api/v3", "api.git.example", true),
+            ("https://api.acme.ghe.com", "acme.ghe.com", true),
+        ] {
+            let text =
+                on_github(&format!("api = \"{api}\"")).replace("github.com/", &format!("{host}/"));
+            let text = text.replace(&format!("https://api.{host}/"), "https://api.github.com/");
+            let found = Manifest::parse(&text).map(|m| m.repositories().len());
+            assert_eq!(
+                found.unwrap_or(0),
+                if is_found { 2 } else { 0 },
+                "{api} {host}"
+            );
+        }
+    }
+
+    #[test]
+    fn mistakes_about_github_are_named() {
+        let secret = "ghp_0123456789abcdefghijABCDEFGHIJ012345";
+        for (settings, says) in [
+            (
+                "label = \"\"",
+                "github: label is \"\", but a label is not empty",
+            ),
+            ("answer_label = \"a,b\"", "github: answer_label is \"a,b\""),
+            (
+                "label = \"MAS-Question\"",
+                "label and answer_label are both",
+            ),
+            (
+                "api = \"http://git.example/api/v3\"",
+                "github: api must begin with https://",
+            ),
+            (
+                "api = \"https://ben:hunter2@git.example\"",
+                "github: api must be an address",
+            ),
+            ("account = \"my app\"", "github: account must be"),
+            ("poll = \"0s\"", "github: poll"),
+            (&format!("token_env = \"{secret}\""), "token_env"),
+            ("token = \"x\"", "unknown field"),
+            (
+                "api = \"https://git.example/api/v3\"",
+                "no realm has a repository on git.example",
+            ),
+        ] {
+            let error = Manifest::parse(&on_github(settings))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(says), "{settings}: {error}");
+            assert!(
+                !error.contains(secret) && !error.contains("hunter2"),
+                "{error}"
+            );
+        }
+        for (old, new, says) in [
+            (
+                "[github]\n",
+                "",
+                "realm catalog: github names a repository, but there is no table",
+            ),
+            (
+                "\"acme/list\"",
+                "\"list\"",
+                "realm catalog: \"list\" is no repository on GitHub",
+            ),
+            (
+                "\"acme/list\"",
+                "\"https://github.com/acme/list\"",
+                "is no repository on GitHub",
+            ),
+            (
+                "\"acme/list\"",
+                "\"Acme/Shop\"",
+                "the realms catalog and shop both have",
+            ),
+            (
+                "acme/invoice",
+                "acme/shop",
+                "the realms invoice and shop both have",
+            ),
+        ] {
+            let github = on_github("").replacen("owner =", "github = \"acme/list\"\nowner =", 1);
+            Manifest::parse(&github).unwrap();
+            let error = Manifest::parse(&github.replacen(old, new, 1)).unwrap_err();
+            assert!(error.to_string().contains(says), "{new}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_group_can_do_without_contracts() {
+        let (text, _) = SPACE.split_once("[contracts.price]").unwrap();
+        let text = text.replace("consumes = [\"price\"]\n", "");
+        let manifest = Manifest::parse(&text.replace("provides = [\"price\"]\n", "")).unwrap();
+        assert_eq!(manifest.warnings(), Vec::<String>::new());
+        let everybody = manifest.parts();
+        assert!(everybody.iter().all(|p| p.identity != Identity::Bridge));
+    }
+
+    #[test]
+    fn the_bridge_is_there_if_github_is() {
+        let manifest = Manifest::parse(&on_github("")).unwrap();
+        let parts = manifest.parts();
+        let bridge = parts.iter().find(|p| p.identity == Identity::Bridge);
+        let bridge = bridge.unwrap();
+        assert_eq!(bridge.realms, ["invoice", "shop"]);
+        assert!(bridge.speaks_for.is_empty() && bridge.key.is_none());
+    }
+
+    #[test]
+    fn a_policy_lets_tickets_through_and_asks_for_failing_tests() {
+        let manifest = Manifest::parse(SPACE).unwrap();
+        for realm in &manifest.realms {
+            let policy = manifest.policy(realm, 1).unwrap();
+            mas_vocab::takes_tickets(&policy).unwrap();
+        }
+        let shop = manifest.realm("shop").unwrap();
+        let policy = manifest.policy(shop, 1).unwrap();
+        let lines = |role| -> Vec<(Phase, TestResult, u32)> {
+            let lines = policy.require.iter().filter(|l| l.applies(role));
+            lines.map(|l| (l.phase, l.expect, l.min_runs)).collect()
+        };
+        let control = (Phase::Control, TestResult::Failed, 1);
+        assert_eq!(lines(TaskRole::Test), [control]);
+        // As often as an adaptation has to pass.
+        let green = (Phase::Green, TestResult::Passed, 3);
+        let regression = (Phase::Regression, TestResult::Passed, 1);
+        assert_eq!(lines(TaskRole::Code), [control, green, regression]);
+        // What the lines ask of a contract change stays as it was.
+        assert_eq!(lines(TaskRole::Adapt).len(), 3);
+        assert_eq!(lines(TaskRole::Answer), []);
     }
 }

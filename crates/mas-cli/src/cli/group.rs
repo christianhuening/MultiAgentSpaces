@@ -1,5 +1,6 @@
 //! Commands for a group with repositories of its own.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use mas_trust::KeyPair;
@@ -13,10 +14,11 @@ use crate::contracts::{self, Consumers, Draft};
 use crate::doctor::{self, Agent, Check, Finding, News};
 use crate::files::check_private;
 use crate::kits::{self, KitRole, KitSource};
+use crate::moves::{self, Resumed, Retried};
 use crate::rehearsal::{is_about_the_module, LINES};
 use crate::setup::{self, Applied, Issued, Manifest, Revoke, Source, TRUST_POLICY_FILE};
 use crate::text::{ending, indented, table};
-use crate::{moves, Error, Proposal, Result};
+use crate::{Error, Proposal, Result};
 
 /// What there is to know about a kit that is wrong.
 const A_PINNED_KIT: &str = "a change pins its kits, so a wrong one cannot be exchanged, and no \
@@ -28,7 +30,7 @@ pub(super) async fn run(global: &Global, command: Command, out: &Output) -> Resu
         Command::Init(a) => {
             let manifest = load(&a.manifest)?;
             let issued = setup::init(&manifest, &a.out, a.root_key.as_deref())?;
-            out.show(&issued, || first_steps(&a, &issued))?;
+            out.show(&issued, || first_steps(&a, &manifest, &issued))?;
         }
         Command::Reissue(a) => {
             let manifest = load(&a.manifest)?;
@@ -234,7 +236,7 @@ fn run_key(key: args::Key, out: &Output) -> Result<()> {
     ))
 }
 
-fn first_steps(a: &args::Init, issued: &Issued) -> String {
+fn first_steps(a: &args::Init, plan: &Manifest, issued: &Issued) -> String {
     let (dir, manifest) = (a.out.display(), a.manifest.display());
     let mut text = format!("made in {dir}:\n");
     for line in &issued.changes {
@@ -245,10 +247,15 @@ fn first_steps(a: &args::Init, issued: &Issued) -> String {
          1. move the root key away from here and off the network{}\n  \
          2. mas serve --config {dir}/hub/server.toml\n  \
          3. mas apply {manifest} --dir {dir}\n  \
-         4. hand the directories to their receivers and remove them here",
+         4. hand the directories to their receivers and remove them here\n\
+         Once the actors and a worker run, an owner starts work with \"mas ticket new\"{}",
         match &a.root_key {
             Some(_) => " (yours was not copied)".into(),
             None => format!(": {dir}/root/root.json"),
+        },
+        match plan.github.is_some() {
+            true => ", and anybody\nwho maintains a repository on GitHub with the label there",
+            false => "",
         }
     ));
     text
@@ -429,10 +436,18 @@ fn tests_of_consumers(contract: &str, consumers: &Consumers) -> String {
     )
 }
 
-/// What to do about open problems once their causes are mended.
-fn ways_out(open: &[Typed<ProblemTuple>]) -> String {
+/// What to do about open problems once their causes are mended. `tickets` are the ids of all
+/// tickets: a problem with one of them holds up nothing else.
+fn ways_out(open: &[Typed<ProblemTuple>], tickets: &BTreeSet<String>) -> String {
     let open = open.iter().filter(|o| o.state == IssueState::Open);
     let (passing, open): (Vec<_>, Vec<_>) = open.partition(|o| is_passing(o));
+    let of_ticket = |o: &&Typed<ProblemTuple>| {
+        let name = o.key.split_once('/').map(|(name, _)| name);
+        name.is_some_and(|name| tickets.contains(name))
+    };
+    let (of_tickets, open): (Vec<_>, Vec<_>) = open.into_iter().partition(of_ticket);
+    let failed = |o: &&Typed<ProblemTuple>| moves::is_about_a_failed_job(o);
+    let (failed, of_tickets): (Vec<_>, Vec<_>) = of_tickets.into_iter().partition(failed);
     let worn_out = |o: &&Typed<ProblemTuple>| moves::is_about_a_worn_out_task(&o.key);
     let (retry, close): (Vec<_>, Vec<_>) = open.into_iter().partition(worn_out);
     let numbers = |which: &[&Typed<ProblemTuple>]| -> String {
@@ -445,6 +460,18 @@ fn ways_out(open: &[Typed<ProblemTuple>]) -> String {
             text.push_str(&format!("\n{}: {what}.", numbers(which)));
         }
     };
+    say(
+        &failed,
+        "a job of a ticket got no further. mas problem retry NUMBER, or mas problem close NUMBER, gives \
+         it one more attempt; what --note says is for its agent, such as the answer to what it asks. \
+         That takes an owner of the realm of the job or of the ticket. If the ticket is not worth it: \
+         mas ticket withdraw",
+    );
+    say(
+        &of_tickets,
+        "once the cause is mended, mas problem close NUMBER lets the ticket go on. No other work waits \
+         for that",
+    );
     say(
         &retry,
         "a task was given up or turned down too often. Once the cause is mended, mas problem retry \
@@ -479,6 +506,7 @@ async fn run_problem(global: &Global, problem: Problem, out: &Output) -> Result<
     match problem {
         Problem::List { contract, all } => {
             let found = moves::problems(&p, contract.as_deref(), all).await?;
+            let tickets = moves::ticket_ids(&p).await?;
             // They name no contract that one could go by.
             let unreadable = moves::unreadable(&p).await?;
             let mut json: Vec<_> = found
@@ -519,7 +547,7 @@ async fn run_problem(global: &Global, problem: Problem, out: &Output) -> Result<
                 for (id, said) in texts.chain(errors) {
                     text.push_str(&format!("\n#{id}:\n{}\n", indented(said, "  ")));
                 }
-                text.push_str(&ways_out(&found));
+                text.push_str(&ways_out(&found, &tickets));
                 if !unreadable.is_empty() {
                     text.push_str(
                         "\nWhat is unreadable holds things up like the others; mas problem close \
@@ -530,13 +558,17 @@ async fn run_problem(global: &Global, problem: Problem, out: &Output) -> Result<
             })
         }
         Problem::Close { problem, note } => {
-            let commit = moves::close_problem(&p, &problem, note.as_deref()).await?;
-            let closed = commit.outs.iter();
-            let mut closed =
-                closed.filter_map(|o| Typed::<ProblemTuple>::try_from(o.tuple.clone()).ok());
-            let worn_out = closed.find(|o| moves::is_about_a_worn_out_task(&o.key));
-            out.show(&commit, || {
-                let mut said = format!("problem {problem} is closed at revision {}", commit.rev);
+            let closed = moves::close_problem(&p, &problem, note.as_deref()).await?;
+            let tuples = closed.commit.outs.iter();
+            let mut tuples =
+                tuples.filter_map(|o| Typed::<ProblemTuple>::try_from(o.tuple.clone()).ok());
+            let worn_out = tuples.find(|o| moves::is_about_a_worn_out_task(&o.key));
+            out.show(&closed, || {
+                let rev = closed.commit.rev;
+                let mut said = format!("problem {problem} is closed at revision {rev}");
+                if let Some(job) = &closed.resumed {
+                    said.push_str(&format!(". {}", goes_on(job, note.as_deref())));
+                }
                 if let Some(problem) = &worn_out {
                     said.push_str(&format!(
                         ". Its task is not out again by that. If the work is still to be done: \
@@ -554,11 +586,30 @@ async fn run_problem(global: &Global, problem: Problem, out: &Output) -> Result<
             })
         }
         Problem::Retry { problem, note } => {
-            let task = moves::retry(&p, &problem, note.as_deref()).await?;
-            let key = task.key();
-            out.show(&json!({ "task": key }), || {
-                format!("task {key} is out again, and problem {problem} is closed")
-            })
+            match moves::retry(&p, &problem, note.as_deref()).await? {
+                Retried::Task(task) => {
+                    let key = task.key();
+                    out.show(&json!({ "task": key }), || {
+                        format!("task {key} is out again, and problem {problem} is closed")
+                    })
+                }
+                Retried::Job(job) => out.show(&job, || {
+                    let next = goes_on(&job, note.as_deref());
+                    format!("problem {problem} is closed. {next}")
+                }),
+            }
         }
     }
+}
+
+/// What follows from an owner's word about a job that has failed.
+fn goes_on(job: &Resumed, note: Option<&str>) -> String {
+    let Resumed { ticket, job } = job;
+    let note = match note {
+        Some(_) => "whose agent gets to read the note",
+        None => "though its agent gets to read nothing new: --note was not given",
+    };
+    format!(
+        "Job {job} of ticket {ticket} gets one more attempt as soon as the flow rules see this, {note}"
+    )
 }

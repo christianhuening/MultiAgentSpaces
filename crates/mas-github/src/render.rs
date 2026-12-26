@@ -9,6 +9,7 @@ use mas_vocab::{GithubIssue, Typed};
 use crate::client::{Comment, Issue, User};
 use crate::config::same;
 use crate::text::{block, line, size, MAX_BODY};
+use crate::visible::{self, Visible};
 use crate::BridgeConfig;
 
 /// Begins everything that the bridge writes on GitHub, so that it finds it again. It does not
@@ -18,6 +19,9 @@ const MARK: &str = "<!-- mas:";
 const IN_LINE: usize = 200;
 /// Room for what a status says after its lists.
 const RESERVE: usize = 2_000;
+/// Says in a ticket that it differs from what is in the issue.
+const LEFT_OUT: &str =
+    "\n\n(Left out here: text that GitHub does not show, such as HTML comments.)";
 
 /// The mark of one comment or issue. Tickets can have any name, so what could end the mark is
 /// written as a number.
@@ -55,18 +59,16 @@ pub(crate) fn is_own(comment: &Comment, account: &str) -> bool {
 
 // --- for the space -------------------------------------------------------------------------------
 
-/// The title of an issue in one line.
-pub(crate) fn one_title(title: &str) -> String {
-    let words = title.split(|c: char| c.is_whitespace() || c.is_control());
-    let words: Vec<&str> = words.filter(|w| !w.is_empty()).collect();
-    words.join(" ")
-}
-
-/// The text of an issue and the comments that belong to it, in at most about `max` bytes. If that
-/// is too little, older comments give way to newer ones, which can be answers to agents.
-pub(crate) fn ticket_text(issue: &Issue, comments: &[Comment], max: usize) -> String {
-    let plain = |text: Option<&str>| text.unwrap_or_default().replace("\r\n", "\n");
-    let mut text = plain(issue.body.as_deref());
+/// The title of a ticket, in one line, and its text: what GitHub shows of the issue and of the
+/// comments that belong to it, in at most about `max` bytes. If that is too little, older comments
+/// give way to newer ones, which can be answers to agents.
+pub(crate) fn ticket_text(issue: &Issue, comments: &[Comment], max: usize) -> (String, String) {
+    let shown = |text: Option<&str>| visible::markdown(text.unwrap_or_default());
+    let title = visible::plain(&issue.title);
+    let body = shown(issue.body.as_deref());
+    let mut is_cut = title.is_cut || body.is_cut;
+    let mut text = body.text;
+    let max = max.saturating_sub(LEFT_OUT.len());
     let most = max * 3 / 4;
     if text.len() > most {
         let end = (0..=most).rev().find(|at| text.is_char_boundary(*at));
@@ -78,12 +80,13 @@ pub(crate) fn ticket_text(issue: &Issue, comments: &[Comment], max: usize) -> St
     for comment in comments.iter().rev() {
         let author = comment.user.as_ref().map_or("", |u| &u.login);
         let date = comment.created_at.format("%Y-%m-%d %H:%M");
-        let body = plain(comment.body.as_deref());
-        let entry = format!("\n\n---\n\nComment by {author}, {date} UTC:\n\n{body}");
+        let Visible { text, is_cut: some } = shown(comment.body.as_deref());
+        let entry = format!("\n\n---\n\nComment by {author}, {date} UTC:\n\n{text}");
         if entry.len() > room {
             break;
         }
         room -= entry.len();
+        is_cut |= some;
         kept.push(entry);
     }
     let left_out = comments.len() - kept.len();
@@ -91,7 +94,21 @@ pub(crate) fn ticket_text(issue: &Issue, comments: &[Comment], max: usize) -> St
         let _ = write!(text, "\n\n({left_out} earlier comments are left out.)");
     }
     kept.reverse();
-    text + &kept.concat()
+    text.push_str(&kept.concat());
+    if is_cut {
+        text.push_str(LEFT_OUT);
+    }
+    (one_title(&title.text), text)
+}
+
+/// The title of an issue in one line.
+fn one_title(title: &str) -> String {
+    let words = title.split(|c: char| c.is_whitespace() || c.is_control());
+    let words: Vec<&str> = words.filter(|w| !w.is_empty()).collect();
+    match words.is_empty() {
+        true => "(no title)".into(),
+        false => words.join(" "),
+    }
 }
 
 // --- for GitHub ----------------------------------------------------------------------------------
@@ -203,8 +220,24 @@ fn follow_up_line(follow_up: &FollowUp) -> String {
     }
 }
 
-/// The comment that a job has failed, to somebody who can help. `mark` comes first.
-pub(crate) fn failure(config: &BridgeConfig, ticket: &Ticket, job: &Job, mark: &str) -> String {
+/// The comment that a label does not count, as somebody could have changed the text afterwards.
+pub(crate) fn changed(label: &str, mark: &str) -> String {
+    format!(
+        "{mark}\n**The label `{label}` does not count: something here was changed after it was \
+         set.** GitHub does not tell what; a new comment is enough. Look at the title and the text \
+         again. If they are what agents are to work on, take the label off and set it again."
+    )
+}
+
+/// The comment that a job has failed, to somebody who can help. `mark` comes first. `problem` is
+/// the key of the problem in the space, if it is known.
+pub(crate) fn failure(
+    config: &BridgeConfig,
+    ticket: &Ticket,
+    job: &Job,
+    problem: Option<&str>,
+    mark: &str,
+) -> String {
     let label = config.label_for(ticket.wants);
     let head = format!(
         "{mark}\n**Job {} needs a person:** {} ({})",
@@ -212,11 +245,20 @@ pub(crate) fn failure(config: &BridgeConfig, ticket: &Ticket, job: &Job, mark: &
         line(&job.title, IN_LINE),
         line(&job.realm, IN_LINE)
     );
-    let foot = format!(
+    let mut foot = format!(
         "---\n\nTo go on, answer here what is missing. Then take the label `{label}` off and set it \
          again. That starts the work anew, with all comments of people who may set labels. What \
          has been merged stays."
     );
+    // It is to be typed into a shell.
+    let is_plain = |c: char| c.is_ascii_alphanumeric() || "-_.+/#:".contains(c);
+    if let Some(problem) = problem.filter(|key| key.chars().all(is_plain)) {
+        let _ = write!(
+            foot,
+            "\n\nAn owner in the space can also give this job one more attempt without starting \
+             anew: `mas problem retry \"{problem}\" --note \"what is missing\"`"
+        );
+    }
     framed(
         &head,
         job.why.as_deref().unwrap_or("No reason is known."),

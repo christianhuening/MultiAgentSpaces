@@ -1,6 +1,7 @@
 //! One claimed task from preparation to patch or report.
 
 use std::collections::HashSet;
+use std::convert::Infallible;
 use std::future::Future;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,12 +10,12 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use mas_core::{Commit, OutOpts, SpaceError, Step};
-use mas_harness::{Brief, ContextDoc, HarnessEvent, Limits};
+use mas_harness::{Brief, ContextDoc, HarnessEvent, Limits, Work};
 use mas_trust::{sign_statement, Delegation, FixtureRef, Statement, TaskRole};
 use mas_vocab::kinds::{Found, IssueState, Patch, Problem, Realm, Report, ReportOutcome, Usage};
 use mas_vocab::{
-    realm_by_owner, scan_pages, CommitId, Git, Kind, NothingToAdapt, StepExt, TestsUseWhatIsGone,
-    VocabError,
+    realm_by_owner, scan_pages, CommitId, Git, GitError, Kind, NothingToAdapt, StepExt,
+    TestsUseWhatIsGone, VocabError,
 };
 use tempfile::TempDir;
 use tokio::sync::Notify;
@@ -455,8 +456,20 @@ impl<'a> Job<'a> {
                 end => end,
             })?;
         }
-        let clone = git.clone_at(&realm.repo_url, &base, &checkout);
-        self.step("cloning the realm", deadline, clone).await?;
+        let cloning = "cloning the realm";
+        let clone =
+            async { Ok::<_, Infallible>(git.clone_at(&realm.repo_url, &base, &checkout).await) };
+        match self.step(cloning, deadline, clone).await? {
+            // That is not what is said of a repository out of reach. No other time will be better, as
+            // the merge actor publishes a commit before it names it.
+            Err(GitError::CommitNotFound(_)) if self.given_base().is_some() => {
+                return Err(End::InVain(format!(
+                    "the repository does not have commit {base} any more, on top of which this work \
+                     was to be done"
+                )));
+            }
+            result => result.map_err(|e| End::failed(cloning, e))?,
+        }
         let before = {
             let checkout = checkout.clone();
             let in_go = tests.as_ref().is_some_and(Tests::are_in_go);
@@ -506,14 +519,22 @@ impl<'a> Job<'a> {
         let summary = self.drive(brief, &checkout, deadline, usage).await?;
 
         let until = Instant::now() + config.finish_timeout;
-        let left_out = {
+        let (left_out, misplaced) = {
             let (checkout, before) = (checkout.clone(), before.clone());
             let clean = blocking(move || {
                 let (before, known) = &*before;
-                workspace::remove_junk(&checkout, before, known.as_ref())
+                let left_out = workspace::remove_junk(&checkout, before, known.as_ref())?;
+                let misplaced = match is_for_ticket {
+                    true => ticket::misplaced(before, &workspace::contents(&checkout)?),
+                    false => None,
+                };
+                Ok((left_out, misplaced))
             });
             self.step("cleaning up", until, clean).await?
         };
+        if let Some(why) = misplaced {
+            return Err(End::Failed(why));
+        }
         let report = match is_for_ticket {
             true => Some(self.report(&checkout, &summary, until).await?),
             false => None,
@@ -593,18 +614,19 @@ impl<'a> Job<'a> {
     /// The commit that the agent begins with: the head of the branch, unless the task is for a
     /// ticket and names another. That one has the tests for the job and is not on the branch.
     async fn base(&self, git: &Git, realm: &Realm, until: Instant) -> Result<CommitId, End> {
-        let task = &self.claim.task;
-        if let Some(commit) = task
-            .base_hint
-            .as_ref()
-            .filter(|_| task.role.is_for_ticket())
-        {
+        if let Some(commit) = self.given_base() {
             return Ok(commit.clone());
         }
         let head = git.branch_head(&realm.repo_url, &realm.branch);
         self.step("reading the branch", until, head)
             .await?
             .ok_or_else(|| End::failed("realm", format!("no branch {}", realm.branch)))
+    }
+
+    fn given_base(&self) -> Option<&CommitId> {
+        let task = &self.claim.task;
+        let given = task.base_hint.as_ref();
+        given.filter(|_| task.role.is_for_ticket())
     }
 
     /// Takes the agent's report on work for a ticket out of its workspace. What it does not say
@@ -620,7 +642,7 @@ impl<'a> Job<'a> {
             found,
         } = read.map_err(End::Failed)?;
         let mask = |text: String| self.secrets.mask_report(&text);
-        let summary = match summary {
+        let summary = match summary.filter(|text| !text.trim().is_empty()) {
             Some(summary) => mask(summary),
             // Not written as a report, so it need not have the size of one.
             None => clip(&self.secrets.mask_report(said), Report::MAX_TEXT_BYTES),
@@ -848,6 +870,11 @@ impl<'a> Job<'a> {
         });
         Brief {
             objective: brief.objective.clone(),
+            work: match self.claim.task.role {
+                TaskRole::Expand | TaskRole::Adapt | TaskRole::Contract => Work::Change,
+                TaskRole::Test | TaskRole::Code => Work::Ticket,
+                TaskRole::Answer => Work::Question,
+            },
             context: context.collect(),
             constraints: brief.constraints.clone(),
             expected_output: brief.expected_output.clone(),

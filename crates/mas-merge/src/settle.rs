@@ -845,6 +845,10 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         }
         let is_last = is_last && task.round > FIRST_ROUND;
         if counts && (is_last || task.round >= self.config.max_rounds) {
+            if task.role.is_for_ticket() {
+                // The flow rules go by the rejection. They raise one problem, for the job.
+                return Ok((step, Next::Exhausted));
+            }
             if let Some(o) = &obligation {
                 step = step.replace(o, &o.with_state(ObligationState::Exhausted))?;
             }

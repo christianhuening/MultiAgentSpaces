@@ -4,12 +4,14 @@
 //! knows whether it took effect, so the next pass looks what there is before it writes again.
 //!
 //! What was read is asked for again with the tag that GitHub gave it. If nothing has changed,
-//! GitHub says just that, and does not count the request towards its limit.
+//! GitHub says just that, and does not count the request towards its limit. It does count what it
+//! refuses, so that is not asked for again in each pass.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use mas_vocab::one_line;
@@ -34,6 +36,11 @@ const UNKNOWN_WAIT: Duration = Duration::from_secs(60);
 const LONGEST_WAIT: Duration = Duration::from_secs(65 * 60);
 /// Of 100 entries each. GitHub allows fewer comments on an issue.
 const MAX_PAGES: usize = 100;
+/// How long GitHub is taken at its word that it refuses something.
+const HOLD: Duration = Duration::from_secs(10 * 60);
+/// So many answers in a row may be missing before the rest of a repository is left for the next
+/// pass. Each takes [`TIMEOUT`], and the other repositories wait.
+const MAX_LOST: u32 = 3;
 
 /// Why a request to GitHub came to nothing.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -64,10 +71,11 @@ pub enum GithubError {
         /// In the words of GitHub.
         message: String,
     },
-    /// Something is wrong on GitHub's side or with its answer. A change may have been made.
+    /// Something is wrong on GitHub's side, or its answer is missing or makes no sense. A change
+    /// may have been made.
     #[error("GitHub failed: {0}")]
     Failed(String),
-    /// There was no answer. A change may have been made.
+    /// There is no connection. Nothing was changed.
     #[error("GitHub cannot be reached: {0}")]
     Unreachable(String),
 }
@@ -79,6 +87,19 @@ impl GithubError {
             self,
             GithubError::Limited { .. } | GithubError::Unauthorized | GithubError::Unreachable(_)
         )
+    }
+
+    /// Whether it says that an issue is not there any more, or that it cannot be found.
+    pub(crate) fn is_gone(&self) -> bool {
+        matches!(
+            self,
+            GithubError::NotFound | GithubError::Deleted | GithubError::Moved(_)
+        )
+    }
+
+    /// Whether GitHub refuses this because the token is that of an App. It says so in words only.
+    pub(crate) fn is_about_an_app(&self) -> bool {
+        matches!(self, GithubError::Refused { message, .. } if message.contains("integration"))
     }
 }
 
@@ -110,6 +131,42 @@ pub(crate) struct Repo {
     pub full_name: String,
     #[serde(default = "yes")]
     pub has_issues: bool,
+    /// Nothing in it can be changed then.
+    #[serde(default)]
+    archived: bool,
+    #[serde(default)]
+    pub private: bool,
+    /// What the account of the token may do. For an App it means nothing.
+    pub permissions: Option<Permissions>,
+}
+
+impl Repo {
+    /// Why no ticket can come from there.
+    pub fn trouble(&self) -> Option<&'static str> {
+        if !self.has_issues {
+            Some("issues are turned off in the settings of this repository")
+        } else if self.archived {
+            Some("this repository is archived, so nothing can be changed there")
+        } else {
+            None
+        }
+    }
+}
+
+/// What a role allows, whatever its name is.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct Permissions {
+    triage: bool,
+    push: bool,
+    maintain: bool,
+    admin: bool,
+}
+
+impl Permissions {
+    pub fn may_label(&self) -> bool {
+        self.triage || self.push || self.maintain || self.admin
+    }
 }
 
 fn yes() -> bool {
@@ -172,6 +229,24 @@ pub(crate) struct Comment {
 struct Permission {
     permission: String,
     role_name: Option<String>,
+    user: Option<Member>,
+}
+
+#[derive(Deserialize)]
+struct Member {
+    permissions: Option<Permissions>,
+}
+
+impl Permission {
+    fn may_label(&self) -> bool {
+        // `permission` knows no `triage` and calls it `read`. An organisation can give its own
+        // names to roles; then only the single permissions tell.
+        let role = self.role_name.as_deref().unwrap_or_default();
+        let member = self.user.as_ref().and_then(|u| u.permissions.as_ref());
+        ["admin", "write"].contains(&self.permission.as_str())
+            || ["triage", "maintain"].contains(&role)
+            || member.is_some_and(Permissions::may_label)
+    }
 }
 
 /// An answer with a body.
@@ -194,6 +269,16 @@ pub(crate) struct Github {
     api: Url,
     token: Token,
     known: Mutex<HashMap<Url, Known>>,
+    /// What GitHub has refused, and until when it is not asked for that again.
+    held: Mutex<HashMap<String, (Instant, GithubError)>>,
+    /// Who may set labels, by the address that tells it, as far as this pass has asked.
+    members: Mutex<HashMap<Url, bool>>,
+    /// How many answers in a row were missing.
+    lost: AtomicU32,
+    /// Whether the answer to a change was missing in this pass.
+    is_unsure: AtomicBool,
+    /// What the token is good for, if GitHub has said so.
+    scopes: OnceLock<String>,
 }
 
 impl Github {
@@ -245,17 +330,59 @@ impl Github {
             api,
             token,
             known: Mutex::default(),
+            held: Mutex::default(),
+            members: Mutex::default(),
+            lost: AtomicU32::new(0),
+            is_unsure: AtomicBool::new(false),
+            scopes: OnceLock::new(),
         })
     }
 
     /// Forgets what the last pass had no use for.
     pub fn next_pass(&self) {
-        self.known()
-            .retain(|_, k| std::mem::replace(&mut k.used, false));
+        lock(&self.known).retain(|_, k| std::mem::replace(&mut k.used, false));
+        let now = Instant::now();
+        lock(&self.held).retain(|_, (until, _)| *until > now);
+        lock(&self.members).clear();
+        self.is_unsure.store(false, Ordering::Relaxed);
+        self.next_repository();
     }
 
-    fn known(&self) -> MutexGuard<'_, HashMap<Url, Known>> {
-        self.known.lock().unwrap_or_else(PoisonError::into_inner)
+    /// Forgets that answers were missing. That can be so in one repository only, if it is very
+    /// large for example.
+    pub fn next_repository(&self) {
+        self.lost.store(0, Ordering::Relaxed);
+    }
+
+    /// Whether so many answers were missing that nothing more is asked for until the next
+    /// repository.
+    pub fn is_silent(&self) -> bool {
+        self.lost.load(Ordering::Relaxed) >= MAX_LOST
+    }
+
+    /// Whether this pass has changed something, or perhaps not: there was no good answer.
+    pub fn is_unsure(&self) -> bool {
+        self.is_unsure.load(Ordering::Relaxed)
+    }
+
+    /// Does not ask again for a while if GitHub refuses it.
+    async fn held<T>(
+        &self,
+        what: String,
+        is_refusal: impl Fn(&GithubError) -> bool,
+        ask: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<T> {
+        let known = lock(&self.held).get(&what).cloned();
+        if let Some((_, error)) = known.filter(|(until, _)| *until > Instant::now()) {
+            return Err(error);
+        }
+        let answer = ask.await;
+        if let Err(e) = &answer {
+            if is_refusal(e) {
+                lock(&self.held).insert(what, (Instant::now() + HOLD, e.clone()));
+            }
+        }
+        answer
     }
 
     // --- what the bridge asks for ---
@@ -263,6 +390,16 @@ impl Github {
     /// Whose token it is. GitHub refuses this to Apps.
     pub async fn account(&self) -> Result<User> {
         self.read(self.url(&["user"])).await
+    }
+
+    /// Any account. The name of an App's has `[bot]` at its end.
+    pub async fn user(&self, login: &str) -> Result<User> {
+        self.read(self.url(&["users", login])).await
+    }
+
+    /// What the token is good for, if it is of the sort for which GitHub says so.
+    pub fn scopes(&self) -> Option<&str> {
+        self.scopes.get().map(String::as_str)
     }
 
     /// The repository, also if it has another name by now.
@@ -319,22 +456,53 @@ impl Github {
             .await
     }
 
-    /// Whether somebody has at least the permission `triage`, and so may set labels.
-    pub async fn may_label(&self, repo: &str, login: &str) -> Result<bool> {
-        let url = self.within(repo, &["collaborators", login, "permission"]);
-        match self.read::<Permission>(url).await {
-            // `permission` knows no `triage` and calls it `read`.
-            Ok(p) => Ok(["admin", "write"].contains(&p.permission.as_str())
-                || ["triage", "maintain"].contains(&p.role_name.as_deref().unwrap_or_default())),
+    /// The same for an issue whose ticket is over. If it is gone, it is not asked for again for a
+    /// while.
+    pub async fn comments_of_old(&self, repo: &str, number: u64) -> Result<Vec<Comment>> {
+        let what = format!("comments {repo}#{number}");
+        let ask = self.comments(repo, number);
+        self.held(what, GithubError::is_gone, ask).await
+    }
+
+    /// Fails if the token may not read issues.
+    pub async fn may_read_issues(&self, repo: &str) -> Result<()> {
+        let mut url = self.within(repo, &["issues"]);
+        url.query_pairs_mut().append_pair("per_page", "1");
+        self.page(url).await.map(drop)
+    }
+
+    /// Whether the repository has the label, so that somebody can set it.
+    pub async fn has_label(&self, repo: &str, label: &str) -> Result<bool> {
+        match self.page(self.within(repo, &["labels", label])).await {
+            Ok(_) => Ok(true),
             Err(GithubError::NotFound) => Ok(false),
             Err(e) => Err(e),
         }
     }
 
+    /// Whether somebody has at least the permission `triage`, and so may set labels.
+    pub async fn may_label(&self, repo: &str, login: &str) -> Result<bool> {
+        let url = self.within(repo, &["collaborators", login, "permission"]);
+        let known = lock(&self.members).get(&url).copied();
+        if let Some(may) = known {
+            return Ok(may);
+        }
+        // GitHub finds nothing here for Apps.
+        let is_unknown = |e: &GithubError| *e == GithubError::NotFound;
+        let ask = self.read::<Permission>(url.clone());
+        let may = match self.held(url.to_string(), is_unknown, ask).await {
+            Ok(p) => p.may_label(),
+            Err(GithubError::NotFound) => false,
+            Err(e) => return Err(e),
+        };
+        lock(&self.members).insert(url, may);
+        Ok(may)
+    }
+
     pub async fn create_issue(&self, repo: &str, title: &str, body: &str) -> Result<Issue> {
         let url = self.within(repo, &["issues"]);
         let request = json!({"title": title, "body": body});
-        parse(&self.write(Method::POST, url, Some(request)).await?)
+        self.create(url, request).await
     }
 
     pub async fn close_issue(&self, repo: &str, number: u64, reason: &str) -> Result<()> {
@@ -347,11 +515,7 @@ impl Github {
 
     pub async fn create_comment(&self, repo: &str, number: u64, body: &str) -> Result<Comment> {
         let url = self.within(repo, &["issues", &number.to_string(), "comments"]);
-        parse(
-            &self
-                .write(Method::POST, url, Some(json!({"body": body})))
-                .await?,
-        )
+        self.create(url, json!({"body": body})).await
     }
 
     pub async fn edit_comment(&self, repo: &str, id: u64, body: &str) -> Result<()> {
@@ -419,14 +583,14 @@ impl Github {
     }
 
     async fn page(&self, url: Url) -> Result<Page> {
-        let tag = self.known().get(&url).map(|k| k.tag.clone());
+        let tag = lock(&self.known).get(&url).map(|k| k.tag.clone());
         let mut request = self.http.get(url.clone());
         if let Some(tag) = tag {
             request = request.header(IF_NONE_MATCH, tag);
         }
         let answer = self.send(request).await?;
         if answer.status() == StatusCode::NOT_MODIFIED {
-            let mut known = self.known();
+            let mut known = lock(&self.known);
             let known = known.get_mut(&url);
             let known = known.ok_or_else(|| failed("not modified, but never asked for"))?;
             known.used = true;
@@ -434,9 +598,9 @@ impl Github {
         }
         let next = answer.headers().get(LINK).and_then(next_page);
         let tag = answer.headers().get(ETAG).cloned();
-        let body = answer.text().await.map_err(unreachable)?;
+        let body = self.text(answer).await?;
         let page = Page { body, next };
-        let mut known = self.known();
+        let mut known = lock(&self.known);
         match tag {
             Some(tag) => {
                 let page = page.clone();
@@ -448,21 +612,70 @@ impl Github {
         Ok(page)
     }
 
+    async fn create<T: DeserializeOwned>(&self, url: Url, body: Value) -> Result<T> {
+        let answer = self.write(Method::POST, url, Some(body)).await?;
+        self.sure(parse(&answer))
+    }
+
     async fn write(&self, method: Method, url: Url, body: Option<Value>) -> Result<String> {
+        let body = body.map(|body| body.to_string()).unwrap_or_default();
+        // If GitHub does not take one text, it can still take another.
+        let what = format!("{method} {url} {body}");
+        let is_refusal = |e: &GithubError| matches!(e, GithubError::Refused { .. });
         let mut request = self.http.request(method, url);
-        if let Some(body) = body {
-            request = request
-                .header(CONTENT_TYPE, "application/json")
-                .body(body.to_string());
+        if !body.is_empty() {
+            request = request.header(CONTENT_TYPE, "application/json").body(body);
         }
-        self.send(request).await?.text().await.map_err(unreachable)
+        let ask = async { self.text(self.send(request).await?).await };
+        self.sure(self.held(what, is_refusal, ask).await)
+    }
+
+    /// Notes if nobody can know from the answer whether a change was made.
+    fn sure<T>(&self, answer: Result<T>) -> Result<T> {
+        if matches!(answer, Err(GithubError::Failed(_))) {
+            self.is_unsure.store(true, Ordering::Relaxed);
+        }
+        answer
+    }
+
+    async fn text(&self, answer: Response) -> Result<String> {
+        let text = answer.text().await.map_err(|e| self.missing(e))?;
+        self.next_repository();
+        Ok(text)
+    }
+
+    /// What it means that there is no answer.
+    fn missing(&self, e: reqwest::Error) -> GithubError {
+        let is_general = e.is_connect();
+        let why = with_causes(e);
+        if is_general {
+            return GithubError::Unreachable(why);
+        }
+        self.lost.fetch_add(1, Ordering::Relaxed);
+        GithubError::Failed(format!("there is no answer: {why}"))
     }
 
     /// Sends a request once and tells what an answer without success means.
     async fn send(&self, request: RequestBuilder) -> Result<Response> {
-        let answer = request.send().await.map_err(unreachable)?;
+        if self.is_silent() {
+            return Err(failed(
+                "too many answers were missing. The next pass goes on",
+            ));
+        }
+        let answer = request.send().await.map_err(|e| self.missing(e))?;
+        let scopes = answer.headers().get("x-oauth-scopes");
+        if let Some(scopes) = scopes.and_then(|s| s.to_str().ok()) {
+            // An empty list says nothing: tokens of the newer sort have no scopes.
+            if !scopes.trim().is_empty() {
+                let _ = self.scopes.set(scopes.to_owned());
+            }
+        }
         let status = answer.status();
-        if status.is_success() || status == StatusCode::NOT_MODIFIED {
+        if status.is_success() {
+            return Ok(answer);
+        }
+        self.next_repository();
+        if status == StatusCode::NOT_MODIFIED {
             return Ok(answer);
         }
         let headers = answer.headers().clone();
@@ -507,8 +720,12 @@ fn failed(why: &str) -> GithubError {
     GithubError::Failed(why.into())
 }
 
-/// With its causes, as the first one says nothing.
-fn unreachable(e: reqwest::Error) -> GithubError {
+fn lock<T>(what: &Mutex<T>) -> MutexGuard<'_, T> {
+    what.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// An error with its causes, as the first one says nothing.
+fn with_causes(e: reqwest::Error) -> String {
     let e = e.without_url();
     let mut text = e.to_string();
     let mut cause = std::error::Error::source(&e);
@@ -516,7 +733,7 @@ fn unreachable(e: reqwest::Error) -> GithubError {
         text = format!("{text}: {e}");
         cause = e.source();
     }
-    GithubError::Unreachable(text)
+    text
 }
 
 fn parse<T: DeserializeOwned>(body: &str) -> Result<T> {

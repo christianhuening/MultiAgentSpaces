@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use mas_core::{Principal, Space, SpaceError, Step};
+use mas_core::{OutOpts, Principal, Space, SpaceError, Step};
 use mas_kernel::{Config, Handle, Kernel};
 use mas_trust::*;
 use mas_vocab::kinds::{
@@ -31,6 +31,7 @@ fn kernel() -> Kernel {
         principals: vec![
             person("ann", roles::OWNER, "ann"),
             person("carl", roles::OWNER, "carl"),
+            person("agent-ann", roles::AGENT, "ann"),
             person("agent-bob", roles::AGENT, "bob"),
             person("agent-eve", roles::AGENT, "eve"),
             Principal::new("merge-shop", roles::MERGE_ACTOR),
@@ -160,6 +161,10 @@ fn a_report_keeps_to_its_limits() {
         (
             Box::new(|r| r.summary = long.clone()),
             "the summary has 16385 bytes",
+        ),
+        (
+            Box::new(|r| r.needs = vec!["1".into(); Report::MAX_NEEDS + 1]),
+            "101 jobs in \"needs\"",
         ),
         (
             Box::new(|r| r.found.push(found("one more"))),
@@ -424,6 +429,42 @@ async fn the_newest_tests_of_the_realms_merge_actor_are_in_force() {
     assert_eq!(in_force(&all[1..4]), None);
 }
 
+/// Ann publishes a version of the policy of her realm that accepts work from these persons.
+async fn accept_from(k: &Kernel, version: u64, persons: &[&str]) {
+    put_policy(k, "ann", 2, version, persons).await;
+}
+
+/// The same with whatever key.
+async fn put_policy(k: &Kernel, by: &str, key: u8, version: u64, persons: &[&str]) {
+    let line = RequireLine {
+        phase: Phase::Green,
+        oracle: vec![OracleClass::PreExisting],
+        subject: SubjectSelector::Candidate,
+        fixture_old_path: None,
+        expect: TestResult::Passed,
+        min_runs: 1,
+        applies_to: Some(vec![TaskRole::Code]),
+        kit: None,
+    };
+    let policy = Policy {
+        audience: Audience::new("hub"),
+        realm: "shop".into(),
+        version,
+        signers: SignerRule::default(),
+        require: vec![line],
+        non_vacuity: NonVacuity::default(),
+        independence: Independence::default(),
+        patch_from: persons.iter().map(|p| p.to_string()).collect(),
+        forbid_paths: vec![],
+        human_approval: HumanApproval::None,
+    };
+    let policy = mas_vocab::kinds::Policy::sign(&policy, &KeyPair::from_seed([key; 32])).unwrap();
+    // Without its key, which another version could have.
+    let tuple = policy.to_tuple(DEV).unwrap();
+    let by = k.handle(by).unwrap();
+    by.out(tuple, OutOpts::new()).await.unwrap();
+}
+
 /// Puts out a task as `from` and has `who` answer it in one step with `reports` and patches for the
 /// tasks named in `patches`.
 async fn answer(
@@ -454,6 +495,7 @@ async fn answer(
 #[tokio::test]
 async fn a_report_counts_if_its_step_consumed_the_task() {
     let (k, v) = (kernel(), verifier());
+    accept_from(&k, 1, &["bob", "eve"]).await;
     let flow = k.handle("flow").unwrap();
     let task = |number: &str| job(number).task(1, TaskBrief::default(), None);
     let counted = |report: Typed<Report>| {
@@ -502,6 +544,7 @@ async fn a_report_counts_if_its_step_consumed_the_task() {
 #[tokio::test]
 async fn one_step_gives_one_report_and_says_truly_if_there_is_a_patch() {
     let (k, v) = (kernel(), verifier());
+    accept_from(&k, 1, &["bob"]).await;
     let flow = k.handle("flow").unwrap();
     for (number, offers, patched, counts) in [
         ("1", true, true, true),
@@ -522,5 +565,77 @@ async fn one_step_gives_one_report_and_says_truly_if_there_is_a_patch() {
         assert_eq!(first.is_some(), counts, "{number}");
         let second = answered_task(&flow, &v, &written[1]).await.unwrap();
         assert!(second.is_none());
+    }
+}
+
+/// Any agent can take any task, so it is the owner who says whose word counts.
+#[tokio::test]
+async fn a_report_counts_if_the_realm_accepts_work_from_its_author() {
+    let (k, v) = (kernel(), verifier());
+    let flow = k.handle("flow").unwrap();
+    let number = std::cell::Cell::new(0);
+    let counts = |person: &'static str| {
+        number.set(number.get() + 1);
+        let task = job(&number.get().to_string()).task(1, TaskBrief::default(), None);
+        let by = Report {
+            author: person.into(),
+            ..report(&task)
+        };
+        let (k, v, flow) = (&k, &v, &flow);
+        async move {
+            let agent = format!("agent-{person}");
+            let written = answer(k, "flow", &agent, &task, &[by], &[]).await;
+            answered_task(flow, v, &written[0]).await.unwrap().is_some()
+        }
+    };
+    // Nobody has said anything.
+    assert!(counts("ann").await);
+    assert!(!counts("bob").await);
+    // The owner of another realm has no say in it.
+    put_policy(&k, "carl", 3, 9, &["eve"]).await;
+    assert!(!counts("eve").await);
+
+    accept_from(&k, 2, &["bob"]).await;
+    assert!(counts("bob").await);
+    assert!(!counts("eve").await);
+    assert!(counts("ann").await, "though nobody names her");
+    // An older one changes nothing, whenever it comes.
+    accept_from(&k, 1, &["eve"]).await;
+    assert!(counts("bob").await);
+    assert!(!counts("eve").await);
+    accept_from(&k, 3, &["eve"]).await;
+    assert!(!counts("bob").await);
+    assert!(counts("eve").await);
+}
+
+/// Nor does an owner count any more than her policy once her key is revoked.
+#[tokio::test]
+async fn an_owner_whose_key_is_revoked_has_no_say_in_reports() {
+    let (k, v) = (kernel(), verifier());
+    let flow = k.handle("flow").unwrap();
+    accept_from(&k, 1, &["bob"]).await;
+    let mut written = Vec::new();
+    for (number, person) in [("1", "ann"), ("2", "bob")] {
+        let task = job(number).task(1, TaskBrief::default(), None);
+        let by = Report {
+            author: person.into(),
+            ..report(&task)
+        };
+        let agent = format!("agent-{person}");
+        written.extend(answer(&k, "flow", &agent, &task, &[by], &[]).await);
+    }
+    let mut trust = v.trust_policy().clone();
+    trust.version = 2;
+    trust.revoked.push(Revocation {
+        key_id: trust.keys[0].key_id.clone(),
+        distrust_from_rev: 0,
+    });
+    let root = KeyPair::from_seed([1; 32]);
+    let trust = sign_statement(&Statement::new(trust).unwrap(), &root).unwrap();
+    let revoked = Verifier::new(root.public(), "hub", &trust).unwrap();
+    for report in &written {
+        let counts = |v| answered_task(&flow, v, report);
+        assert!(counts(&v).await.unwrap().is_some());
+        assert!(counts(&revoked).await.unwrap().is_none());
     }
 }

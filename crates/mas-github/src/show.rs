@@ -7,13 +7,13 @@ use mas_core::{Envelope, Space};
 use mas_vocab::kinds::{FollowUp, FollowUpState, JobState, TicketState, Wants};
 use mas_vocab::{scan_kind, transition, Kind, Typed};
 
-use crate::bridge::{wrong_account, Pass, Place};
-use crate::client::{Comment, Issue, User};
-use crate::config::same;
+use crate::account::Account;
+use crate::bridge::{Pass, Place};
+use crate::client::{Comment, Event, Issue};
 use crate::render::{self, has_mark, is_marked, mark};
 use crate::text;
 use crate::world::{Run, World};
-use crate::{Bridge, BridgeError, GithubError};
+use crate::{Bridge, BridgeError};
 
 /// How long a ticket that is over is looked at. Its jobs still change for a moment, and the bridge
 /// may have been away.
@@ -26,11 +26,12 @@ impl<S: Space> Bridge<S> {
     pub(crate) async fn file_follow_ups(
         &self,
         places: &[Place<'_>],
-        account: &str,
+        account: &Account,
         world: &mut World,
         pass: &mut Pass,
     ) -> Result<(), BridgeError> {
         for place in places {
+            self.github.next_repository();
             let is_wanted = |f: &&Typed<FollowUp>| {
                 let ticket = world.ticket(&f.ticket);
                 f.state == FollowUpState::Wanted
@@ -69,23 +70,25 @@ impl<S: Space> Bridge<S> {
         place: &Place<'_>,
         follow_up: &Typed<FollowUp>,
         issues: &[Issue],
-        account: &str,
+        account: &Account,
         world: &World,
         pass: &mut Pass,
     ) -> Result<Option<Typed<FollowUp>>, BridgeError> {
         let mark = mark("follow-up", &follow_up.key());
         let mut there = issues
             .iter()
-            .filter(|i| is_marked(i.user.as_ref(), i.body.as_deref(), account, &mark));
+            .filter(|i| is_marked(i.user.as_ref(), i.body.as_deref(), &account.login, &mark));
         let opened;
         let issue = match there.next() {
             Some(issue) => issue,
             None => {
+                let similar = issues.iter().filter(|i| has_mark(i.body.as_deref(), &mark));
+                account.check_similar(similar.map(|i| i.user.as_ref()))?;
                 let ticket = world.ticket(&follow_up.ticket).map(|t| &t.item);
                 let body = render::follow_up(&self.config, follow_up, ticket, &mark);
                 let title = text::title(&follow_up.title);
                 opened = self.github.create_issue(&place.path, &title, &body).await?;
-                check_author(opened.user.as_ref(), account)?;
+                account.check_author(opened.user.as_ref())?;
                 &opened
             }
         };
@@ -127,28 +130,27 @@ impl<S: Space> Bridge<S> {
     pub(crate) async fn show_all(
         &self,
         places: &[Place<'_>],
-        account: &str,
+        account: &Account,
         world: &World,
         pass: &mut Pass,
     ) -> Result<(), BridgeError> {
         let now = Utc::now();
         for place in places {
+            self.github.next_repository();
             for run in &world.runs {
                 let number = run.issue.number();
-                let is_labelled = place.labelled.contains_key(&number);
-                let is_due = match run.ticket.state {
-                    TicketState::Open => true,
-                    TicketState::Done if is_labelled => true,
-                    _ => now - written_at(&run.ticket.envelope) < SHOWN_FOR,
-                };
-                // A comment is a change to the issue. If the label was set again and the ticket for
-                // that could not be started yet, it would look as if the text had been changed.
+                let is_due = run.ticket.state == TicketState::Open
+                    || now - written_at(&run.ticket.envelope) < SHOWN_FOR;
+                // See [`Bridge::may_write`].
                 let is_unsure = place.unsure.contains(&number);
                 if !place.repository.has(&run.issue) || !is_due || is_unsure {
                     continue;
                 }
                 let shown = self.show(place, run, account, world, pass).await;
                 pass.note(&run.issue, shown)?;
+                if self.github.is_silent() {
+                    break;
+                }
             }
         }
         Ok(())
@@ -158,32 +160,30 @@ impl<S: Space> Bridge<S> {
         &self,
         place: &Place<'_>,
         run: &Run,
-        account: &str,
+        account: &Account,
         world: &World,
         pass: &mut Pass,
     ) -> Result<(), BridgeError> {
         let (ticket, number) = (&run.ticket, run.issue.number());
-        let comments = match self.github.comments(&place.path, number).await {
+        let comments = match ticket.state {
+            TicketState::Open => self.github.comments(&place.path, number).await,
+            _ => self.github.comments_of_old(&place.path, number).await,
+        };
+        let seen = place.seen.get(&number).copied().unwrap_or(0);
+        let mut thread = Thread::new(place, number, account, world, seen);
+        thread.comments = match comments {
             Ok(comments) => comments,
             // Nobody is left to tell. If the ticket is open, `take_in` sees to it.
-            Err(GithubError::NotFound | GithubError::Deleted | GithubError::Moved(_)) => {
-                return Ok(())
-            }
+            Err(e) if e.is_gone() => return Ok(()),
             Err(e) => return Err(e.into()),
-        };
-        let mut thread = Thread {
-            place,
-            number,
-            account,
-            comments,
-            changed: false,
         };
         let done = self.write_about(&mut thread, run, world).await;
         if thread.changed {
             pass.commented.push(run.issue.to_string());
         }
         done?;
-        let is_labelled = place.labelled.contains_key(&number);
+        let label = self.config.label_for(ticket.wants);
+        let is_labelled = place.labelled.get(&number).is_some_and(|i| i.has(label));
         if ticket.state == TicketState::Done && is_labelled && self.may_close(place, run).await? {
             self.github
                 .close_issue(&place.path, number, "completed")
@@ -206,7 +206,8 @@ impl<S: Space> Bridge<S> {
         if ticket.state == TicketState::Open {
             for job in jobs.iter().filter(|j| j.state == JobState::Failed) {
                 let mark = mark("failed", &format!("{}#{}", job.key(), job.id()));
-                let text = render::failure(&self.config, ticket, job, &mark);
+                let problem = world.problem_of(job);
+                let text = render::failure(&self.config, ticket, job, problem, &mark);
                 self.say(thread, &mark, &text, true).await?;
             }
         }
@@ -227,8 +228,9 @@ impl<S: Space> Bridge<S> {
     }
 
     /// Sees to it that there is exactly one comment with this mark, and that it says this. If
-    /// there is none, it is written only with `create`.
-    async fn say(
+    /// there is none, it is written only with `create`. Nothing is written while the bridge must
+    /// not; the next pass does it then.
+    pub(crate) async fn say(
         &self,
         thread: &mut Thread<'_>,
         mark: &str,
@@ -241,37 +243,67 @@ impl<S: Space> Bridge<S> {
             account,
             ..
         } = *thread;
-        let marked = |c: &&Comment| is_marked(c.user.as_ref(), c.body.as_deref(), account, mark);
+        let marked =
+            |c: &&Comment| is_marked(c.user.as_ref(), c.body.as_deref(), &account.login, mark);
         let mut own = thread.comments.iter().filter(marked);
         let Some(first) = own.next() else {
             if !create {
                 return Ok(());
             }
-            // People can copy a mark, but they are no Apps. So this is the bridge, under another
-            // name than the one entered.
             let similar = |c: &&Comment| has_mark(c.body.as_deref(), mark);
             let authors = thread.comments.iter().filter(similar);
-            let mut authors = authors.filter_map(|c| c.user.as_ref());
-            if let Some(bot) = authors.find(|u| u.is_bot()) {
-                return Err(wrong_account(&bot.login, account));
+            account.check_similar(authors.map(|c| c.user.as_ref()))?;
+            if !self.may_write(thread).await? {
+                return Ok(());
             }
             let new = self.github.create_comment(&place.path, number, text);
             let new = new.await?;
             thread.changed = true;
-            return check_author(new.user.as_ref(), account);
+            return account.check_author(new.user.as_ref());
         };
+        let first_id = first.id;
         // Two bridges at the same time have both found none.
-        for other in own {
-            self.github.delete_comment(&place.path, other.id).await?;
+        let surplus: Vec<u64> = own.map(|c| c.id).collect();
+        let is_old = !says(first.body.as_deref().unwrap_or_default(), text);
+        if (surplus.is_empty() && !is_old) || !self.may_write(thread).await? {
+            return Ok(());
+        }
+        for id in surplus {
+            self.github.delete_comment(&place.path, id).await?;
             thread.changed = true;
         }
-        if !says(first.body.as_deref().unwrap_or_default(), text) {
+        if is_old {
             self.github
-                .edit_comment(&place.path, first.id, text)
+                .edit_comment(&place.path, first_id, text)
                 .await?;
             thread.changed = true;
         }
         Ok(())
+    }
+
+    /// Whether the bridge may write on an issue. What it writes is a change to the issue. If
+    /// somebody has just set the label and the bridge has not looked at that yet, it would seem
+    /// later as if the text had been changed since, and the label would not count.
+    async fn may_write(&self, thread: &mut Thread<'_>) -> Result<bool, BridgeError> {
+        if let Some(known) = thread.may_write {
+            return Ok(known);
+        }
+        let events = self
+            .github
+            .events(&thread.place.path, thread.number)
+            .await?;
+        let mut labels = [Wants::Code, Wants::Answer]
+            .map(|w| self.config.label_for(w))
+            .into_iter();
+        let is_new = labels.any(|label| {
+            let about = |e: &&Event| e.is("labeled", label) || e.is("unlabeled", label);
+            let last = events.iter().filter(about).max_by_key(|e| e.id);
+            last.is_some_and(|e| {
+                e.event == "labeled" && e.id > thread.seen && !thread.world.is_used(e.id)
+            })
+        });
+        thread.may_write = Some(!is_new);
+        Ok(!is_new)
     }
 
     /// Whether an issue may be closed for a ticket that is done: once, and only if nobody has set
@@ -287,12 +319,40 @@ impl<S: Space> Bridge<S> {
 }
 
 /// The comments on an issue.
-struct Thread<'a> {
-    place: &'a Place<'a>,
-    number: u64,
-    account: &'a str,
-    comments: Vec<Comment>,
-    changed: bool,
+pub(crate) struct Thread<'a> {
+    pub place: &'a Place<'a>,
+    pub number: u64,
+    pub account: &'a Account,
+    pub world: &'a World,
+    pub comments: Vec<Comment>,
+    /// Whether the bridge has changed anything.
+    pub changed: bool,
+    /// The newest event that the bridge has looked at in this pass.
+    seen: u64,
+    /// As far as that is known.
+    may_write: Option<bool>,
+}
+
+impl<'a> Thread<'a> {
+    /// Without comments yet.
+    pub fn new(
+        place: &'a Place<'a>,
+        number: u64,
+        account: &'a Account,
+        world: &'a World,
+        seen: u64,
+    ) -> Self {
+        Thread {
+            place,
+            number,
+            account,
+            world,
+            comments: Vec::new(),
+            changed: false,
+            seen,
+            may_write: None,
+        }
+    }
 }
 
 /// Whether what GitHub has is what was sent. It may have dropped white space at the end of lines.
@@ -302,14 +362,6 @@ fn says(there: &str, text: &str) -> bool {
         lines.map(|line| line.trim_end().to_owned()).collect()
     };
     lines(there) == lines(text)
-}
-
-/// Whether something new is by the account that the bridge looks for.
-fn check_author(author: Option<&User>, account: &str) -> Result<(), BridgeError> {
-    match author {
-        Some(user) if !same(&user.login, account) => Err(wrong_account(&user.login, account)),
-        _ => Ok(()),
-    }
 }
 
 /// By the clock of the space.

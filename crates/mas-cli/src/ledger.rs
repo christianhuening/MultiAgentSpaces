@@ -43,10 +43,23 @@ pub struct Entry {
     pub runs_without_cost: u64,
 }
 
-/// Adds up all `usage` tuples. Those that do not follow the vocabulary are counted in the
-/// second part of the result.
-pub async fn ledger(space: &(impl Space + ?Sized), name: &str) -> Result<(Vec<Entry>, usize)> {
-    let found = scan_pages(space, &Usage::template_in(name), PAGE).await?;
+/// Whether a task, given by its key, was for this ticket or contract.
+fn is_for(task: &str, work: &str) -> bool {
+    // Names have no slash: realm, role, ticket or contract, job or version, round.
+    task.split('/').nth(2) == Some(work)
+}
+
+/// Adds up all `usage` tuples, or those of the work for one ticket or contract. Those that do not
+/// follow the vocabulary are counted in the second part of the result.
+pub async fn ledger(
+    space: &(impl Space + ?Sized),
+    name: &str,
+    work: Option<&str>,
+) -> Result<(Vec<Entry>, usize)> {
+    let mut found = scan_pages(space, &Usage::template_in(name), PAGE).await?;
+    if let Some(work) = work {
+        found.items.retain(|usage| is_for(&usage.task, work));
+    }
     let mut entries = BTreeMap::<_, Entry>::new();
     for usage in found.items {
         let u = usage.item;
@@ -101,4 +114,18 @@ pub fn render(entries: &[Entry]) -> String {
     }
     let caveat = wrap(CAVEAT, 80, "");
     format!("{}\n{caveat}", table(&rows))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_task_belongs_to_the_ticket_or_contract_in_its_key() {
+        let key = mas_vocab::task_key("shop", mas_trust::TaskRole::Code, "acme.shop.12", "3", 2);
+        assert!(is_for(&key, "acme.shop.12"));
+        for other in ["acme.shop.1", "shop", "3", "code", ""] {
+            assert!(!is_for(&key, other), "{other}");
+        }
+    }
 }

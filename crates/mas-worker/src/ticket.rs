@@ -7,16 +7,19 @@ use std::path::Path;
 
 use mas_trust::TaskRole;
 use mas_vocab::kinds::{Found, Report, ReportOutcome};
-use mas_vocab::TestFiles;
+use mas_vocab::{one_line, TestFiles};
 use serde::Deserialize;
 
 use crate::secrets::clip;
+use crate::workspace::Contents;
 
 /// Where an agent leaves its report, at the root of its workspace.
 pub(crate) const REPORT_FILE: &str = "MAS_REPORT.json";
 /// Longest one that is read. The largest report allowed takes a third of it, unless much in it is
 /// written as escapes.
 const MAX_FILE: u64 = 1 << 20;
+/// Most jobs that one may name in `needs`, as in what is handed in.
+const MAX_NEEDS: usize = Report::MAX_NEEDS;
 /// How many files a reason names, and how much of the path of each.
 const MAX_NAMED: usize = 5;
 const MAX_PATH: usize = 120;
@@ -51,8 +54,14 @@ impl ReportFile {
         if read.map_err(unreadable)? as u64 > MAX_FILE {
             return Err(format!("{REPORT_FILE} has more than {MAX_FILE} bytes"));
         }
-        let report = serde_json::from_slice(&text)
+        let report: Self = serde_json::from_slice(&text)
             .map_err(|e| format!("{REPORT_FILE} is not as it was described: {e}"))?;
+        if report.needs.len() > MAX_NEEDS {
+            return Err(format!(
+                "{REPORT_FILE} names {} jobs in \"needs\", at most {MAX_NEEDS} are allowed",
+                report.needs.len()
+            ));
+        }
         fs::remove_file(&path).map_err(|e| format!("{REPORT_FILE} cannot be removed: {e}"))?;
         Ok(report)
     }
@@ -136,13 +145,25 @@ fn how_to_report(role: TaskRole) -> [String; 3] {
              repository, whose `realm` you name, or work in this one beyond what you were asked. \
              `needed` is true if the ticket cannot do without it; the rest gets tickets of its own. \
              `wants` is \"code\" or \"answer\". The `description` is for somebody who has not seen \
-             your work. There may be {} entries, with titles of {} characters and descriptions of \
-             {} bytes at most, and as much in the summary.",
+             your work. `needs` may have {MAX_NEEDS} entries and `found` {}, with titles of {} \
+             characters and descriptions of {} bytes at most, and as much in the summary.",
             Report::MAX_FOUND,
             Report::MAX_TITLE_CHARS,
             Report::MAX_TEXT_BYTES
         ),
     ]
+}
+
+/// Why nothing can be done with the work if the agent has put its report below the root, where
+/// nobody looks for it. `before` and `now` are what was in its workspace and what is. Not even
+/// git would tell where it is, as the repository can ignore that place.
+pub(crate) fn misplaced(before: &Contents, now: &Contents) -> Option<String> {
+    now.new_below(before, REPORT_FILE).map(not_at_the_root)
+}
+
+fn not_at_the_root(path: &str) -> String {
+    let path = clip(&one_line(path), MAX_PATH);
+    format!("the agent has left its report at {path}, not at the root of its workspace")
 }
 
 /// Why a patch that touches these files would be turned down, if it would: who writes the tests
@@ -154,10 +175,7 @@ pub(crate) fn out_of_place(
 ) -> Option<String> {
     let is_report = |path: &&String| path.rsplit('/').next() == Some(REPORT_FILE);
     if let Some(path) = touched.iter().find(is_report) {
-        let path = clip(path, MAX_PATH);
-        return Some(format!(
-            "the agent has left its report at {path}, not at the root of its workspace"
-        ));
+        return Some(not_at_the_root(path));
     }
     let files = files?;
     let (what, writes_tests) = match role {
@@ -166,7 +184,7 @@ pub(crate) fn out_of_place(
         _ => return None,
     };
     let wrong = touched.iter().filter(|p| files.is_test(p) != writes_tests);
-    let wrong: Vec<_> = wrong.map(|p| clip(p, MAX_PATH)).collect();
+    let wrong: Vec<_> = wrong.map(|p| clip(&one_line(p), MAX_PATH)).collect();
     let total = wrong.len();
     let named = wrong.into_iter().take(MAX_NAMED).collect();
     (total > 0).then(|| format!("the agent {what}, but has changed {}", listed(named, total)))
@@ -217,6 +235,10 @@ mod tests {
     fn what_is_no_report_is_refused() {
         let long = format!("{{\"summary\": \"{}\"}}", "x".repeat(MAX_FILE as usize));
         let deep = "[".repeat(100_000);
+        let needs = |n| format!("{{\"needs\": [{}]}}", vec!["\"1\""; n].join(", "));
+        let taken = ReportFile::take(write(needs(MAX_NEEDS)).path()).unwrap();
+        assert_eq!(taken.needs.len(), MAX_NEEDS);
+        let many = needs(MAX_NEEDS + 1);
         for (text, why) in [
             ("", "EOF"),
             ("Done.", "expected value"),
@@ -235,6 +257,10 @@ mod tests {
             ),
             (&deep, "is not as it was described"),
             (&long, "more than 1048576 bytes"),
+            (
+                &many,
+                "names 101 jobs in \"needs\", at most 100 are allowed",
+            ),
         ] {
             let said = ReportFile::take(write(text).path()).unwrap_err();
             assert!(
@@ -316,6 +342,11 @@ mod tests {
                 "{why}"
             );
         }
+        // The next agent reads the reason, and people do in the log.
+        for path in ["a\nb", "a\nb/MAS_REPORT.json"] {
+            let why = why(Test, &python, &[path]).unwrap();
+            assert!(why.contains("a\\nb") && !why.contains('\n'), "{why}");
+        }
     }
 
     #[test]
@@ -335,6 +366,8 @@ mod tests {
         for role in [TaskRole::Test, TaskRole::Code, TaskRole::Answer] {
             let text = told(role);
             assert!(text.contains(REPORT_FILE) && text.contains("\"blocked\""));
+            let limits = "`needs` may have 100 entries and `found` 20,";
+            assert!(text.contains(limits), "{text}");
             let may_say = text.contains("tests-wrong");
             assert_eq!(may_say, role == TaskRole::Code, "{text}");
         }

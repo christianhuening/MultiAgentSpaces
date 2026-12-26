@@ -4,17 +4,18 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use mas_github::RepositoryCheck;
 use mas_go::{Answer, Go, COMPILES, FROM_PROVIDER, NOT_DOWNLOADED, NOT_IN_GO_MOD};
-use mas_runner::{TrialConfig, TrialError, TrialRun, Tried};
+use mas_runner::{Trial, TrialConfig, TrialError, TrialRun, Tried};
 use mas_trust::{Digest, KeyId, OnOff, Role, Verifier};
 use mas_vocab::kinds::{Delegation, Policy, Realm};
 use mas_vocab::{
-    realm_by_owner, roles, scan_pages, written_by_owner, BlobStore, Dependencies, Framework, Kind,
-    Missing, TestFiles, Typed,
+    realm_by_owner, roles, scan_pages, takes_tickets, written_by_owner, BlobStore, Dependencies,
+    Framework, Kind, Missing, TestFiles, Typed,
 };
 use serde::Serialize;
 
-use crate::actors::{WorkDir, API_BUDGET};
+use crate::actors::{bridge_settings, WorkDir, API_BUDGET};
 use crate::checkout::{about_missing, without_tests, Checkout};
 use crate::participant::Participant;
 use crate::process::{command, run};
@@ -22,6 +23,7 @@ use crate::profile::INSTEAD_OF;
 use crate::rehearsal::{is_about_the_module, trial, ENVIRONMENT, LINES, SHORT};
 use crate::setup::{is_loopback, test_files};
 use crate::text::{beginning, block, ending, one_line};
+use crate::tickets::APPLY;
 use crate::{Error, Result};
 
 /// Tuples read in one go.
@@ -151,6 +153,7 @@ pub async fn examine(p: &Participant, agent: &Agent, tell: &mut dyn FnMut(News<'
         let name = p.profile.principal.as_str();
         let known = [
             ("runner", roles::RUNNER),
+            ("bridge", roles::BRIDGE),
             ("merge-", roles::MERGE_ACTOR),
             ("owner-", roles::OWNER),
             ("agent-", roles::AGENT),
@@ -171,7 +174,13 @@ pub async fn examine(p: &Participant, agent: &Agent, tell: &mut dyn FnMut(News<'
     if role == roles::AGENT {
         look_for_agent(p, agent, &mut report).await;
     }
+    if role == roles::BRIDGE {
+        github(p, &mut report).await;
+    }
     if let Some(verifier) = verifier {
+        if let Err(e) = tickets(p, &role, &verifier, &mut report).await {
+            report.fail("tickets", e.to_string());
+        }
         if let Err(e) = repositories(p, &role, agent, &verifier, &mut report).await {
             report.fail("repositories", e.to_string());
         }
@@ -477,6 +486,87 @@ async fn look_for_agent(p: &Participant, agent: &Agent, report: &mut Desk<'_>) {
     }
 }
 
+/// Whether the bridge could work with its token and settings.
+async fn github(p: &Participant, report: &mut Desk<'_>) {
+    let (config, token) = match bridge_settings(p) {
+        Ok(settings) => settings,
+        Err(e) => return report.fail("GitHub", e.to_string()),
+    };
+    let api = &config.api;
+    let checked = tokio::time::timeout(LIMIT, mas_github::check(&token, &config)).await;
+    let found = match checked {
+        Ok(Ok(found)) => found,
+        Ok(Err(e)) => return report.fail("GitHub", format!("{api}: {e}")),
+        Err(_) => {
+            let seconds = LIMIT.as_secs();
+            return report.fail("GitHub", format!("{api} did not answer within {seconds} s"));
+        }
+    };
+    let account = &found.account;
+    report.ok(
+        "GitHub",
+        format!("{api} accepts the token. The comments will be from {account}"),
+    );
+    for repository in &found.repositories {
+        let RepositoryCheck {
+            repository: name,
+            realm,
+            ..
+        } = repository;
+        let what = format!("issues of {name}");
+        if let Some(why) = &repository.problem {
+            report.fail(&what, format!("{why}. It has the tickets of realm {realm}"));
+            continue;
+        }
+        let mut detail = format!("can be read, for realm {realm}");
+        if repository.may_write_issues != Some(true) {
+            detail.push_str(
+                ". GitHub does not say whether this token may write there; the first comment will \
+                 show it",
+            );
+        }
+        if let Some(now) = repository.full_name.as_ref().filter(|now| *now != name) {
+            detail.push_str(&format!(". It is called {now} now, which does no harm"));
+        }
+        report.ok(&what, detail);
+        let labels = [
+            (repository.label, &config.label, "worked on"),
+            (repository.answer_label, &config.answer_label, "answered"),
+        ];
+        for (_, label, what_for) in labels.into_iter().filter(|(exists, ..)| !exists) {
+            report.warn(
+                &format!("labels of {name}"),
+                format!(
+                    "there is no label {label} yet. Create it there: an issue that gets it is \
+                     {what_for}"
+                ),
+            );
+        }
+    }
+}
+
+/// Warns of realms whose policy lets nothing through that is done for tickets.
+async fn tickets(
+    p: &Participant,
+    role: &str,
+    verifier: &Verifier,
+    report: &mut Desk<'_>,
+) -> Result<()> {
+    let everywhere = [roles::RUNNER, roles::FLOW].contains(&role);
+    for (realm, policy) in policies(p, verifier).await? {
+        if !everywhere && !p.profile.realms.contains(&realm) {
+            continue;
+        }
+        if let Err(why) = takes_tickets(&policy) {
+            report.warn(
+                &format!("tickets for {realm}"),
+                format!("nothing can be merged for them: {why}. If its owner wants them, {APPLY}"),
+            );
+        }
+    }
+    Ok(())
+}
+
 /// A realm with what is at the head of its branch.
 struct Fetched<'a> {
     realm: &'a Typed<Realm>,
@@ -637,8 +727,9 @@ async fn repositories(
     Ok(())
 }
 
-/// Runs the tests of every realm that has to do with a contract, as they are now. If they
-/// cannot run here, or fail without any patch, no patch for the realm can be judged.
+/// Runs the tests of every realm, as they are now: with each provider of a contract that it uses,
+/// and by themselves, as for tickets. If they cannot run here, or fail without any patch, no patch
+/// for the realm can be judged.
 async fn run_tests(
     p: &Participant,
     verifier: &Verifier,
@@ -647,88 +738,161 @@ async fn run_tests(
 ) -> Result<()> {
     let name = &p.profile.space;
     let dependencies = Dependencies::read(p.space(), name, verifier, None).await?;
-    // That of a provider also judges the tests of its consumers, when the old behaviour is
-    // removed.
-    let policies = policies(p, verifier).await?;
     let limit = p.profile.runner.run_timeout.map(Duration::from);
-    let limit = limit.unwrap_or(TrialConfig::default().run_timeout);
-    let trial = trial(&p.profile.runner)?;
-    let (mut looked_into, mut repositories) = (BTreeSet::new(), BTreeSet::new());
+    let mut runs = Runs {
+        checkouts,
+        // That of a provider also judges the tests of its consumers, when the old behaviour is
+        // removed.
+        policies: policies(p, verifier).await?,
+        limit: limit.unwrap_or(TrialConfig::default().run_timeout),
+        trial: trial(&p.profile.runner)?,
+        looked_into: BTreeSet::new(),
+        repositories: BTreeSet::new(),
+    };
+    let (mut alone, mut consumers) = (BTreeSet::new(), BTreeSet::new());
     for (provider, provided) in checkouts {
         for contract in &provided.realm.provides {
-            let consumers = dependencies.in_force.iter();
-            let consumers = consumers.filter(|d| d.contract == *contract);
-            let consumers = consumers
+            let of_contract = dependencies.in_force.iter();
+            let of_contract = of_contract.filter(|d| d.contract == *contract);
+            let of_contract = of_contract
                 .map(|d| d.realm.as_str())
                 .filter(|c| c != provider);
-            for realm in std::iter::once(provider.as_str()).chain(consumers) {
-                let Some(fetched) = checkouts.get(realm) else {
-                    continue;
-                };
-                let run = TrialRun {
-                    tests: &fetched.tests,
-                    go: &fetched.realm.go,
-                    kit: None,
-                    checkout: fetched.checkout.root(),
-                    provider: provided.checkout.root(),
-                    old_path: OnOff::On,
-                };
+            for realm in std::iter::once(provider.as_str()).chain(of_contract) {
                 let what = format!("tests of {realm} with {contract}");
-                let framework = fetched.tests.framework();
-                report.begins(&what);
-                let begun = report.report.checks.len();
-                match trial.run(&run).await {
-                    Ok(done) => {
-                        for note in &done.notes {
-                            report.ok("settings of Go", note);
-                        }
-                        judge(
-                            &what,
-                            &done,
-                            [realm, provider],
-                            framework,
-                            &policies,
-                            report,
-                        );
-                        if near(done.took, limit) {
-                            report.warn(&what, too_slow(done.took, limit));
-                        }
-                        // Whoever cannot tell what the tests are knows nothing of the rest either.
-                        if framework == Framework::GoTest && !done.tests_unknown {
-                            if looked_into.insert(realm) {
-                                let url = &fetched.realm.repo_url;
-                                let same = checkouts.values().filter(|f| f.realm.repo_url == *url);
-                                let same: Vec<&str> = match repositories.insert(url.to_string()) {
-                                    true => same.map(|f| f.realm.test_dir.as_str()).collect(),
-                                    false => Vec::new(),
-                                };
-                                not_run(realm, &done, &same, report);
-                            }
-                            let provider_in_go = provided.tests.framework() == framework;
-                            if realm != provider && provider_in_go {
-                                of_the_provider(realm, provider, &done, report);
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        let (why, output) = explained(&e, framework);
-                        report.fail_with(&what, why, output);
-                    }
-                }
-                let mut now = report.report.checks[begun..].iter();
-                if now.any(|check| check.finding == Finding::Failed) {
-                    let submodules = Missing {
-                        submodules: fetched.checkout.missing.submodules.clone(),
-                        ..Missing::default()
-                    };
-                    if let Some(why) = about_missing(&submodules) {
-                        report.warn(&format!("submodules of {realm}"), why);
-                    }
-                }
+                runs.run(&what, realm, provider, report).await;
+                match realm == provider {
+                    true => alone.insert(realm),
+                    false => consumers.insert(realm),
+                };
             }
         }
     }
+    for realm in checkouts.keys().filter(|r| !alone.contains(r.as_str())) {
+        if consumers.contains(realm.as_str()) {
+            let takes = |policy| takes_tickets(policy).is_ok();
+            if runs.policies.get(realm).is_some_and(takes) {
+                runs.without_provider(realm, report).await;
+            }
+            continue;
+        }
+        let what = format!("tests of {realm}");
+        runs.run(&what, realm, realm, report).await;
+    }
     Ok(())
+}
+
+/// What the runs of all realms' tests have in common.
+struct Runs<'a> {
+    checkouts: &'a BTreeMap<String, Fetched<'a>>,
+    policies: BTreeMap<String, mas_trust::Policy>,
+    limit: Duration,
+    trial: Trial,
+    /// Realms and repositories in Go of which it is known what nobody runs there.
+    looked_into: BTreeSet<String>,
+    repositories: BTreeSet<String>,
+}
+
+impl Runs<'_> {
+    /// Runs the tests of a realm with the checkout of `provider`, which can be the realm itself.
+    async fn run(&mut self, what: &str, realm: &str, provider: &str, report: &mut Desk<'_>) {
+        let checkouts = self.checkouts;
+        let (Some(fetched), Some(provided)) = (checkouts.get(realm), checkouts.get(provider))
+        else {
+            return;
+        };
+        let framework = fetched.tests.framework();
+        report.begins(what);
+        let begun = report.report.checks.len();
+        match self.trial.run(&own_tests(fetched, provided)).await {
+            Ok(done) => {
+                for note in &done.notes {
+                    report.ok("settings of Go", note);
+                }
+                let whose = [realm, provider];
+                judge(what, &done, whose, framework, &self.policies, report);
+                if near(done.took, self.limit) {
+                    report.warn(what, too_slow(done.took, self.limit));
+                }
+                // Whoever cannot tell what the tests are knows nothing of the rest either.
+                if framework == Framework::GoTest && !done.tests_unknown {
+                    if self.looked_into.insert(realm.to_owned()) {
+                        let url = &fetched.realm.repo_url;
+                        let same = checkouts.values().filter(|f| f.realm.repo_url == *url);
+                        let same: Vec<&str> = match self.repositories.insert(url.to_string()) {
+                            true => same.map(|f| f.realm.test_dir.as_str()).collect(),
+                            false => Vec::new(),
+                        };
+                        not_run(realm, &done, &same, report);
+                    }
+                    let provider_in_go = provided.tests.framework() == framework;
+                    if realm != provider && provider_in_go {
+                        of_the_provider(realm, provider, &done, report);
+                    }
+                }
+            }
+            Err(e) => {
+                let (why, output) = explained(&e, framework);
+                report.fail_with(what, why, output);
+            }
+        }
+        let mut now = report.report.checks[begun..].iter();
+        if now.any(|check| check.finding == Finding::Failed) {
+            let submodules = Missing {
+                submodules: fetched.checkout.missing.submodules.clone(),
+                ..Missing::default()
+            };
+            if let Some(why) = about_missing(&submodules) {
+                report.warn(&format!("submodules of {realm}"), why);
+            }
+        }
+    }
+
+    /// Runs the tests of a consumer as for a ticket, when no provider is there. Changes of the
+    /// contract do not need that to work.
+    async fn without_provider(&self, realm: &str, report: &mut Desk<'_>) {
+        let Some(fetched) = self.checkouts.get(realm) else {
+            return;
+        };
+        let what = format!("tests of {realm} for tickets");
+        report.begins(&what);
+        let (why, output) = match self.trial.run(&own_tests(fetched, fetched)).await {
+            Ok(done) if done.failed.is_empty() && done.broken.is_none() => {
+                let run = done.tests.len();
+                return report.ok(&what, format!("{run} run without a provider, none fails"));
+            }
+            Ok(done) => {
+                let why = match &done.broken {
+                    Some(messages) => format!("nothing can be built: {}", first_of(messages)),
+                    None => format!("{} fail: {}", done.failed.len(), named(&done.failed)),
+                };
+                let output = done.reasons.first().map_or(&done.log, |r| &r.text);
+                (why, ending(output, LINES))
+            }
+            Err(e) => explained(&e, fetched.tests.framework()),
+        };
+        report.add(
+            &what,
+            Finding::Warning,
+            format!(
+                "work for tickets has no provider beside it, and without one {why}. Until its tests \
+                 do without, tickets for this realm get nowhere. Changes of contracts are not \
+                 affected"
+            ),
+            output,
+        );
+    }
+}
+
+/// A run of the tests that a realm has.
+fn own_tests<'a>(fetched: &'a Fetched<'_>, provided: &'a Fetched<'_>) -> TrialRun<'a> {
+    TrialRun {
+        tests: &fetched.tests,
+        go: &fetched.realm.go,
+        kit: None,
+        checkout: fetched.checkout.root(),
+        provider: provided.checkout.root(),
+        old_path: OnOff::On,
+    }
 }
 
 /// Whether a run could well take longer than it may the next time.

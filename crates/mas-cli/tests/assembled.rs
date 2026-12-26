@@ -69,7 +69,7 @@ async fn a_change_with_dave_away() -> Finished {
     assert!(s.all::<Task>().await.is_empty());
     assert!(s.all::<Patch>().await.is_empty());
 
-    let (entries, unreadable) = ledger::ledger(&space, "dev").await.unwrap();
+    let (entries, unreadable) = ledger::ledger(&space, "dev", None).await.unwrap();
     let paid: Vec<_> = entries
         .iter()
         .map(|e| (e.person.as_str(), e.realm.as_str(), e.runs))

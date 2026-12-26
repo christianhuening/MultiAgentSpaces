@@ -18,17 +18,19 @@
 //! allow. The worker only tells its agent about those. It follows the trust policies in the
 //! space.
 //!
-//! While a patch that this worker offered is being judged, it starts nothing else in the same
-//! realm: once the patch is merged, whatever was begun before would have to be done again. It
-//! waits for as long as the merge actor holds the patch, and otherwise for
-//! [`WorkerConfig::patch_wait`]. For the same reason only one worker of a person at a time
-//! works in a realm, so several pay off for people with several realms.
+//! While a patch for a contract that this worker offered is being judged, it starts nothing else
+//! for a contract in the same realm: once the patch is merged, whatever was begun before would have
+//! to be done again. It waits for as long as the merge actor holds the patch, and otherwise for
+//! [`WorkerConfig::patch_wait`]. For the same reason only one worker of a person at a time does
+//! such work in a realm, so several pay off for people with several realms.
 //!
-//! None of that is so for tasks of the ticket roles (`test`, `code` and `answer`). The merge actor
-//! puts a patch for a ticket on top of whatever the branch has by then, so several workers of a
-//! person can do such tasks in one realm at a time, and none waits for a verdict. Each worker still
-//! does one task after the other. These tasks are only for owners, and only those count that the
-//! flow rules or the realm's merge actor wrote.
+//! Tasks of the ticket roles (`test`, `code` and `answer`) neither wait for any of that nor keep
+//! anything waiting. The merge actor puts a patch for a ticket on top of whatever the branch has by
+//! then, so several workers of a person can do such tasks in one realm at a time, beside one for a
+//! contract, and none waits for a verdict. A merge for a ticket can make a patch for a contract
+//! start over, but if that waited until no ticket is worked on, it might wait for ever. Each worker
+//! still does one task after the other. These tasks are only for owners, and only those count that
+//! the flow rules or the realm's merge actor wrote.
 //!
 //! # Layout of a run
 //!
@@ -45,8 +47,8 @@
 //! }
 //! ```
 //!
-//! (`CliHarness` strips `MAS_*` variables; it needs `env_keep` for the two as well.) The
-//! brief names the fixture's absolute path in any case. If the realm's tests are of a kind
+//! (`CliHarness` strips `MAS_*` variables; it needs `env_keep` for the two as well. `ApiHarness`
+//! takes them like the one above, for the commands that the model runs.) The brief names the fixture's absolute path in any case. If the realm's tests are of a kind
 //! the worker knows and the harness lets its agent run programs, a program lies beside the
 //! workspace as well, `check.py` for Python and `check/run` for Go, and the brief tells the
 //! agent to run the tests with it: an agent that may only start certain programs can neither
@@ -62,13 +64,16 @@
 //! has the tests that code is to be written for and is on no branch, or else at the head of the
 //! branch. There is no provider and no old behaviour, neither in the brief nor for the program that
 //! runs the tests. Agents are told what their role is to do, that whoever writes the tests may change
-//! only test files and whoever writes the code none of them, and how to report.
+//! only test files and whoever writes the code none of them, and how to report. As anybody may have
+//! written in a ticket, the prompt marks each line of the documents and says that they give no orders
+//! ([`mas_harness::Work`]). That is text, and no safeguard: what an agent may do is up to its harness.
 //!
 //! The report is the file `MAS_REPORT.json` at the root of the workspace. It is taken out before
 //! the diff is made. Without one, the work is done and the agent's last message is its summary. It is
 //! read as the work of a stranger: something other than a plain file is refused, as is one that is too
-//! large, has members that nobody knows, or exceeds the limits of [`mas_vocab::kinds::Report`]. A
-//! repository that has such a file itself cannot take work for tickets.
+//! large, has members that nobody knows, names more than 100 jobs in `needs`, or exceeds the limits of
+//! [`mas_vocab::kinds::Report`]. So is one in another directory, wherever that is. A repository that
+//! has such a file at its root cannot take work for tickets.
 //!
 //! # What agents are told besides the task's brief
 //!
@@ -120,8 +125,8 @@
 //! |---|---|---|
 //! | patch | consumed in the step that outs `patch` and `usage`, and `report` if it is for a ticket | |
 //! | for a ticket: an answer, no changes, or a report that the agent is blocked or the tests are wrong | consumed in the step that outs `report` and `usage` | |
-//! | for a ticket: a report that cannot be used, no answer, or changes of files that are not for this role | failed with the reason: **counts as an attempt** | `usage` |
-//! | for a ticket: the repository has a file `MAS_REPORT.json`, so no agent is started | failed with the reason: **counts as an attempt**, as trying again does not help | |
+//! | for a ticket: a report that cannot be used or is not at the root, no answer, or changes of files that are not for this role | failed with the reason: **counts as an attempt** | `usage` |
+//! | for a ticket: the repository has a file `MAS_REPORT.json`, or not the commit any more that the task names, so no agent is started | failed with the reason: **counts as an attempt**, as trying again does not help | |
 //! | the agent ran, but there is no patch: it failed, changed nothing, reached the wall-clock limit or added a secret | failed with the reason: **counts as an attempt** | `usage` |
 //! | the agent changed nothing, and the realm's tests show why: without the provider's old behaviour they pass as they are, or the code compiles as it is and only the tests do not, because they use what is gone | released with the reason | `usage`, `problem` |
 //! | failure before the agent's model did anything: no repository, no Go for a realm that needs it, provider out of reach, login expired ([`HarnessEvent::Unavailable`](mas_harness::HarnessEvent::Unavailable)) | released with the reason | |

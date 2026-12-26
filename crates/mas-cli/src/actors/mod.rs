@@ -4,6 +4,7 @@
 //! signed by the pinned root key. They end when the token is cancelled, or if the hub refuses
 //! them; with [`Extent::Once`] also when its time is up, unless they have claimed something.
 
+mod bridge;
 mod flow;
 mod harness;
 mod merge;
@@ -17,6 +18,8 @@ use mas_trust::Verifier;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+pub use bridge::bridge;
+pub(crate) use bridge::settings as bridge_settings;
 pub use flow::flow;
 pub(crate) use harness::API_BUDGET;
 pub use harness::{AgentCommand, HarnessSpec, DEFAULT_API_URL, DEFAULT_CLAUDE_ARGS};

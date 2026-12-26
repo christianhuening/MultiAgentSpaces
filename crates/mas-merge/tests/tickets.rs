@@ -20,8 +20,8 @@ use mas_merge::{reason, Checkpoint, MergeActor, MergeConfig, MergeError, Next, O
 use mas_trust::{sign_statement, Audience, OnOff, Phase, Policy, RequireLine, Statement, TaskRole};
 use mas_trust::{TestExecution, TestResult::*};
 use mas_vocab::kinds::{
-    IssueState, MergeIntent, OpenTo, Patch, Problem, Rejection, Task, TaskBrief, Tests, Ticket,
-    TicketState, Verdict, VerifyRequest, Wants,
+    IssueState, Job, JobState, MergeIntent, OpenTo, Patch, Problem, Rejection, Task, TaskBrief,
+    Tests, Ticket, TicketState, Verdict, VerifyRequest, Wants,
 };
 use mas_vocab::{out_kind, BlobStore, CommitId, Git, Kind, StepExt, Typed, DEFAULT_SPACE as DEV};
 use tokio_util::sync::CancellationToken;
@@ -739,10 +739,75 @@ async fn tests_that_pass_without_the_code_cost_a_round() {
     }
     assert!(b.tasks("b").await.is_empty());
     assert!(b.all::<Tests>().await.is_empty());
-    // This tells the flow rules that the job has failed.
-    let problem = b.problems().await.remove(0);
-    let exhausted = format!("{TICKET}/{}b/test/{TICKET}/1/3", mas_vocab::EXHAUSTED);
-    assert_eq!(problem.key, exhausted);
+    // This tells the flow rules that the job has failed, and they raise the problem.
+    let rejection = b.all::<Rejection>().await.pop().unwrap();
+    assert_eq!(rejection.task, format!("b/test/{TICKET}/1/3"));
+    assert_eq!(rejection.reason, reason::TESTS_PASS_ALREADY);
+    let cancel = CancellationToken::new();
+    let reports = b.actor("b").reconcile(&cancel).await.unwrap();
+    assert!(reports.is_empty(), "{reports:?}");
+    assert!(b.all::<Problem>().await.is_empty());
+}
+
+/// Whichever step the actor stops before, the last rejection is there once, and nothing else is.
+#[tokio::test]
+async fn a_crash_does_not_lose_the_last_rejection() {
+    for at in [Checkpoint::Published, Checkpoint::Requested] {
+        let b = bench().await;
+        offer_tests(&b, "1").await;
+        let _runner = b.runner(|_| Answer::Signed(Passed));
+        let config = || MergeConfig {
+            max_rounds: 1,
+            lease: Duration::from_millis(300),
+            ..b.config("b")
+        };
+        let actor = crash_at(b.actor_with(config()), at);
+        let result = actor.process_one(NOW, &CancellationToken::new()).await;
+        assert!(matches!(result, Err(MergeError::Stopped(_))));
+        assert!(b.all::<Rejection>().await.is_empty());
+        let (wait, cancel) = (Duration::from_secs(10), CancellationToken::new());
+        let again = b.actor_with(config());
+        let report = again.process_one(wait, &cancel).await.unwrap().unwrap();
+        let Outcome::Rejected { next, .. } = &report.outcome else {
+            panic!("{:?}", report.outcome)
+        };
+        assert_eq!(*next, Next::Exhausted);
+        assert_eq!(b.all::<Rejection>().await.len(), 1);
+        assert!(b.all::<Patch>().await.is_empty() && b.tasks("b").await.is_empty());
+        assert!(b.all::<Problem>().await.is_empty());
+    }
+}
+
+/// The file with a blob in it, somewhere in this directory.
+fn blob_in(dir: &std::path::Path, digest: &str) -> Option<std::path::PathBuf> {
+    let hex = digest.trim_start_matches("sha256:");
+    let mut entries = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path());
+    entries.find_map(|path| match path.is_dir() {
+        true => blob_in(&path, digest),
+        false => path.ends_with(hex).then_some(path),
+    })
+}
+
+/// Asking for it again brings nothing, and the job would wait for ever.
+#[tokio::test]
+async fn a_diff_that_the_store_has_spoilt_is_as_good_as_gone() {
+    for of_the_tests in [true, false] {
+        let b = bench().await;
+        offer_code(&b, "1").await;
+        let diff = match of_the_tests {
+            true => b.all::<Tests>().await.remove(0).diff.clone(),
+            false => b.all::<Patch>().await.remove(0).diff.clone(),
+        };
+        let file = blob_in(b.dir.path(), &diff.to_string()).unwrap();
+        std::fs::write(file, "something else").unwrap();
+        let _runner = b.runner(truth);
+        let outcome = one(&b.actor("b")).await;
+        let why = match of_the_tests {
+            true => over(outcome, reason::TESTS_DO_NOT_APPLY),
+            false => reopened(outcome, reason::DOES_NOT_APPLY).0,
+        };
+        assert!(why.contains("is corrupt"), "{why}");
+    }
 }
 
 /// That a run did not come to its end is no failed test.
@@ -1057,6 +1122,83 @@ async fn delegates_do_not_work_on_tickets() {
     let (why, round) = reopened(one(&b.actor("b")).await, reason::AUTHOR_NOT_ADMITTED);
     assert!(why.contains("no delegation is about tickets"), "{why}");
     assert_eq!(round, 1);
+}
+
+/// Whatever else is wrong with what they offer: any agent can take any task.
+#[tokio::test]
+async fn strangers_cost_a_job_no_round() {
+    for (path, moved) in [
+        ("stock_report/extra.py", false),
+        ("tests/test_job1.py", true),
+    ] {
+        let b = bench().await;
+        put_task(&b, "1", TaskRole::Test, None).await;
+        let agent = b.handle(&names::agent("alice"));
+        let (any, lease) = (Task::template(), Duration::from_secs(60));
+        let claimed = agent.claim(&any, lease, NOW).await.unwrap().unwrap();
+        let task = Task::from_tuple(&claimed.tuple.tuple).unwrap();
+        let mut patch = patch_by(&b, "alice", &task, (path, "# mine\n")).await;
+        if moved {
+            // A diff that git cannot apply.
+            patch.diff = b.world.blobs().put(b"nonsense").await.unwrap();
+            let statement = mas_trust::Patch {
+                realm: "b".into(),
+                base: patch.base.to_string(),
+                diff: patch.diff.clone(),
+                task: patch.task.clone(),
+                author: "alice".into(),
+            };
+            let key = b.world.key(&names::agent("alice")).unwrap();
+            let statement = Statement::new(statement).unwrap();
+            patch.envelope = sign_statement(&statement, key).unwrap();
+        }
+        b.send("alice", &patch, Some(&claimed)).await;
+        let (_, round) = reopened(one(&b.actor("b")).await, reason::AUTHOR_NOT_ADMITTED);
+        assert_eq!(round, 1, "{path}");
+    }
+}
+
+/// By the hub's permissions, any owner can put a ticket of their own realm in the place of
+/// another. It says nothing about the jobs of that one. The flow rules put the right one back.
+#[tokio::test]
+async fn a_ticket_of_another_realm_ends_no_work() {
+    let b = bench().await;
+    let flow = b.handle(names::FLOW);
+    let job = Job {
+        ticket: TICKET.into(),
+        job: "1".into(),
+        realm: "b".into(),
+        state: JobState::Open,
+        wants: Wants::Code,
+        role: TaskRole::Test,
+        depth: 0,
+        title: "Discounts".into(),
+        description: String::new(),
+        found_by: None,
+        needs: vec![],
+        result: None,
+        why: None,
+    };
+    out_kind(&flow, DEV, &job).await.unwrap();
+    offer_tests(&b, "1").await;
+    let old = flow.rd(&Ticket::template(), NOW).await.unwrap().unwrap();
+    let old = Typed::<Ticket>::try_from(old).unwrap();
+    let other = Ticket {
+        realm: "c".into(),
+        ..ticket(TicketState::Withdrawn)
+    };
+    let step = Step::new().replace(&old, &other).unwrap();
+    let carol = b.handle(&names::owner("carol"));
+    carol.step(&step, NOW).await.unwrap().unwrap();
+    let _runner = b.runner(truth);
+    let why = deferred(one(&b.actor("b")).await);
+    assert!(why.contains("there is no ticket"), "{why}");
+    replace_ticket(&flow, TicketState::Open).await;
+    let outcome = one(&b.actor("b")).await;
+    assert!(
+        matches!(outcome, Outcome::TestsAccepted { .. }),
+        "{outcome:?}"
+    );
 }
 
 /// It takes the owner to change that, so no round follows and nobody waits.

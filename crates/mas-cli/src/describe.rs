@@ -40,7 +40,8 @@ pub fn tuple(stored: &Stored) -> String {
     let text = match t.kind.as_str() {
         kinds::Rejection::KIND => "detail",
         kinds::Question::KIND | kinds::Problem::KIND => "text",
-        kinds::Patch::KIND => "summary",
+        kinds::Patch::KIND | kinds::Report::KIND => "summary",
+        kinds::Ticket::KIND | kinds::Job::KIND | kinds::FollowUp::KIND => "title",
         _ => "",
     };
     if let Some(text) = t.payload.get(text).and_then(|v| v.as_str()) {

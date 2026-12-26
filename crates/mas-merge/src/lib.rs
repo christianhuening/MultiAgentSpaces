@@ -40,7 +40,10 @@
 //!
 //! What a rejection leads to is up to the flow rules if nobody else puts work out
 //! ([`Next::Nothing`]): after [`reason::TESTS_DO_NOT_APPLY`] a job begins again with tests, and
-//! after [`reason::NOT_IN_POLICY`] it has failed.
+//! after [`reason::NOT_IN_POLICY`] it has failed. So it has when the rounds are used up
+//! ([`Next::Exhausted`]): the rejection says so, and the rules raise the problem, one per job.
+//! While no work on a ticket can satisfy the policy ([`mas_vocab::takes_tickets_for`]), its
+//! patches wait.
 //!
 //! # What is trusted
 //!

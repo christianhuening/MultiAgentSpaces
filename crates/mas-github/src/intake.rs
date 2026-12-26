@@ -1,6 +1,6 @@
 //! From issues to tickets: which are started, and which are withdrawn.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::PoisonError;
 use std::time::Duration;
 
@@ -9,10 +9,13 @@ use mas_core::{Constraint, EventKind, Space, Step, Template};
 use mas_vocab::kinds::{Ticket, TicketState, Wants};
 use mas_vocab::{split_run, transition, with_run, GithubIssue, Kind, StepExt, Typed};
 
+use crate::account::Account;
 use crate::bridge::{Pass, Place};
 use crate::client::{Comment, Event, Issue};
-use crate::render;
-use crate::world::{Run, World};
+use crate::config::same;
+use crate::render::{self, mark};
+use crate::show::Thread;
+use crate::world::{issue_of, Run, World};
 use crate::{Bridge, BridgeError, GithubError, Repository};
 
 /// Passes in a row in which something has to seem so before the bridge takes it for true although
@@ -46,55 +49,46 @@ enum Lapse {
 
 impl<S: Space> Bridge<S> {
     /// Withdraws and starts tickets for the issues of one repository.
-    pub(crate) async fn take_in<'a>(
+    pub(crate) async fn take_in(
         &self,
-        repository: &'a Repository,
-        account: &str,
+        place: &mut Place<'_>,
+        account: &Account,
         world: &World,
         pass: &mut Pass,
-    ) -> Result<Place<'a>, BridgeError> {
-        let repo = self.github.repository(&repository.to_string()).await?;
-        if !repo.has_issues {
-            return Err(BridgeError::Github(GithubError::Failed(
-                "issues are turned off in this repository".into(),
-            )));
-        }
-        let mut place = Place {
-            repository,
-            path: repo.full_name,
-            labelled: BTreeMap::new(),
-            unsure: BTreeSet::new(),
-        };
+    ) -> Result<(), BridgeError> {
         for label in [&self.config.label, &self.config.answer_label] {
             let issues = self.github.labelled(&place.path, label).await?;
             let issues = issues.into_iter().map(|i| (i.number, i));
             place.labelled.extend(issues);
         }
-        let running = world.runs.iter().filter(|r| r.is_running(repository));
+        let running = world.runs.iter().filter(|r| r.is_running(place.repository));
         let running = running.map(|r| r.issue.number());
         let all: BTreeSet<u64> = place.labelled.keys().copied().chain(running).collect();
         for number in all {
-            let result = self.look_at(&place, number, account, world, pass).await;
-            if pass
-                .note(&format!("{repository}#{number}"), result)?
-                .is_none()
-            {
-                place.unsure.insert(number);
+            let result = self.look_at(place, number, account, world, pass).await;
+            match pass.note(&format!("{}#{number}", place.repository), result)? {
+                Some(seen) => drop(place.seen.insert(number, seen)),
+                None => drop(place.unsure.insert(number)),
+            }
+            if self.github.is_silent() {
+                return Err(BridgeError::Trouble(
+                    "too many answers of GitHub were missing. The next pass tries again".into(),
+                ));
             }
         }
-        Ok(place)
+        Ok(())
     }
 
     /// Withdraws the ticket of an issue if it is not wanted any more, and starts one if none is
-    /// open.
+    /// open. Returns the id of the newest event that it knows of.
     async fn look_at(
         &self,
         place: &Place<'_>,
         number: u64,
-        account: &str,
+        account: &Account,
         world: &World,
         pass: &mut Pass,
-    ) -> Result<(), BridgeError> {
+    ) -> Result<u64, BridgeError> {
         let asked;
         let look = match place.labelled.get(&number) {
             Some(issue) => Look::Here(issue),
@@ -111,6 +105,7 @@ impl<S: Space> Bridge<S> {
             Look::Here(_) => self.github.events(&place.path, number).await?,
             _ => Vec::new(),
         };
+        let seen = events.iter().map(|e| e.id).max().unwrap_or(0);
         let mut is_running = false;
         let of_issue = |r: &&Run| r.is_running(place.repository) && r.issue.number() == number;
         for run in world.runs.iter().filter(of_issue) {
@@ -122,19 +117,18 @@ impl<S: Space> Bridge<S> {
             }
         }
         let Look::Here(issue) = look else {
-            return Ok(());
+            return Ok(seen);
         };
         if is_running || !issue.is_open() {
-            return Ok(());
+            return Ok(seen);
         }
-        let Some((wants, approval)) = self.approval(issue, &events) else {
-            return Ok(());
-        };
-        if world.is_used(approval.id) {
-            return Ok(());
+        if let Some((wants, approval)) = self.approval(issue, &events) {
+            if !world.is_used(approval.id) {
+                let thread = Thread::new(place, number, account, world, seen);
+                self.start(thread, wants, approval, pass).await?;
+            }
         }
-        self.start(place, number, wants, approval, account, world, pass)
-            .await
+        Ok(seen)
     }
 
     /// What it means that GitHub does not give an issue that has a ticket.
@@ -144,9 +138,11 @@ impl<S: Space> Bridge<S> {
             GithubError::NotFound => Look::Missing,
             _ => return Err(e.into()),
         };
-        // The same is said if the repository has just got another name or is out of reach.
+        // The same is said if the repository has just got another name or is out of reach, or if
+        // somebody has just turned its issues off.
         let name = place.repository.to_string();
-        match self.github.repository(&name).await?.full_name == place.path {
+        let repo = self.github.repository(&name).await?;
+        match repo.full_name == place.path && repo.has_issues {
             true => Ok(look),
             false => Err(e.into()),
         }
@@ -194,17 +190,20 @@ impl<S: Space> Bridge<S> {
     }
 
     /// Starts a ticket if the label was set by somebody who may, for the text that is there.
-    #[allow(clippy::too_many_arguments)]
     async fn start(
         &self,
-        place: &Place<'_>,
-        number: u64,
+        mut thread: Thread<'_>,
         wants: Wants,
         approval: &Event,
-        account: &str,
-        world: &World,
         pass: &mut Pass,
     ) -> Result<(), BridgeError> {
+        let Thread {
+            place,
+            number,
+            account,
+            world,
+            ..
+        } = thread;
         let issue = place.repository.issue(number)?;
         let label = self.config.label_for(wants);
         let approver = approval.actor.as_ref().map(|a| a.login.as_str());
@@ -219,32 +218,47 @@ impl<S: Space> Bridge<S> {
         if !found.is_open() || !found.has(label) {
             return Ok(());
         }
-        // GitHub tells when an issue was changed last, but not what was changed.
-        let author = found.user.as_ref().map(|u| u.login.as_str());
-        let is_changed = found.updated_at > approval.created_at + AT_ONCE;
-        if is_changed && self.privileged(place, author).await?.is_none() {
-            pass.ignored.push(format!(
-                "{issue}: something was changed after the label {label} was set, perhaps the text by \
-                 its author, who has no right to approve it. Take the label off and set it again"
-            ));
-            return Ok(());
-        }
         let (past, last) = self.past(&issue, world).await?;
         if past.contains(&approval.id) {
             let why = "its ticket is gone. To start anew, take the label off and set it again";
             pass.ignored.push(format!("{issue}: {why}"));
             return Ok(());
         }
+        // GitHub tells when an issue was changed last, but not what was changed.
+        let author = found.user.as_ref().map(|u| u.login.as_str());
+        let is_changed = found.updated_at > approval.created_at + AT_ONCE;
+        // What the bridge has opened itself, nobody else can change without the permission. For an
+        // App, GitHub does not say that.
+        let is_own = author.is_some_and(|a| same(a, &account.login));
+        if is_changed && !is_own && self.privileged(place, author).await?.is_none() {
+            pass.ignored.push(format!(
+                "{issue}: something was changed after the label {label} was set, perhaps the text by \
+                 its author, who has no right to approve it. Take the label off and set it again"
+            ));
+            // Whoever set the label waits for something to happen, and does not see this.
+            let mark = mark("changed", &format!("{}#{}", issue.ticket_id(), approval.id));
+            thread.comments = self.github.comments(&place.path, number).await?;
+            let text = render::changed(label, &mark);
+            let done = self.say(&mut thread, &mark, &text, true).await;
+            if thread.changed {
+                pass.commented.push(issue.to_string());
+            }
+            return done;
+        }
         let comments = self
             .comments_until(place, number, approval, account)
             .await?;
+        let next = last.checked_add(1).ok_or_else(|| {
+            BridgeError::Trouble("a ticket for it has the highest number there is".into())
+        })?;
+        let (title, body) = render::ticket_text(&found, &comments, MAX_TEXT);
         let ticket = Ticket {
-            ticket: with_run(&issue.ticket_id(), last + 1)?,
+            ticket: with_run(&issue.ticket_id(), next)?,
             realm: place.repository.realm().to_owned(),
             state: TicketState::Open,
             wants,
-            title: render::one_title(&found.title),
-            body: render::ticket_text(&found, &comments, MAX_TEXT),
+            title,
+            body,
             url: Some(found.html_url),
             shown: Some(issue.to_string()),
             approved_by: Some(approver.to_owned()),
@@ -278,14 +292,20 @@ impl<S: Space> Bridge<S> {
 
     /// The approvals that have started a ticket for the issue, and the number of its last run, by
     /// the space's history: owners can take tickets away, and an approval counts once all the same.
-    /// Another ticket of the same name would find the jobs of the first.
+    /// Another ticket of the same name would find the jobs of the first. That is also why the names
+    /// of tickets that owners wrote by hand are not used again.
     async fn past(
         &self,
         issue: &GithubIssue,
         world: &World,
     ) -> Result<(BTreeSet<u64>, u32), BridgeError> {
-        let same = world.runs.iter().filter(|r| r.issue == *issue);
-        let mut last = same.map(|r| split_run(&r.ticket.ticket).1).max();
+        let is_same = |ticket: &Typed<Ticket>| {
+            let whose = issue_of(ticket, &self.config.repositories, &world.verifier);
+            whose.as_ref() == Some(issue)
+        };
+        let there = world.runs.iter().map(|r| &r.ticket).chain(&world.by_hand);
+        let there = there.filter(|t| is_same(t));
+        let mut last = there.map(|t| split_run(&t.ticket).1).max().unwrap_or(0);
         let mut approvals = BTreeSet::new();
         let prefix = Constraint::Prefix(issue.ticket_id());
         let template = Ticket::template_in(&self.config.space).ticket(prefix);
@@ -296,21 +316,19 @@ impl<S: Space> Bridge<S> {
                 .events(&template, since, EVENTS, Duration::ZERO)
                 .await?;
             if batch.events.is_empty() {
-                return Ok((approvals, last.unwrap_or(0)));
+                return Ok((approvals, last));
             }
             since = batch.next_rev;
             for event in batch.events {
                 let Ok(ticket) = Typed::<Ticket>::try_from(event.tuple) else {
                     continue;
                 };
-                let run = Run::of(ticket, &self.config.repositories, &world.verifier);
-                let Some(run) = run.ok().filter(|r| r.issue == *issue) else {
+                if event.kind != EventKind::Out || !is_same(&ticket) {
                     continue;
-                };
-                if event.kind == EventKind::Out {
-                    approvals.insert(run.approval);
-                    last = last.max(Some(split_run(&run.ticket.ticket).1));
                 }
+                let approval = ticket.approval.as_deref();
+                approvals.extend(approval.and_then(|a| a.parse::<u64>().ok()));
+                last = last.max(split_run(&ticket.ticket).1);
             }
         }
     }
@@ -322,10 +340,11 @@ impl<S: Space> Bridge<S> {
         place: &Place<'_>,
         number: u64,
         approval: &Event,
-        account: &str,
+        account: &Account,
     ) -> Result<Vec<Comment>, BridgeError> {
         let mut comments = self.github.comments(&place.path, number).await?;
-        comments.retain(|c| c.created_at <= approval.created_at && !render::is_own(c, account));
+        comments
+            .retain(|c| c.created_at <= approval.created_at && !render::is_own(c, &account.login));
         let authors: BTreeSet<String> = comments
             .iter()
             .filter_map(|c| c.user.as_ref().map(|u| u.login.clone()))
@@ -355,18 +374,19 @@ fn lapse(run: &Run, label: &str, look: &Look<'_>, events: &[Event]) -> Lapse {
         Look::Gone => return Lapse::Yes("the issue was deleted or moved"),
         Look::Missing => return Lapse::Perhaps("the issue cannot be found any more"),
     };
-    let mut later = events.iter().filter(|e| e.id > run.approval);
-    let backed = |is_backed, why| match is_backed {
-        true => Lapse::Yes(why),
-        false => Lapse::Perhaps(why),
-    };
-    if later.clone().any(|e| e.is("labeled", label)) {
+    let later = || events.iter().filter(|e| e.id > run.approval);
+    let (is_off, is_closed) = ("the label was taken off", "the issue was closed");
+    if later().any(|e| e.is("labeled", label)) {
         Lapse::Yes("the label was set again")
+    } else if later().any(|e| e.is("unlabeled", label)) {
+        Lapse::Yes(is_off)
+    } else if later().any(|e| e.event == "closed") {
+        // Also if it was opened again: whoever closed it has said that nothing is to be done.
+        Lapse::Yes(is_closed)
     } else if !issue.has(label) {
-        let is_backed = later.any(|e| e.is("unlabeled", label));
-        backed(is_backed, "the label was taken off")
+        Lapse::Perhaps(is_off)
     } else if !issue.is_open() {
-        backed(later.any(|e| e.event == "closed"), "the issue was closed")
+        Lapse::Perhaps(is_closed)
     } else {
         Lapse::No
     }

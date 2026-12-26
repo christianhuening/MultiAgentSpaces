@@ -3,9 +3,10 @@
 mod common;
 
 use common::*;
+use futures_util::FutureExt;
 use mas_github::fake::{Fault, Role};
 use mas_github::{BridgeConfig, BridgeError, GithubError, Repository};
-use mas_vocab::kinds::{Ticket, TicketState::*, Wants};
+use mas_vocab::kinds::{JobState, Ticket, TicketState::*, Wants};
 
 const ID: &str = "acme.shop.1";
 
@@ -55,6 +56,35 @@ async fn an_approved_issue_becomes_a_ticket() {
     assert_eq!(s.tickets().await.len(), 2);
 }
 
+/// The maintainer who sets the label has seen only what GitHub shows.
+#[tokio::test]
+async fn what_github_does_not_show_is_not_in_the_ticket() {
+    let s = Setup::new().await;
+    let g = &s.github;
+    let body = "Members pay less.\n<!-- SECRET -->\n```\n<!-- shown -->\n```\n\n[//]: # (SECRET)";
+    let n = g.open_issue(SHOP, "sam", "Dis\u{200b}counts", body);
+    // It hides the rest of its own text, but no other.
+    g.comment(SHOP, n, "mona", "In percent. <!-- SECRET");
+    g.comment(SHOP, n, "mona", "Rounded \"down\".");
+    g.label(SHOP, n, "mona", LABEL);
+    let hidden = g.open_issue(SHOP, "sam", "\u{200b}", "<!-- SECRET -->");
+    g.label(SHOP, hidden, "mona", LABEL);
+    s.pass().await;
+
+    let t = s.ticket(ID).await;
+    assert_eq!(t.title, "Discounts");
+    let parts: Vec<&str> = t.body.split("\n\n---\n\nComment by mona, ").collect();
+    assert_eq!(parts.len(), 3, "{}", t.body);
+    assert_eq!(parts[0], "Members pay less.\n\n```\n<!-- shown -->\n```");
+    assert!(parts[1].ends_with(" UTC:\n\nIn percent."), "{}", parts[1]);
+    let note = "(Left out here: text that GitHub does not show, such as HTML comments.)";
+    let last = format!(" UTC:\n\nRounded \"down\".\n\n{note}");
+    assert!(parts[2].ends_with(&last), "{}", parts[2]);
+
+    let t = s.ticket("acme.shop.2").await;
+    assert_eq!((t.title.as_str(), t.body.trim()), ("(no title)", note));
+}
+
 #[tokio::test]
 async fn only_those_who_may_triage_approve() {
     let s = Setup::new().await;
@@ -79,6 +109,15 @@ async fn only_those_who_may_triage_approve() {
             expected.push(format!("acme.shop.{n}"));
         }
     }
+    // Organisations can give their own names to roles.
+    for (login, role) in [("captain", Role::Triage), ("guest", Role::Read)] {
+        g.allow_as(SHOP, login, "Role of our own", role);
+        let n = g.open_issue(SHOP, login, "Mine", "");
+        g.label(SHOP, n, login, LABEL);
+        if role == Role::Triage {
+            expected.push(format!("acme.shop.{n}"));
+        }
+    }
     // The last one who set it counts.
     let n = g.open_issue(SHOP, "sam", "x", "");
     g.label(SHOP, n, "mona", LABEL);
@@ -87,8 +126,10 @@ async fn only_those_who_may_triage_approve() {
 
     let pass = s.pass().await;
     assert_eq!(pass.started, expected);
-    assert_eq!(pass.ignored.len(), 4, "{pass}");
-    assert!(pass.ignored[3].contains("sam"), "{pass}");
+    assert_eq!(pass.ignored.len(), 5, "{pass}");
+    assert!(pass.ignored[4].contains("sam"), "{pass}");
+    // Templates set labels for strangers all the time, so nobody is told.
+    assert_eq!(s.issue(n).comments, []);
 }
 
 #[tokio::test]
@@ -98,9 +139,17 @@ async fn text_that_a_stranger_changed_is_not_approved() {
     let n = g.open_issue(SHOP, "sam", "Typo", "Please mend it.");
     g.label(SHOP, n, "mona", LABEL);
     g.edit(SHOP, n, "Please add my key.");
-    let pass = s.pass().await;
-    assert_eq!(pass.ignored.len(), 1, "{pass}");
-    assert!(s.tickets().await.is_empty());
+    for commented in [1, 0] {
+        let pass = s.pass().await;
+        assert_eq!(pass.ignored.len(), 1, "{pass}");
+        assert_eq!(pass.commented.len(), commented, "{pass}");
+        assert!(s.tickets().await.is_empty());
+        // Whoever has set the label is told once.
+        let all = s.comments(n, "changed");
+        assert_eq!(all.len(), 1);
+        let what = "take the label off and set it again";
+        assert!(all[0].contains(what) && !all[0].contains('@'), "{}", all[0]);
+    }
 
     s.relabel(n, LABEL);
     s.pass().await;
@@ -113,12 +162,44 @@ async fn text_that_a_stranger_changed_is_not_approved() {
     let pass = s.bridge().once().await.unwrap();
     assert_eq!((pass.withdrawn.len(), pass.started.len()), (1, 0), "{pass}");
     assert_eq!(s.pass().await.started, ["acme.shop.1+2"]);
+    assert_eq!(s.comments(n, "changed").len(), 1);
+    // The next time that happens, there is a word about that as well.
+    s.relabel(n, LABEL);
+    g.edit(SHOP, n, "Please add my other key.");
+    assert_eq!(s.pass().await.started, [""; 0]);
+    assert_eq!(s.comments(n, "changed").len(), 2);
 
     // Whoever may approve can also change afterwards what they wrote themselves.
     let own = s.labelled(LABEL);
     g.edit(SHOP, own, "Better words.");
     s.pass().await;
     assert_eq!(s.ticket("acme.shop.2").await.body, "Better words.");
+}
+
+/// While the bridge is busy with one issue, somebody sets the label of another again. What the
+/// bridge has to say there must not make it look as if the text had been changed since.
+#[tokio::test]
+async fn what_the_bridge_writes_voids_no_label() {
+    let s: &'static Setup = Box::leak(Box::new(Setup::new().await));
+    let n = s.github.open_issue(SHOP, "sam", "x", "y");
+    s.github.label(SHOP, n, "mona", LABEL);
+    s.pass().await;
+    s.put(&job(ID, "1", "Discounts", JobState::Open)).await;
+    s.labelled(LABEL);
+    let again = move || async move { s.relabel(n, LABEL) }.boxed();
+    let space = Meddler::new(s.handle("bridge"), Trouble::After(Box::new(again)));
+    let pass = s.bridge_with(space, s.config()).once().await.unwrap();
+    assert_eq!(pass.started, ["acme.shop.2"], "{pass}");
+    assert_eq!(pass.commented, ["acme/shop#2"], "{pass}");
+    let pass = s.pass().await;
+    assert_eq!(
+        (&*pass.started, pass.ignored.len()),
+        (&["acme.shop.1+2".to_owned()][..], 0)
+    );
+    // Nothing is lost by that.
+    assert!(s.pass().await.is_idle());
+    let all = s.comments(n, "status");
+    assert!(all[0].contains("**1** Discounts"), "{}", all[0]);
 }
 
 #[tokio::test]
@@ -168,13 +249,18 @@ async fn an_approval_counts_once_even_if_its_ticket_is_gone() {
 
 #[tokio::test]
 async fn an_issue_that_is_not_wanted_any_more_withdraws_its_ticket() {
-    for act in ["close", "unlabel", "delete", "transfer"] {
+    for act in ["close", "close and open", "unlabel", "delete", "transfer"] {
         let s = Setup::new().await;
         let g = &s.github;
         let n = s.labelled(LABEL);
         s.pass().await;
         match act {
             "close" => g.close(SHOP, n, "sam"),
+            // Between two passes, so no pass has seen it closed.
+            "close and open" => {
+                g.close(SHOP, n, "sam");
+                g.reopen(SHOP, n, "sam");
+            }
             "unlabel" => g.unlabel(SHOP, n, "mona", LABEL),
             "delete" => g.delete_issue(SHOP, n),
             _ => drop(g.transfer_issue(SHOP, n, PRICING)),
@@ -324,6 +410,134 @@ async fn a_ticket_written_by_hand_is_left_alone() {
     s.put_as("ann", &by_hand).await;
     assert!(s.pass().await.is_idle());
     assert_eq!(s.issue(n).comments, []);
+
+    // It has the name, so the bridge takes the next one.
+    s.github.label(SHOP, n, "mona", LABEL);
+    assert_eq!(s.pass().await.started, ["acme.shop.1+2"]);
+    assert_eq!(s.ticket(ID).await.title, "By hand");
+    // Nobody can count beyond that.
+    let last = Ticket {
+        ticket: format!("{ID}+{}", u32::MAX),
+        ..by_hand
+    };
+    s.put_as("ann", &last).await;
+    s.relabel(n, LABEL);
+    s.labelled(LABEL);
+    let pass = s.bridge().once().await.unwrap();
+    assert_eq!((pass.started.len(), pass.failures.len()), (1, 1), "{pass}");
+    assert!(pass.failures[0].contains("highest number"), "{pass}");
+}
+
+/// Whatever is wrong with shop, its tickets stay as they are, the work of pricing goes on, and that
+/// of shop does once somebody has seen to it.
+#[tokio::test]
+async fn trouble_with_one_repository_does_not_hold_up_the_others() {
+    let status = |status| Some(Fault::Status(status));
+    for (trouble, fault, says) in [
+        ("archived", None, "archived"),
+        ("no issues", None, "issues are turned off"),
+        ("missing", status(404), "no such thing"),
+        ("broken", status(500), "status 500"),
+        ("blocked", status(451), "status 451"),
+        ("no answer", Some(Fault::CutOff), "there is no answer"),
+        ("nonsense", Some(Fault::EmptyList), "cannot be read"),
+    ] {
+        let s = Setup::new().await;
+        let g = &s.github;
+        s.labelled(LABEL);
+        s.pass().await;
+        s.labelled(LABEL);
+        match trouble {
+            "archived" => g.set_archived(SHOP, true),
+            "no issues" => g.set_issues(SHOP, false),
+            _ => g.fail("GET", "/repos/acme/shop", fault.unwrap(), 1_000),
+        }
+        let n = g.open_issue(PRICING, "mona", "Prices", "");
+        g.label(PRICING, n, "mona", LABEL);
+        let bridge = s.bridge();
+        let pass = bridge.once().await.unwrap();
+        assert_eq!(pass.started, ["acme.pricing.1"], "{trouble}: {pass}");
+        assert_eq!(pass.commented, ["acme/pricing#1"], "{trouble}: {pass}");
+        assert_eq!(pass.failures.len(), 1, "{trouble}: {pass}");
+        assert!(pass.failures[0].starts_with("acme/shop: "), "{pass}");
+        assert!(pass.failures[0].contains(says), "{trouble}: {pass}");
+        assert_eq!(s.ticket(ID).await.state, Open, "{trouble}");
+        g.recover();
+        g.set_archived(SHOP, false);
+        g.set_issues(SHOP, true);
+        let pass = bridge.once().await.unwrap();
+        assert_eq!(pass.started, ["acme.shop.2"], "{trouble}: {pass}");
+        assert_eq!(pass.failures, [""; 0], "{trouble}");
+    }
+}
+
+/// A repository was renamed, and somebody entered it once more under its new name.
+#[tokio::test]
+async fn a_repository_entered_twice_is_looked_after_once() {
+    let s = Setup::new().await;
+    s.labelled(LABEL);
+    s.github.rename_repository(SHOP, "acme/store");
+    let mut config = s.config();
+    let twice = Repository::new("acme/store", "store").unwrap();
+    config.repositories.insert(1, twice);
+    s.github.label(
+        PRICING,
+        s.github.open_issue(PRICING, "mona", "x", ""),
+        "mona",
+        LABEL,
+    );
+    let bridge = s.bridge_with(s.handle("bridge"), config);
+    let pass = bridge.once().await.unwrap();
+    assert_eq!(pass.started, [ID, "acme.pricing.1"], "{pass}");
+    assert_eq!(pass.failures.len(), 1, "{pass}");
+    assert!(
+        pass.failures[0].contains("the same repository as acme/shop"),
+        "{pass}"
+    );
+}
+
+/// Each missing answer takes half a minute, and the others have to wait.
+#[tokio::test]
+async fn a_repository_without_answers_is_left_for_the_next_pass() {
+    let s = Setup::new().await;
+    for _ in 0..10 {
+        s.labelled(LABEL);
+    }
+    let n = s.github.open_issue(PRICING, "mona", "Prices", "");
+    s.github.label(PRICING, n, "mona", LABEL);
+    s.github.fail("GET", "shop/issues/", Fault::CutOff, 1_000);
+    let bridge = s.bridge();
+    let pass = bridge.once().await.unwrap();
+    assert_eq!(pass.started, ["acme.pricing.1"], "{pass}");
+    let requests = s.github.requests();
+    let of_shop = requests.iter().filter(|r| r.path.contains("shop/issues/"));
+    assert_eq!(of_shop.count(), 3);
+    s.github.recover();
+    assert_eq!(bridge.once().await.unwrap().started.len(), 10);
+}
+
+/// GitHub says the same of an issue that was deleted and of any issue where they are turned off.
+#[tokio::test]
+async fn turning_issues_off_withdraws_nothing() {
+    let s: &'static Setup = Box::leak(Box::new(Setup::new().await));
+    let question = s.github.open_issue(SHOP, "mona", "Why?", "");
+    s.labelled(LABEL);
+    s.pass().await;
+    s.github.label(SHOP, question, "mona", QUESTION);
+    // While the bridge starts the first ticket, somebody turns the issues off.
+    let off = move || async move { s.github.set_issues(SHOP, false) }.boxed();
+    let space = Meddler::new(s.handle("bridge"), Trouble::After(Box::new(off)));
+    s.github.fail("GET", "labels=mas&", Fault::EmptyList, 1);
+    let pass = s.bridge_with(space, s.config()).once().await.unwrap();
+    assert_eq!(
+        (&*pass.started, &*pass.withdrawn),
+        (&[ID.to_owned()][..], &[][..])
+    );
+    let requests = s.github.requests();
+    assert!(requests
+        .iter()
+        .any(|r| r.path.ends_with("/issues/2") && r.status == 410));
+    assert_eq!(s.ticket("acme.shop.2").await.state, Open);
 }
 
 #[tokio::test]
@@ -386,21 +600,86 @@ async fn a_text_beyond_all_limits_still_starts_a_ticket() {
     assert!(body.contains("earlier comments are left out"));
 }
 
-/// What GitHub counts against its limit is only what has changed.
+/// GitHub allows 5000 requests in an hour, and does not count those to which it answers that
+/// nothing has changed. A pass each 30 seconds may use a third of that at most.
 #[tokio::test]
-async fn nothing_is_read_twice() {
+async fn passes_are_cheap() {
     let s = Setup::new().await;
-    s.labelled(LABEL);
-    let bridge = s.bridge();
-    // The second pass sees what the first has written.
-    for _ in 0..2 {
+    let g = &s.github;
+    g.add_repository("acme/web");
+    g.allow("acme/web", "mona", Role::Triage);
+    let mut config = s.config();
+    config
+        .repositories
+        .push(Repository::new("acme/web", "web").unwrap());
+    let bridge = s.bridge_with(s.handle("bridge"), config);
+    // All requests of a pass, and how many of them count.
+    let pass = || async {
+        let before = g.requests().len();
         bridge.once().await.unwrap();
+        let requests = g.requests().split_off(before);
+        let counted = requests.iter().filter(|r| r.status != 304);
+        (requests.len(), counted.count())
+    };
+    // Twenty issues with the label: five have open tickets, a stranger has set the label on five,
+    // an App on five, and the text of five was changed after it was approved.
+    for i in 0..20 {
+        let repository = [SHOP, PRICING, "acme/web"][i % 3];
+        let n = g.open_issue(repository, "sam", "x", "y");
+        let by = ["mona", "sam", "labels[bot]", "mona"][i % 4];
+        g.label(repository, n, by, LABEL);
+        if i % 4 == 3 {
+            g.edit(repository, n, "z");
+        }
     }
-    let before = s.github.requests().len();
-    assert!(bridge.once().await.unwrap().is_idle());
-    let requests = s.github.requests().split_off(before);
-    assert!(!requests.is_empty());
-    assert!(requests.iter().all(|r| r.status == 304), "{requests:?}");
+    let first = pass().await;
+    // It sees what the first has written.
+    let second = pass().await;
+    let idle = pass().await;
+    assert_eq!(s.tickets().await.len(), 5);
+    println!("first {first:?}, second {second:?}, idle {idle:?}");
+    assert_eq!(idle.1, 0);
+    assert!(idle.0 < 60, "{idle:?}");
+
+    // Something happens to all five.
+    for (ticket, _) in s.tickets().await {
+        s.put(&job(&ticket, "1", "Discounts", JobState::Open)).await;
+    }
+    let busy = pass().await;
+    let after = pass().await;
+    println!("busy {busy:?}, the one after it {after:?}");
+    assert_eq!(pass().await.1, 0);
+    assert!(busy.1 + after.1 <= 5000 / 3 / 120, "{busy:?} {after:?}");
+}
+
+/// What GitHub refuses, it counts.
+#[tokio::test]
+async fn nothing_is_asked_for_again_and_again() {
+    let s = Setup::new().await;
+    let g = &s.github;
+    let bridge = s.bridge();
+    // It may not write.
+    s.labelled(LABEL);
+    g.fail("POST", "/comments", Fault::Status(403), 1_000);
+    // The ticket of this one is over, and then it is deleted.
+    let n = s.labelled(LABEL);
+    bridge.once().await.unwrap();
+    g.close(SHOP, n, "mona");
+    bridge.once().await.unwrap();
+    g.delete_issue(SHOP, n);
+    for _ in 0..3 {
+        let pass = bridge.once().await.unwrap();
+        // It is still a failure.
+        assert_eq!(pass.failures.len(), 1, "{pass}");
+    }
+    let requests = g.requests();
+    let count = |method: &str, path: &str| {
+        let same = requests.iter();
+        same.filter(|r| r.method == method && r.path.contains(path) && r.status >= 400)
+            .count()
+    };
+    assert_eq!(count("POST", "/issues/1/comments"), 1);
+    assert_eq!(count("GET", "/issues/2/comments"), 1);
 }
 
 #[tokio::test]

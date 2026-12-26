@@ -10,6 +10,8 @@ mod go;
 mod group;
 mod links;
 mod stuck;
+mod tickets;
+mod whole;
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -126,7 +128,12 @@ fn from_an_empty_directory_to_the_finished_removal() {
     // A test that has time to pass there has it with the agent, too.
     assert_eq!(worker.run_timeout, runner.run_timeout);
     assert!(runner.version_patience.is_some());
+    let flow = with_examples("setup/operator/flow.toml", "[flow]").flow;
+    let set = (flow.max_jobs, flow.max_depth, flow.max_follow_ups);
+    assert!(matches!(set, (Some(_), Some(_), Some(_))), "{set:?}");
     let merge = with_examples("setup/merge/shop/merge.toml", "[merge]").merge;
+    // They count the same rounds.
+    assert_eq!(flow.max_rounds, merge.max_rounds);
     let set = (merge.max_rounds, merge.stuck_after, merge.stuck_tries);
     assert!(matches!(set, (Some(_), Some(_), Some(_))), "{set:?}");
     let set = [runner.go_env, runner.test_env].map(|env| env.unwrap().len());
@@ -255,7 +262,7 @@ fn people_join_and_keys_are_revoked() {
     let agent_of_ann = std::fs::read_to_string(g.path("setup/people/ann/agent.toml")).unwrap();
 
     // cara joins with a repository.
-    g.repository("shop", "kiosk");
+    g.repository("kiosk", "repos/shop");
     g.append(
         "space.toml",
         &format!(
@@ -1338,7 +1345,7 @@ impl Leaver {
         let mut g = Group::new();
         let ben = g.own_keys("ben");
         g.write_manifest(&ben);
-        g.repository("shop", "kiosk");
+        g.repository("kiosk", "repos/shop");
         let manifest = std::fs::read_to_string(g.path("space.toml")).unwrap();
         let kiosk = Self::kiosk(&g, "ben", "consumes = [\"price\"]\n");
         let before = manifest.replace("[contracts.price]", &format!("{kiosk}[contracts.price]"));

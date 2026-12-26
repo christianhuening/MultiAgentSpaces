@@ -3,6 +3,7 @@
 pub mod args;
 mod group;
 mod space;
+mod ticket;
 
 use std::future::Future;
 use std::io::Write;
@@ -150,16 +151,14 @@ pub async fn run(cli: Cli) -> Result<End> {
             })?;
         }
 
-        Command::Status { contract } => {
-            let p = global.participant()?;
-            let verifier = p.require_verifier().await?;
-            let name = &p.profile.space;
-            let status = mas_flow::status_in(p.space(), &verifier, name, &contract).await?;
-            out.show(&status, || status.to_string())?;
+        Command::Ticket(command) => {
+            return ticket::run(&global.participant()?, command, &out).await
         }
-        Command::Ledger => {
+        Command::Status { name } => ticket::status(&global.participant()?, name, &out).await?,
+        Command::Ledger { name } => {
             let p = global.participant()?;
-            let (entries, unreadable) = ledger::ledger(p.space(), &p.profile.space).await?;
+            let (space, work) = (&p.profile.space, name.as_deref());
+            let (entries, unreadable) = ledger::ledger(p.space(), space, work).await?;
             let json = serde_json::json!({
                 "note": ledger::CAVEAT, "entries": entries, "unreadable": unreadable,
             });
@@ -347,12 +346,13 @@ async fn run_actor(p: &Participant, run: Run) -> Result<End> {
     let parent = match &run {
         Run::Runner(_) => p.profile.runner.work_dir.as_deref(),
         Run::Worker(_) => p.profile.worker.work_dir.as_deref(),
-        Run::Flow(_) | Run::Merge(_) => None,
+        Run::Flow(_) | Run::Merge(_) | Run::Bridge(_) => None,
     };
     // For everything temporary that any library makes as well, so that it is found after a crash.
     let scratch = actors::WorkDir::open(parent)?;
     let _ = tempfile::env::override_temp_dir(scratch.path());
-    let (Run::Runner(length) | Run::Flow(length) | Run::Merge(length)) = &run else {
+    let (Run::Runner(length) | Run::Flow(length) | Run::Merge(length) | Run::Bridge(length)) = &run
+    else {
         let Run::Worker(worker) = run else {
             return Err(Error::new("no such actor"));
         };
@@ -370,6 +370,7 @@ async fn run_actor(p: &Participant, run: Run) -> Result<End> {
             actors::runner(p, scratch.path(), extent, &cancel).await?,
         ),
         Run::Flow(_) => end_of("flow", actors::flow(p, extent, &cancel).await?),
+        Run::Bridge(_) => end_of("bridge", actors::bridge(p, extent, &cancel).await?),
         _ => end_of("merge actor", actors::merge(p, extent, &cancel).await?),
     })
 }
@@ -398,10 +399,13 @@ fn harness_spec(w: &Worker) -> Result<HarnessSpec> {
         (mas_trust::TaskRole::Expand, &w.expand),
         (mas_trust::TaskRole::Adapt, &w.adapt),
         (mas_trust::TaskRole::Contract, &w.contract),
+        (mas_trust::TaskRole::Test, &w.test),
+        (mas_trust::TaskRole::Code, &w.code),
+        (mas_trust::TaskRole::Answer, &w.answer),
     ];
     if w.harness != HarnessKind::Command && programs.iter().any(|(_, p)| p.is_some()) {
         return Err(Error::new(
-            "--expand, --adapt and --contract go with --harness command only",
+            "a program for the tasks of one role, such as --code, goes with --harness command only",
         ));
     }
     let command = |program: &Path, args: &[String]| -> Result<AgentCommand> {

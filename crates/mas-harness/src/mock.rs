@@ -35,8 +35,9 @@ enum Action {
 }
 
 impl MockHarness {
-    /// Runs a program in the workspace. Its stdout lines become `Progress`, its exit
-    /// status decides between `Done` and `Failed`; a synthetic `Usage` precedes either.
+    /// Runs a program in the workspace, with the rendered brief on standard input, which it need
+    /// not read. Its stdout lines become `Progress`, its exit status decides between `Done` and
+    /// `Failed`; a synthetic `Usage` precedes either.
     ///
     /// Like the child of a [`CliHarness`](crate::CliHarness), the program does not inherit
     /// `MAS_*` variables nor those that look like a provider's credentials or lead to the cluster
@@ -128,7 +129,7 @@ impl Harness for MockHarness {
                     args: args.clone(),
                     env: with_brief(env, &brief),
                     env_remove: credentials(),
-                    stdin: None,
+                    stdin: Some(brief.render_prompt()),
                     workspace: workspace.to_owned(),
                     billing_path: BillingPath::Mock,
                     secrets: Secrets::default(),

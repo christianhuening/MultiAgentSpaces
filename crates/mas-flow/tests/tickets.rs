@@ -11,7 +11,7 @@ use common::{commit, Setup, BRIDGE, NOW};
 use desk::{blocked, done, extra, need, owner_of, patched, said, ticket, Desk, Mode, TICKET};
 use mas_core::{OutOpts, Space, Step, Tuple};
 use mas_demo::names;
-use mas_flow::{status, Activity, FlowConfig};
+use mas_flow::{status, tickets, Activity, FlowConfig};
 use mas_trust::{Role, TaskRole, TrustPolicy as Trusted};
 use mas_vocab::kinds::*;
 use mas_vocab::{rd_kind, transition, with_run, Kind, StepExt, DEFAULT_SPACE};
@@ -326,6 +326,36 @@ async fn a_report_counts_only_with_the_task_it_is_about() {
     assert_eq!(d.job("1").await.result, None);
 }
 
+/// Whose work a realm accepts is for its owner to say.
+#[tokio::test]
+async fn a_report_counts_only_by_people_whose_work_the_realm_accepts() {
+    let d = Desk::new().await;
+    d.open("b", Wants::Answer).await;
+    d.settle().await;
+    // Carol works for her own realm, and the hub lets her agent take any task.
+    let found = vec![need("a", "A trap"), extra("c", "Another")];
+    let report = Report {
+        found,
+        ..done("I say so.")
+    };
+    d.hand_in_by("carol", "1", report.clone()).await;
+    let ticks = d.settle().await;
+    let key = d.task("1").await.key();
+    assert_eq!(ticks[0].discarded, [&*key]);
+    let restored: Vec<_> = ticks.iter().flat_map(|t| &t.restored).collect();
+    assert_eq!(restored, [&key]);
+    assert_eq!(d.states().await, "open");
+    assert_eq!(d.job("1").await.result, None);
+    assert!(d.s.all::<FollowUp>().await.is_empty());
+
+    let accept = |p: &mut mas_trust::Policy| p.patch_from.push("carol".into());
+    d.publish("b", 3, accept).await;
+    d.hand_in_by("carol", "1", report).await;
+    d.settle().await;
+    assert_eq!(d.states().await, "done open");
+    assert_eq!(d.s.all::<FollowUp>().await.len(), 1);
+}
+
 /// Owners may write tasks, but for tickets the rules do.
 #[tokio::test]
 async fn a_task_by_an_owner_leads_to_nothing() {
@@ -444,6 +474,58 @@ async fn a_task_that_vanished_is_put_back_as_it_was() {
     assert_eq!(d.task("1").await.item, before.item);
 }
 
+/// An agent whose reports do not count may work on it again and again, each time for nothing.
+#[tokio::test]
+async fn a_task_that_vanishes_again_and_again_is_for_people() {
+    let d = Desk::new().await;
+    d.open("b", Wants::Answer).await;
+    d.settle().await;
+    for n in 1..=10 {
+        assert_eq!(d.tasks().await, ["b/answer/1/1"], "{n}");
+        d.hand_in_by("carol", "1", done("Yes.")).await;
+        d.settle().await;
+    }
+    assert_eq!(
+        (d.states().await, d.tasks().await.len()),
+        ("failed".into(), 0)
+    );
+    let problem = d.problems().await.remove(0);
+    let who = names::agent("carol");
+    assert!(
+        problem.text.contains(&who) && problem.text.contains("patch_from"),
+        "{}",
+        problem.text
+    );
+    d.close("bob", &problem, None).await;
+    d.settle().await;
+    d.hand_in("1", done("No.")).await;
+    d.settle().await;
+    assert_eq!(d.the_ticket().await.state, TicketState::Done);
+}
+
+/// Nobody else would say that it is done.
+#[tokio::test]
+async fn a_ticket_taken_right_before_its_end_comes_back() {
+    let d = Desk::new().await;
+    d.open("b", Wants::Answer).await;
+    d.settle().await;
+    d.hand_in("1", done("Yes.")).await;
+    let tick = d.rules_on(d.s.flow()).tick().await.unwrap();
+    assert_eq!(tick.jobs.len(), 1);
+    assert_eq!(d.the_ticket().await.state, TicketState::Open);
+    let take = || async {
+        let step = Step::new().take(d.the_ticket().await.this());
+        d.s.owner("dave").step(&step, NOW).await.unwrap().unwrap();
+    };
+    take().await;
+    d.settle().await;
+    assert_eq!(d.the_ticket().await.state, TicketState::Done);
+
+    // Afterwards, there is nothing that needs it.
+    take().await;
+    assert!(d.settle().await.is_empty());
+}
+
 // --- reports ------------------------------------------------------------------------------------
 
 #[tokio::test]
@@ -452,6 +534,8 @@ async fn work_that_the_ticket_has_already_is_not_there_twice() {
     d.open("b", Wants::Code).await;
     d.settle().await;
     let found = vec![
+        // It is needed as well.
+        extra("a", "Price Field"),
         need("a", "Price field"),
         need("a", " price  FIELD "),
         extra("c", "Old docs"),
@@ -505,15 +589,70 @@ async fn a_round_that_led_to_nothing_is_done_again_a_few_times() {
         .told("1", "report of round 1")
         .await
         .contains("Nothing to do."));
-    d.hand_in("1", blocked(&[], vec![])).await;
+    let asks = Report {
+        summary: "Which of the two addresses is meant?".into(),
+        ..blocked(&[], vec![])
+    };
+    d.hand_in("1", asks).await;
     d.settle().await;
     let job = d.job("1").await;
     assert_eq!((job.state, d.tasks().await.len()), (JobState::Failed, 0));
     let why = job.why.clone().unwrap();
-    assert!(
-        why.contains("Round 3") && why.contains("named none"),
-        "{why}"
-    );
+    for part in ["Round 3", "named none", "Which of the two addresses"] {
+        assert!(why.contains(part), "{why}");
+    }
+}
+
+/// The merge actor may have put out another task when the job goes back to its tests.
+#[tokio::test]
+async fn a_task_for_another_role_does_not_keep_the_job_from_its_own() {
+    let d = Desk::new().await;
+    d.open("b", Wants::Code).await;
+    d.settle().await;
+    d.hand_in("1", patched("Tests.")).await;
+    d.accept_tests("1").await;
+    d.settle().await;
+    let code = d.task("1").await.item.clone();
+    d.hand_in("1", said(ReportOutcome::TestsWrong, "They are wrong."))
+        .await;
+    d.put(&names::merge_actor("b"), &code.with_round(2)).await;
+    d.settle().await;
+    assert_eq!(d.tasks().await, ["b/code/1/2"]);
+    assert_eq!(d.job("1").await.role, TaskRole::Test);
+    d.waste("1").await;
+    d.settle().await;
+    assert_eq!(d.tasks().await, ["b/test/1/2"]);
+    let why = d.told("1", "report of round 2").await;
+    assert!(why.contains("> They are wrong."), "{why}");
+}
+
+/// Anybody can offer a patch for a job. It must not cost the job the next round.
+#[tokio::test]
+async fn a_patch_that_nobody_asked_for_only_delays_the_next_round() {
+    let d = Desk::new().await;
+    d.open("b", Wants::Code).await;
+    d.settle().await;
+    let task = d.task("1").await;
+    let stray = d.s.patch("dave", &task);
+    d.put(&names::agent("dave"), &stray).await;
+    d.hand_in("1", done("Nothing to do.")).await;
+    d.settle().await;
+    assert!(d.tasks().await.is_empty());
+    d.turn_down("1", reason::AUTHOR_NOT_ADMITTED, None).await;
+    d.settle().await;
+    assert_eq!(d.tasks().await, ["b/test/1/2"]);
+    let why = d.told("1", "report of round 1").await;
+    assert!(why.contains("> Nothing to do."), "{why}");
+
+    // For a question, no merge actor has to say anything.
+    let d = Desk::new().await;
+    d.open("d", Wants::Answer).await;
+    d.settle().await;
+    let stray = d.s.patch("bob", &d.task("1").await.item);
+    d.put(&names::agent("bob"), &stray).await;
+    d.hand_in("1", done("")).await;
+    d.settle().await;
+    assert_eq!(d.tasks().await, ["d/answer/1/2"]);
 }
 
 /// The other jobs may have done all there was to do.
@@ -674,14 +813,177 @@ async fn tests_that_do_not_apply_any_more_are_written_anew_without_using_a_round
         d.hand_in("1", patched(&format!("Tests {n}."))).await;
         d.accept_tests("1").await;
         d.settle().await;
-        assert_eq!(d.tasks().await, [format!("b/code/1/{n}")]);
+        // Neither do those that write the code.
+        assert_eq!(d.tasks().await, ["b/code/1/1"], "{n}");
         d.hand_in("1", patched("Code.")).await;
         d.turn_down("1", reason::TESTS_DO_NOT_APPLY, None).await;
         d.settle().await;
+        if n < 10 {
+            // The merge actor knows why, and the rules do not.
+            let why = d.told("1", "why there are new tests").await;
+            assert!(why.contains("\n> The detail."), "{why}");
+            assert!(!why.contains("branch") && !why.contains("moved"), "{why}");
+            let last = d.told("1", "last tests").await;
+            assert!(last.contains(&format!("Tests {n}.")), "{last}");
+        }
     }
     // Not for ever.
     assert_eq!(d.states().await, "failed");
-    assert_eq!(d.problems().await.len(), 1);
+    let why = d.job("1").await.why.clone().unwrap();
+    assert!(
+        why.contains("10 times") && why.ends_with("The detail."),
+        "{why}"
+    );
+
+    // One more attempt is one at the tests, however often there were some.
+    d.close("bob", &d.problems().await[0], None).await;
+    d.settle().await;
+    assert_eq!(d.tasks().await, ["b/test/1/3"]);
+    assert!(d.told("1", "last tests").await.contains("Tests 10."));
+    d.hand_in("1", patched("The last tests.")).await;
+    d.accept_tests("1").await;
+    d.settle().await;
+    assert_eq!(d.tasks().await, ["b/code/1/1"]);
+    d.hand_in("1", patched("Code.")).await;
+    d.merge("1").await;
+    d.settle().await;
+    assert_eq!(d.the_ticket().await.state, TicketState::Done);
+}
+
+/// If they were turned down before because the code was wrong, that counts.
+#[tokio::test]
+async fn rounds_of_the_code_go_on_with_other_tests() {
+    let d = Desk::new().await;
+    d.open("b", Wants::Code).await;
+    d.settle().await;
+    d.hand_in("1", patched("Tests.")).await;
+    d.accept_tests("1").await;
+    d.settle().await;
+    d.hand_in("1", patched("Code.")).await;
+    d.turn_down("1", reason::POLICY_UNSATISFIED, Some(2)).await;
+    d.settle().await;
+    d.hand_in(
+        "1",
+        said(ReportOutcome::TestsWrong, "They ask for a raise."),
+    )
+    .await;
+    d.settle().await;
+    d.hand_in("1", patched("Better tests.")).await;
+    d.accept_tests("1").await;
+    d.settle().await;
+    assert_eq!(d.tasks().await, ["b/code/1/3"]);
+}
+
+/// Then nothing can be merged for the job, whoever writes what.
+#[tokio::test]
+async fn code_goes_back_to_its_tests_if_none_are_left_that_count() {
+    // While somebody can take the task, works on the code, has offered it, and has given up.
+    for when in 0..4 {
+        for mode in [Mode::Alone, Mode::Overtaken, Mode::Crashing] {
+            let d = Desk::with(mode).await;
+            d.open("b", Wants::Code).await;
+            d.settle().await;
+            d.hand_in("1", patched("Bad tests.")).await;
+            d.turn_down("1", reason::TESTS_PASS_ALREADY, Some(2)).await;
+            d.settle().await;
+            d.hand_in("1", patched("Tests.")).await;
+            d.accept_tests("1").await;
+            d.settle().await;
+            assert_eq!(d.tasks().await, ["b/code/1/1"]);
+            match when {
+                0 => d.distrust_merge_actor("b").await,
+                1 => {
+                    d.distrust_merge_actor("b").await;
+                    d.hand_in("1", done("I cannot do it.")).await;
+                }
+                2 => {
+                    d.hand_in("1", patched("Code.")).await;
+                    d.settle().await;
+                    d.distrust_merge_actor("b").await;
+                }
+                _ => {
+                    d.wear_out("1", "too hard").await;
+                    d.settle().await;
+                    d.distrust_merge_actor("b").await;
+                    d.close("bob", &d.problems().await[0], None).await;
+                }
+            }
+            d.settle().await;
+            if when == 0 {
+                // Its merge actor could not judge this, and says so.
+                d.hand_in("1", patched("Code.")).await;
+            }
+            if when == 0 || when == 2 {
+                d.turn_down("1", reason::TESTS_DO_NOT_APPLY, None).await;
+                d.settle().await;
+            }
+            assert_eq!(d.states().await, "open", "{when} {mode:?}");
+            // In the same round, but for a job that is opened again, as always.
+            let round = if when == 3 { 3 } else { 2 };
+            assert_eq!(
+                d.tasks().await,
+                [format!("b/test/1/{round}")],
+                "{when} {mode:?}"
+            );
+            assert_eq!(d.job("1").await.role, TaskRole::Test);
+            assert!(!d.told("1", "why there are new tests").await.is_empty());
+
+            d.hand_in("1", patched("Other tests.")).await;
+            let with_tests = d.accept_tests("1").await;
+            d.settle().await;
+            let task = d.task("1").await;
+            assert_eq!(
+                (task.role, task.base_hint.clone()),
+                (TaskRole::Code, Some(with_tests))
+            );
+            d.hand_in("1", patched("Code.")).await;
+            d.merge("1").await;
+            d.settle().await;
+            assert_eq!(d.the_ticket().await.state, TicketState::Done);
+        }
+    }
+}
+
+/// Only the flow rules raise a problem for a job. Whichever of the two stops in between, there is
+/// one in the end, and only one.
+#[tokio::test]
+async fn a_patch_turned_down_for_the_last_time_leads_to_one_problem() {
+    for mode in [Mode::Alone, Mode::Overtaken, Mode::Two, Mode::Crashing] {
+        for seen in [false, true] {
+            let d = Desk::with(mode).await;
+            d.open("b", Wants::Code).await;
+            d.settle().await;
+            d.hand_in("1", patched("Tests.")).await;
+            if seen {
+                d.settle().await;
+            }
+            d.turn_down("1", reason::TESTS_PASS_ALREADY, None).await;
+            // Whatever has happened so far, the rejection stays, and all goes by that.
+            d.settle().await;
+            assert_eq!(d.states().await, "failed", "{mode:?}");
+            let problems = d.problems().await;
+            assert_eq!(problems.len(), 1, "{mode:?}");
+            assert_eq!(problems[0].key, Problem::job_failed(&d.job("1").await));
+            assert!(problems[0].text.contains(reason::TESTS_PASS_ALREADY));
+            assert_eq!(d.history::<Problem>().await.len(), 1);
+        }
+    }
+}
+
+/// Somebody else had put a ticket in the place of this one for a while.
+#[tokio::test]
+async fn that_a_ticket_seemed_to_be_withdrawn_costs_nothing() {
+    let d = Desk::new().await;
+    d.open("b", Wants::Code).await;
+    d.settle().await;
+    d.hand_in("1", patched("Tests.")).await;
+    d.settle().await;
+    d.turn_down("1", reason::TICKET_WITHDRAWN, None).await;
+    d.settle().await;
+    assert_eq!(
+        (d.states().await, d.tasks().await),
+        ("open".into(), vec!["b/test/1/1".into()])
+    );
 }
 
 // --- stuck --------------------------------------------------------------------------------------
@@ -768,6 +1070,113 @@ async fn a_failed_job_holds_no_contract_change_back() {
     assert_eq!(d.s.tasks(TaskRole::Contract).await.len(), 1);
 }
 
+fn open_problem(key: &str) -> Problem {
+    Problem {
+        key: key.into(),
+        state: IssueState::Open,
+        text: "Something is wrong.".into(),
+    }
+}
+
+/// Whoever has raised them, and whatever they are about.
+#[tokio::test]
+async fn no_problem_about_a_ticket_holds_a_contract_change_back() {
+    let d = Desk::new().await;
+    d.open("b", Wants::Code).await;
+    d.s.expand().await;
+    d.settle().await;
+    let (merge_actor, owner) = (names::merge_actor("b"), names::owner("bob"));
+    for (who, slug) in [
+        (&*merge_actor, "tests-fail-without-patch:b#7"),
+        (&merge_actor, "merge-not-vouched-for:b"),
+        (names::RUNNER, "runners-disagree:b"),
+        (&owner, "whatever/people/say"),
+    ] {
+        d.put(who, &open_problem(&format!("{TICKET}/{slug}"))).await;
+    }
+    // One that nobody can read.
+    let garbled = Tuple::new(DEFAULT_SPACE, Problem::KIND);
+    let garbled = garbled.field("key", format!("{TICKET}/x"));
+    let garbled = garbled.field("state", "open");
+    let bob = d.s.owner("bob");
+    bob.out(garbled, OutOpts::new()).await.unwrap();
+    // The ticket being there or not makes no difference.
+    d.s.prove_all().await;
+    let space = d.s.flow();
+    let status = status(&space, d.s.world.verifier(), mas_demo::CONTRACT);
+    let removal = status.await.unwrap().changes.remove(0).removal;
+    assert_eq!(removal, mas_flow::Removal::Satisfiable);
+    d.settle().await;
+    assert_eq!(d.s.tasks(TaskRole::Contract).await.len(), 1);
+}
+
+/// An owner may write tickets for their own realm, and call them what they like. That must not
+/// hide what is wrong with a contract.
+#[tokio::test]
+async fn a_ticket_named_like_a_contract_hides_none_of_its_problems() {
+    // The one that changes, another one that somebody provides, and what is neither.
+    for (about, holds) in [
+        (mas_demo::CONTRACT, true),
+        ("prices", true),
+        ("nothing", true),
+        ("a-ticket", false),
+    ] {
+        let d = Desk::new().await;
+        for id in [mas_demo::CONTRACT, "prices", "a-ticket"] {
+            d.put(&names::owner("dave"), &ticket(id, "d", Wants::Answer))
+                .await;
+        }
+        let realm = Realm {
+            realm: "c".into(),
+            provides: vec!["prices".into()],
+            ..d.s.all::<Realm>().await.remove(0).item
+        };
+        let old = d.s.all::<Realm>().await;
+        let old = old.iter().find(|r| r.realm == "c").unwrap();
+        let carol = d.s.owner("carol");
+        transition(&carol, old, &realm, NOW).await.unwrap().unwrap();
+        d.s.expand().await;
+        d.settle().await;
+        let key = format!("{about}/tests-use-what-is-gone:b");
+        d.put(&names::merge_actor("b"), &open_problem(&key)).await;
+        d.s.prove_all().await;
+        d.settle().await;
+        let issued = d.s.tasks(TaskRole::Contract).await.len();
+        assert_eq!(issued, usize::from(!holds), "{about}");
+        let space = d.s.flow();
+        let status = status(&space, d.s.world.verifier(), mas_demo::CONTRACT);
+        let removal = status.await.unwrap().changes.remove(0).removal;
+        let is_blocked = matches!(removal, mas_flow::Removal::Blocked(_));
+        assert_eq!(is_blocked, holds, "{about}");
+    }
+}
+
+/// The merge actor waits then, as another policy would do justice to the patch.
+#[tokio::test]
+async fn a_policy_that_takes_no_tickets_any_more_is_noticed_while_a_patch_waits() {
+    let d = Desk::new().await;
+    d.open("b", Wants::Code).await;
+    d.settle().await;
+    d.hand_in("1", patched("Tests.")).await;
+    d.settle().await;
+    d.publish("b", 3, |p| p.signers.threshold = 2).await;
+    d.settle().await;
+    assert_eq!(d.states().await, "failed");
+    let why = d.job("1").await.why.clone().unwrap();
+    assert!(why.contains("2 signers"), "{why}");
+    d.publish("b", 4, |_| {}).await;
+    d.close("bob", &d.problems().await[0], None).await;
+    d.settle().await;
+    // The patch is still there.
+    assert_eq!(
+        (d.states().await, d.tasks().await.len()),
+        ("open".into(), 0)
+    );
+    d.accept_tests("1").await;
+    d.settle().await;
+    assert_eq!(d.tasks().await, ["b/code/1/1"]);
+}
+
 #[tokio::test]
 async fn a_realm_that_takes_no_tickets_says_so_until_its_policy_does() {
     let d = Desk::new().await;
@@ -794,6 +1203,61 @@ async fn a_realm_that_takes_no_tickets_says_so_until_its_policy_does() {
 }
 
 // --- limits -------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn no_limit_is_so_low_that_nothing_works_or_so_high_that_it_is_none() {
+    let mut d = Desk::new().await;
+    d.config = FlowConfig {
+        max_jobs: 0,
+        max_depth: 0,
+        max_follow_ups: 0,
+        max_rounds: 0,
+        ..Setup::config()
+    };
+    let bounds = d.rules_on(d.s.flow()).config().clone();
+    assert_eq!((bounds.max_jobs, bounds.max_rounds), (1, 1));
+    d.open("b", Wants::Answer).await;
+    d.settle().await;
+    assert_eq!(d.tasks().await, ["b/answer/1/1"]);
+    let found = vec![need("a", "Price field"), extra("c", "Old docs")];
+    d.hand_in("1", blocked(&[], found)).await;
+    d.settle().await;
+    assert_eq!(d.states().await, "failed");
+    let job = d.job("1").await;
+    assert!(job.why.as_ref().unwrap().contains("Price field"));
+    let said = &job.result.as_ref().unwrap().summary;
+    assert!(said.contains("Old docs"), "{said}");
+    d.close("bob", &d.problems().await[0], None).await;
+    d.settle().await;
+    assert_eq!(d.tasks().await, ["b/answer/1/2"]);
+    // One round is all there is.
+    d.hand_in("1", done("")).await;
+    d.settle().await;
+    assert_eq!(d.states().await, "failed");
+
+    let mut d = Desk::new().await;
+    d.config = FlowConfig {
+        max_jobs: usize::MAX,
+        max_depth: u32::MAX,
+        max_follow_ups: usize::MAX,
+        max_rounds: u32::MAX,
+        ..Setup::config()
+    };
+    let most = u32::from(FlowConfig::MOST);
+    let bounds = d.rules_on(d.s.flow()).config().clone();
+    assert_eq!((bounds.max_depth, bounds.max_rounds), (most, most));
+    let most = usize::from(FlowConfig::MOST);
+    assert_eq!((bounds.max_jobs, bounds.max_follow_ups), (most, most));
+    d.open("b", Wants::Answer).await;
+    d.settle().await;
+    for round in [1, 1000, 1001] {
+        assert_eq!(d.tasks().await, [format!("b/answer/1/{round}")]);
+        d.wear_out("1", "too hard").await;
+        d.settle().await;
+        d.close("bob", &d.problems().await[0], None).await;
+        d.settle().await;
+    }
+}
 
 #[tokio::test]
 async fn a_ticket_has_a_limited_number_of_jobs() {
@@ -893,6 +1357,9 @@ async fn work_for_a_realm_that_nobody_knows_is_for_people() {
     assert_eq!(d.states().await, "failed");
     let why = d.job("1").await.why.clone().unwrap();
     assert!(why.contains("warehouse") && why.contains("Stock"), "{why}");
+    // What else is needed is nowhere but here, too.
+    assert!(why.contains("- realm \"a\": Field\n"), "{why}");
+    assert!(why.contains("Field: All about Field."), "{why}");
     let follow_ups = d.s.all::<FollowUp>().await;
     assert_eq!(follow_ups.len(), 1);
     assert_eq!(follow_ups[0].realm, "b");
@@ -912,24 +1379,40 @@ async fn a_ticket_for_a_realm_that_nobody_knows_waits_for_its_owner() {
         "{shown}"
     );
 
-    // The root lets Alice speak for it, and she declares it.
-    let alice = names::owner("alice");
-    let admit = |t: &mut Trusted| {
-        let mut keys = t.keys.iter_mut();
-        let hers = keys.find(|k| k.role == Role::Owner && k.subject == "alice");
-        let hers = hers.unwrap();
-        hers.realms.push("warehouse".into());
-    };
-    d.s.trust(names::ROOT, 2, admit).await;
-    let mut realms = d.s.all::<Realm>().await;
-    realms.retain(|r| r.realm == "a");
-    let realm = Realm {
-        realm: "warehouse".into(),
-        ..realms.remove(0).item
-    };
-    d.put(&alice, &realm).await;
+    // The root lets Carol speak for it, and she declares it.
+    declare(&d, "warehouse").await;
+    d.settle().await;
+
+    // She is not done yet: nothing could be merged there.
+    assert_eq!(d.states().await, "");
+    let status = d.status().await;
+    assert!(status.realm_is_known && status.waits_for_policy);
+    let shown = status_of(&d).await;
+    assert!(
+        shown.contains("no owner of realm warehouse has published a policy"),
+        "{shown}"
+    );
+    same_policy(&d, "warehouse").await;
     d.settle().await;
     assert_eq!(d.states().await, "open");
+    assert!(!d.status().await.waits_for_policy);
+}
+
+/// Nobody has to merge an answer.
+#[tokio::test]
+async fn a_question_needs_no_policy() {
+    let d = Desk::new().await;
+    declare(&d, "new").await;
+    d.open("new", Wants::Answer).await;
+    d.settle().await;
+    assert_eq!(d.tasks().await, ["new/answer/1/1"]);
+    // What it needs is another matter.
+    d.hand_in_by("carol", "1", blocked(&[], vec![need("new", "A field")]))
+        .await;
+    d.settle().await;
+    assert_eq!(d.states().await, "waiting failed");
+    let why = d.job("2").await.why.clone().unwrap();
+    assert!(why.contains("has to publish one"), "{why}");
 }
 
 async fn status_of(d: &Desk) -> String {
@@ -1161,6 +1644,98 @@ async fn the_status_says_what_each_job_is_about_to_do() {
     assert_eq!(d.status().await.follow_ups[0].url.as_deref(), Some(url));
 }
 
+/// How old things are is for whoever knows what time it is.
+#[tokio::test]
+async fn the_status_says_since_when_and_what_a_person_can_do() {
+    let d = Desk::new().await;
+    d.open("b", Wants::Code).await;
+    d.s.expand().await;
+    d.settle().await;
+    let shown = || async {
+        let (space, verifier) = (d.s.flow(), d.s.world.verifier());
+        let now = mas_kernel::Clock::now(&*d.s.clock);
+        let all = tickets(&space, verifier, DEFAULT_SPACE, None)
+            .await
+            .unwrap();
+        let contract = status(&space, verifier, mas_demo::CONTRACT).await.unwrap();
+        // Without the time, the lines are the same but for that.
+        for (plain, old) in [
+            (all.to_string(), all.at(now).to_string()),
+            (contract.to_string(), contract.at(now).to_string()),
+        ] {
+            assert_eq!(plain.lines().count(), old.lines().count());
+            assert!(!plain.contains(" min") && !plain.contains(" h "), "{plain}");
+        }
+        (all.at(now).to_string(), contract.at(now).to_string())
+    };
+    let minutes = |n: u64| d.s.clock.advance(Duration::from_secs(n * 60));
+
+    minutes(7);
+    let (tickets, contract) = shown().await;
+    let line = "test: round 1, nobody has the task, for 7 min\n";
+    assert!(tickets.contains(line), "{tickets}");
+    assert!(contract.contains(line), "{contract}");
+    assert!(contract.contains(", put out 7 min ago"), "{contract}");
+    let (_, agent, claimed) = d.claim("1").await;
+    let (tickets, _) = shown().await;
+    let who = format!(
+        "{} works on it, for less than a minute\n",
+        names::agent("bob")
+    );
+    assert!(tickets.contains(&who), "{tickets}");
+    agent
+        .release(claimed.id(), claimed.fence, "later")
+        .await
+        .unwrap();
+    d.hand_in("1", patched("Tests.")).await;
+    minutes(200);
+    let (tickets, _) = shown().await;
+    assert!(
+        tickets.contains("by bob is being judged, for 3 h 20 min\n"),
+        "{tickets}"
+    );
+
+    d.settle().await;
+    d.turn_down("1", reason::TESTS_PASS_ALREADY, None).await;
+    d.settle().await;
+    let problem = d.problems().await.remove(0);
+    let (tickets, contract) = shown().await;
+    let command = format!("mas problem retry {} ", problem.key);
+    assert!(tickets.contains(&command), "{tickets}");
+    assert!(contract.contains(&command), "{contract}");
+}
+
+/// Declares a realm of Carol's without a policy.
+async fn declare(d: &Desk, realm: &str) {
+    let admit = |t: &mut Trusted| {
+        let mut keys = t.keys.iter_mut();
+        let hers = keys.find(|k| k.role == Role::Owner && k.subject == "carol");
+        hers.unwrap().realms.push(realm.into());
+    };
+    d.s.trust(names::ROOT, 2, admit).await;
+    let mut declared = d.s.all::<Realm>().await;
+    declared.retain(|r| r.realm == "c");
+    let new = Realm {
+        realm: realm.into(),
+        ..declared.remove(0).item
+    };
+    d.put(&names::owner("carol"), &new).await;
+}
+
+/// Makes the policy of one realm of Carol's that of another, too.
+async fn same_policy(d: &Desk, realm: &str) {
+    let mut policies = d.s.all::<Policy>().await;
+    policies.retain(|p| p.realm == "c" && p.version == 2);
+    let policy = policies[0].verify(d.s.world.verifier()).unwrap();
+    let policy = mas_trust::Policy {
+        realm: realm.into(),
+        ..policy.get::<mas_trust::Policy>().unwrap().clone()
+    };
+    let carol = names::owner("carol");
+    let policy = Policy::sign(&policy, d.s.world.key(&carol).unwrap()).unwrap();
+    d.put(&carol, &policy).await;
+}
+
 /// The loop wakes up for everything that matters.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn events_drive_two_copies_from_the_ticket_to_its_end() {
@@ -1198,4 +1773,28 @@ async fn events_drive_two_copies_from_the_ticket_to_its_end() {
         run.await.unwrap().unwrap();
     }
     assert_eq!(issued(&d).await, ["b/test/1/1", "b/code/1/1"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_policy_wakes_the_rules_for_what_waits_for_it() {
+    let mut d = Desk::new().await;
+    d.config = FlowConfig {
+        resync: Duration::from_secs(600),
+        ..Setup::config()
+    };
+    declare(&d, "new").await;
+    d.open("new", Wants::Code).await;
+    d.settle().await;
+    let (cancel, rules) = (CancellationToken::new(), d.rules_on(Arc::new(d.s.flow())));
+    let token = cancel.clone();
+    let run = tokio::spawn(async move { rules.run(token).await });
+    // Until it waits for an event.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(d.tasks().await.is_empty());
+    same_policy(&d, "new").await;
+    let task = Task::template().role(TaskRole::Test).contract(TICKET);
+    let task = rd_kind(&d.s.flow(), &task, Duration::from_secs(5)).await;
+    assert!(task.unwrap().is_some());
+    cancel.cancel();
+    run.await.unwrap().unwrap();
 }

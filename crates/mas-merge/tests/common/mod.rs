@@ -28,7 +28,7 @@ pub type Actor = MergeActor<Handle, Arc<FsBlobStore>>;
 pub const NOW: Duration = Duration::ZERO;
 
 pub struct Bench {
-    dir: TempDir,
+    pub dir: TempDir,
     pub world: Arc<DemoWorld>,
     pub kernel: Kernel,
 }

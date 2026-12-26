@@ -2,7 +2,7 @@
 #![allow(dead_code)]
 
 use std::future::Future;
-use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,8 +11,9 @@ use mas_core::*;
 use mas_demo::names;
 use mas_flow::{tickets, FlowConfig, JobStatus, Rules, Tick, TicketStatus};
 use mas_kernel::Handle;
-use mas_trust::{sign_statement, Digest, Phase, RequireLine, Statement, SubjectSelector};
-use mas_trust::{TaskRole, TestResult};
+use mas_trust::{sign_statement, Digest, KeyPair, Phase, Policy as Accepted, RequireLine};
+use mas_trust::{Revocation, Role, Statement, SubjectSelector, TaskRole, TestResult};
+use mas_trust::{TrustPolicy as Trusted, TrustedKey};
 use mas_vocab::kinds::*;
 use mas_vocab::{out_kind, scan_kind, transition, CommitId, Kind, StepExt, Typed};
 use mas_vocab::{BlobStore, DEFAULT_SPACE};
@@ -46,6 +47,12 @@ pub struct Desk {
     pub config: FlowConfig,
     steps: AtomicUsize,
     commits: AtomicUsize,
+    /// Whether a merge actor has got a new key.
+    has_new_key: AtomicBool,
+}
+
+fn new_key() -> KeyPair {
+    KeyPair::from_seed([77; 32])
 }
 
 /// A space with somebody in it who is faster, or whose connection breaks.
@@ -220,6 +227,7 @@ impl Desk {
             config: Setup::config(),
             steps: AtomicUsize::new(0),
             commits: AtomicUsize::new(0x1000),
+            has_new_key: AtomicBool::new(false),
         };
         for realm in ["a", "b", "c"] {
             desk.take_tickets(realm).await;
@@ -229,8 +237,13 @@ impl Desk {
 
     /// The owner of a realm publishes a policy with lines for tickets.
     pub async fn take_tickets(&self, realm: &str) {
+        self.publish(realm, 2, |_| {}).await;
+    }
+
+    /// The same as this version, but for `edit`.
+    pub async fn publish(&self, realm: &str, version: u64, edit: impl FnOnce(&mut Accepted)) {
         let mut policy = self.s.world.realm(realm).unwrap().policy.clone();
-        policy.version += 1;
+        policy.version = version;
         let line = |phase, subject, expect, roles: &[TaskRole]| RequireLine {
             phase,
             oracle: vec![mas_trust::OracleClass::PreExisting],
@@ -247,9 +260,27 @@ impl Desk {
             line(Phase::Control, base, TestResult::Failed, &both),
             line(Phase::Green, candidate, TestResult::Passed, &both[1..]),
         ]);
+        edit(&mut policy);
         let person = names::owner(owner_of(realm));
         let policy = Policy::sign(&policy, self.s.world.key(&person).unwrap()).unwrap();
         self.put(&person, &policy).await;
+    }
+
+    /// The key of a realm's merge actor turns out to be somebody else's, too. Nothing done with it
+    /// counts any more, and there is a new one.
+    pub async fn distrust_merge_actor(&self, realm: &str) {
+        let name = names::merge_actor(realm);
+        let old = self.s.world.key(&name).unwrap().public().key_id();
+        self.has_new_key.store(true, SeqCst);
+        let new = TrustedKey::new(new_key().public(), Role::MergeActor, &name, &[realm]);
+        let edit = |t: &mut Trusted| {
+            t.keys.push(new);
+            t.revoked.push(Revocation {
+                key_id: old,
+                distrust_from_rev: 0,
+            });
+        };
+        self.s.trust(names::ROOT, 2, edit).await;
     }
 
     pub async fn put<T: Kind>(&self, who: &str, item: &T) -> Typed<T> {
@@ -464,6 +495,17 @@ impl Desk {
         agent.step(&step, NOW).await.unwrap().unwrap();
     }
 
+    /// Somebody's agent takes the task of a job and hands in this report, without a patch.
+    pub async fn hand_in_by(&self, person: &str, job: &str, report: Report) {
+        let task = self.task(job).await;
+        let agent = self.s.handle(&names::agent(person));
+        let claimed = agent.claim(&task.this(), LEASE, NOW).await.unwrap();
+        let step = Step::new().guard(claimed.unwrap().consume());
+        let report = Desk::on(&task, person, report);
+        let step = step.out_kind(DEFAULT_SPACE, &report).unwrap();
+        agent.step(&step, NOW).await.unwrap().unwrap();
+    }
+
     /// The report as it belongs to a task.
     pub fn on(task: &Task, person: &str, report: Report) -> Report {
         Report {
@@ -560,6 +602,10 @@ impl Desk {
         let record = self
             .s
             .record_of(ticket, realm, patch.role, job, merged.clone());
+        let record = match self.has_new_key.load(SeqCst) {
+            true => self.s.signed_by(&new_key(), record),
+            false => record,
+        };
         let step = step.out_kind(DEFAULT_SPACE, &record).unwrap();
         actor.step(&step, NOW).await.unwrap().unwrap();
         merged

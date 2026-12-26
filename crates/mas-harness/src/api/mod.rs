@@ -1,5 +1,6 @@
 mod tools;
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -84,7 +85,7 @@ pub const WORKSPACE_PLACEHOLDER: &str = "{workspace}";
 ///
 /// Whatever is chosen, a command starts in the workspace, does not inherit variables that
 /// look like credentials, start with `MAS_` or lead to the cluster that this process runs in,
-/// gets those of [`Brief::env`], and is limited in time and output.
+/// gets those of [`ApiHarness::env`] and [`Brief::env`], and is limited in time and output.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum CommandAccess {
     /// Not at all: the model only has the file tools, which cannot leave the workspace except
@@ -166,12 +167,18 @@ impl ApiConfig {
 ///
 /// The model gets the tools `read_file`, `write_file`, `list_dir` and `finish`, and
 /// `run_command` if [`ApiConfig::commands`] allows it. The file tools cannot leave the
-/// workspace, except to read the directories in [`ApiConfig::readable`]; see [`CommandAccess`] for commands. The API key is masked in tool results.
+/// workspace, except to read the directories in [`ApiConfig::readable`]; see [`CommandAccess`] for
+/// commands. The API key is masked in tool results.
+///
+/// With `finish`, the model can say that it was blocked, which makes the run fail. Not so if the
+/// brief is for a ticket: then the agent reports in the way that the brief describes, and `finish`
+/// only takes its last message.
 #[derive(Debug, Clone)]
 pub struct ApiHarness {
     config: ApiConfig,
     client: reqwest::Client,
     url: reqwest::Url,
+    env: BTreeMap<String, String>,
 }
 
 impl ApiHarness {
@@ -203,7 +210,15 @@ impl ApiHarness {
             config,
             client,
             url,
+            env: BTreeMap::new(),
         })
+    }
+
+    /// Sets an environment variable for the commands that the model runs, whatever its name.
+    #[must_use]
+    pub fn env(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.env.insert(name.into(), value.into());
+        self
     }
 
     fn key(&self) -> Result<String, HarnessError> {
@@ -230,12 +245,13 @@ impl ApiHarness {
             .limits
             .max_turns
             .unwrap_or(self.config.default_max_turns);
+        let tools = toolbox.definitions(brief.work);
         let mut spent = 0.0;
         // Only ever appended to: thinking blocks are valid only after an unchanged history.
         let mut messages = vec![json!({"role": "user", "content": brief.render_prompt()})];
 
         for turn in 1..=max_turns {
-            let reply = match self.request(&messages, key, emitter, worked).await {
+            let reply = match self.request(&messages, &tools, key, emitter, worked).await {
                 Ok(reply) => reply,
                 Err(end) => return end,
             };
@@ -307,7 +323,7 @@ impl ApiHarness {
                     )))
                     .await;
                 let outcome = if call.name == tools::FINISH {
-                    tools::finish(&call.input).map(|event| {
+                    tools::finish(&call.input, brief.work).map(|event| {
                         finish = Some(event);
                         "ok".to_owned()
                     })
@@ -342,6 +358,7 @@ impl ApiHarness {
     async fn request(
         &self,
         messages: &[Value],
+        tools: &Value,
         key: &str,
         emitter: &Emitter,
         worked: &AtomicBool,
@@ -355,7 +372,7 @@ impl ApiHarness {
         body.insert("model".into(), json!(config.model));
         body.insert("max_tokens".into(), json!(config.max_tokens));
         body.insert("system".into(), json!(SYSTEM_PROMPT));
-        body.insert("tools".into(), tools::definitions(config));
+        body.insert("tools".into(), tools.clone());
         body.insert("messages".into(), json!(messages));
 
         let mut retries = 0;
@@ -478,7 +495,9 @@ impl Harness for ApiHarness {
             ));
         }
         let secrets = Secrets::new(&key);
-        let toolbox = Toolbox::open(workspace, &self.config, &brief.env, secrets.clone())?;
+        let mut env = self.env.clone();
+        env.extend(brief.env.clone());
+        let toolbox = Toolbox::open(workspace, &self.config, env, secrets.clone())?;
         let (emitter, stream) = channel(cancel, brief.limits.max_wall_clock, secrets);
         hide_own_process();
         let harness = self.clone();

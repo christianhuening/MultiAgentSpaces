@@ -10,10 +10,10 @@ use mas_core::{Constraint, Envelope, EventKind, Space, Stored, Template};
 use mas_trust::{Digest, PublicKey, Role, TaskRole, TrustError, TrustedKey, Verifier};
 
 use crate::kinds::{
-    Change, Dependency, FollowUp, FollowUpState, Job, MergeIntent, MergeRecord, Patch, Realm,
-    Report, Task, Tests, Ticket, TrustPolicy,
+    Change, Dependency, FollowUp, FollowUpState, Job, MergeIntent, MergeRecord, Patch, Policy,
+    Realm, Report, Task, Tests, Ticket, TrustPolicy,
 };
-use crate::{roles, CommitId, Kind, Typed, VocabError};
+use crate::{job_number, roles, scan_kind, CommitId, Kind, Typed, VocabError};
 
 /// Events read at a time.
 const EVENTS: usize = 1_000;
@@ -118,6 +118,21 @@ pub fn in_charge(verifier: &Verifier, envelope: &Envelope, realm: &str) -> bool 
         || written_by_merge_actor(verifier, envelope, realm)
 }
 
+/// The newest policy for `realm` that an owner of it signed and that can be followed; `None` if
+/// there is none. Read from the space called `space_name`.
+pub async fn newest_policy(
+    space: &(impl Space + ?Sized),
+    space_name: &str,
+    verifier: &Verifier,
+    realm: &str,
+) -> Result<Option<mas_trust::Policy>, VocabError> {
+    let policies = Policy::template_in(space_name).realm(realm);
+    let policies = scan_kind(space, &policies, usize::MAX).await?.items;
+    let signed = policies.iter().filter_map(|p| p.verify(verifier).ok());
+    let signed = signed.filter_map(|p| p.get::<mas_trust::Policy>().cloned());
+    Ok(signed.max_by_key(|p| p.version))
+}
+
 /// Whether a ticket counts: the bridge, the flow rules or an owner of its realm wrote it.
 pub fn ticket_counts(verifier: &Verifier, ticket: &Typed<Ticket>) -> bool {
     [roles::BRIDGE, roles::FLOW].contains(&ticket.envelope.role.as_str())
@@ -127,6 +142,27 @@ pub fn ticket_counts(verifier: &Verifier, ticket: &Typed<Ticket>) -> bool {
 /// Whether a job counts: only the flow rules write jobs.
 pub fn job_counts(job: &Typed<Job>) -> bool {
     job.envelope.role == roles::FLOW
+}
+
+/// The ticket called `id`, whatever state it is in: of those that count, the newest for the realm
+/// of its first job, as far as there is one among `jobs`.
+///
+/// By the hub's permissions any owner can put a ticket of their own realm in the place of any
+/// other, and it must not take over the jobs. The flow rules put the right one back.
+pub fn ticket_in_force<'a>(
+    verifier: &Verifier,
+    tickets: impl IntoIterator<Item = &'a Typed<Ticket>>,
+    jobs: impl IntoIterator<Item = &'a Typed<Job>>,
+    id: &str,
+) -> Option<&'a Typed<Ticket>> {
+    let jobs = jobs.into_iter().filter(|j| j.ticket == id && job_counts(j));
+    let first = jobs.min_by_key(|j| job_number(&j.job));
+    let of_id = tickets.into_iter().filter(|t| {
+        t.ticket == id
+            && ticket_counts(verifier, t)
+            && first.map_or(true, |job| job.realm == t.realm)
+    });
+    of_id.max_by_key(|t| t.id())
 }
 
 /// Whether a follow-up counts: the flow rules wrote it, or the bridge that has filed it.
@@ -171,9 +207,13 @@ pub async fn consumed_tasks<T>(
 /// - the step that wrote it consumed that task, and the flow rules or the merge actor of the
 ///   realm had put it out;
 /// - it is by the person it names, and says truly whether that step offered a patch for the task;
+/// - the realm accepts work from that person: an owner of the realm, or whoever its
+///   [`newest_policy`] names in `patch_from`. Any agent may take any task, and must not be able
+///   to answer questions or to have others work on what it likes. If there is no policy, only an
+///   owner counts;
 /// - it is the first in that step about this task. Several would multiply what an agent finds.
 ///
-/// Otherwise it is to be taken away, and nothing follows from it.
+/// Otherwise it is to be taken away, nothing follows from it, and the task is put out again.
 pub async fn answered_task(
     space: &(impl Space + ?Sized),
     verifier: &Verifier,
@@ -196,7 +236,26 @@ pub async fn answered_task(
     let same = readable::<Report>(reports).into_iter();
     let first = same.filter(|r| r.task == report.task).map(|r| r.id()).min();
     let counts = patches.iter().any(offers) == report.offers && first == Some(report.id());
+    let counts = counts && is_accepted_from(space, verifier, report, &task.realm).await?;
     Ok(counts.then_some(task))
+}
+
+/// Whether the realm accepts work from the person whose agent wrote the report.
+async fn is_accepted_from(
+    space: &(impl Space + ?Sized),
+    verifier: &Verifier,
+    report: &Typed<Report>,
+    realm: &str,
+) -> Result<bool, VocabError> {
+    let (author, envelope) = (&report.author, &report.envelope);
+    let mut owners = verifier.trust_policy().keys.iter().filter(|k| {
+        k.role == Role::Owner && k.subject == *author && covers(verifier, k, envelope, realm)
+    });
+    if owners.any(|k| !is_revoked(verifier, envelope, k)) {
+        return Ok(true);
+    }
+    let policy = newest_policy(space, &report.space, verifier, realm).await?;
+    Ok(policy.is_some_and(|p| p.patch_from.contains(author)))
 }
 
 /// What happened to tuples of kind `K` in the step that wrote a tuple.

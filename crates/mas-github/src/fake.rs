@@ -10,7 +10,7 @@
 //! test or demo is wrong then. Requests never do.
 
 use std::collections::hash_map::DefaultHasher;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -51,6 +51,17 @@ pub enum Role {
 }
 
 impl Role {
+    /// What it allows, one by one.
+    fn permissions(self) -> Value {
+        json!({
+            "pull": true,
+            "triage": self >= Role::Triage,
+            "push": self >= Role::Write,
+            "maintain": self >= Role::Maintain,
+            "admin": self >= Role::Admin,
+        })
+    }
+
     /// The two names that GitHub gives it: the first knows only some of them.
     fn names(self) -> (&'static str, &'static str) {
         match self {
@@ -70,6 +81,8 @@ pub enum Fault {
     Status(u16),
     /// What was asked for is done, but the answer says that something failed.
     LostAnswer,
+    /// What was asked for is done, but the connection ends in the middle of the answer.
+    CutOff,
     /// Nothing is done, as there were too many requests; this many seconds have to pass.
     Limit(u64),
     /// The answer is an empty list, as if everything had gone.
@@ -144,7 +157,13 @@ struct Repo {
     id: u64,
     name: String,
     former: Vec<String>,
+    has_issues: bool,
+    is_archived: bool,
+    /// Labels that issues can have.
+    labels: BTreeSet<String>,
     roles: BTreeMap<String, Role>,
+    /// The names of roles that an organisation has made up, by who has them.
+    role_names: BTreeMap<String, String>,
     entries: Vec<Entry>,
     last_number: u64,
     /// Where issues went that are not here any more; `None` if they were deleted.
@@ -165,6 +184,8 @@ struct State {
     account: String,
     is_app: bool,
     token: String,
+    scopes: Option<String>,
+    accounts: BTreeSet<String>,
     repositories: Vec<Repo>,
     last_id: u64,
     now: DateTime<Utc>,
@@ -198,6 +219,8 @@ impl FakeGithub {
             account: account.to_owned(),
             is_app: false,
             token: TOKEN.to_owned(),
+            scopes: None,
+            accounts: BTreeSet::from([account.to_owned()]),
             repositories: Vec::new(),
             last_id: 1_000,
             now: Utc::now().trunc_subsecs(0),
@@ -240,19 +263,62 @@ impl FakeGithub {
             id,
             name: name.to_owned(),
             former: Vec::new(),
+            has_issues: true,
+            is_archived: false,
+            labels: BTreeSet::new(),
             roles,
+            role_names: BTreeMap::new(),
             entries: Vec::new(),
             last_number: 0,
             gone: BTreeMap::new(),
         });
     }
 
-    /// Gives somebody a role in a repository. Everybody else can read; of other Apps, GitHub
-    /// knows nothing here.
+    /// Gives somebody a role in a repository. Everybody else can read; of Apps, GitHub does
+    /// not say what they may do.
     pub fn allow(&self, repository: &str, login: &str, role: Role) {
         let mut state = self.state();
+        state.accounts.insert(login.to_owned());
         let repo = state.repository(repository);
         repo.roles.insert(login.to_owned(), role);
+        repo.role_names.remove(login);
+    }
+
+    /// Gives somebody a role that an organisation has made up and that allows at least what
+    /// `role` does.
+    pub fn allow_as(&self, repository: &str, login: &str, name: &str, role: Role) {
+        self.allow(repository, login, role);
+        let mut state = self.state();
+        let names = &mut state.repository(repository).role_names;
+        names.insert(login.to_owned(), name.to_owned());
+    }
+
+    /// Has an account, a person's or an App's, that has no role anywhere.
+    pub fn add_account(&self, login: &str) {
+        self.state().accounts.insert(login.to_owned());
+    }
+
+    /// Creates a label in a repository. For issues it does not have to exist here.
+    pub fn add_label(&self, repository: &str, label: &str) {
+        let mut state = self.state();
+        let labels = &mut state.repository(repository).labels;
+        labels.insert(label.to_owned());
+    }
+
+    /// Turns the issues of a repository off or on.
+    pub fn set_issues(&self, repository: &str, on: bool) {
+        self.state().repository(repository).has_issues = on;
+    }
+
+    /// Archives a repository, so that nothing in it can be changed, or undoes that.
+    pub fn set_archived(&self, repository: &str, archived: bool) {
+        self.state().repository(repository).is_archived = archived;
+    }
+
+    /// Has GitHub say what the token is good for, `repo, read:org` for example, as it does for
+    /// tokens of the older sort.
+    pub fn set_scopes(&self, scopes: &str) {
+        self.state().scopes = Some(scopes.to_owned());
     }
 
     /// Has the token belong to a GitHub App, which may not ask who it is.
@@ -606,10 +672,12 @@ async fn answer(
     let path = uri.path_and_query().map_or("/", |p| p.as_str()).to_owned();
     let expected = format!("Bearer {}", state.token);
     let given = headers.get(header::AUTHORIZATION);
+    let mut fault = None;
     let reply = if given.map(|given| given.as_bytes()) != Some(expected.as_bytes()) {
         refusal(401, "Bad credentials")
     } else {
-        match state.fault(method.as_str(), &path) {
+        fault = state.fault(method.as_str(), &path);
+        match fault {
             Some(Fault::Status(status)) => refusal(status, "Simulated failure"),
             Some(Fault::Limit(seconds)) => {
                 let mut reply = refusal(403, "You have exceeded a secondary rate limit");
@@ -621,16 +689,45 @@ async fn answer(
                 state.route(&method, &path, &body);
                 refusal(502, "Server Error")
             }
-            None => state.route(&method, &path, &body),
+            Some(Fault::CutOff) | None => state.route(&method, &path, &body),
         }
     };
-    let response = finish(reply, &headers);
+    let mut response = finish(reply, &headers);
+    if fault == Some(Fault::CutOff) {
+        let cut =
+            futures_util::stream::once(async { Err::<Bytes, _>(io::Error::other("cut off")) });
+        *response.body_mut() = Body::from_stream(cut);
+    }
+    let scopes = state.scopes.as_ref().and_then(|s| s.parse().ok());
+    if let Some(scopes) = scopes {
+        response.headers_mut().insert("x-oauth-scopes", scopes);
+    }
     state.requests.push(FakeRequest {
         method: method.to_string(),
         path,
         status: response.status().as_u16(),
     });
     response
+}
+
+/// A part of a path without the escapes of addresses.
+fn decoded(part: &str) -> String {
+    let mut bytes = Vec::with_capacity(part.len());
+    let mut rest = part.as_bytes();
+    while let Some((first, others)) = rest.split_first() {
+        let hex = others
+            .get(..2)
+            .and_then(|hex| std::str::from_utf8(hex).ok());
+        let code = hex.and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        if let (b'%', Some(code)) = (first, code) {
+            bytes.push(code);
+            rest = &others[2..];
+        } else {
+            bytes.push(*first);
+            rest = others;
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 /// Writes the answer, or says that nothing has changed since the caller asked.
@@ -668,13 +765,22 @@ impl State {
             return refusal(400, "Bad request");
         };
         let query: BTreeMap<String, String> = url.query_pairs().into_owned().collect();
-        let segments: Vec<&str> = url.path().trim_matches('/').split('/').collect();
+        let segments = url.path().trim_matches('/').split('/').map(decoded);
+        let segments: Vec<String> = segments.collect();
+        let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
         let body: Value = serde_json::from_slice(body).unwrap_or_default();
         let (at, rest) = match segments.as_slice() {
             ["user"] if self.is_app => {
                 return refusal(403, "Resource not accessible by integration")
             }
             ["user"] => return reply(200, user(&self.account)),
+            ["users", login] => {
+                let mut accounts = self.accounts.iter();
+                return match accounts.find(|a| same(a, login)) {
+                    Some(login) => reply(200, user(login)),
+                    None => refusal(404, "Not Found"),
+                };
+            }
             ["repositories", id, rest @ ..] => {
                 let mut repositories = self.repositories.iter();
                 (repositories.position(|r| r.id.to_string() == *id), rest)
@@ -712,11 +818,31 @@ impl State {
         let repo = &self.repositories[at];
         let name = repo.name.clone();
         let number = |n: &str| n.parse::<u64>().unwrap_or(0);
+        let own_role = repo.role(&self.account);
+        if repo.is_archived && method != Method::GET {
+            return refusal(403, "Repository was archived so is read-only.");
+        }
+        if !repo.has_issues && path.first() == Some(&"issues") {
+            return refusal(410, "Issues are disabled for this repo");
+        }
         match (method.as_str(), path) {
-            ("GET", []) => reply(
-                200,
-                json!({ "id": repo.id, "full_name": name, "has_issues": true }),
-            ),
+            ("GET", []) => {
+                // For an App, this says nothing.
+                let role = own_role.filter(|_| !self.is_app).unwrap_or(Role::Read);
+                let json = json!({
+                    "id": repo.id,
+                    "full_name": name,
+                    "private": false,
+                    "has_issues": repo.has_issues,
+                    "archived": repo.is_archived,
+                    "permissions": role.permissions(),
+                });
+                reply(200, json)
+            }
+            ("GET", ["labels", label]) => match repo.labels.iter().find(|l| same(l, label)) {
+                Some(label) => reply(200, json!({ "name": label })),
+                None => refusal(404, "Not Found"),
+            },
             ("GET", ["issues"]) => {
                 let mut entries: Vec<_> =
                     repo.entries.iter().filter(|e| e.is_asked(query)).collect();
@@ -727,14 +853,24 @@ impl State {
                 self.paged(repo, path, query, all)
             }
             ("GET", ["collaborators", login, "permission"]) => {
-                let mut roles = repo.roles.iter();
-                let role = roles.find(|(name, _)| same(name, login)).map(|(_, r)| *r);
-                if role.is_none() && login.ends_with("[bot]") {
-                    return refusal(404, "Not Found");
+                if !self.is_app && own_role < Some(Role::Write) {
+                    let why = "Must have push access to view collaborator permission.";
+                    return refusal(403, why);
                 }
-                let (permission, role) = role.unwrap_or(Role::Read).names();
-                let json =
-                    json!({ "permission": permission, "role_name": role, "user": user(login) });
+                if login.ends_with("[bot]") {
+                    return refusal(404, &format!("{login} is not a user"));
+                }
+                let role = repo.role(login).unwrap_or(Role::Read);
+                let (permission, name) = role.names();
+                let mut names = repo.role_names.iter();
+                let made_up = names.find(|(of, _)| same(of, login));
+                let mut user = user(login);
+                user["permissions"] = role.permissions();
+                let json = json!({
+                    "permission": permission,
+                    "role_name": made_up.map_or(name, |(_, name)| name),
+                    "user": user,
+                });
                 reply(200, json)
             }
             ("POST", ["issues"]) => {
@@ -805,7 +941,7 @@ impl State {
         let by = self.account.clone();
         let repo = &self.repositories[at];
         let name = repo.name.clone();
-        let role = repo.roles.get(&by).copied().unwrap_or(Role::Read);
+        let role = repo.role(&by).unwrap_or(Role::Read);
         let is_author = repo.entry(number).is_some_and(|e| e.issue.author == by);
         if role < Role::Triage && !is_author {
             return refusal(403, "Must have admin rights to Repository.");
@@ -879,6 +1015,12 @@ impl State {
 }
 
 impl Repo {
+    fn role(&self, login: &str) -> Option<Role> {
+        let mut roles = self.roles.iter();
+        let found = roles.find(|(name, _)| same(name, login));
+        found.map(|(_, role)| *role)
+    }
+
     fn entry(&self, number: u64) -> Option<&Entry> {
         self.entries.iter().find(|e| e.issue.number == number)
     }

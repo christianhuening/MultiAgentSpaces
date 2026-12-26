@@ -198,6 +198,7 @@ impl WorldDir {
             runner: RunnerTuning::default(),
             merge: MergeTuning::default(),
             flow: FlowTuning::default(),
+            bridge: None,
         };
         let pace = options.pace;
         match principal.role.as_str() {

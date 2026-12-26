@@ -5,10 +5,12 @@ use std::collections::BTreeSet;
 
 use mas_core::{Constraint, Envelope, MetaKey, Space, Step, Template};
 use mas_trust::{TaskRole, Verifier};
-use mas_vocab::kinds::{FollowUp, Job, JobState, MergeRecord, Patch, Report, Task, Tests, Ticket};
+use mas_vocab::kinds::{
+    FollowUp, Job, JobState, MergeRecord, Patch, Report, Task, Tests, Ticket, Wants,
+};
 use mas_vocab::{
-    follow_up_counts, job_counts, job_number, roles, ticket_counts, written_by_merge_actor, Kind,
-    TemplateOf, Typed, VocabError,
+    follow_up_counts, job_counts, job_number, roles, tests_in_force, ticket_counts,
+    ticket_in_force, written_by_merge_actor, Kind, TemplateOf, Typed, VocabError,
 };
 
 use crate::world::{after, Scanner, Unreadable, World};
@@ -36,6 +38,8 @@ pub(crate) struct Board {
     last_follow_up: u64,
     /// By the merge actors of the realms they are about.
     tests: Vec<Typed<Tests>>,
+    /// Theirs as well, but with keys that have been revoked since.
+    former_tests: Vec<Typed<Tests>>,
     last_tests: u64,
     /// Whoever wrote them.
     pub reports: Vec<Typed<Report>>,
@@ -73,7 +77,11 @@ impl Board {
         follow_ups.sort_by_key(|f| f.number);
         let mut tests = scan.all(Tests::template_in(name).ticket(which())).await?;
         let last_tests = scan.last(&tests);
-        tests.retain(|t| written_by_merge_actor(&world.verifier, &t.envelope, &t.realm));
+        let ever = world.verifier.without_revocations();
+        tests.retain(|t| written_by_merge_actor(&ever, &t.envelope, &t.realm));
+        let count =
+            |t: &Typed<Tests>| written_by_merge_actor(&world.verifier, &t.envelope, &t.realm);
+        let (tests, former_tests) = tests.into_iter().partition(count);
         let reports = scan.all(Report::template_in(name).ticket(which())).await?;
         let last_report = scan.last(&reports);
         Ok(Board {
@@ -85,6 +93,7 @@ impl Board {
             follow_ups,
             last_follow_up,
             tests,
+            former_tests,
             last_tests,
             reports,
             last_report,
@@ -97,26 +106,17 @@ impl Board {
         self.jobs.iter().filter(move |j| j.ticket == ticket)
     }
 
-    /// The realm of the first job if there is one. By the hub's permissions, any owner can put a
-    /// ticket of their own realm in the place of any other, and it must not take over the jobs.
-    fn is_of_its_jobs(&self, ticket: &Ticket) -> bool {
-        let first = self.jobs(&ticket.ticket).next();
-        first.map_or(true, |job| job.realm == ticket.realm)
-    }
-
-    /// The ticket with this id. If there are several, somebody has put the last one there without
-    /// taking the others.
-    pub fn ticket(&self, id: &str) -> Option<&Typed<Ticket>> {
-        let of_id = self.tickets.iter().filter(|t| t.ticket == id);
-        of_id
-            .filter(|t| self.is_of_its_jobs(t))
-            .max_by_key(|t| t.id())
+    /// The ticket with this id, see [`ticket_in_force`].
+    pub fn ticket(&self, verifier: &Verifier, id: &str) -> Option<&Typed<Ticket>> {
+        ticket_in_force(verifier, &self.tickets, &self.jobs, id)
     }
 
     /// Every ticket with what there is for it.
     pub fn desks<'a>(&'a self, world: &'a World) -> Vec<Desk<'a>> {
         let ids: BTreeSet<_> = self.tickets.iter().map(|t| t.ticket.as_str()).collect();
-        let tickets = ids.into_iter().filter_map(|id| self.ticket(id));
+        let tickets = ids
+            .into_iter()
+            .filter_map(|id| self.ticket(&world.verifier, id));
         let desks = tickets.map(|ticket| Desk {
             world,
             board: self,
@@ -126,13 +126,18 @@ impl Board {
         desks.collect()
     }
 
-    /// The first job of every ticket that has unfinished jobs and is gone.
-    pub fn orphans(&self) -> Vec<&Typed<Job>> {
+    /// The first job of every ticket that has jobs and is gone.
+    pub fn orphans(&self, verifier: &Verifier) -> Vec<&Typed<Job>> {
         let firsts = self.jobs.iter().filter(|j| job_number(&j.job) == Some(1));
-        let ended = |j: &Typed<Job>| [JobState::Done, JobState::Dropped].contains(&j.state);
         firsts
-            .filter(|j| self.ticket(&j.ticket).is_none() && !self.jobs(&j.ticket).all(ended))
+            .filter(|j| self.ticket(verifier, &j.ticket).is_none())
             .collect()
+    }
+
+    /// Whether nothing is left to do for any job of a ticket.
+    pub fn is_over(&self, ticket: &str) -> bool {
+        let ended = |j: &Typed<Job>| [JobState::Done, JobState::Dropped].contains(&j.state);
+        self.jobs(ticket).all(ended)
     }
 
     /// What stands in the place of a ticket that is gone.
@@ -186,17 +191,38 @@ impl<'a> Desk<'a> {
         jobs.iter().filter(|n| !is_done(n)).cloned().collect()
     }
 
-    /// The tests written for a job, in the order they were accepted.
-    pub fn tests(&self, job: &Job) -> Vec<&'a Typed<Tests>> {
-        let tests = self.board.tests.iter();
-        let of_job =
-            tests.filter(|t| (&t.ticket, &t.job, &t.realm) == (&job.ticket, &job.job, &job.realm));
-        of_job.collect()
+    /// How often tests for a job have been accepted, whatever has become of the key by which they
+    /// were.
+    pub fn times_tested(&self, job: &Job) -> usize {
+        self.ever_tested(job).count()
+    }
+
+    /// The round of the last of them.
+    pub fn round_of_tests(&self, job: &Job) -> Option<u32> {
+        let last = self.ever_tested(job).max_by_key(|t| t.id());
+        last.map(|t| t.round)
+    }
+
+    /// The rounds of all of them.
+    pub fn rounds_of_tests(&self, job: &Job) -> BTreeSet<u32> {
+        self.ever_tested(job).map(|t| t.round).collect()
+    }
+
+    fn ever_tested<'b>(&'b self, job: &'b Job) -> impl Iterator<Item = &'a Typed<Tests>> + 'b {
+        let all = self.board.tests.iter().chain(&self.board.former_tests);
+        all.filter(|t| (&t.ticket, &t.job, &t.realm) == (&job.ticket, &job.job, &job.realm))
+    }
+
+    /// Whether the code of a job is to be written although no tests for it are in force: the key
+    /// of the merge actor that had accepted them is not trusted any more.
+    pub fn lacks_tests(&self, job: &Job) -> bool {
+        job.role == TaskRole::Code && self.tests_in_force(job).is_none()
     }
 
     /// The tests that the code of a job has to pass, see [`mas_vocab::tests_in_force`].
     pub fn tests_in_force(&self, job: &Job) -> Option<&'a Typed<Tests>> {
-        self.tests(job).pop()
+        let (verifier, tests) = (&self.world.verifier, &self.board.tests);
+        tests_in_force(verifier, tests, &job.realm, &job.ticket, &job.job)
     }
 
     pub fn follow_ups(&self) -> impl Iterator<Item = &'a Typed<FollowUp>> {
@@ -224,10 +250,15 @@ impl<'a> Desk<'a> {
     }
 
     /// The patch that the merge actor has yet to decide on. One that the space has given up can
-    /// be neither taken nor consumed, and stays; that it was accepted as tests, the tests say.
+    /// be neither taken nor consumed, and stays; that it was accepted as tests, the tests say. For
+    /// a question nothing is merged, so that none matters.
     pub fn patch(&self, job: &Job) -> Option<&'a Typed<Patch>> {
+        if job.wants == Wants::Answer {
+            return None;
+        }
         let is_accepted = |p: &Typed<Patch>| {
-            p.envelope.dead && self.board.tests.iter().any(|t| t.patch == p.id())
+            let mut tests = self.board.tests.iter().chain(&self.board.former_tests);
+            p.envelope.dead && tests.any(|t| t.patch == p.id())
         };
         self.world.patches.iter().find(|p| {
             (&p.contract, &p.target, &p.realm) == (&job.ticket, &job.job, &job.realm)

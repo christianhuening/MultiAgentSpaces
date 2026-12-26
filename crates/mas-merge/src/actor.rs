@@ -724,7 +724,8 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         self.admit_author(rules, patch, touched).await
     }
 
-    async fn admit_author(
+    /// Turns the patch down unless the realm accepts work from its author.
+    pub(crate) async fn admit_author(
         &self,
         rules: &Rules,
         patch: &Typed<kinds::Patch>,

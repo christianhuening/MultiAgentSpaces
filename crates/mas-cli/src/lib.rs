@@ -2,7 +2,9 @@
 //!
 //! - [`Profile`] is the file that makes somebody a participant, [`Participant`] the
 //!   connection made from it, [`HttpBlobStore`] the hub's blob store over that connection.
-//! - [`actors`] runs runner, flow rules, merge actor and worker from a participant.
+//! - [`actors`] runs runner, flow rules, merge actor, worker and the bridge to GitHub from a
+//!   participant.
+//! - [`tickets`] starts, finds and withdraws tickets for groups without GitHub.
 //! - [`world`] makes a demo world with a server configuration and profiles, [`Proposal`]
 //!   is a change that an owner proposes, [`owner`] has the other moves people make.
 //! - [`setup`] does the same for a group with repositories of its own, from a manifest;
@@ -42,6 +44,7 @@ mod signals;
 mod span;
 pub mod spec;
 pub mod text;
+pub mod tickets;
 pub mod watch;
 pub mod world;
 

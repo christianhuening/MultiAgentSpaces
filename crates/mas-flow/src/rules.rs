@@ -11,8 +11,8 @@ use mas_core::{
 use mas_trust::{FixtureRef, TaskRole, Verifier};
 use mas_vocab::kinds::{
     Change, Dependency, FollowUp, IssueState, Job, JobState, MergeIntent, MergeRecord, Obligation,
-    ObligationState, OpenTo, Problem, Question, Realm, Rejection, Report, Task, Tests, Ticket,
-    TicketState, TrustPolicy,
+    ObligationState, OpenTo, Policy, Problem, Question, Realm, Rejection, Report, Task, Tests,
+    Ticket, TicketState, TrustPolicy,
 };
 use mas_vocab::{
     one_line, roles, BlobStore, Kind, StepExt, Typed, VocabError, DEFAULT_SPACE, FIRST_ROUND,
@@ -27,10 +27,12 @@ use crate::world::{Blocker, Duty, Unreadable, Unverified, World, NO_CONSUMER};
 const NOW: Duration = Duration::ZERO;
 
 /// Changes to these kinds can give the rules something to do.
-const WATCHED: [&str; 16] = [
+const WATCHED: [&str; 17] = [
     // Can make a merge record or change count, or no longer count.
     TrustPolicy::KIND,
     Realm::KIND,
+    // Work on tickets waits for the first one.
+    Policy::KIND,
     Change::KIND,
     MergeRecord::KIND,
     // Withdrawn if what was recorded with a key revoked since is not in the branch.
@@ -64,15 +66,35 @@ pub struct FlowConfig {
     pub resync: Duration,
     /// How long [`Rules::run`] pauses after the space could not be reached.
     pub retry_pause: Duration,
-    /// Most jobs of a ticket.
+    /// Most jobs of a ticket, from 1, which is the ticket itself, to [`FlowConfig::MOST`].
     pub max_jobs: usize,
-    /// How many jobs can lead to another one by one, see [`Job::depth`]. The first has depth 0.
+    /// How many jobs can lead to another one by one, see [`Job::depth`]. The first has depth 0. If
+    /// this is 0, a job that needs other work fails, and says what it needs.
     pub max_depth: u32,
-    /// Most follow-ups of a ticket.
+    /// Most follow-ups of a ticket, up to [`FlowConfig::MOST`]. Those beyond are named in the
+    /// result of the job; if this is 0, all are.
     pub max_follow_ups: usize,
-    /// After which round without a result a job of a ticket has failed. To be the same as that of
-    /// the merge actors, which count the patches they turn down.
+    /// After which round without a result a job of a ticket has failed, from 1 to
+    /// [`FlowConfig::MOST`]. To be the same as that of the merge actors, which count the patches
+    /// they turn down.
     pub max_rounds: u32,
+}
+
+impl FlowConfig {
+    /// No limit for tickets goes beyond this, so that each is one. A job opened again goes on with
+    /// the round after the last, or with the limit.
+    pub const MOST: u16 = 1000;
+
+    /// With limits that make sense: a value outside of what a field says becomes the nearest one
+    /// that does.
+    fn within_limits(mut self) -> Self {
+        let most = Self::MOST;
+        self.max_jobs = self.max_jobs.clamp(1, most.into());
+        self.max_depth = self.max_depth.min(most.into());
+        self.max_follow_ups = self.max_follow_ups.min(most.into());
+        self.max_rounds = self.max_rounds.clamp(1, most.into());
+        self
+    }
 }
 
 impl Default for FlowConfig {
@@ -243,7 +265,7 @@ impl<S: Space> Rules<S> {
         Rules {
             space,
             verifier: Arc::new(Mutex::new(verifier)),
-            config,
+            config: config.within_limits(),
             blobs: None,
         }
     }
@@ -255,7 +277,7 @@ impl<S: Space> Rules<S> {
         self
     }
 
-    /// The settings.
+    /// The settings, with every limit in its bounds.
     pub fn config(&self) -> &FlowConfig {
         &self.config
     }

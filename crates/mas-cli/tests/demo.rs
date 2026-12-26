@@ -209,7 +209,7 @@ async fn check_outcome(dir: &Path, output: &Output, provider: &str) {
     assert_eq!(proven, ["b", "c", "d"]);
 
     // Alice paid for the work in dave's service; dave paid for nothing.
-    let (usage, _) = ledger::ledger(space, "dev").await.unwrap();
+    let (usage, _) = ledger::ledger(space, "dev", None).await.unwrap();
     assert!(usage.iter().all(|u| u.person != "dave"));
     let in_d: Vec<_> = usage.iter().filter(|u| u.realm == "d").collect();
     assert_eq!(in_d.len(), 1);

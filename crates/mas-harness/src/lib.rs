@@ -68,7 +68,7 @@ pub use futures_util::stream::BoxStream;
 pub use tokio_util::sync::CancellationToken;
 
 pub use api::{ApiConfig, ApiHarness, CommandAccess, Pricing, RetryPolicy, WORKSPACE_PLACEHOLDER};
-pub use brief::{Brief, ContextDoc, Limits};
+pub use brief::{Brief, ContextDoc, Limits, Work};
 pub use cli::{
     ClaudeMapper, CliBilling, CliHarness, CommandTemplate, EventMapper, ExitInfo, MapperFactory,
     PlainTextMapper, PROMPT_PLACEHOLDER,

@@ -78,10 +78,17 @@ pub(super) fn judge(desk: &Desk<'_>, limits: &FlowConfig, job: &Job, report: &Re
         false => Turn::Fails(found.why_impossible(limits)),
     };
     let turn = match turn {
-        Turn::Again(why) if report.round >= limits.max_rounds => Turn::Fails(format!(
-            "Round {}, its last, has led to nothing. {why}",
-            report.round
-        )),
+        Turn::Again(why) if report.round >= limits.max_rounds => {
+            // Whoever is to help needs the agent's own words, above all if it has a question.
+            let said = match report.summary.trim() {
+                "" => String::new(),
+                summary => format!(" What the agent said: {summary}"),
+            };
+            Turn::Fails(format!(
+                "Round {}, its last, has led to nothing. {why}{said}",
+                report.round
+            ))
+        }
         turn => turn,
     };
     let mut next = None;
@@ -99,9 +106,9 @@ pub(super) fn judge(desk: &Desk<'_>, limits: &FlowConfig, job: &Job, report: &Re
             job.clone()
         }
         Turn::TestsAnew => {
-            let last = desk.tests_in_force(job);
+            let last = desk.round_of_tests(job);
             next = Some(Next {
-                round: last.map_or(FIRST_ROUND, |t| t.round.saturating_add(1)),
+                round: last.map_or(FIRST_ROUND, |round| round.saturating_add(1)),
                 why: "The agent that was to write the code says that the tests ask for the wrong \
                       thing. So they have to be written anew."
                     .into(),
@@ -125,9 +132,9 @@ fn turn(desk: &Desk<'_>, job: &Job, report: &Report, found: &[String]) -> Turn {
     match report.outcome {
         ReportOutcome::Blocked => blocked(desk, job, report, found),
         ReportOutcome::TestsWrong => {
-            // Tests that were only written anew for a branch that had moved on have the round of
-            // those before.
-            let rounds: BTreeSet<_> = desk.tests(job).iter().map(|t| t.round).collect();
+            // Tests that were only written anew because those before were of no use have the round
+            // of those.
+            let rounds = desk.rounds_of_tests(job);
             if rounds.len() > MAX_RETURNS {
                 return Turn::Fails(format!(
                     "The tests were written {} times, and still the agent that was to write the \
@@ -230,8 +237,12 @@ struct Findings {
     follow_ups: Vec<FollowUp>,
     /// What would be follow-ups, a line each.
     unfiled: Vec<String>,
-    /// Work that the ticket needs and that cannot become a job.
+    /// Work that the ticket needs and that cannot become a job, a line each.
     impossible: Vec<String>,
+    /// Other work that it needs, but for which there is no job for that reason, a line each.
+    besides: Vec<String>,
+    /// What there is to say about both, by their titles.
+    descriptions: Vec<String>,
 }
 
 impl Findings {
@@ -242,8 +253,12 @@ impl Findings {
             follow_ups: Vec::new(),
             unfiled: Vec::new(),
             impossible: Vec::new(),
+            besides: Vec::new(),
+            descriptions: Vec::new(),
         };
-        for found in &report.found {
+        // What is needed first: that it is found once more is no reason for another ticket.
+        let (needed, others): (Vec<_>, Vec<_>) = report.found.iter().partition(|f| f.needed);
+        for found in needed.into_iter().chain(others) {
             let known = |realm: &str| desk.world.realm(realm).is_some();
             let named = found.realm.as_deref().unwrap_or(&job.realm);
             match (found.needed, known(named)) {
@@ -254,8 +269,11 @@ impl Findings {
             }
         }
         if !all.impossible.is_empty() {
-            // A person has to look at it first.
-            all.new_jobs.clear();
+            // A person has to look at all of it first, and it is nowhere else.
+            for job in std::mem::take(&mut all.new_jobs) {
+                all.besides.push(line(&job.realm, job.wants, &job.title));
+                all.describe(&job.title, &job.description);
+            }
         }
         all
     }
@@ -322,16 +340,15 @@ impl Findings {
         let same = |r: &str, t: &str| r == realm && is_same_title(t, &found.title);
         let there = desk.follow_ups().map(|f| &f.item);
         let mut there = there.chain(&self.follow_ups);
+        let mut jobs = desk.jobs.iter().map(|j| &j.item).chain(&self.new_jobs);
         // What the ticket does anyway needs no other one.
-        if there.any(|f| same(&f.realm, &f.title))
-            || desk.jobs.iter().any(|j| same(&j.realm, &j.title))
-        {
+        if there.any(|f| same(&f.realm, &f.title)) || jobs.any(|j| same(&j.realm, &j.title)) {
             return;
         }
         let so_far = desk.follow_ups().count() + self.follow_ups.len();
         if so_far >= limits.max_follow_ups {
             let realm = meant.unwrap_or(realm);
-            return self.unfiled.push(line(realm, found));
+            return self.unfiled.push(line(realm, found.wants, &found.title));
         }
         let last = desk.follow_ups().map(|f| f.number).max().unwrap_or(0);
         let new = u32::try_from(self.follow_ups.len()).unwrap_or(u32::MAX);
@@ -352,30 +369,41 @@ impl Findings {
         });
     }
 
-    /// Whoever looks at it has to know all of it, as it is nowhere else.
     fn cannot(&mut self, realm: &str, found: &Found, why: &str) {
-        let line = line(realm, found);
-        let all = format!("{line} ({why})\n{}", found.description.trim());
-        self.impossible.push(all.trim_end().to_owned());
+        let line = line(realm, found.wants, &found.title);
+        self.impossible.push(format!("{line} ({why})"));
+        self.describe(&found.title, &found.description);
     }
 
+    fn describe(&mut self, what: &str, description: &str) {
+        let what = title(what, Report::MAX_TITLE_CHARS);
+        self.descriptions
+            .push(format!("{what}: {}", description.trim()));
+    }
+
+    /// The descriptions come last, as there may be no room for all of them.
     fn why_impossible(&self, limits: &FlowConfig) -> String {
+        let besides = match self.besides.is_empty() {
+            true => String::new(),
+            false => format!("\nIt needs this as well:\n{}", self.besides.join("\n")),
+        };
         format!(
             "The agent found work that the ticket needs and that cannot become a job of it (at \
-             most {} jobs, {} levels):\n{}",
+             most {} jobs, {} levels):\n{}{besides}\n\nWhat it said about that:\n{}",
             limits.max_jobs,
             limits.max_depth,
-            self.impossible.join("\n")
+            self.impossible.join("\n"),
+            self.descriptions.join("\n")
         )
     }
 }
 
 /// One piece of work in one line, for people.
-fn line(realm: &str, found: &Found) -> String {
-    let what = match found.wants {
+fn line(realm: &str, wants: Wants, what: &str) -> String {
+    let question = match wants {
         Wants::Code => "",
         Wants::Answer => ", a question",
     };
-    let title = title(&found.title, Report::MAX_TITLE_CHARS);
-    format!("- realm {realm:?}{what}: {title}")
+    let title = title(what, Report::MAX_TITLE_CHARS);
+    format!("- realm {realm:?}{question}: {title}")
 }

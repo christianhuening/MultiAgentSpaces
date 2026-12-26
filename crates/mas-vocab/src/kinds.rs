@@ -1158,8 +1158,9 @@ pub mod reason {
     pub const STALE_BASE: &str = "stale-base";
     /// The diff does not apply, changes nothing or adds unsupported entries.
     pub const DOES_NOT_APPLY: &str = "does-not-apply";
-    /// A patch with code for a ticket whose tests do not apply to the branch any more. The code
-    /// may be all right; the tests have to be written anew.
+    /// A patch with code for a ticket whose tests in force are of no use for it: they do not apply
+    /// to the branch, do not fail without the code, are gone, or touch what the policy forbids by
+    /// now, or there are none. The code may be all right; the tests have to be written anew.
     pub const TESTS_DO_NOT_APPLY: &str = "tests-do-not-apply";
     /// The tests in a patch for a ticket pass although nobody has written the code yet.
     pub const TESTS_PASS_ALREADY: &str = "tests-pass-already";
@@ -1692,6 +1693,8 @@ kind! {
 impl Report {
     /// Most entries in [`Self::found`].
     pub const MAX_FOUND: usize = 20;
+    /// Most entries in [`Self::needs`].
+    pub const MAX_NEEDS: usize = 100;
     /// Most characters in the title of one.
     pub const MAX_TITLE_CHARS: usize = 200;
     /// Most bytes in a summary or a description.
@@ -1707,6 +1710,13 @@ impl Report {
             )),
         };
         fits("the summary", &self.summary)?;
+        if self.needs.len() > Self::MAX_NEEDS {
+            return Err(format!(
+                "{} jobs in \"needs\", at most {} are allowed",
+                self.needs.len(),
+                Self::MAX_NEEDS
+            ));
+        }
         if self.found.len() > Self::MAX_FOUND {
             return Err(format!(
                 "{} pieces of work found, at most {} are allowed",

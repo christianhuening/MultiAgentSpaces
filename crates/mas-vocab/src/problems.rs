@@ -14,8 +14,8 @@ pub const TESTS_USE_WHAT_IS_GONE: &str = "tests-use-what-is-gone:";
 /// Begins the slug of a problem that the runner gives a request back again and again; the realm
 /// to test follows. The merge actor that raised it closes it itself.
 pub const RUNNER_CANNOT_RUN: &str = "runner-cannot-run:";
-/// Begins the slug of a problem that the rounds of a task are used up; the key of the task
-/// follows.
+/// Begins the slug of a problem that the rounds of a task for a contract change are used up; the
+/// key of the task follows. For work on a ticket see [`JOB_FAILED`].
 pub const EXHAUSTED: &str = "exhausted:";
 /// Begins the slug of a problem that a job of a ticket has failed; the number of the job follows,
 /// and the id of its tuple.

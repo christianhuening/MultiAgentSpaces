@@ -295,6 +295,28 @@ impl Setup {
 
 pub const TICKET: &str = "acme.shop.12";
 
+/// Asks for a function that the repository does not have.
+pub const NEW_TEST: &str = "cat > tests/test_count.py <<'END'
+import unittest
+
+import _bootstrap  # noqa: F401
+import inventory_api
+
+
+class CountTest(unittest.TestCase):
+    def test_counts_the_items(self):
+        self.assertEqual(inventory_api.count(), len(inventory_api.list_items()))
+END
+";
+/// And that function.
+pub const NEW_CODE: &str = "cat >> inventory_api/__init__.py <<'END'
+
+
+def count():
+    return len(list_items())
+END
+";
+
 /// The task that the flow rules put out for a job of [`TICKET`].
 pub fn ticket_task(realm: &str, job: &str, role: TaskRole, base_hint: Option<CommitId>) -> Task {
     let wants = match role {

@@ -90,8 +90,6 @@ pub(super) struct Built {
     pub(super) name: &'static str,
 }
 
-const ROLES: [TaskRole; 3] = [TaskRole::Expand, TaskRole::Adapt, TaskRole::Contract];
-
 fn scripted(command: &AgentCommand, role: TaskRole) -> Arc<dyn Harness> {
     let harness = MockHarness::command(&command.program, command.args.iter().cloned());
     let with = |h: MockHarness, (name, value): (&str, &str)| h.env(name, value);
@@ -127,7 +125,7 @@ impl HarnessSpec {
                 if default.is_none() && programs.is_empty() {
                     return Err(Error::new("no program was given for the agent"));
                 }
-                for role in ROLES {
+                for role in TaskRole::ALL {
                     if let Some(command) = programs.get(&role).or(default.as_ref()) {
                         by_role.insert(role, scripted(command, role));
                     }
@@ -148,7 +146,7 @@ impl HarnessSpec {
                 if let Some(model) = model {
                     harness = harness.model(model);
                 }
-                for role in ROLES {
+                for role in TaskRole::ALL {
                     let harness = test_env(role)
                         .into_iter()
                         .fold(harness.clone(), |h, (name, value)| {
@@ -179,6 +177,12 @@ impl HarnessSpec {
                     config.commands = CommandAccess::Unconfined;
                 }
                 let harness = ApiHarness::new(config)?;
+                for role in TaskRole::ALL {
+                    let harness = test_env(role)
+                        .into_iter()
+                        .fold(harness.clone(), |h, (name, value)| h.env(name, value));
+                    by_role.insert(role, Arc::new(harness));
+                }
                 (Arc::new(harness), "Messages API on the person's key")
             }
         };

@@ -10,8 +10,8 @@ use mas_vocab::kinds::{
     FollowUpState, IssueState, Job, JobState, Patch, Problem, Rejection, Task, TicketState, Wants,
 };
 use mas_vocab::{
-    one_line, roles, scan_kind, written_by_merge_actor, CommitId, Field, Kind, Returned, Typed,
-    VocabError,
+    newest_policy, one_line, roles, scan_kind, written_by_merge_actor, CommitId, Field, Kind,
+    Returned, Typed, VocabError,
 };
 use serde::Serialize;
 
@@ -24,7 +24,8 @@ const EVENTS: usize = 100;
 /// How much of a reason or a summary `Display` prints. All of it is in the fields.
 const SHOWN: usize = 400;
 
-/// The tickets of a space. `Display` prints them for operators.
+/// The tickets of a space. `Display` prints them for operators, and [`Tickets::at`] says besides
+/// how long things have been as they are.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Tickets {
     /// Revision of the first read. Whatever is watched from here on misses nothing.
@@ -57,6 +58,9 @@ pub struct TicketStatus {
     pub approved_by: Option<String>,
     /// Whether its realm is known. If not, nothing happens until an owner declares it.
     pub realm_is_known: bool,
+    /// Whether it wants code and has not been started, as there is no policy that an owner of its
+    /// realm has signed. Nothing happens until one publishes it.
+    pub waits_for_policy: bool,
     /// Its jobs by their numbers. There are none until the rules have seen the ticket.
     pub jobs: Vec<JobStatus>,
     /// Work that was found with it and that it does not need, by its numbers.
@@ -93,8 +97,8 @@ pub struct JobStatus {
     pub commit: Option<CommitId>,
     /// Why it has failed, if it has.
     pub why: Option<String>,
-    /// Key of the open problem about that. A failed job gets another attempt when an owner closes
-    /// it.
+    /// Key of the open problem about that. A failed job gets another attempt when an owner of its
+    /// realm or of the ticket's closes it, for example by `mas problem retry`.
     pub problem: Option<String>,
 }
 
@@ -188,6 +192,13 @@ async fn ticket_status(
         title: f.title.clone(),
         url: f.url.clone(),
     });
+    let realm_is_known = desk.world.realm(&ticket.realm).is_some();
+    let is_new = ticket.state == TicketState::Open && jobs.is_empty();
+    let waits_for_policy = is_new && realm_is_known && ticket.wants == Wants::Code && {
+        let (name, verifier) = (&desk.world.space, &desk.world.verifier);
+        let policy = newest_policy(space, name, verifier, &ticket.realm).await?;
+        policy.is_none()
+    };
     Ok(TicketStatus {
         ticket: ticket.ticket.clone(),
         shown: ticket.shown.clone(),
@@ -198,7 +209,8 @@ async fn ticket_status(
         title: ticket.title.clone(),
         approval: ticket.approval.clone(),
         approved_by: ticket.approved_by.clone(),
-        realm_is_known: desk.world.realm(&ticket.realm).is_some(),
+        realm_is_known,
+        waits_for_policy,
         jobs,
         follow_ups: follow_ups.collect(),
     })
@@ -339,7 +351,8 @@ impl TicketStatus {
         self.shown.as_deref().unwrap_or(&self.ticket)
     }
 
-    pub(crate) fn lines(&self) -> Vec<String> {
+    /// `now` is for how long things have been as they are; without it, that is left out.
+    pub(crate) fn lines(&self, now: Option<Timestamp>) -> Vec<String> {
         let mut lines = vec![format!(
             "ticket {}, realm {}, {}: {}",
             self.ticket, self.realm, self.state, self.title
@@ -354,8 +367,14 @@ impl TicketStatus {
                 "  nothing happens: no owner has declared a realm {realm}"
             ));
         }
+        if self.waits_for_policy {
+            let realm = &self.realm;
+            lines.push(format!(
+                "  nothing happens: no owner of realm {realm} has published a policy"
+            ));
+        }
         for job in &self.jobs {
-            job.add_lines(&mut lines);
+            job.add_lines(now, &mut lines);
         }
         for f in &self.follow_ups {
             let url = f.url.as_ref().map_or_else(String::new, |u| format!(" {u}"));
@@ -369,7 +388,7 @@ impl TicketStatus {
 }
 
 impl JobStatus {
-    fn add_lines(&self, lines: &mut Vec<String>) {
+    fn add_lines(&self, now: Option<Timestamp>, lines: &mut Vec<String>) {
         let mut line = format!("  job {}, realm {}, {}", self.job, self.realm, self.state);
         if !self.waits_for.is_empty() {
             line.push_str(&format!(" for job {}", self.waits_for.join(", ")));
@@ -383,7 +402,9 @@ impl JobStatus {
         }
         lines.push(format!("{line}: {}", self.title));
         if let Some(activity) = &self.activity {
-            lines.push(format!("    {}: {activity}", role(self.role)));
+            let age = now.map(|now| lasted(now.since(activity.since())));
+            let age = age.map_or_else(String::new, |age| format!(", for {age}"));
+            lines.push(format!("    {}: {activity}{age}", role(self.role)));
         }
         if let Some(failure) = &self.last_failure {
             lines.push(format!("    last failure: {}", title(failure, SHOWN)));
@@ -393,10 +414,24 @@ impl JobStatus {
         }
         if let Some(problem) = &self.problem {
             lines.push(format!("    open problem {problem}"));
+            lines.push(format!(
+                "    to go on, see to the cause, and then: mas problem retry {} (with --note TEXT \
+                 for the next agent)",
+                word(problem)
+            ));
         }
         if let Some(summary) = self.summary.as_ref().filter(|s| !s.trim().is_empty()) {
             lines.push(format!("    last said: {}", title(summary, SHOWN)));
         }
+    }
+}
+
+/// Somebody else's text as one word of a command that people copy into their shell.
+fn word(text: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "._/:#+@-".contains(c);
+    match !text.is_empty() && !text.starts_with('#') && text.chars().all(plain) {
+        true => text.to_owned(),
+        false => format!("'{}'", text.replace('\'', "'\\''")),
     }
 }
 
@@ -425,12 +460,82 @@ impl fmt::Display for Activity {
     }
 }
 
-impl fmt::Display for Tickets {
+impl Activity {
+    /// Since when it has been so, by the hub's clock.
+    pub fn since(&self) -> Timestamp {
+        match self {
+            Activity::Unclaimed { since, .. }
+            | Activity::Working { since, .. }
+            | Activity::Judged { since, .. } => *since,
+        }
+    }
+}
+
+/// How long something has taken, in the words of people.
+pub(crate) fn lasted(time: Duration) -> String {
+    let minutes = time.as_secs() / 60;
+    match (minutes / (24 * 60), minutes / 60, minutes % 60) {
+        (0, 0, 0) => "less than a minute".into(),
+        (0, 0, minutes) => format!("{minutes} min"),
+        (0, hours, minutes) => format!("{hours} h {minutes} min"),
+        (1, hours, _) => format!("1 day {} h", hours % 24),
+        (days, ..) => format!("{days} days"),
+    }
+}
+
+/// Lines for people. Anybody can choose most of the names and texts in them, people outside of the
+/// space as well as agents, so none may break its line.
+pub(crate) struct Lines(pub Vec<String>);
+
+impl fmt::Display for Lines {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Most of it was written by people outside of the space and by agents.
-        for line in self.tickets.iter().flat_map(TicketStatus::lines) {
-            writeln!(f, "{}", one_line(&line))?;
+        for line in &self.0 {
+            writeln!(f, "{}", one_line(line))?;
         }
         Ok(())
+    }
+}
+
+impl Tickets {
+    /// The same as `Display`, and for how long each task has been free or somebody has had it, and
+    /// each patch has been with the merge actor. `now` is by the hub's clock, or one that is close.
+    pub fn at(&self, now: Timestamp) -> impl fmt::Display {
+        self.lines(Some(now))
+    }
+
+    fn lines(&self, now: Option<Timestamp>) -> Lines {
+        Lines(self.tickets.iter().flat_map(|t| t.lines(now)).collect())
+    }
+}
+
+impl fmt::Display for Tickets {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.lines(None).fmt(f)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn times_are_told_as_people_do() {
+        let minutes = |n: u64| lasted(Duration::from_secs(n * 60 + 59));
+        assert_eq!(minutes(0), "less than a minute");
+        assert_eq!(minutes(1), "1 min");
+        assert_eq!(minutes(59), "59 min");
+        assert_eq!(minutes(60), "1 h 0 min");
+        assert_eq!(minutes(23 * 60 + 5), "23 h 5 min");
+        assert_eq!(minutes(24 * 60 + 61), "1 day 1 h");
+        assert_eq!(minutes(48 * 60 + 90), "2 days");
+    }
+
+    #[test]
+    fn a_name_cannot_add_anything_to_a_command() {
+        assert_eq!(word("acme.shop.1+2/failed:1#7"), "acme.shop.1+2/failed:1#7");
+        for nasty in ["a; b/failed:1#7", "$(a)/x", "a b", "`a`", "~a", "#a", ""] {
+            assert_eq!(word(nasty), format!("'{nasty}'"));
+        }
+        assert_eq!(word("a'; b"), "'a'\\''; b'");
     }
 }

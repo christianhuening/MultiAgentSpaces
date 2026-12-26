@@ -45,6 +45,9 @@ pub enum Error {
     /// The merge actor cannot go on.
     #[error(transparent)]
     Merge(#[from] mas_merge::MergeError),
+    /// The bridge to GitHub cannot go on.
+    #[error(transparent)]
+    Bridge(#[from] mas_github::BridgeError),
     /// The runner cannot be set up.
     #[error(transparent)]
     Runner(#[from] mas_runner::RunnerError),

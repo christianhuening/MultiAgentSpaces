@@ -4,7 +4,7 @@ use std::sync::{Mutex, PoisonError};
 
 use mas_core::Space;
 use mas_trust::Verifier;
-use mas_vocab::kinds::{FollowUp, Job, Ticket, TrustPolicy};
+use mas_vocab::kinds::{FollowUp, IssueState, Job, JobState, Problem, Ticket, TrustPolicy};
 use mas_vocab::{
     adopt, follow_up_counts, job_counts, roles, scan_pages, ticket_counts, GithubIssue, Kind,
     Typed, VocabError,
@@ -28,33 +28,36 @@ pub(crate) struct Run {
 impl Run {
     /// The ticket as one of the bridge's. It is given back if it is about none of these
     /// repositories, does not count, or if somebody wrote it by hand, which leaves no approval.
-    ///
-    /// Owners can write tickets for their realms under any name. For another realm than that of
-    /// the repository, such a ticket is no business of the issue.
     pub fn of(
         ticket: Typed<Ticket>,
         repositories: &[Repository],
         verifier: &Verifier,
     ) -> Result<Run, Box<Typed<Ticket>>> {
-        let issue = GithubIssue::of_ticket(&ticket.ticket);
         let approval = ticket.approval.as_deref().and_then(|a| a.parse().ok());
-        let (Some(issue), Some(approval)) = (issue, approval) else {
-            return Err(Box::new(ticket));
-        };
-        let realm = repositories.iter().find(|r| r.has(&issue));
-        let counts = realm.is_some_and(|r| {
-            ticket.envelope.role == roles::BRIDGE
-                || r.realm() == ticket.realm && ticket_counts(verifier, &ticket)
-        });
-        if !counts {
-            return Err(Box::new(ticket));
+        match (issue_of(&ticket, repositories, verifier), approval) {
+            (Some(issue), Some(approval)) => Ok(Run {
+                ticket,
+                issue,
+                approval,
+            }),
+            _ => Err(Box::new(ticket)),
         }
-        Ok(Run {
-            ticket,
-            issue,
-            approval,
-        })
     }
+}
+
+/// The issue whose name a ticket has, if it has a right to it. Owners can write tickets for their
+/// realms under any name. For another realm than that of the repository, such a ticket is no
+/// business of the issue.
+pub(crate) fn issue_of(
+    ticket: &Typed<Ticket>,
+    repositories: &[Repository],
+    verifier: &Verifier,
+) -> Option<GithubIssue> {
+    let issue = GithubIssue::of_ticket(&ticket.ticket)?;
+    let repository = repositories.iter().find(|r| r.has(&issue))?;
+    let counts = ticket.envelope.role == roles::BRIDGE
+        || repository.realm() == ticket.realm && ticket_counts(verifier, ticket);
+    counts.then_some(issue)
 }
 
 /// The tickets, and what has come of them.
@@ -74,6 +77,8 @@ pub(crate) struct World {
     pub by_hand: Vec<Typed<Ticket>>,
     pub jobs: Vec<Typed<Job>>,
     pub follow_ups: Vec<Typed<FollowUp>>,
+    /// Keys of the open problems that jobs have failed.
+    problems: Vec<String>,
 }
 
 impl World {
@@ -104,6 +109,7 @@ impl World {
             by_hand: Vec::new(),
             jobs: Vec::new(),
             follow_ups: Vec::new(),
+            problems: Vec::new(),
         };
         for m in tickets.malformed {
             let name = m.stored.tuple.get_str("ticket").map(str::to_owned);
@@ -131,6 +137,14 @@ impl World {
             .await?
             .items;
         world.jobs.retain(job_counts);
+        let failed = world.jobs.iter().filter(|j| j.state == JobState::Failed);
+        let keys: Vec<String> = failed.map(Problem::job_failed).collect();
+        if !keys.is_empty() {
+            let open = Problem::template_in(name).state(IssueState::Open);
+            let problems = scan_pages(space, &open, PAGE).await?.items;
+            let problems = problems.into_iter().map(|p| p.item.key);
+            world.problems = problems.filter(|key| keys.contains(key)).collect();
+        }
         let follow_ups = scan_pages(space, &FollowUp::template_in(name), PAGE).await?;
         world.follow_ups = follow_ups.items;
         world.follow_ups.retain(follow_up_counts);
@@ -164,6 +178,13 @@ impl World {
         let mut jobs: Vec<_> = self.jobs.iter().filter(|j| j.ticket == ticket).collect();
         jobs.sort_by_key(|j| mas_vocab::job_number(&j.job));
         jobs
+    }
+
+    /// The key of the open problem that a job has failed. Closing it gives the job one more attempt.
+    pub fn problem_of(&self, job: &Typed<Job>) -> Option<&str> {
+        let key = Problem::job_failed(job);
+        let mut problems = self.problems.iter();
+        problems.find(|p| **p == key).map(String::as_str)
     }
 
     /// What was found with a ticket that it does not need itself.

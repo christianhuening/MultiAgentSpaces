@@ -75,9 +75,9 @@ pub struct WorkerConfig {
     /// Life of the `capacity` tuple; refreshed three times as often. The space never forgets
     /// a refresh, so an idle worker should not make too many.
     pub capacity_ttl: Duration,
-    /// For how long at most a patch that is not decided keeps this worker from starting
-    /// another task in the same realm, unless the merge actor holds it. Tasks for tickets do not
-    /// wait for that.
+    /// For how long at most a patch for a contract that is not decided keeps this worker from
+    /// starting another task for one in the same realm, unless the merge actor holds it. Work for
+    /// tickets neither waits for that nor keeps anything waiting.
     pub patch_wait: Duration,
     /// How long to pause after a refusal, or a limit without a known end.
     pub limit_default: Duration,

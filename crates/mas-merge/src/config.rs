@@ -173,7 +173,8 @@ pub enum Next {
         /// Its round; the same one if the rejection does not count.
         round: u32,
     },
-    /// That was the last round: a problem is open and the obligation, if any, exhausted.
+    /// That was the last round. For a contract change, a problem is open and the obligation, if
+    /// any, exhausted. For a ticket, the flow rules go by the rejection, and raise the problem.
     Exhausted,
     /// Nothing: offering the patch consumed no task, another patch answers for that task,
     /// or the obligation is settled or in another round. Or the ticket is over, or its job has to

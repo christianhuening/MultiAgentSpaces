@@ -10,7 +10,7 @@ use common::{assert_gone, progress, read_pid, run};
 use futures_util::StreamExt;
 use mas_harness::{
     ApiConfig, ApiHarness, BillingPath, Brief, CancellationToken, CommandAccess, Harness,
-    HarnessError, HarnessEvent, LimitKind, Pricing,
+    HarnessError, HarnessEvent, LimitKind, Pricing, Work,
 };
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -214,11 +214,18 @@ async fn the_variables_of_a_brief_reach_commands() {
         env: given.map(|(n, v)| (n.into(), v.into())).into(),
         ..Brief::new("Look around")
     };
-    setup.run(brief).await;
+    // Of the two, the brief knows more about the task.
+    let harness = ApiHarness::new(setup.config.clone()).unwrap();
+    let harness = harness.env("MAS_OLD_PATH", "on").env("DB_PASSWORD", "z");
+    run(&harness, brief, setup.workspace.path()).await;
     let bodies = setup.bodies().await;
     let output = bodies[1]["messages"][2]["content"][0]["content"].as_str();
     let output = output.unwrap();
-    for line in ["API_TEST_INHERITED=a brief's", "DB_PASSWORD=x y"] {
+    for line in [
+        "API_TEST_INHERITED=a brief's",
+        "DB_PASSWORD=x y",
+        "MAS_OLD_PATH=on",
+    ] {
         assert!(output.lines().any(|l| l == line), "{output}");
     }
 }
@@ -248,6 +255,45 @@ async fn commands_do_not_find_the_cluster_that_they_run_in() {
         let output = bodies[1]["messages"][2]["content"][0]["content"].as_str();
         let output = output.unwrap();
         assert!(output.lines().any(|l| l == seen), "{output}");
+    }
+}
+
+/// Who works for a ticket reports in a file what is in the way. If the run failed, nobody would
+/// read it.
+#[tokio::test]
+async fn work_for_a_ticket_that_is_blocked_ends_like_any_other() {
+    for (work, ends) in [
+        (Work::Change, false),
+        (Work::Ticket, true),
+        (Work::Question, true),
+    ] {
+        let report = json!({"path": "REPORT.json", "content": "{}"});
+        let blocked = json!({"status": "blocked", "summary": "I need the prices."});
+        let calls = json!([
+            tool("t1", "write_file", report),
+            tool("t2", "finish", blocked)
+        ]);
+        let setup = Setup::new(vec![reply("tool_use", calls)]).await;
+        let brief = Brief {
+            work,
+            ..Brief::new("Count the items")
+        };
+        let events = setup.run(brief.clone()).await;
+        match events.last() {
+            Some(HarnessEvent::Done { summary }) => {
+                assert!(ends && summary == "I need the prices.", "{work:?}");
+            }
+            Some(HarnessEvent::Failed { .. }) => assert!(!ends, "{work:?}"),
+            other => panic!("{other:?}"),
+        }
+        assert!(setup.workspace.path().join("REPORT.json").exists());
+
+        let body = &setup.bodies().await[0];
+        assert_eq!(body["messages"][0]["content"], brief.render_prompt());
+        let tools = body["tools"].as_array().unwrap();
+        let finish = tools.iter().find(|t| t["name"] == "finish").unwrap();
+        let has_status = finish["input_schema"]["properties"]["status"].is_object();
+        assert_eq!(has_status, !ends, "{finish}");
     }
 }
 

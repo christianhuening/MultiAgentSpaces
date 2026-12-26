@@ -8,18 +8,17 @@ use std::time::Duration;
 
 use mas_core::{Claimed, Space, Step, Timestamp};
 use mas_trust::{
-    forbidden_paths, Digest, Evaluation, EvaluationContext, Lineage, OracleClass, Phase, Policy,
+    forbidden_paths, Digest, Evaluation, EvaluationContext, Lineage, Phase, Policy,
     SubjectSelector, TaskRole,
 };
-use mas_vocab::kinds::{Patch, Tests, Ticket, TicketState, VerifyRequest};
+use mas_vocab::kinds::{Job, Patch, Tests, Ticket, TicketState, VerifyRequest};
 use mas_vocab::{
-    job_number, tests_in_force, ticket_counts, BlobError, BlobStore, Candidate, CommitId, GitError,
-    Kind, KitSelector, TestBehindLink, TestFiles, TicketWork, Typed,
+    job_number, takes_tickets_for, tests_in_force, ticket_in_force, BlobError, BlobStore,
+    Candidate, CommitId, GitError, Kind, KitSelector, TestBehindLink, TestFiles, TicketWork, Typed,
 };
 
 use crate::config::{reason, Halt, Outcome, Refusal};
-use crate::plan::{add, applicable, check_oracle, check_pairs, check_signers, unanswerable};
-use crate::plan::{Line, Plan, Requests};
+use crate::plan::{add, applicable, Line, Plan, Requests};
 use crate::rules::Rules;
 use crate::settle::out_undeduped;
 use crate::{MergeActor, MergeError};
@@ -41,6 +40,11 @@ pub(crate) fn is_unfit(e: &GitError) -> bool {
     )
 }
 
+/// Whether a diff cannot be had any more, however often one asks.
+fn is_gone(e: &BlobError) -> bool {
+    matches!(e, BlobError::NotFound(_) | BlobError::Corrupt(_))
+}
+
 /// The tests in force are of no use for the code. The job begins anew with tests, and the code
 /// is not to blame.
 fn tests_are_out(why: impl std::fmt::Display) -> Halt {
@@ -54,10 +58,11 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         rules: &Rules,
         id: &str,
     ) -> Result<Option<Typed<Ticket>>, MergeError> {
-        let template = Ticket::template_in(&self.config.space).ticket(id);
-        let mut found = self.all(&template).await?;
-        found.retain(|ticket| ticket_counts(&rules.verifier, ticket));
-        Ok(found.into_iter().max_by_key(Typed::id))
+        let space = &self.config.space;
+        let tickets = self.all(&Ticket::template_in(space).ticket(id)).await?;
+        let jobs = self.all(&Job::template_in(space).ticket(id)).await?;
+        let found = ticket_in_force(&rules.verifier, &tickets, &jobs, id);
+        Ok(found.cloned())
     }
 
     /// The ticket a patch is for, as long as anybody wants work on it.
@@ -90,6 +95,8 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             );
             return Err(Halt::reject(reason::NOT_IN_POLICY, why));
         }
+        // Before anything else that can be wrong with it: only that costs the job no round.
+        self.admit_author(rules, patch, &[]).await?;
         let head = self.head(rules).await?;
         let tests = match patch.role {
             TaskRole::Code => Some(self.tests_on(rules, ticket, job, &head).await?),
@@ -97,9 +104,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         };
         let beneath = tests.as_ref().map_or(&head, |tests| &tests.commit);
         let diff = match self.diff(&patch.diff).await {
-            Err(e @ BlobError::NotFound(_)) => {
-                return Err(Halt::reject(reason::DOES_NOT_APPLY, e));
-            }
+            Err(e) if is_gone(&e) => return Err(Halt::reject(reason::DOES_NOT_APPLY, e)),
             diff => diff?,
         };
         let work = TicketWork {
@@ -112,9 +117,13 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             Ok(candidate) => candidate,
             // Made for another commit, on which it was all right.
             Err(e @ GitError::DoesNotApply(_)) if patch.base != *beneath => {
+                let or_tests = match patch.role {
+                    TaskRole::Code => ", or the tests of its job are others,",
+                    _ => "",
+                };
                 let detail = format!(
-                    "the branch has moved on since the patch was made for {}, and is at {head} \
-                     now, where it does not apply any more: {e}",
+                    "the branch has moved on{or_tests} since the patch was made for {}. On \
+                     {beneath}, where it belongs now, it does not apply any more: {e}",
                     patch.base
                 );
                 return Err(Halt::Reject(Refusal {
@@ -163,7 +172,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             return Err(tests_are_out(why));
         };
         let diff = match self.diff(&tests.diff).await {
-            Err(e @ BlobError::NotFound(_)) => return Err(tests_are_out(e)),
+            Err(e) if is_gone(&e) => return Err(tests_are_out(e)),
             diff => diff?,
         };
         // As when they were accepted: then it is the same commit if the branch is, too.
@@ -176,9 +185,12 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         };
         let built = self.build_on(rules, head, &diff, at, work).await;
         let built = built.map_err(|e| match is_unfit(&e) {
+            true if tests.base == *head => tests_are_out(format!(
+                "the tests of job {job} do not apply to {head}, the head of the branch: {e}"
+            )),
             true => tests_are_out(format!(
                 "the branch has moved on from {}, for which the tests of job {job} were \
-                 written, and is at {head} now, where they do not apply any more: {e}",
+                 accepted, and is at {head} now, where they do not apply any more: {e}",
                 tests.base
             )),
             false => e.into(),
@@ -275,30 +287,16 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             true => None,
             false => Some(self.open_ticket(rules, &patch.contract).await?.this()),
         };
-        check_signers(rules)?;
         let lines = applicable("line", &rules.policy.require, role);
         if lines.is_empty() {
             let why = format!("the policy of realm {own} has no line for {role:?} patches");
             return Err(Halt::reject(reason::NOT_IN_POLICY, why));
         }
-        if role == TaskRole::Code {
-            check_pairs(&lines, &lines, role)?;
-        }
+        // Judging a patch by a line that no request can answer would turn down every patch,
+        // whatever its author does. The flow rules tell people.
+        takes_tickets_for(&rules.policy, role).map_err(Halt::Defer)?;
         let mut requests = Requests::default();
-        for Line { name, line } in &lines {
-            let why = if line.phase == Phase::ProviderVerify || line.fixture_old_path.is_some() {
-                "a ticket has no provider"
-            } else if line.kit.is_some() {
-                "for a ticket only the realm's own tests are run"
-            } else if role == TaskRole::Test && line.phase == Phase::Green {
-                "nothing makes the tests pass as long as there is no code"
-            } else {
-                ""
-            };
-            if !why.is_empty() {
-                return Err(unanswerable(name, why));
-            }
-            check_oracle(rules, name, line, OracleClass::PreExisting)?;
+        for Line { line, .. } in &lines {
             let subject = match line.subject {
                 SubjectSelector::Base => base,
                 SubjectSelector::Candidate => candidate,

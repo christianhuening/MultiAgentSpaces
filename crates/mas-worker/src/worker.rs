@@ -107,9 +107,10 @@ pub enum Outcome {
         /// Revision of the commit that consumed the task.
         rev: u64,
     },
-    /// The attempt failed. If the agent worked, or the repository can take no work for tickets,
-    /// the space counted it, and may have given up the task; if the agent could not even start,
-    /// its model was out of reach or there turned out to be nothing to do, the task was released.
+    /// The attempt failed. If the agent worked, or the repository cannot take this work for a
+    /// ticket, the space counted it, and may have given up the task; if the agent could not even
+    /// start, its model was out of reach or there turned out to be nothing to do, the task was
+    /// released.
     Failed {
         /// The task.
         task: String,
@@ -387,14 +388,15 @@ impl Worker {
         }))
     }
 
-    /// Whether a worker of the same person had claimed a task in the same realm before. Then
-    /// it is the other one that goes on, as fences only grow.
+    /// Whether a worker of the same person had claimed a task in the same realm before that takes
+    /// turns as well. Then it is the other one that goes on, as fences only grow.
     async fn is_second(&self, claim: &Claim) -> Result<bool, WorkerError> {
         let realm = Task::template_in(&self.config.space).realm(claim.task.realm.as_str());
         let found = scan_kind(&self.space, &realm, SCAN).await?;
         Ok(found.items.iter().any(|t| {
             let lease = t.envelope.lease.as_ref();
-            self.is_mine(t) && lease.is_some_and(|lease| lease.fence < claim.fence)
+            let is_first = lease.is_some_and(|lease| lease.fence < claim.fence);
+            is_first && takes_turns(t) && self.is_mine(t)
         }))
     }
 
@@ -455,7 +457,8 @@ impl Worker {
         let held = scan_kind(&self.space, &held, SCAN).await?;
         // The first look at tasks: whatever happens to one from here on wakes the worker.
         let rev = held.rev;
-        let held = held.items.into_iter().filter(|task| self.is_mine(task));
+        let held = held.items.into_iter();
+        let held = held.filter(|task| takes_turns(task) && self.is_mine(task));
         busy.extend(held.map(|task| task.item.realm));
         // A patch that cannot be admitted costs as much as any other.
         let mut complaints = BTreeSet::new();
@@ -615,8 +618,8 @@ impl Worker {
         Ok(scan_pages(&self.space, &open, SCAN).await?.items)
     }
 
-    /// Realms in which a patch of this worker is waiting for its verdict, unless it has been
-    /// waiting for long and nobody is judging it.
+    /// Realms in which a patch of this worker for a contract is waiting for its verdict, unless it
+    /// has been waiting for long and nobody is judging it.
     async fn realms_with_a_patch(&self) -> Result<BTreeSet<String>, WorkerError> {
         let mine = Patch::template_in(&self.config.space).author(self.config.person.as_str());
         let found = scan_kind(&self.space, &mine, SCAN).await?;
@@ -626,7 +629,7 @@ impl Worker {
         Ok(found
             .items
             .into_iter()
-            .filter(|p| p.envelope.author == self.config.principal)
+            .filter(|p| !p.role.is_for_ticket() && p.envelope.author == self.config.principal)
             .filter(|p| p.envelope.created_at.0 > since || p.envelope.lease.is_some())
             .map(|p| p.item.realm)
             .collect())
@@ -856,9 +859,10 @@ impl Returned {
 }
 
 /// Whether workers of one person do this one at a time in a realm, and wait for the verdict on a
-/// patch before the next. What was begun at an older head of the branch than that of the merge
-/// would have to be done again. Not so with tickets: the merge actor puts their patches on top of
-/// whatever is there by then.
+/// patch of this kind before the next. What was begun at an older head of the branch than that of
+/// the merge would have to be done again. Not so with tickets: the merge actor puts their patches
+/// on top of whatever is there by then. Nor does anything wait for work on a ticket. That could
+/// move the branch as well, but there is always some of it, and a contract would never get its turn.
 fn takes_turns(task: &Task) -> bool {
     !task.role.is_for_ticket()
 }

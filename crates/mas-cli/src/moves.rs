@@ -1,15 +1,19 @@
 //! More moves of an owner: withdrawing a delegation, and getting on after a problem.
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use mas_core::{Commit, Constraint, EventKind, MetaKey, Space, Step, Stored, Template};
 use mas_trust::{Role, TaskRole, Verifier};
 use mas_vocab::kinds::{
-    ContextDoc, Delegation, IssueState, Obligation, ObligationState, Problem, Question, Realm, Task,
+    ContextDoc, Delegation, IssueState, Job, JobState, Obligation, ObligationState, Problem,
+    Question, Realm, Task, Ticket,
 };
 use mas_vocab::{
-    in_charge, is_passing, realm_by_owner, scan_kind, scan_pages, Kind, StepExt, Typed, EXHAUSTED,
+    in_charge, is_passing, job_counts, realm_by_owner, roles, scan_kind, scan_pages, ticket_counts,
+    Kind, StepExt, Typed, EXHAUSTED, JOB_FAILED,
 };
+use serde::Serialize;
 
 use crate::participant::Participant;
 use crate::{Error, Result};
@@ -21,6 +25,29 @@ const PAGE: usize = 1_000;
 /// is [`EXHAUSTED`].
 const GIVEN_UP: &str = "given-up:";
 
+/// Fails unless the trust policy in the space lets the caller's key speak for the realm. What
+/// somebody else signs or writes would count for nothing.
+pub(crate) async fn speaks_for(p: &Participant, realm: &str) -> Result<Verifier> {
+    let person = p.person()?;
+    let verifier = p.require_verifier().await?;
+    let id = p.key()?.key_id();
+    let trust = verifier.trust_policy();
+    let accepted = trust.keys.iter().any(|k| {
+        k.key_id == id
+            && k.role == Role::Owner
+            && k.subject == person
+            && k.realms.iter().any(|r| r == realm)
+            && !trust.revoked.iter().any(|r| r.key_id == id)
+    });
+    if !accepted {
+        return Err(Error::new(format!(
+            "trust policy version {} does not let {} speak for realm {realm}",
+            trust.version, p.profile.principal
+        )));
+    }
+    Ok(verifier)
+}
+
 /// A realm of the caller, who is accepted as its owner.
 pub(crate) struct OwnRealm {
     pub(crate) verifier: Verifier,
@@ -28,26 +55,9 @@ pub(crate) struct OwnRealm {
 }
 
 impl OwnRealm {
-    /// Fails unless the trust policy in the space lets the caller's key speak for the realm
-    /// and the realm is there. What somebody else signs or writes would count for nothing.
+    /// Fails unless the caller [`speaks_for`] the realm and the realm is there.
     pub(crate) async fn enter(p: &Participant, realm: &str) -> Result<Self> {
-        let person = p.person()?;
-        let verifier = p.require_verifier().await?;
-        let id = p.key()?.key_id();
-        let trust = verifier.trust_policy();
-        let accepted = trust.keys.iter().any(|k| {
-            k.key_id == id
-                && k.role == Role::Owner
-                && k.subject == person
-                && k.realms.iter().any(|r| r == realm)
-                && !trust.revoked.iter().any(|r| r.key_id == id)
-        });
-        if !accepted {
-            return Err(Error::new(format!(
-                "trust policy version {} does not let {} speak for realm {realm}",
-                trust.version, p.profile.principal
-            )));
-        }
+        let verifier = speaks_for(p, realm).await?;
         let template = Realm::template_in(&p.profile.space).realm(realm);
         let found = scan_pages(p.space(), &template, PAGE).await?.items;
         let found = realm_by_owner(&verifier, &found, realm).cloned();
@@ -82,7 +92,8 @@ pub async fn undelegate(
     Ok(taken)
 }
 
-/// Problems that hold something up, or with `all` the closed ones too.
+/// Problems that hold something up, or with `all` the closed ones too. `contract` can be a ticket
+/// as well.
 pub async fn problems(
     p: &Participant,
     contract: Option<&str>,
@@ -169,23 +180,130 @@ fn closed(problem: &Problem, note: Option<&str>) -> Problem {
     }
 }
 
+/// A job of a ticket that goes on with one more attempt, because an owner has closed the problem
+/// that says why it failed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Resumed {
+    /// Id of the ticket.
+    pub ticket: String,
+    /// Number of the job.
+    pub job: String,
+}
+
+/// What [`close_problem`] did.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Closed {
+    /// The commit that closed it.
+    #[serde(flatten)]
+    pub commit: Commit,
+    /// Key of the problem, unless it could not be read.
+    pub key: Option<String>,
+    /// The job that goes on by that.
+    pub resumed: Option<Resumed>,
+}
+
 /// Closes a problem, given by its key or the id of its tuple. One that cannot be read, or
-/// such a question, is taken out of the space. Takes an owner.
-pub async fn close_problem(p: &Participant, problem: &str, note: Option<&str>) -> Result<Commit> {
+/// such a question, is taken out of the space. Takes an owner, and if the problem is that a job of a
+/// ticket has failed, one of the job's realm or the ticket's: if anybody else closes it, the job does
+/// not go on.
+pub async fn close_problem(p: &Participant, problem: &str, note: Option<&str>) -> Result<Closed> {
     let id = tuple_id(problem);
     let unreadable = unreadable(p).await?;
-    let done = match unreadable.iter().find(|u| Some(u.stored.id()) == id) {
-        Some(u) => {
-            let tuple = Template::new(&p.profile.space, &u.stored.tuple.kind).id(u.stored.id());
-            p.space().step(&Step::new().take(tuple), NOW).await?
-        }
-        None => {
-            let open = find_problem(p, problem, false).await?;
-            let step = close(p, &open, note).await?;
-            p.space().step(&step, NOW).await?
-        }
+    if let Some(u) = unreadable.iter().find(|u| Some(u.stored.id()) == id) {
+        let tuple = Template::new(&p.profile.space, &u.stored.tuple.kind).id(u.stored.id());
+        let commit = p.space().step(&Step::new().take(tuple), NOW).await?;
+        return Ok(Closed {
+            commit: commit.ok_or_else(closed_meanwhile)?,
+            key: None,
+            resumed: None,
+        });
+    }
+    let open = find_problem(p, problem, false).await?;
+    close_found(p, &open, note).await
+}
+
+fn closed_meanwhile() -> Error {
+    Error::new("somebody else has closed the problem meanwhile")
+}
+
+async fn close_found(p: &Participant, open: &Typed<Problem>, note: Option<&str>) -> Result<Closed> {
+    let resumed = failed_job(p, open).await?;
+    // The rules find the note by the text that they have written themselves. Somebody else can have
+    // raised a problem of the same name.
+    let mut told = open.clone();
+    if resumed.is_some() {
+        let same = Problem::template_in(&p.profile.space)
+            .key(open.key.as_str())
+            .state(IssueState::Open);
+        let mut same = scan_pages(p.space(), &same, PAGE).await?.items;
+        same.retain(|o| o.envelope.role == roles::FLOW);
+        told = same.pop().unwrap_or(told);
+    }
+    let step = close(p, &told, note).await?;
+    let commit = p.space().step(&step, NOW).await?;
+    Ok(Closed {
+        commit: commit.ok_or_else(closed_meanwhile)?,
+        key: Some(told.item.key),
+        resumed,
+    })
+}
+
+/// The job that waits for this problem to be closed by an owner of its realm or of its ticket's.
+/// `None` if the problem is about something else, or if the job has gone on already. Fails if the
+/// caller is no such owner.
+async fn failed_job(p: &Participant, problem: &Problem) -> Result<Option<Resumed>> {
+    let Some((ticket, slug)) = problem.key.split_once('/') else {
+        return Ok(None);
     };
-    done.ok_or_else(|| Error::new("somebody else has closed the problem meanwhile"))
+    let number = slug.strip_prefix(JOB_FAILED);
+    let Some((number, _)) = number.and_then(|rest| rest.split_once('#')) else {
+        return Ok(None);
+    };
+    let name = &p.profile.space;
+    let jobs = Job::template_in(name).ticket(ticket).job(number);
+    let mut jobs = scan_pages(p.space(), &jobs, PAGE).await?.items;
+    jobs.retain(|job| {
+        job_counts(job) && job.state == JobState::Failed && Problem::job_failed(job) == problem.key
+    });
+    let Some(job) = jobs.pop() else {
+        return Ok(None);
+    };
+    let of_job = speaks_for(p, &job.realm).await;
+    if of_job.is_err() {
+        let verifier = p.require_verifier().await?;
+        let tickets = Ticket::template_in(name).ticket(ticket);
+        let mut tickets = scan_pages(p.space(), &tickets, PAGE).await?.items;
+        tickets.retain(|t| ticket_counts(&verifier, t) && t.realm != job.realm);
+        match tickets.pop() {
+            Some(ticket) if speaks_for(p, &ticket.realm).await.is_ok() => {}
+            Some(ticket) => {
+                return Err(Error::new(format!(
+                    "job {} of ticket {} goes on only if an owner of realm {} or {} closes the \
+                     problem, and the trust policy does not let {} speak for either",
+                    job.job, ticket.ticket, job.realm, ticket.realm, p.profile.principal
+                )))
+            }
+            None => drop(of_job?),
+        }
+    }
+    Ok(Some(Resumed {
+        ticket: job.item.ticket,
+        job: job.item.job,
+    }))
+}
+
+/// The ids of all tickets that count.
+pub async fn ticket_ids(p: &Participant) -> Result<BTreeSet<String>> {
+    let verifier = p.require_verifier().await?;
+    let tickets = Ticket::template_in(&p.profile.space);
+    let tickets = scan_pages(p.space(), &tickets, PAGE).await?.items;
+    let tickets = tickets.into_iter().filter(|t| ticket_counts(&verifier, t));
+    Ok(tickets.map(|t| t.item.ticket).collect())
+}
+
+/// Whether a problem says that a job of a ticket has failed.
+pub fn is_about_a_failed_job(problem: &Problem) -> bool {
+    problem.slug().is_some_and(|s| s.starts_with(JOB_FAILED))
 }
 
 /// Whether a problem says that a task was given up, so that closing it leaves work undone.
@@ -200,14 +318,45 @@ pub fn is_about_a_pinned_kit(problem: &Problem) -> bool {
     is_about_a_worn_out_task(&problem.key) && problem.text.contains(mas_merge::PINNED_BY_THE_CHANGE)
 }
 
+/// What [`retry`] did.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Retried {
+    /// The task that is out again.
+    Task(Box<Task>),
+    /// The job that goes on. The rules put its task out.
+    Job(Resumed),
+}
+
+/// Has the work go on that a problem says has come to an end: a job of a ticket that has failed, by
+/// [`close_problem`], or a task for a contract change that was worn out.
+pub async fn retry(p: &Participant, problem: &str, note: Option<&str>) -> Result<Retried> {
+    let open = find_problem(p, problem, true).await?;
+    if !is_about_a_failed_job(&open) {
+        let task = retry_task(p, open, note).await?;
+        return Ok(Retried::Task(Box::new(task)));
+    }
+    let gone_on = || {
+        let (ticket, _) = open.key.split_once('/').unwrap_or((&open.key, ""));
+        Error::new(format!(
+            "the job that problem {} is about has gone on already. See how it does: mas ticket show \
+             {ticket}",
+            open.key
+        ))
+    };
+    if open.state != IssueState::Open || failed_job(p, &open).await?.is_none() {
+        return Err(gone_on());
+    }
+    let closed = close_found(p, &open, note).await?;
+    closed.resumed.map(Retried::Job).ok_or_else(gone_on)
+}
+
 /// Puts the task out again that a problem says was worn out, opens the obligation behind it
 /// again if that is exhausted, and closes the problem unless it is closed, all or nothing.
 /// Takes the owner of the task's realm. Returns the new task.
 ///
 /// Anybody can raise a problem and put out a task. Only a task that the flow rules, an owner
 /// of the realm or its merge actor wrote is put out again, as the caller answers for it then.
-pub async fn retry(p: &Participant, problem: &str, note: Option<&str>) -> Result<Task> {
-    let open = find_problem(p, problem, true).await?;
+async fn retry_task(p: &Participant, open: Typed<Problem>, note: Option<&str>) -> Result<Task> {
     let no_task = || {
         let instead = match is_passing(&open) {
             true => {

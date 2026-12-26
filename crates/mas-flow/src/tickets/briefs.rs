@@ -161,7 +161,8 @@ impl Scene<'_> {
             if jobs.is_empty() {
                 continue;
             }
-            let state = self.desk.board.ticket(&id).map(|t| t.state.to_string());
+            let ticket = self.desk.board.ticket(&self.desk.world.verifier, &id);
+            let state = ticket.map(|t| t.state.to_string());
             let state = state.map_or_else(String::new, |s| format!(", {s}"));
             text.push_str(&format!("Run {earlier}{state}:\n"));
             for job in jobs {

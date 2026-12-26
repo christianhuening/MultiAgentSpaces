@@ -20,7 +20,7 @@ use crate::cli::env::{is_space_variable, leads_to_cluster};
 use crate::process::{read_chunk, ProcessGroup};
 use crate::redact::Secrets;
 use crate::run_mark::RunMark;
-use crate::{HarnessError, HarnessEvent};
+use crate::{HarnessError, HarnessEvent, Work};
 
 pub(super) const FINISH: &str = "finish";
 const RUN_COMMAND: &str = "run_command";
@@ -35,23 +35,15 @@ const SETTLE: Duration = Duration::from_secs(30);
 /// `Err` is reported to the model with `is_error`.
 type ToolResult = Result<String, String>;
 
-/// The tool list of a request; `run_command` is offered only if it can be used.
-pub(super) fn definitions(config: &ApiConfig) -> Value {
-    let mut tools = all_definitions(&config.readable);
-    if let (CommandAccess::Disabled, Some(tools)) = (&config.commands, tools.as_array_mut()) {
-        tools.retain(|tool| tool["name"] != RUN_COMMAND);
-    }
-    tools
-}
-
-fn all_definitions(readable: &[String]) -> Value {
+/// `finish` is offered as fits the work.
+fn all_definitions(readable: &[&str], work: Work) -> Value {
     let root = "Path relative to the workspace root";
     let path = json!({"type": "string", "description": root});
     let to_read = match readable {
         [] => path.clone(),
         dirs => {
             let dirs = dirs.join(", ");
-            let more = format!("{root}. Can also lie in {dirs}, if that is there");
+            let more = format!("{root}. Can also lie in {dirs}");
             json!({"type": "string", "description": more})
         }
     };
@@ -111,27 +103,42 @@ fn all_definitions(readable: &[String]) -> Value {
             "name": FINISH,
             "description": "End the session. Call it once, when the work is complete or \
                             cannot be completed.",
-            "input_schema": {
-                "type": "object",
-                "properties": {
-                    "status": {
-                        "type": "string",
-                        "enum": ["completed", "blocked"],
-                        "description": "blocked: the objective was not reached"
-                    },
-                    "summary": {
-                        "type": "string",
-                        "description": "What was changed, or what is in the way"
-                    }
-                },
-                "required": ["status", "summary"]
-            }
+            "input_schema": finish_input(work)
         }
     ])
 }
 
+fn finish_input(work: Work) -> Value {
+    let summary = |what: &str| json!({"type": "string", "description": what});
+    let report = |what: &str| {
+        json!({
+            "type": "object",
+            "properties": {"summary": summary(what)},
+            "required": ["summary"]
+        })
+    };
+    match work {
+        Work::Change => json!({
+            "type": "object",
+            "properties": {
+                "status": {
+                    "type": "string",
+                    "enum": ["completed", "blocked"],
+                    "description": "blocked: the objective was not reached"
+                },
+                "summary": summary("What was changed, or what is in the way")
+            },
+            "required": ["status", "summary"]
+        }),
+        // How the work has ended is for the report to say, which whoever reads it has described
+        // in the brief.
+        Work::Ticket => report("What you did, or what is in the way"),
+        Work::Question => report("The answer itself, all of it, or what is in the way of one"),
+    }
+}
+
 /// The terminal event a `finish` call asks for.
-pub(super) fn finish(input: &Value) -> Result<HarnessEvent, String> {
+pub(super) fn finish(input: &Value, work: Work) -> Result<HarnessEvent, String> {
     #[derive(Deserialize)]
     #[serde(rename_all = "snake_case")]
     enum Status {
@@ -142,6 +149,15 @@ pub(super) fn finish(input: &Value) -> Result<HarnessEvent, String> {
     struct Input {
         status: Status,
         summary: String,
+    }
+    #[derive(Deserialize)]
+    struct Report {
+        summary: String,
+    }
+    if work != Work::Change {
+        // Also if the model gives a status all the same: a failed run would lose its report.
+        let Report { summary } = parse(input)?;
+        return Ok(HarnessEvent::Done { summary });
     }
     let Input { status, summary } = parse(input)?;
     Ok(match status {
@@ -180,7 +196,7 @@ impl Toolbox {
     pub(super) fn open(
         workspace: &Path,
         config: &ApiConfig,
-        env: &BTreeMap<String, String>,
+        env: BTreeMap<String, String>,
         secrets: Secrets,
     ) -> Result<Self, HarnessError> {
         let wrapper = match &config.commands {
@@ -233,7 +249,7 @@ impl Toolbox {
                         || looks_secret(&name)
                 })
                 .collect(),
-            env: env.clone(),
+            env,
             command_timeout: config.command_timeout,
             max_output: config.max_tool_output,
             wrapper,
@@ -241,6 +257,21 @@ impl Toolbox {
             mark: RunMark::new(),
             busy: Arc::default(),
         })
+    }
+
+    /// The tool list of a request. `run_command` is offered only if it can be used, and of the
+    /// directories outside the workspace only those are named that are there.
+    pub(super) fn definitions(&self, work: Work) -> Value {
+        let readable: Vec<_> = self
+            .readable
+            .iter()
+            .map(|(path, _)| path.as_str())
+            .collect();
+        let mut tools = all_definitions(&readable, work);
+        if let (None, Some(tools)) = (&self.wrapper, tools.as_array_mut()) {
+            tools.retain(|tool| tool["name"] != RUN_COMMAND);
+        }
+        tools
     }
 
     /// Ends what is still going on after [`Self::call`] was abandoned: kills commands and
@@ -546,7 +577,7 @@ mod tests {
         config.commands = commands;
         config.max_tool_output = 100;
         config.command_timeout = Duration::from_secs(20);
-        Toolbox::open(dir, &config, &BTreeMap::new(), Secrets::new(SECRET))
+        Toolbox::open(dir, &config, BTreeMap::new(), Secrets::new(SECRET))
     }
 
     #[tokio::test]
@@ -636,7 +667,7 @@ mod tests {
         let mut config = ApiConfig::new("m", "http://127.0.0.1:1", 1, "KEY");
         config.readable = vec!["../fixture".into(), "../not-there".into()];
         let tools =
-            Toolbox::open(&workspace, &config, &BTreeMap::new(), Secrets::new(SECRET)).unwrap();
+            Toolbox::open(&workspace, &config, BTreeMap::new(), Secrets::new(SECRET)).unwrap();
 
         let read = |path: &str| json!({ "path": path });
         let listed = tools.call("list_dir", &read("../fixture")).await;
@@ -668,10 +699,18 @@ mod tests {
         }
         assert!(!beside.join("new").exists());
 
-        let shown = definitions(&config).to_string();
-        assert!(shown.contains("../fixture"), "{shown}");
+        let shown = |config: &ApiConfig| {
+            let secrets = Secrets::new(SECRET);
+            let tools = Toolbox::open(&workspace, config, BTreeMap::new(), secrets).unwrap();
+            tools.definitions(Work::Change).to_string()
+        };
+        let with_fixture = shown(&config);
+        assert!(with_fixture.contains("../fixture"), "{with_fixture}");
+        // Nobody is sent to look for what is not there, as in work for a ticket.
+        std::fs::remove_dir_all(&beside).unwrap();
+        assert!(!shown(&config).contains("fixture"));
         config.readable.clear();
-        assert!(!definitions(&config).to_string().contains("fixture"));
+        assert!(!shown(&config).contains("fixture"));
     }
 
     #[tokio::test]
@@ -762,9 +801,9 @@ mod tests {
     #[tokio::test]
     async fn commands_need_permission_and_can_be_wrapped() {
         let names = |access: &CommandAccess| {
-            let mut config = ApiConfig::new("m", "http://127.0.0.1:1", 1, "KEY");
-            config.commands = access.clone();
-            let tools = definitions(&config);
+            let dir = tempfile::tempdir().unwrap();
+            let tools = toolbox_with(dir.path(), access.clone()).unwrap();
+            let tools = tools.definitions(Work::Change);
             let names = tools.as_array().unwrap().iter();
             names
                 .map(|tool| tool["name"].as_str().unwrap().to_owned())
@@ -846,17 +885,38 @@ mod tests {
     }
 
     #[test]
-    fn finish_input() {
+    fn giving_up_a_change_is_a_failure() {
+        let finish = |input: Value| finish(&input, Work::Change);
         assert_eq!(
-            finish(&json!({"status": "completed", "summary": "s"})),
+            finish(json!({"status": "completed", "summary": "s"})),
             Ok(HarnessEvent::Done {
                 summary: "s".into()
             })
         );
         assert!(matches!(
-            finish(&json!({"status": "blocked", "summary": "s"})),
+            finish(json!({"status": "blocked", "summary": "s"})),
             Ok(HarnessEvent::Failed { .. })
         ));
-        assert!(finish(&json!({"summary": "s"})).is_err());
+        assert!(finish(json!({"summary": "s"})).is_err());
+    }
+
+    /// What is in the way stands in the report, which nobody reads after a run that has failed.
+    #[test]
+    fn work_for_a_ticket_ends_with_a_report() {
+        for work in [Work::Ticket, Work::Question] {
+            for input in [
+                json!({"summary": "s"}),
+                json!({"status": "blocked", "summary": "s"}),
+            ] {
+                let summary = "s".into();
+                assert_eq!(finish(&input, work), Ok(HarnessEvent::Done { summary }));
+            }
+            assert!(finish(&json!({"status": "completed"}), work).is_err());
+            let asked = finish_input(work);
+            assert_eq!(asked["required"], json!(["summary"]));
+            assert_eq!(asked["properties"].as_object().unwrap().len(), 1);
+        }
+        let asked = finish_input(Work::Question).to_string();
+        assert!(asked.contains("The answer itself"), "{asked}");
     }
 }

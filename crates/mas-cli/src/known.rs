@@ -44,6 +44,11 @@ pub fn check(tuple: &Tuple) -> Result<Option<String>> {
         Problem,
         Supersede,
         Capacity,
-        Usage
+        Usage,
+        Ticket,
+        Job,
+        Report,
+        Tests,
+        FollowUp
     )
 }

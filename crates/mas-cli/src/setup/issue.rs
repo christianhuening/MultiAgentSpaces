@@ -21,8 +21,10 @@ use crate::files::{
     check_private, create_private, create_private_dir, private_temp_dir, random_token,
 };
 use crate::profile::{
-    without_values, FlowTuning, MergeTuning, Profile, RunnerTuning, Token, WorkerTuning, INSTEAD_OF,
+    without_values, BridgeSettings, FlowTuning, MergeTuning, Profile, RunnerTuning, Token,
+    WorkerTuning, INSTEAD_OF,
 };
+use crate::text::{indented, wrap};
 use crate::{Error, Result};
 
 /// Name of the file with the root-signed trust policy, beside the admin's profile.
@@ -32,6 +34,8 @@ const ROOT_KEY: &str = "root/root.json";
 const ROOT_PUBLIC: &str = "root.pub.json";
 const SERVER_CONFIG: &str = "hub/server.toml";
 const HAND_OUT: &str = "HANDOUT.txt";
+/// Before every line in it that is about a directory.
+const INDENT: &str = "    ";
 
 /// Whom [`reissue`] takes trust from.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -272,7 +276,7 @@ impl Desk<'_> {
 
     /// Lets the hub allow what it had no need to when it was set up, by an older version. What
     /// it allows besides stays.
-    fn new_rules(&mut self) {
+    fn new_rules(&mut self) -> bool {
         let rules = &mut self.server.kernel.rules;
         let before = rules.len();
         for rule in standard_rules(DEFAULT_SPACE) {
@@ -280,13 +284,15 @@ impl Desk<'_> {
                 rules.push(rule);
             }
         }
-        if rules.len() > before {
+        let are_new = rules.len() > before;
+        if are_new {
             self.issued.changes.push(
-                "hub: its permissions have what this version of mas needs besides, such as that a \
-                 merge actor may close what it has raised itself"
+                "hub: its permissions have what this version of mas needs besides, such as that the \
+                 flow rules may write the jobs of tickets"
                     .into(),
             );
         }
+        are_new
     }
 
     /// The keys in the trust policy that still sign for somebody.
@@ -310,14 +316,14 @@ impl Desk<'_> {
                 None => {
                     let keys = self.trust.keys.iter();
                     let named = keys.filter_map(|k| Identity::of_key(k.role, &k.subject));
-                    let mut all = named.chain([Identity::Admin, Identity::Flow]);
+                    let mut all = named.chain([Identity::Admin, Identity::Flow, Identity::Bridge]);
                     all.find(|i| i.to_string() == *who)
                 }
             };
             let Some(identity) = identity else {
                 return Err(Error::new(format!(
                     "there is no {who} to revoke. Give a principal such as agent-NAME, \
-                     owner-NAME, merge-REALM or runner, or the id of a key"
+                     owner-NAME, merge-REALM, runner or bridge, or the id of a key"
                 )));
             };
             let keys: Vec<KeyId> = match by_id {
@@ -491,7 +497,7 @@ impl Desk<'_> {
         let plans = self.plan(&parts)?;
         let first = self.trust.version == 0;
         let server_before = self.server.clone();
-        self.new_rules();
+        let new_rules = self.new_rules();
 
         // The trust policy is written last. If this is interrupted, the next call finds the
         // old one and does the same again with the files that are there.
@@ -529,10 +535,19 @@ impl Desk<'_> {
         }
         self.issued.version = self.trust.version;
         if !first {
-            self.say_what_comes_first(server_changed, trust_changed);
+            self.say_what_comes_first(server_changed, trust_changed, new_rules);
         }
-        let text = self.hand_out(&parts);
-        replace_private(&self.dir.join(HAND_OUT), text.as_bytes())?;
+        let hand_out = self.dir.join(HAND_OUT);
+        let table = self.manifest.bridge().as_ref().map(bridge_table);
+        let table = table.transpose()?;
+        if let Some(table) = &table {
+            self.bridge_elsewhere(
+                table,
+                &std::fs::read_to_string(&hand_out).unwrap_or_default(),
+            );
+        }
+        let text = self.hand_out(&parts, table.as_deref());
+        replace_private(&hand_out, text.as_bytes())?;
         Ok(self.issued)
     }
 
@@ -622,6 +637,10 @@ impl Desk<'_> {
         let identity = &part.identity;
         let name = identity.to_string();
         let path = self.dir.join(identity.profile_file());
+        let bridge = match identity {
+            Identity::Bridge => self.manifest.bridge(),
+            _ => None,
+        };
         let key = identity.signs_as().map(|_| match &part.key {
             Some(source) => source
                 .file
@@ -642,6 +661,7 @@ impl Desk<'_> {
                 url: self.manifest.hub.url.clone(),
                 key,
                 realms: part.realms.clone(),
+                bridge,
                 ..old.clone()
             };
             self.hub_moved |= new.url != old.url;
@@ -689,6 +709,7 @@ impl Desk<'_> {
             runner: RunnerTuning::default(),
             merge: MergeTuning::default(),
             flow: FlowTuning::default(),
+            bridge,
         };
         replace_private(&path, to_toml(identity, &profile)?.as_bytes())?;
         self.issued
@@ -730,7 +751,8 @@ impl Desk<'_> {
         }
     }
 
-    fn say_what_comes_first(&mut self, server_changed: bool, trust_changed: bool) {
+    /// `new_rules`: whether the setup is from an older version, as are its policies in the space.
+    fn say_what_comes_first(&mut self, server_changed: bool, trust_changed: bool, new_rules: bool) {
         let mut first = Vec::new();
         if server_changed {
             first.push(format!(
@@ -747,11 +769,34 @@ impl Desk<'_> {
                     .into(),
             );
         }
+        if new_rules {
+            first.push(
+                "publish the policies as this version of mas makes them: every owner runs mas apply \
+                 with the manifest, or you do with --dir if the files are still here. Until then, \
+                 nothing is merged for tickets in the realms of that owner. Every actor and worker \
+                 has to be of this version, too"
+                    .into(),
+            );
+        }
         self.issued.to_do.splice(0..0, first);
     }
 
-    /// Who gets what.
-    fn hand_out(&self, parts: &[Part]) -> String {
+    /// Says what the profile of the bridge has to have if it is not here any more. Only the list
+    /// of who gets what tells what it had when it was handed over.
+    fn bridge_elsewhere(&mut self, table: &str, before: &str) {
+        let is_here = self.dir.join(Identity::Bridge.profile_file()).exists();
+        if is_here || before.contains(&indented(table, INDENT)) {
+            return;
+        }
+        self.issued.to_do.push(format!(
+            "bridge: its profile is not here any more. Its holder has to put the table [bridge] \
+             from {} in the place of the one it has, and start it again",
+            self.dir.join(HAND_OUT).display()
+        ));
+    }
+
+    /// Who gets what. `bridge` is the table in the profile of the bridge, if there is one.
+    fn hand_out(&self, parts: &[Part], bridge: Option<&str>) -> String {
         let manifest = self.manifest;
         let mut text = format!(
             "Who gets what for space {} (trust policy version {})\n\n\
@@ -766,7 +811,12 @@ impl Desk<'_> {
             text.push_str(what);
             text.push('\n');
             for line in lines {
-                text.push_str(&crate::text::wrap(line, 80, "    "));
+                // What has lines of its own is to be copied as it is.
+                let line = match line.contains('\n') {
+                    true => indented(line, INDENT),
+                    false => wrap(line, 80, INDENT),
+                };
+                text.push_str(&line);
                 text.push('\n');
             }
             text.push('\n');
@@ -823,6 +873,32 @@ impl Desk<'_> {
         runner.push("mas --profile runner.toml doctor".into());
         runner.push("mas --profile runner.toml run runner".into());
         say("runner/", &runner);
+        if let (Some(github), Some(table)) = (&manifest.github, bridge) {
+            let token = &github.token_env;
+            let repositories: Vec<String> = manifest.repositories().into_values().collect();
+            say(
+                "bridge/",
+                &[
+                    format!(
+                        "Whoever runs the space: bridge.toml turns the issues with the label {} or \
+                         {} into tickets, and writes on the issues what becomes of them. It needs a \
+                         token for GitHub that may read and write the issues of {}, and nothing \
+                         else.",
+                        github.label,
+                        github.answer_label,
+                        repositories.join(", ")
+                    ),
+                    format!(
+                        "The token is in no file here. The environment variable {token} has it \
+                         where the bridge runs. No agent may get it."
+                    ),
+                    "mas --profile bridge.toml doctor".into(),
+                    "mas --profile bridge.toml run bridge".into(),
+                    "What the profile has from the manifest:".into(),
+                    table.into(),
+                ],
+            );
+        }
         for realm in &manifest.realms {
             let line = format!(
                 "Whoever may push to {} of {}: the owner {}, or the operator if the group \
@@ -839,7 +915,7 @@ impl Desk<'_> {
             let mut lines = Vec::new();
             if !owned.is_empty() {
                 lines.push(format!(
-                    "owner.toml: {} as the owner of {}, for mas apply, kit publish, propose, \
+                    "owner.toml: {} as the owner of {}, for mas apply, ticket, kit publish, propose, \
                      delegate, close and problem.",
                     person.name,
                     owned.join(", ")
@@ -928,7 +1004,8 @@ const RUNNER: &str = "
 
 /// The same for a merge actor and the table `[merge]`.
 const MERGE: &str = "
-# After max_rounds patches that did not pass, a task waits for a person. If the runners have given
+# After max_rounds patches that did not pass, a task waits for a person. The table [flow] of the
+# profile for the flow rules has to have the same number. If the runners have given
 # back what a patch waits for at least stuck_tries times, over a time of stuck_after, a problem says
 # so, with their reason; merges do not wait for it, and it closes itself.
 # [merge]
@@ -936,6 +1013,35 @@ const MERGE: &str = "
 # stuck_after = \"5m\"
 # stuck_tries = 3
 ";
+
+/// The same for the flow rules and the table `[flow]`.
+const FLOW: &str = "
+# How far the work on a ticket goes before a person has to look at it: its jobs, how many of them can
+# lead to another one by one after the first, its follow-ups in other repositories, and the rounds
+# of a job. max_rounds has to be the same in the table [merge] of every merge actor.
+# [flow]
+# max_jobs = 20
+# max_depth = 3
+# max_follow_ups = 10
+# max_rounds = 3
+";
+
+/// What the bridge's profile says about the token.
+const BRIDGE: &str = "
+# The token for GitHub is not in here: the environment variable that token_env names has it where the
+# bridge runs, and it goes to api and nowhere else. The table [bridge] is from the manifest. Change it
+# there; mas reissue writes it here again.
+";
+
+/// The table `[bridge]` of a profile, by itself.
+fn bridge_table(settings: &BridgeSettings) -> Result<String> {
+    #[derive(Serialize)]
+    struct Only<'a> {
+        bridge: &'a BridgeSettings,
+    }
+    toml::to_string(&Only { bridge: settings })
+        .map_err(|e| Error::new(format!("cannot write the profile of the bridge: {e}")))
+}
 
 fn to_toml(identity: &Identity, profile: &Profile) -> Result<String> {
     let mut text = toml::to_string(profile).map_err(|e| {
@@ -946,6 +1052,8 @@ fn to_toml(identity: &Identity, profile: &Profile) -> Result<String> {
         Identity::Agent(_) if profile.worker == WorkerTuning::default() => text.push_str(WORKER),
         Identity::Runner if profile.runner == RunnerTuning::default() => text.push_str(RUNNER),
         Identity::Merge(_) if profile.merge == MergeTuning::default() => text.push_str(MERGE),
+        Identity::Flow if profile.flow == FlowTuning::default() => text.push_str(FLOW),
+        Identity::Bridge => text.push_str(BRIDGE),
         _ => {}
     }
     Ok(text)

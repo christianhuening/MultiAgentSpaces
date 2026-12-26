@@ -8,7 +8,9 @@ use common::*;
 use futures_util::FutureExt;
 use mas_github::fake::Fault;
 use mas_github::{BridgeConfig, BridgeError, GithubError};
-use mas_vocab::kinds::{FollowUp, FollowUpState, Job, JobResult, JobState, TicketState::*, Wants};
+use mas_vocab::kinds::{
+    FollowUp, FollowUpState, IssueState, Job, JobResult, JobState, Problem, TicketState::*, Wants,
+};
 use tokio_util::sync::CancellationToken;
 
 const ID: &str = "acme.shop.1";
@@ -84,12 +86,24 @@ async fn a_failed_job_calls_for_a_person_once() {
     let n = s.labelled(LABEL);
     s.pass().await;
     let failed = s.put(&job(ID, "1", "Discounts", JobState::Failed)).await;
+    // The space knows a way of its own, and an owner has already gone it for an earlier failure.
+    let problem = |key: String, state| Problem {
+        key,
+        state,
+        text: "The job has failed.".into(),
+    };
+    let key = Problem::job_failed(&failed);
+    let earlier = Problem::key_for(ID, "failed:1#1");
+    s.put(&problem(key.clone(), IssueState::Open)).await;
+    s.put(&problem(earlier, IssueState::Closed)).await;
     for _ in 0..2 {
         s.pass().await;
         let all = s.comments(n, "failed");
         assert_eq!(all.len(), 1);
         assert!(all[0].contains("The unit is not known."), "{}", all[0]);
         assert!(all[0].contains("take the label `mas` off"), "{}", all[0]);
+        let retry = format!("`mas problem retry \"{key}\" --note \"what is missing\"`");
+        assert!(all[0].contains(&retry), "{}", all[0]);
     }
     assert!(s.comments(n, "status")[0].contains("without a person"));
     // An owner gave it another try, which failed as well.
@@ -101,7 +115,10 @@ async fn a_failed_job_calls_for_a_person_once() {
     };
     s.replace(&open, &again).await;
     s.pass().await;
-    assert_eq!(s.comments(n, "failed").len(), 2);
+    let all = s.comments(n, "failed");
+    assert_eq!(all.len(), 2);
+    // Without a problem in the space, there is nothing to name.
+    assert!(!all[1].contains("mas problem"), "{}", all[1]);
     assert!(s.issue(n).is_open);
 }
 
@@ -259,6 +276,32 @@ async fn a_follow_up_gets_one_issue() {
     assert!(text.contains(&format!("- [Round once](<{url}>)")), "{text}");
     assert!(text.contains("- Not here (nowhere)"), "{text}");
     assert!(s.pass().await.is_idle());
+}
+
+/// GitHub does not say what an App may do. The issues of the bridge are its own all the same, so a
+/// comment by a stranger does not void the label there.
+#[tokio::test]
+async fn a_follow_up_of_an_app_becomes_a_ticket() {
+    let s = Setup::app("mas-app[bot]").await;
+    s.labelled(LABEL);
+    let config = BridgeConfig {
+        account: Some("mas-app[bot]".into()),
+        ..s.config()
+    };
+    let bridge = s.bridge_with(s.handle("bridge"), config);
+    bridge.once().await.unwrap();
+    s.put(&follow_up(ID, 1, "Round once")).await;
+    assert_eq!(bridge.once().await.unwrap().filed.len(), 1);
+    s.github.label(PRICING, 1, "mona", LABEL);
+    s.github.comment(PRICING, 1, "sam", "Me too.");
+    let pass = bridge.once().await.unwrap();
+    assert_eq!(pass.started, ["acme.pricing.1"], "{pass}");
+    let body = &s.ticket("acme.pricing.1").await.body;
+    assert!(body.contains("Prices are rounded twice."), "{body}");
+    assert!(
+        !body.contains("mas:follow-up") && !body.contains("Me too"),
+        "{body}"
+    );
 }
 
 #[tokio::test]
@@ -455,22 +498,76 @@ async fn the_account_has_to_be_known() {
     assert!(s.issue(n).comments.len() <= 3);
 }
 
+/// GitHub does not say whose token it is, but knows all accounts, and says who wrote something.
 #[tokio::test]
 async fn an_app_under_a_wrong_name_writes_one_comment() {
     let s = Setup::app("mas-app[bot]").await;
+    s.github.add_account("other-app[bot]");
     let n = s.labelled(LABEL);
-    let config = BridgeConfig {
-        account: Some("mas-app".into()),
-        ..s.config()
+    let once = |account: &str| {
+        let config = BridgeConfig {
+            account: Some(account.into()),
+            ..s.config()
+        };
+        let bridge = s.bridge_with(s.handle("bridge"), config);
+        async move { bridge.once().await }
     };
-    for _ in 0..3 {
-        let bridge = s.bridge_with(s.handle("bridge"), config.clone());
-        match bridge.once().await {
-            Err(BridgeError::Config(why)) => assert!(why.contains("mas-app[bot]"), "{why}"),
-            other => panic!("{other:?}"),
-        }
+    // There is no such account, so nothing is written at all.
+    match once("mas-app").await {
+        Err(BridgeError::Config(why)) => assert!(why.contains("mas-app[bot]"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(s.issue(n).comments, []);
+    match once("other-app[bot]").await {
+        Err(BridgeError::Config(why)) => assert!(why.contains("mas-app[bot]"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    for _ in 0..2 {
+        let pass = once("other-app[bot]").await.unwrap();
+        assert_eq!(pass.failures.len(), 1, "{pass}");
+        assert!(
+            pass.failures[0].contains("belongs to mas-app[bot], enter that"),
+            "{pass}"
+        );
     }
     assert_eq!(s.issue(n).comments.len(), 1);
+    assert!(once("mas-app[bot]").await.unwrap().is_idle());
+}
+
+/// Anybody can copy a mark, also an App that has nothing to do with the bridge.
+#[tokio::test]
+async fn a_copied_mark_stops_nothing() {
+    let copy = format!("<!-- mas:status {ID} -->\nMine.");
+    let s = Setup::new().await;
+    let n = s.labelled(LABEL);
+    s.github.comment(SHOP, n, "copies[bot]", &copy);
+    s.pass().await;
+    assert_eq!(s.comments(n, "status").len(), 1);
+
+    // An App is certain about its name only after it has written something.
+    let s = Setup::app("mas-app[bot]").await;
+    let n = s.labelled(LABEL);
+    s.github.comment(SHOP, n, "copies[bot]", &copy);
+    let config = BridgeConfig {
+        account: Some("mas-app[bot]".into()),
+        ..s.config()
+    };
+    let bridge = s.bridge_with(s.handle("bridge"), config);
+    let pass = bridge.once().await.unwrap();
+    assert_eq!((pass.started.len(), pass.failures.len()), (1, 1), "{pass}");
+    assert!(
+        pass.failures[0].contains("delete what copies[bot] wrote"),
+        "{pass}"
+    );
+    s.labelled(LABEL);
+    bridge.once().await.unwrap();
+    let pass = bridge.once().await.unwrap();
+    assert_eq!(pass.failures, [""; 0]);
+    for n in [1, 2] {
+        let mut comments = s.issue(n).comments;
+        comments.retain(|c| c.author == "mas-app[bot]");
+        assert_eq!(comments.len(), 1, "{n}");
+    }
 }
 
 #[tokio::test]
@@ -498,7 +595,9 @@ async fn it_runs_until_it_is_told_to_stop() {
     let (ended, ()) = tokio::join!(run, look);
     ended.unwrap();
 
-    // It does not wait for the next pass once the space changes, and ends while it waits.
+    // It does not wait for the next pass once the space changes, and ends while it waits. That is so
+    // although something is wrong with another repository all the time.
+    s.github.set_archived(PRICING, true);
     let slow = s.bridge_with(s.handle("bridge"), config);
     let cancel = CancellationToken::new();
     let run = slow.run(cancel.clone());

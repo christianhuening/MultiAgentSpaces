@@ -39,6 +39,12 @@ struct Running {
 }
 
 impl Running {
+    /// Kills it as a crash would. What it has started has to notice by itself.
+    fn crash(mut self) {
+        self.child.kill().unwrap();
+        self.child.wait().unwrap();
+    }
+
     fn stop(mut self) {
         let pid = Pid::from_raw(self.child.id().try_into().unwrap());
         kill(pid, Signal::SIGTERM).unwrap();
@@ -86,18 +92,23 @@ impl Group {
 
     /// The same with other files than those beside this one.
     pub fn with(files: PathBuf) -> Self {
-        let g = Group {
+        let g = Self::empty(files);
+        for realm in ["catalog", "invoice", "shop"] {
+            g.repository(realm, &format!("repos/{realm}"));
+        }
+        g
+    }
+
+    /// No repositories yet.
+    pub fn empty(files: PathBuf) -> Self {
+        Group {
             files,
             actors: Vec::new(),
             hub: None,
             env: BTreeMap::new(),
             printed: RefCell::default(),
             dir: tempfile::tempdir().unwrap(),
-        };
-        for realm in ["catalog", "invoice", "shop"] {
-            g.repository(realm, realm);
         }
-        g
     }
 
     /// One of the files that the group was made with.
@@ -131,9 +142,10 @@ impl Group {
         String::from_utf8(output.stdout).unwrap()
     }
 
-    /// Makes the bare repository `git/NAME.git` with one commit from the files of `like`.
-    pub fn repository(&self, like: &str, name: &str) {
-        let (from, to) = (self.given("repos").join(like), format!("src/{name}"));
+    /// Makes the bare repository `git/NAME.git` with one commit from the directory `like` of the
+    /// files that the group was made with.
+    pub fn repository(&self, name: &str, like: &str) {
+        let (from, to) = (self.given(like), format!("src/{name}"));
         copy(&from, &self.path(&to));
         self.git(&["-c", "init.defaultBranch=main", "init", "-q", &to]);
         self.git(&["-C", &to, "add", "-A"]);
@@ -201,10 +213,7 @@ impl Group {
     }
 
     pub fn write_manifest(&self, ben: &BTreeMap<String, String>) {
-        let port = {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            listener.local_addr().unwrap().port()
-        };
+        let port = free_port();
         let at = self.root();
         let at = at.display();
         let (owner, agent) = (&ben["owner"], &ben["agent"]);
@@ -246,6 +255,29 @@ file = "contract/price.json"
         std::fs::write(self.path("space.toml"), text).unwrap();
     }
 
+    /// The same group without contracts, for work that comes as tickets. `github` is what the
+    /// manifest says under `[github]`. The issues of `acme/catalog` and `acme/shop` are about the
+    /// realms of these names.
+    pub fn write_ticket_manifest(&self, ben: &BTreeMap<String, String>, github: &str) {
+        self.write_manifest(ben);
+        self.replace("space.toml", "consumes = [\"price\"]\n", "");
+        self.replace("space.toml", "provides = [\"price\"]\n", "");
+        let contract = "[contracts.price]\nfile = \"contract/price.json\"\n";
+        self.replace("space.toml", contract, "");
+        self.with_github(github);
+    }
+
+    /// Adds GitHub to the manifest.
+    pub fn with_github(&self, github: &str) {
+        let table = format!("[github]\n{github}\n[[people]]\nname = \"ann\"");
+        self.replace("space.toml", "[[people]]\nname = \"ann\"", &table);
+        for realm in ["catalog", "shop"] {
+            let name = format!("name = \"{realm}\"\n");
+            let more = format!("{name}github = \"acme/{realm}\"\n");
+            self.replace("space.toml", &name, &more);
+        }
+    }
+
     pub fn append(&self, file: &str, more: &str) {
         let path = self.path(file);
         let text = std::fs::read_to_string(&path).unwrap();
@@ -272,6 +304,7 @@ file = "contract/price.json"
         command
             .current_dir(self.root())
             .env_remove("MAS_PROFILE")
+            .env_remove("MAS_GITHUB_TOKEN")
             .env("ANTHROPIC_API_KEY", "must-not-be-passed-on")
             // No test may need the network.
             .env("GOPROXY", "off")
@@ -323,7 +356,7 @@ file = "contract/price.json"
         let (role, name) = principal.split_once('-').unwrap_or((principal, ""));
         let path = match role {
             "admin" | "flow" => format!("setup/operator/{role}.toml"),
-            "runner" => "setup/runner/runner.toml".into(),
+            "runner" | "bridge" => format!("setup/{role}/{role}.toml"),
             "merge" => format!("setup/merge/{name}/merge.toml"),
             // Where ben may have put his.
             _ if self.path(&format!("{name}/mas")).exists() => format!("{name}/mas/{role}.toml"),
@@ -454,6 +487,17 @@ file = "contract/price.json"
         self.worker_with(person, &programs);
     }
 
+    /// Kills an actor with SIGKILL.
+    pub fn crash(&mut self, principal: &str) {
+        let at = self.actors.iter().position(|a| a.name == principal);
+        self.actors.remove(at.unwrap()).crash();
+    }
+
+    /// Kills the hub with SIGKILL. The others go on.
+    pub fn crash_hub(&mut self) {
+        self.hub.take().unwrap().crash();
+    }
+
     pub fn stop_actors(&mut self) {
         for actor in self.actors.drain(..) {
             actor.stop();
@@ -510,6 +554,19 @@ file = "contract/price.json"
             }
         }
         assert!(secrets >= 15, "{secrets}");
+    }
+}
+
+/// Outside of the range from which systems choose by themselves: a hub that is down must find its
+/// port free when it comes back.
+pub fn free_port() -> u16 {
+    loop {
+        let mut random = [0; 2];
+        getrandom::getrandom(&mut random).unwrap();
+        let port = 15_000 + u16::from_le_bytes(random) % 15_000;
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
     }
 }
 

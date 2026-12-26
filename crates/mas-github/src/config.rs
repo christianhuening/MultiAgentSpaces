@@ -169,6 +169,10 @@ pub enum BridgeError {
     /// The settings cannot work; somebody has to change them.
     #[error("the bridge to GitHub: {0}")]
     Config(String),
+    /// Something about one repository or issue is in the way. The others go on, and so does this
+    /// one once somebody has seen to it.
+    #[error("{0}")]
+    Trouble(String),
     /// GitHub refused or failed a request.
     #[error(transparent)]
     Github(#[from] GithubError),
@@ -185,7 +189,7 @@ impl From<SpaceError> for BridgeError {
 
 impl From<IdentError> for BridgeError {
     fn from(e: IdentError) -> Self {
-        BridgeError::Config(e.to_string())
+        BridgeError::Trouble(e.to_string())
     }
 }
 
@@ -194,6 +198,7 @@ impl BridgeError {
     pub(crate) fn is_general(&self) -> bool {
         match self {
             BridgeError::Config(_) => true,
+            BridgeError::Trouble(_) => false,
             BridgeError::Github(e) => e.is_general(),
             BridgeError::Vocab(VocabError::Space(e)) => matches!(
                 e,
@@ -211,7 +216,7 @@ impl BridgeError {
     pub fn is_temporary(&self) -> bool {
         match self {
             BridgeError::Config(_) => false,
-            BridgeError::Github(_) => true,
+            BridgeError::Trouble(_) | BridgeError::Github(_) => true,
             BridgeError::Vocab(VocabError::Space(e)) => matches!(
                 e,
                 SpaceError::Unavailable { .. }

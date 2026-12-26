@@ -14,6 +14,8 @@ pub enum Identity {
     Flow,
     /// Runs the tests.
     Runner,
+    /// Turns issues on GitHub into tickets. Signs nothing.
+    Bridge,
     /// Merges for this realm.
     Merge(String),
     /// This person as the owner of realms.
@@ -28,6 +30,7 @@ impl fmt::Display for Identity {
             Identity::Admin => f.write_str("admin"),
             Identity::Flow => f.write_str("flow"),
             Identity::Runner => f.write_str("runner"),
+            Identity::Bridge => f.write_str("bridge"),
             Identity::Merge(realm) => write!(f, "merge-{realm}"),
             Identity::Owner(person) => write!(f, "owner-{person}"),
             Identity::Agent(person) => write!(f, "agent-{person}"),
@@ -42,6 +45,7 @@ impl Identity {
             Identity::Admin => roles::ADMIN,
             Identity::Flow => roles::FLOW,
             Identity::Runner => roles::RUNNER,
+            Identity::Bridge => roles::BRIDGE,
             Identity::Merge(_) => roles::MERGE_ACTOR,
             Identity::Owner(_) => roles::OWNER,
             Identity::Agent(_) => roles::AGENT,
@@ -59,7 +63,7 @@ impl Identity {
     /// Role and subject of its key in the trust policy, if it signs.
     pub(super) fn signs_as(&self) -> Option<(Role, String)> {
         match self {
-            Identity::Admin | Identity::Flow => None,
+            Identity::Admin | Identity::Flow | Identity::Bridge => None,
             Identity::Runner => Some((Role::Runner, self.to_string())),
             // The merge actor's word counts only if principal and subject are the same.
             Identity::Merge(_) => Some((Role::MergeActor, self.to_string())),
@@ -82,7 +86,7 @@ impl Identity {
 
     /// Whether a principal's name is one that this type gives out.
     pub(super) fn is_ours(name: &str) -> bool {
-        matches!(name, "admin" | "flow" | "runner")
+        matches!(name, "admin" | "flow" | "runner" | "bridge")
             || ["merge-", "owner-", "agent-"]
                 .iter()
                 .any(|prefix| name.starts_with(prefix))
@@ -94,6 +98,7 @@ impl Identity {
             Identity::Admin => ("operator".into(), "admin"),
             Identity::Flow => ("operator".into(), "flow"),
             Identity::Runner => ("runner".into(), "runner"),
+            Identity::Bridge => ("bridge".into(), "bridge"),
             Identity::Merge(realm) => (PathBuf::from("merge").join(realm), "merge"),
             Identity::Owner(person) => (PathBuf::from("people").join(person), "owner"),
             Identity::Agent(person) => (PathBuf::from("people").join(person), "agent"),

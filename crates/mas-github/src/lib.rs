@@ -9,6 +9,8 @@
 //! 3. says in one comment per ticket where it stands, in further ones why a job needs a person and
 //!    what the answer is, and closes the issues of tickets that are done.
 //!
+//! [`check`] looks without changing anything whether that could work, for people who set it up.
+//!
 //! # What crashes and failures can do
 //!
 //! The bridge keeps nothing between passes that it could not do without, so it can stop at any
@@ -24,26 +26,37 @@
 //! - **A failure withdraws nothing.** A ticket is withdrawn if GitHub has a record that somebody
 //!   closed its issue or took the label off, or says that the issue was deleted or moved. If it
 //!   only looks like that, it has to look so for a number of passes.
+//! - **Trouble stays where it is.** If a repository is archived, has no issues or gives no answers,
+//!   the others go on. Only what concerns all requests ends a pass: a limit, a token that is not
+//!   accepted, or no connection. Only wrong settings end the bridge, and a space that refuses it.
 //!
 //! What cannot be excluded: two bridges at the same moment can both find nothing and both write,
 //! as GitHub has no way to write something only once. The next pass of either deletes the surplus
 //! comment. A surplus issue is closed at once by the bridge that did not get to record its own. It
 //! has no label, so nobody works on it, even if it stays because that bridge crashes right then.
-//! The same can happen to a single bridge if GitHub does not
-//! show something yet that it has taken before. That is why a pass in which something failed is
-//! followed by a pause.
+//! The same can happen to a single bridge if GitHub does not show something yet that it has taken
+//! before. That is why a pass is followed by a pause if the answer to a change was missing.
 //!
 //! # Whom the bridge believes
 //!
 //! A label counts if whoever set it has the permission to triage. What strangers write reaches
-//! agents only if such a person set the label afterwards. On the way back, whatever agents wrote is
-//! made harmless first: it calls nobody, closes nothing and hides nothing.
+//! agents only if such a person set the label afterwards, and without what GitHub does not show, as
+//! that person has not seen it. On the way back, whatever agents wrote is made harmless first: it
+//! calls nobody, closes nothing and hides nothing.
+//!
+//! # Requests
+//!
+//! GitHub allows 5000 in an hour, but does not count those to which it answers that nothing has
+//! changed. So a pass without news costs nothing, and one with news as many as there are changes.
+//! What GitHub refuses, it counts, so that is not asked for again for some minutes.
 //!
 //! # A simulated GitHub
 //!
 //! With the feature `fake`, the module `fake` has one for tests and the demo.
 
+mod account;
 mod bridge;
+mod check;
 mod client;
 mod config;
 #[cfg(feature = "fake")]
@@ -52,8 +65,10 @@ mod intake;
 mod render;
 mod show;
 mod text;
+mod visible;
 mod world;
 
 pub use bridge::{Bridge, Pass};
+pub use check::{check, Check, RepositoryCheck};
 pub use client::GithubError;
 pub use config::{BridgeConfig, BridgeError, Repository, Token};

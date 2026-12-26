@@ -457,25 +457,44 @@ printf '{"type":"result","subtype":"success","is_error":false,"result":"fine"}'"
     );
 }
 
+/// The documents of a ticket can be several times as long as an argument may be.
 #[tokio::test]
 async fn long_prompts_go_through_stdin() {
     let mut brief = Brief::new("x");
     brief.expected_output = "y".repeat(300_000);
     let fake = Fake::seat("cat > prompt.txt; echo \"$*\" > args.txt");
-    let result = fake
-        .harness
-        .run(brief.clone(), &fake.workspace(), CancellationToken::new())
+    for harness in [fake.harness.clone(), fake.harness.clone().prompt_on_stdin()] {
+        run(&harness, brief.clone(), &fake.workspace()).await;
+        let read = |name| std::fs::read_to_string(fake.workspace().join(name)).unwrap();
+        assert_eq!(read("prompt.txt"), brief.render_prompt());
+        assert_eq!(
+            read("args.txt"),
+            "-p --output-format stream-json --verbose --setting-sources user\n"
+        );
+        std::fs::remove_file(fake.workspace().join("prompt.txt")).unwrap();
+    }
+
+    // Nobody knows whether another CLI would read it there.
+    let command = fake.harness.command.clone();
+    let plain = Arc::new(|| Box::new(PlainTextMapper::default()) as _);
+    let other = CliHarness::new("other", command, CliBilling::Seat, plain);
+    let result = other
+        .run(brief, &fake.workspace(), CancellationToken::new())
         .await;
     assert!(matches!(result.err(), Some(HarnessError::Config(_))));
+}
 
-    let harness = fake.harness.clone().prompt_on_stdin();
-    run(&harness, brief.clone(), &fake.workspace()).await;
-    let read = |name| std::fs::read_to_string(fake.workspace().join(name)).unwrap();
-    assert_eq!(read("prompt.txt"), brief.render_prompt());
-    assert_eq!(
-        read("args.txt"),
-        "-p --output-format stream-json --verbose --setting-sources user\n"
+/// Text of a ticket may hold one, and then no program would start.
+#[tokio::test]
+async fn a_zero_byte_in_the_brief_does_not_keep_the_cli_from_starting() {
+    let fake = Fake::seat(NORMAL);
+    let events = fake.run(Brief::new("a\0b")).await;
+    assert!(
+        matches!(events.last(), Some(HarnessEvent::Done { .. })),
+        "{events:?}"
     );
+    let args = std::fs::read_to_string(fake.workspace().join("args.txt")).unwrap();
+    assert!(args.contains("a\u{fffd}b"), "{args:?}");
 }
 
 #[tokio::test]
