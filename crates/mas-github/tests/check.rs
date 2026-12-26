@@ -12,7 +12,9 @@ impl Setup {
     async fn check(&self) -> Check {
         let found = check(&self.github.token(), &self.config()).await.unwrap();
         let requests = self.github.requests();
-        assert!(requests.iter().all(|r| r.method == "GET"), "{requests:?}");
+        // The GraphQL API has no other method, and is only asked for something.
+        let mut others = requests.iter().filter(|r| r.method != "GET");
+        assert!(others.all(|r| r.path == "/graphql"), "{requests:?}");
         found
     }
 
@@ -70,6 +72,7 @@ async fn trouble_with_one_repository_says_nothing_about_the_others() {
         ("scopes", "the right to write issues"),
         ("unreadable", "Simulated failure"),
         ("broken", "status 500"),
+        ("no GraphQL", "by GitHub's GraphQL API"),
     ] {
         let s = Setup::new().await;
         let g = &s.github;
@@ -83,6 +86,15 @@ async fn trouble_with_one_repository_says_nothing_about_the_others() {
             "unreadable" => g.fail("GET", "acme/shop/issues", Fault::Status(403), 1),
             "broken" => g.fail("GET", "/labels/", Fault::Status(500), 1),
             // This is about the token, so it is the same everywhere.
+            "no GraphQL" => {
+                g.allow_graphql(false);
+                g.open_issue(SHOP, "sam", "x", "y");
+                for r in s.check().await.repositories {
+                    let problem = r.problem.unwrap();
+                    assert!(problem.contains(says), "{problem}");
+                }
+                continue;
+            }
             _ => {
                 g.set_scopes("read:user");
                 let found = s.check().await;

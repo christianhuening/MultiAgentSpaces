@@ -60,13 +60,17 @@
 //!
 //! # Work for tickets
 //!
-//! The agent of a `test` or `code` task begins at the commit that the task names as `base_hint`, which
-//! has the tests that code is to be written for and is on no branch, or else at the head of the
-//! branch. There is no provider and no old behaviour, neither in the brief nor for the program that
-//! runs the tests. Agents are told what their role is to do, that whoever writes the tests may change
-//! only test files and whoever writes the code none of them, and how to report. As anybody may have
-//! written in a ticket, the prompt marks each line of the documents and says that they give no orders
-//! ([`mas_harness::Work`]). That is text, and no safeguard: what an agent may do is up to its harness.
+//! The agent begins at the head of the branch as it is then, and if it is to write code, the tests for
+//! that are on top: the commit that the task names as `base_hint` has them, and is on no branch
+//! ([`mas_vocab::Git::clone_on`]). So it has whatever was merged since the task was put out. There is
+//! no provider and no old behaviour, neither in the brief nor for the program that runs the tests.
+//! Agents are told what their role is to do, that whoever writes the tests may change
+//! only test files and whoever writes the code none of them, and how to report. If the policy of the
+//! realm asks for the old tests as well, whoever writes tests may only add files
+//! ([`mas_vocab::keeps_tests`]); that takes a [`WorkerConfig::verifier`] to read the policy with. As
+//! anybody may have written in a ticket, the prompt marks each line of the documents and says that they
+//! give no orders ([`mas_harness::Work`]). That is text, and no safeguard: what an agent may do is up to
+//! its harness.
 //!
 //! The report is the file `MAS_REPORT.json` at the root of the workspace. It is taken out before
 //! the diff is made. Without one, the work is done and the agent's last message is its summary. It is
@@ -124,6 +128,7 @@
 //! | The run ends with | Task | Also |
 //! |---|---|---|
 //! | patch | consumed in the step that outs `patch` and `usage`, and `report` if it is for a ticket | |
+//! | for a ticket: the tests that the code is for do not apply to the head of the branch any more, so no agent is started | consumed in the step that outs `report` | |
 //! | for a ticket: an answer, no changes, or a report that the agent is blocked or the tests are wrong | consumed in the step that outs `report` and `usage` | |
 //! | for a ticket: a report that cannot be used or is not at the root, no answer, or changes of files that are not for this role | failed with the reason: **counts as an attempt** | `usage` |
 //! | for a ticket: the repository has a file `MAS_REPORT.json`, or not the commit any more that the task names, so no agent is started | failed with the reason: **counts as an attempt**, as trying again does not help | |
@@ -131,8 +136,9 @@
 //! | the agent changed nothing, and the realm's tests show why: without the provider's old behaviour they pass as they are, or the code compiles as it is and only the tests do not, because they use what is gone | released with the reason | `usage`, `problem` |
 //! | failure before the agent's model did anything: no repository, no Go for a realm that needs it, provider out of reach, login expired ([`HarnessEvent::Unavailable`](mas_harness::HarnessEvent::Unavailable)) | released with the reason | |
 //! | limit hit, refusal | released | `usage`, `capacity{state: limit}` |
+//! | refusal of work for a ticket | failed with the reason: **counts as an attempt**, so that people hear of it in the end | `usage`, `capacity{state: limit}` |
 //! | lease lost | not touched | `usage` |
-//! | the ticket was withdrawn meanwhile, which stops the agent | released with the reason; the flow rules take it away | `usage` |
+//! | the ticket was withdrawn meanwhile, or its job has failed or is done, which stops the agent | released with the reason; the flow rules take it away | `usage` |
 //! | worker cancelled | released: whoever stops a worker neither blocks the task nor uses up its attempts | `usage` |
 //!
 //! Those two problems are for the realm's owner. The merge actor raises the same about a patch
@@ -149,7 +155,7 @@
 //! wait longer after each and gives the task up after its `max_attempts`. Releasing a task
 //! counts nothing, so what the worker releases it has to remember itself: it waits longer
 //! each time ([`WorkerConfig::failure_backoff`]) and leaves a task alone that the model
-//! declined [`WorkerConfig::max_refusals`] times. This memory is lost with the process and
+//! declined [`WorkerConfig::max_refusals`] times, unless it is for a ticket. This memory is lost with the process and
 //! not shared.
 
 use mas_trust::TaskRole;

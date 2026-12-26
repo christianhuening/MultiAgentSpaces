@@ -38,6 +38,13 @@
 //! consumes the patch and writes `tests` ([`Outcome::TestsAccepted`]). The merge of the code
 //! brings both to the branch, as two commits.
 //!
+//! Only a patch counts whose step consumed the task for it, and only as long as the flow rules want
+//! code for that job from this realm ([`reason::NOT_ASKED_FOR`]). Tests that are accepted are held
+//! against policy and keys again until the code is merged. If the policy asks for `regression`,
+//! patches with tests may only add files ([`mas_vocab::keeps_tests`]). Whatever test passes with the
+//! code in that run has to pass next to those of the job as well. All that is the fault of the tests:
+//! the code is turned down with [`reason::TESTS_DO_NOT_APPLY`].
+//!
 //! What a rejection leads to is up to the flow rules if nobody else puts work out
 //! ([`Next::Nothing`]): after [`reason::TESTS_DO_NOT_APPLY`] a job begins again with tests, and
 //! after [`reason::NOT_IN_POLICY`] it has failed. So it has when the rounds are used up

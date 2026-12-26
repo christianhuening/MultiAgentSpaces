@@ -207,7 +207,8 @@ async fn a_submodule_is_an_empty_directory() {
             none.await.unwrap(),
             WorkspaceDiff {
                 diff: vec![],
-                touched: vec![]
+                touched: vec![],
+                existing: vec![]
             }
         );
     }

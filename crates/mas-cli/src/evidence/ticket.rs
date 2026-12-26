@@ -171,6 +171,13 @@ pub(super) fn check_tests(
     let tests = trusted.or_else(|| tests_in_force(&ever, before(), realm, ticket, job));
     let tests = tests.ok_or("the bundle does not have the tests that its code was written for")?;
     let runs = accepted_by(bundle, contents, tests, trusted.is_some());
+    let hindered = hindered(named);
+    if !hindered.is_empty() {
+        return Err(format!(
+            "tests that were there before pass with its code, but not next to its own tests: {}",
+            hindered.join(", ")
+        ));
+    }
     Ok(JobTests {
         author: tests.author.clone(),
         base: tests.base.to_string(),
@@ -239,6 +246,21 @@ fn context(
         fixture: None,
         consumers: Vec::new(),
     }
+}
+
+/// Tests from before that pass by themselves and not together with the new ones, which may have
+/// switched them off. The merge actor merges nothing like that. The runs differ in nothing else.
+fn hindered(named: &Named) -> Vec<String> {
+    let passed = |phase: Phase| -> BTreeSet<&String> {
+        let runs = named.statements.iter();
+        let runs = runs.filter_map(|s| s.get::<TestExecution>());
+        let runs = runs.filter(|r| r.phase == phase);
+        runs.flat_map(|r| &r.passed_tests).collect()
+    };
+    let (before, now) = (passed(Phase::Regression), passed(Phase::Green));
+    let gone = before.difference(&now);
+    let gone = gone.filter(|t| !t.starts_with(TestExecution::PSEUDO));
+    gone.take(MAX_NAMED).map(|t| t.to_string()).collect()
 }
 
 /// What failed in the control runs. The policy is satisfied, so it passed in the green ones.

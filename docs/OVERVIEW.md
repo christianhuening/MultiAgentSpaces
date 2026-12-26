@@ -56,6 +56,9 @@ MAS keeps one comment in the ticket up to date:
 >
 > - Timeout is ignored for idle connections: acme/platform-service-gateway#58
 
+If nobody works on a job, it says so: `waits for a free agent`. If a person is needed, a comment of its own says why and
+what to do.
+
 ## The parts
 
 ```mermaid
@@ -137,6 +140,9 @@ sequenceDiagram
 | Green | with the patch | the new ones | **pass**, twice |
 | Regression | with the patch | those that were there before | **pass**, so nothing else broke |
 
+New tests go into new files. Those that are there stay as they are and have to pass next to the new ones as well; if one is no
+longer right, a person changes it. An owner can allow agents to change tests by leaving the regression run out of the policy.
+
 If the main branch has moved on in the meantime, the merge actor puts the patch on top of it and has it tested again.
 
 ```mermaid
@@ -179,8 +185,8 @@ What the evidence does not say:
 | A job is stuck, for example after three rounds that failed | A comment says why. Answer in a comment, take the label off and set it again: the ticket starts anew with the answer. Or `mas problem retry` for one more round of the same job. |
 | It is no longer wanted | Close the issue or take the label off. What was merged stays. |
 
-The label counts only if somebody has set it who may triage issues in that repository. If somebody else changes the
-issue or comments on it before MAS has seen the label, it has to be set again.
+The label counts only if somebody has set it who may triage issues in that repository. If somebody else has
+changed the title or the text since, or less than a minute before, MAS says so on the issue, and the label has to be set again.
 
 ## How to use it
 
@@ -208,10 +214,10 @@ Each command acts as the one whose profile it gets, by `--profile` or the variab
 **From then on** people work in GitHub. The same can be seen and done from the command line:
 
 ```sh
-mas status                      # tickets and their jobs, and who is at work
+mas status                      # tickets and their jobs, and what each waits for
 mas problem list                # what needs a person, and what to do
 mas ticket new --realm gateway --title "Support IPv6" --body text.md    # without GitHub
-mas evidence export ID -o proof.json
+mas evidence export acme/shop#12 -o proof.json
 mas evidence verify proof.json --root root.pub.json
 ```
 

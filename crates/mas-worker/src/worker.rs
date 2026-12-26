@@ -12,8 +12,8 @@ use mas_vocab::kinds::{
     Task, TrustPolicy,
 };
 use mas_vocab::{
-    adopt, holds_back, in_charge, roles, scan_kind, scan_pages, written_by_merge_actor,
-    written_by_owner, BlobStore, Kind, TemplateOf, Typed, VocabError,
+    adopt, holds_back, scan_kind, scan_pages, task_counts, written_by_owner, BlobStore, Kind,
+    TemplateOf, Typed, VocabError,
 };
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -139,8 +139,8 @@ pub enum Outcome {
         /// The task.
         task: String,
     },
-    /// The ticket was withdrawn during the run, which was ended. The task was released, and the
-    /// flow rules take it away.
+    /// The ticket was withdrawn during the run, or its job has ended otherwise, so the run was ended
+    /// as well. The task was released, and the flow rules take it away.
     Withdrawn {
         /// The task.
         task: String,
@@ -181,7 +181,7 @@ impl fmt::Display for Outcome {
                 write!(f, "lost the lease on {task}; the work is discarded")
             }
             Outcome::Withdrawn { task } => {
-                write!(f, "stopped work on {task}, as the ticket was withdrawn")
+                write!(f, "stopped work on {task}, as nobody wants it any more")
             }
         }
     }
@@ -433,12 +433,14 @@ impl Worker {
 
     async fn work_on(&self, claim: Claim, cancel: &CancellationToken) -> Outcome {
         let id = claim.task.id();
+        let is_for_ticket = claim.task.role.is_for_ticket();
         let (outcome, ran) = Job::new(self, claim, cancel).run().await;
         let mut state = self.state();
         let before = state.returned.get(&id).copied();
         let after = |refused| Returned::after(before, refused, self.config.failure_backoff);
         match &outcome {
-            Outcome::Refused { .. } => {
+            // For a ticket, the space has counted it.
+            Outcome::Refused { .. } if !is_for_ticket => {
                 state.returned.insert(id, after(true));
             }
             Outcome::Failed { .. } if !ran => {
@@ -516,7 +518,7 @@ impl Worker {
             }
             for task in snapshot.items {
                 seen.insert(task.id());
-                let genuine = verifier.as_ref().map_or(true, |v| counts(v, &task));
+                let genuine = verifier.as_ref().map_or(true, |v| task_counts(v, &task));
                 if !genuine {
                     tracing::debug!(id = task.id(), "ignoring a task written by a stranger");
                 } else if task.envelope.lease.is_none() && !self.is_left_alone(task.id()) {
@@ -885,16 +887,6 @@ impl Returned {
 /// move the branch as well, but there is always some of it, and a contract would never get its turn.
 fn takes_turns(task: &Task) -> bool {
     !task.role.is_for_ticket()
-}
-
-/// Whether anybody will look at what comes of a task. A report on one for a ticket counts only if
-/// the flow rules or the merge actor have put that task out, an owner's word is not enough.
-fn counts(verifier: &Verifier, task: &Typed<Task>) -> bool {
-    let (envelope, realm) = (&task.envelope, &task.realm);
-    if task.role.is_for_ticket() {
-        return envelope.role == roles::FLOW || written_by_merge_actor(verifier, envelope, realm);
-    }
-    in_charge(verifier, envelope, realm)
 }
 
 /// Saves the person from working for nothing. The merge actor is what enforces delegations.

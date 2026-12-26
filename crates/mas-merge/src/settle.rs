@@ -3,7 +3,8 @@
 use std::time::Duration;
 
 use mas_core::{
-    Claimed, Commit, Constraint, EventKind, MetaKey, OutOpts, Space, Step, Stored, Template,
+    Claimed, Commit, Constraint, Envelope, EventKind, MetaKey, OutOpts, Space, Step, Stored,
+    Template,
 };
 use mas_trust::{
     evaluate_with, sign_statement, verdict_statement, Audience, Evaluation, Lineage, Statement,
@@ -13,7 +14,7 @@ use mas_vocab::kinds::{
     self, ContextDoc, IssueState, Obligation, ObligationState, Task, TicketState,
 };
 use mas_vocab::{
-    in_charge, written_by_merge_actor, BlobStore, CommitId, GitError, Kind, StepExt, TemplateOf,
+    task_counts, written_by_merge_actor, BlobStore, CommitId, GitError, Kind, StepExt, TemplateOf,
     Typed, VocabError, EXHAUSTED, FIRST_ROUND,
 };
 
@@ -23,6 +24,7 @@ use crate::config::{reason, Checkpoint, Halt, Next, Outcome, Refusal};
 use crate::evidence::Gathered;
 use crate::plan::{provable, Plan};
 use crate::rules::{newer_than, Rules};
+use crate::ticket::wants_code;
 use crate::waiting::lets_pass;
 use crate::{MergeActor, MergeError};
 
@@ -591,7 +593,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             context.extend(self.rejected_diff(diff).await);
         }
         let task = match patch {
-            Some(patch) => self.consumed_task(rules, patch).await?,
+            Some(patch) => self.consumed_task(rules, &patch.envelope).await?,
             None => None,
         };
         let mut detail = cut(why.detail, MAX_DETAIL);
@@ -744,7 +746,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             return Some(head);
         }
         let tests = self.tests_on(rules, &task.contract, &task.target, &head);
-        tests.await.ok().map(|tests| tests.commit)
+        tests.await.ok().map(|tests| tests.candidate.commit)
     }
 
     /// Whether a rejection uses up no round. That is so if the branch has moved on, if the
@@ -831,6 +833,10 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
                 Some(ticket) => step = step.read(ticket.this()),
                 None => {}
             }
+            match self.job(&task.contract, &task.target).await? {
+                Some(job) if wants_code(&job, &task.realm) => step = step.read(job.this()),
+                _ => return Ok((step, Next::Nothing)),
+            }
         }
         let obligation = match task.role {
             TaskRole::Adapt => self.obligation(&rules.verifier, &task.contract).await?,
@@ -906,16 +912,17 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
     ///
     /// Nor does a task count that somebody wrote whose business it is not: its brief would go
     /// out again under this actor's name.
-    async fn consumed_task(
+    pub(crate) async fn consumed_task(
         &self,
         rules: &Rules,
-        patch: &Stored,
+        patch: &Envelope,
     ) -> Result<Option<Task>, MergeError> {
-        let rev = patch.envelope.rev;
+        let rev = patch.rev;
         let realm = &self.config.realm;
         let tasks = Task::template_in(&self.config.space).realm(realm);
-        let mut tasks = self.happened(&tasks, rev, EventKind::Taken).await?;
-        tasks.retain(|t| in_charge(&rules.verifier, &t.envelope, realm));
+        let tasks = self.happened(&tasks, rev, EventKind::Taken).await?;
+        let tasks = tasks.into_iter().filter_map(|t| Typed::try_from(t).ok());
+        let tasks: Vec<_> = tasks.filter(|t| task_counts(&rules.verifier, t)).collect();
         if tasks.is_empty() {
             return Ok(None);
         }
@@ -928,12 +935,9 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             let naming = patches
                 .iter()
                 .find(|p| p.tuple.get_str("task") == Some(&key));
-            naming.or(patches.first()).map(Stored::id) == Some(patch.id())
+            naming.or(patches.first()).map(Stored::id) == Some(patch.id)
         };
-        Ok(tasks
-            .iter()
-            .filter_map(|t| Task::from_tuple(&t.tuple).ok())
-            .find(answers))
+        Ok(tasks.into_iter().map(|t| t.item).find(answers))
     }
 
     /// What happened to matching tuples in one revision.

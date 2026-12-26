@@ -551,6 +551,29 @@ fn a_demo_whose_agent_cannot_work_ends_soon() {
     no_processes(&dir);
 }
 
+/// Not after a page about what is about to happen.
+#[test]
+fn a_demo_that_cannot_begin_says_only_why() {
+    let temp = tempfile::tempdir().unwrap();
+    let (full, free) = (temp.path().join("full"), temp.path().join("free"));
+    std::fs::create_dir_all(full.join("agents")).unwrap();
+    for (story, name) in [("tickets", "demo/tickets"), ("contract", "demo/fixtures")] {
+        // It is there, but it is not what the story needs.
+        let wrong = [Path::new("--fixtures"), &full, Path::new("--dir"), &free];
+        let taken = [Path::new("--dir"), &full];
+        let hint = format!("name the directory {name} of a checkout");
+        for (args, says) in [(&wrong[..], &*hint), (&taken, "full is not empty")] {
+            let output = mas().arg("demo").arg(story).args(args).output().unwrap();
+            assert_eq!(output.status.code(), Some(1));
+            let told = String::from_utf8_lossy(&output.stderr);
+            assert!(told.contains(says), "{story}: {told}");
+            let begun = String::from_utf8_lossy(&output.stdout);
+            assert_eq!(begun, "", "{story}");
+            assert!(!free.exists());
+        }
+    }
+}
+
 #[test]
 fn a_demo_says_which_program_is_missing() {
     let temp = tempfile::tempdir().unwrap();

@@ -13,12 +13,13 @@ use mas_vocab::kinds::{
 };
 use mas_vocab::{
     BlobStore, Framework, Kind, KitSelector, NothingToAdapt, TestsUseWhatIsGone, Typed, NONE,
+    TESTS_FAIL_WITHOUT_PATCH,
 };
 
 use crate::config::{reason, Halt, Refusal};
 use crate::evidence::{
     is_test, problem_prefix, verified, Answer, Gathered, BY_RUNNER, COMPILES, DISAGREE,
-    NOT_VOUCHED, UNUSABLE,
+    FAILED_IMPORT, NOT_VOUCHED,
 };
 use crate::plan::Plan;
 use crate::reasons::{last_lines, reasons};
@@ -87,6 +88,45 @@ fn failing_in_both(green: &Answer, regression: &Answer) -> BTreeSet<String> {
     let failed = failed.iter().filter(|_| regression.compiled());
     let in_both = failed.filter(|test| is_test(test) && regression.failed(test));
     in_both.cloned().collect()
+}
+
+/// Turns code for a ticket down if the tests of the job keep others from passing, or from being run
+/// at all. The two runs differ in nothing but these tests, so the code is not to blame. And after
+/// the merge nobody would notice any more that the others are gone.
+pub(crate) fn others_hindered(found: &Gathered<'_>) -> Option<Halt> {
+    let with_code = |phase| found.own(|r| r.phase == phase && r.subject != r.base);
+    let (_, regression) = with_code(Phase::Regression)?;
+    let (_, green) = with_code(Phase::Green).filter(|(_, green)| green.compiled())?;
+    let run = green.run().filter(|run| !run.was_cut_short())?;
+    let before = &regression.run()?.passed_tests;
+    let was_there = |test: &String| match test.strip_prefix(FAILED_IMPORT) {
+        Some(module) => before.iter().any(|t| is_in(module, t)),
+        None => before.contains(test),
+    };
+    // As long as the code fails tests of the job, it can be what keeps the others from passing.
+    let mut failed = run.failed_tests.iter();
+    if !failed.all(|t| t.starts_with(BY_RUNNER) || was_there(t)) {
+        return None;
+    }
+    let hindered = before.iter().filter(|t| is_test(t) && !green.passed(t));
+    let hindered: Vec<_> = hindered.collect();
+    (!hindered.is_empty()).then(|| {
+        Halt::reject(
+            reason::TESTS_DO_NOT_APPLY,
+            format!(
+                "These tests were there before and pass with the code, but not together with the \
+                 tests of the job, which make them fail or keep them from being run: {}. That is \
+                 not the fault of the code.\n",
+                listed(hindered)
+            ),
+        )
+    })
+}
+
+/// Whether a test in Python is in this module.
+fn is_in(module: &str, test: &str) -> bool {
+    let rest = test.strip_prefix(module);
+    rest.is_some_and(|rest| rest.starts_with('.'))
 }
 
 impl<S: Space, B: BlobStore> MergeActor<S, B> {
@@ -180,7 +220,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             "{:?} run of realm {} at {}",
             request.phase, request.realm, request.subject
         );
-        detail.push_str(&format!("log of the {run}: blob {}", answer.log));
+        detail.push_str(&format!("log of the {run}: {}", printed_by(&answer.log)));
         let failed = answer.run().map(failed_in).unwrap_or_default();
         if !failed.is_empty() {
             detail.push_str(&format!("; failed: {failed}"));
@@ -498,9 +538,9 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         };
         refusal.until_closed = Some(format!(
             "{}\n\n{owner} finds out which of them it is.{provider} The patch was turned down for \
-             that, which has used up no round, and the task waits. Log: blob {}.",
+             that, which has used up no round, and the task waits. Log: {}.",
             nothing.text(),
-            answer.log
+            printed_by(&answer.log)
         ));
         Ok(Halt::Reject(refusal))
     }
@@ -610,7 +650,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             text.push_str(repairs);
         }
         text.push_str(" Once that is seen to, close this problem: the tests are then run again.");
-        let key = answer_key(request, UNUSABLE, answer);
+        let key = answer_key(request, TESTS_FAIL_WITHOUT_PATCH, answer);
         let more = repairs.map(|_| REPAIRS);
         self.unusable(rules, answer, key, &what, text, more).await
     }
@@ -705,7 +745,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             request.subject
         );
         let what = format!("the tests of realm {realm} {result} without the patch too");
-        let key = answer_key(request, UNUSABLE, answer);
+        let key = answer_key(request, TESTS_FAIL_WITHOUT_PATCH, answer);
         self.unusable(rules, answer, key, &what, text, None).await
     }
 
@@ -726,7 +766,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             // Then it is something else, and what is said last is the likeliest to tell.
             lines = last_lines(&log);
         }
-        let mut text = format!("{text} Log: blob {}.", answer.log);
+        let mut text = format!("{text} Log: {}.", printed_by(&answer.log));
         if !lines.is_empty() {
             text.push_str(" From it:\n");
         }
@@ -777,7 +817,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         let who = |a: &Answer| {
             let run = a.run();
             let name = run.map_or(NONE, |run| run.runner.identity.as_str());
-            format!("runner {name:?} (log: blob {})", a.log)
+            format!("runner {name:?} (log: {})", printed_by(&a.log))
         };
         let differ = match (first.is_empty(), second.is_empty()) {
             (true, true) => "Which tests differ is not known; the logs may tell.".to_owned(),
@@ -887,7 +927,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
                      its merge has been revoked, and what the tests show does not satisfy the \
                      policy, {:?} work on {contract}. Until it does, the merge is not on record, \
                      and {waits}. Look first at the {:?} run of \
-                     realm {:?} at {}, log: blob {}. If the reason is gone, close this problem: \
+                     realm {:?} at {}, log: {}. If the reason is gone, close this problem: \
                      the tests are then run again. Otherwise the owner of realm {own:?} can \
                      publish a policy that the merge satisfies, or take the commit out of the \
                      branch; then the work is put out again.\n\n{why}",
@@ -896,7 +936,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
                     request.phase,
                     request.realm,
                     request.subject,
-                    answer.log
+                    printed_by(&answer.log)
                 ),
                 LOG_TAIL,
             ),
@@ -948,6 +988,11 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             done => Ok(done.map(drop)?),
         }
     }
+}
+
+/// The command that prints a log. Its digest alone tells nobody what to do with it.
+fn printed_by(log: &Digest) -> String {
+    format!("mas blob get {log}")
 }
 
 /// Part of the sentence that a patch repairs a realm which was broken before it.

@@ -102,12 +102,29 @@ fn files_of(job: &str) -> [(String, String); 2] {
     ]
 }
 
-/// Puts out a task as the flow rules do.
-async fn put_task(b: &Bench, job: &str, role: TaskRole, base_hint: Option<CommitId>) {
-    let task = Task {
+fn job(number: &str, state: JobState) -> Job {
+    Job {
+        ticket: TICKET.into(),
+        job: number.into(),
+        realm: "b".into(),
+        state,
+        wants: Wants::Code,
+        role: TaskRole::Test,
+        depth: 0,
+        title: "Discounts".into(),
+        description: String::new(),
+        found_by: None,
+        needs: vec![],
+        result: None,
+        why: None,
+    }
+}
+
+fn task(number: &str, role: TaskRole, base_hint: Option<CommitId>) -> Task {
+    Task {
         realm: "b".into(),
         contract: TICKET.into(),
-        target: job.into(),
+        target: number.into(),
         role,
         round: 1,
         open_to: OpenTo::Owner,
@@ -118,8 +135,16 @@ async fn put_task(b: &Bench, job: &str, role: TaskRole, base_hint: Option<Commit
         },
         base_hint,
         fixture: None,
-    };
-    out_kind(&b.handle(names::FLOW), DEV, &task).await.unwrap();
+    }
+}
+
+/// Puts out a task as the flow rules do, and its job unless that is there.
+async fn put_task(b: &Bench, number: &str, role: TaskRole, base_hint: Option<CommitId>) {
+    let flow = b.handle(names::FLOW);
+    let open = job(number, JobState::Open);
+    out_kind(&flow, DEV, &open).await.unwrap();
+    let task = task(number, role, base_hint);
+    out_kind(&flow, DEV, &task).await.unwrap();
 }
 
 /// Bob's agent takes the task for a job, and offers a patch that writes this file at the commit
@@ -927,11 +952,13 @@ async fn nothing_is_merged_for_a_ticket_that_is_over() {
     }
 }
 
-/// Withdraws the ticket right before the first step that writes a tuple of a kind.
+/// Withdraws the ticket, or gives up its job, right before the first step that writes a tuple of a
+/// kind.
 struct TooLate {
     inner: Handle,
     flow: Handle,
     kind: &'static str,
+    is_job: bool,
     done: AtomicBool,
 }
 
@@ -970,7 +997,10 @@ impl Space for TooLate {
     async fn step(&self, step: &Step, timeout: Duration) -> Result<Option<Commit>> {
         let writes = |op: &Op| matches!(op, Op::Out { tuple, .. } if tuple.kind == self.kind);
         if step.ops.iter().any(writes) && !self.done.swap(true, Ordering::SeqCst) {
-            replace_ticket(&self.flow, TicketState::Withdrawn).await;
+            match self.is_job {
+                true => set_job(&self.flow, &job("1", JobState::Failed)).await,
+                false => replace_ticket(&self.flow, TicketState::Withdrawn).await,
+            }
         }
         self.inner.step(step, timeout).await
     }
@@ -979,11 +1009,14 @@ impl Space for TooLate {
 /// At the last moment, too: neither is anything put into force or merged, nor does another
 /// round come of a rejection.
 #[tokio::test]
-async fn a_ticket_withdrawn_right_before_the_step_counts() {
-    for (role, kind) in [
-        (TaskRole::Test, Verdict::KIND),
-        (TaskRole::Code, Verdict::KIND),
-        (TaskRole::Test, Rejection::KIND),
+async fn what_ends_the_work_right_before_the_step_counts() {
+    for (role, kind, is_job) in [
+        (TaskRole::Test, Verdict::KIND, false),
+        (TaskRole::Code, Verdict::KIND, false),
+        (TaskRole::Test, Rejection::KIND, false),
+        (TaskRole::Test, Verdict::KIND, true),
+        (TaskRole::Code, Verdict::KIND, true),
+        (TaskRole::Test, Rejection::KIND, true),
     ] {
         let b = bench().await;
         match role {
@@ -996,6 +1029,7 @@ async fn a_ticket_withdrawn_right_before_the_step_counts() {
             inner: b.handle(&name),
             flow: b.handle(names::FLOW),
             kind,
+            is_job,
             done: AtomicBool::new(false),
         };
         let key = b.world.key(&name).unwrap().clone();
@@ -1009,6 +1043,7 @@ async fn a_ticket_withdrawn_right_before_the_step_counts() {
         let outcome = report.unwrap().unwrap().outcome;
         let reason = match kind == Rejection::KIND {
             true => reason::TESTS_PASS_ALREADY,
+            false if is_job => reason::NOT_ASKED_FOR,
             false => reason::TICKET_WITHDRAWN,
         };
         over(outcome, reason);
@@ -1169,22 +1204,6 @@ async fn strangers_cost_a_job_no_round() {
 async fn a_ticket_of_another_realm_ends_no_work() {
     let b = bench().await;
     let flow = b.handle(names::FLOW);
-    let job = Job {
-        ticket: TICKET.into(),
-        job: "1".into(),
-        realm: "b".into(),
-        state: JobState::Open,
-        wants: Wants::Code,
-        role: TaskRole::Test,
-        depth: 0,
-        title: "Discounts".into(),
-        description: String::new(),
-        found_by: None,
-        needs: vec![],
-        result: None,
-        why: None,
-    };
-    out_kind(&flow, DEV, &job).await.unwrap();
     offer_tests(&b, "1").await;
     let old = flow.rd(&Ticket::template(), NOW).await.unwrap().unwrap();
     let old = Typed::<Ticket>::try_from(old).unwrap();
@@ -1204,6 +1223,24 @@ async fn a_ticket_of_another_realm_ends_no_work() {
         matches!(outcome, Outcome::TestsAccepted { .. }),
         "{outcome:?}"
     );
+}
+
+/// The flow rules find none to put back if whoever wrote it is not trusted any more, and drop its
+/// jobs. Nobody asks for the patch again.
+#[tokio::test]
+async fn a_patch_for_a_ticket_that_nobody_vouches_for_waits_no_more() {
+    let b = bench().await;
+    offer_tests(&b, "1").await;
+    let flow = b.handle(names::FLOW);
+    let gone = Step::new().take(Ticket::template().into());
+    flow.step(&gone, NOW).await.unwrap().unwrap();
+    let _runner = b.runner(truth);
+    let why = deferred(one(&b.actor("b")).await);
+    assert!(why.contains("there is no ticket"), "{why}");
+    set_job(&flow, &job("1", JobState::Dropped)).await;
+    let why = over(one(&b.actor("b")).await, reason::TICKET_WITHDRAWN);
+    assert!(why.contains("does not count any more"), "{why}");
+    assert!(b.all::<Patch>().await.is_empty());
 }
 
 /// It takes the owner to change that, so no round follows and nobody waits.
@@ -1244,6 +1281,8 @@ async fn a_policy_that_nobody_can_satisfy_turns_nothing_down() {
         })
         .await;
         offer_tests(&b, "1").await;
+        // The flow rules do this meanwhile, to tell people.
+        set_job(&b.handle(names::FLOW), &job("1", JobState::Failed)).await;
         let _runner = b.runner(truth);
         let why = deferred(one(&b.actor("b")).await);
         assert!(why.contains(says), "{why}");
@@ -1301,42 +1340,287 @@ async fn requests_for_a_ticket_stay_as_long_as_its_patch() {
     assert!(b.all::<VerifyRequest>().await.is_empty());
 }
 
-/// An agent may write into a patch what it likes.
+/// Whatever the policy accepts from its author. Otherwise anything could be merged in the name of a
+/// ticket, or the tests be exchanged for code that somebody else writes.
 #[tokio::test]
-async fn a_patch_for_no_job_is_no_trouble() {
-    let b = bench().await;
-    let actor = b.actor("b");
-    let task = |role, contract: &str, target: &str| Task {
-        realm: "b".into(),
-        contract: contract.into(),
-        target: target.into(),
-        role,
-        round: 1,
-        open_to: OpenTo::Owner,
-        obligation: None,
-        brief: TaskBrief::default(),
-        base_hint: None,
-        fixture: None,
-    };
-    for (role, job) in [
-        (TaskRole::Test, "0"),
-        (TaskRole::Code, "one"),
-        (TaskRole::Answer, "1"),
+async fn a_patch_that_no_task_asked_for_is_turned_down() {
+    let (code, tests) = (("stock_report/x.py", "# x\n"), ("tests/test_x.py", "# x\n"));
+    for (role, file, number) in [
+        (TaskRole::Code, code, "1"),
+        (TaskRole::Test, tests, "1"),
+        (TaskRole::Test, tests, "0"),
+        (TaskRole::Code, code, "one"),
+        (TaskRole::Answer, code, "1"),
     ] {
-        let text = format!("# {role:?} {job}\n");
-        let patch = patch_by(&b, "bob", &task(role, TICKET, job), ("tests/x.py", &text)).await;
+        let b = bench().await;
+        let commit = tested(&b, "1").await;
+        put_task(&b, "1", TaskRole::Code, Some(commit.clone())).await;
+        let patch = patch_by(&b, "bob", &task(number, role, None), file).await;
         b.send("bob", &patch, None).await;
-        over(one(&actor).await, reason::NOT_IN_POLICY);
+        let _runner = b.runner(truth);
+        let why = over(one(&b.actor("b")).await, reason::NOT_ASKED_FOR);
+        assert!(why.contains("did not hold the task"), "{why}");
+        // Nobody else notices anything.
+        assert_eq!(b.all::<Rejection>().await[0].task, mas_vocab::NONE);
+        assert!(b.problems().await.is_empty());
+        let (tasks, tests) = (b.tasks("b").await, b.all::<Tests>().await);
+        assert_eq!((tasks.len(), tasks[0].round), (1, 1));
+        assert_eq!((tests.len(), &tests[0].commit), (1, &commit));
+        assert_eq!(b.moves("b"), 0);
     }
-    // A ticket that somebody has put up who has no say in the realm it is about.
-    let theirs = Ticket {
-        ticket: "theirs".into(),
-        ..ticket(TicketState::Open)
+}
+
+/// Neither is one good for that which was put out for something else, or by somebody else.
+#[tokio::test]
+async fn another_task_does_not_ask_for_a_patch() {
+    // The task is for job 2, and what is offered is for job 1.
+    for role in [TaskRole::Code, TaskRole::Test] {
+        let b = bench().await;
+        tested(&b, "1").await;
+        put_task(&b, "2", TaskRole::Test, None).await;
+        let agent = b.handle(&names::agent("bob"));
+        let (any, lease) = (Task::template().target("2"), Duration::from_secs(60));
+        let claimed = agent.claim(&any, lease, NOW).await.unwrap().unwrap();
+        let file = ("tests/test_x.py", "# x\n");
+        let patch = patch_by(&b, "bob", &task("1", role, None), file).await;
+        b.send("bob", &patch, Some(&claimed)).await;
+        let (_, round) = reopened(one(&b.actor("b")).await, reason::NOT_ASKED_FOR);
+        assert_eq!(round, 1);
+        let tasks = b.tasks("b").await;
+        assert_eq!((tasks.len(), &*tasks[0].target), (1, "2"));
+        assert_eq!(b.all::<Tests>().await.len(), 1);
+    }
+
+    // An owner has put it out, as the hub lets every owner do.
+    let b = bench().await;
+    let flow = b.handle(names::FLOW);
+    out_kind(&flow, DEV, &job("1", JobState::Open))
+        .await
+        .unwrap();
+    let owner = b.handle(&names::owner("bob"));
+    let of_owner = task("1", TaskRole::Test, None);
+    out_kind(&owner, DEV, &of_owner).await.unwrap();
+    offer_file(&b, "1", ("tests/test_job1.py", "# x\n")).await;
+    over(one(&b.actor("b")).await, reason::NOT_ASKED_FOR);
+    assert!(b.tasks("b").await.is_empty());
+}
+
+/// Rewrites the job as the flow rules would.
+async fn set_job(flow: &Handle, new: &Job) {
+    let same = Job::template().job(&*new.job);
+    let old = flow.rd(&same.into(), NOW).await.unwrap().unwrap();
+    let old = Typed::<Job>::try_from(old).unwrap();
+    let step = Step::new().replace(&old, new).unwrap();
+    assert!(flow.step(&step, NOW).await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn nothing_is_merged_for_a_job_that_wants_no_code() {
+    let open = || job("2", JobState::Open);
+    let elsewhere = Job {
+        realm: "c".into(),
+        ..open()
     };
-    let carol = b.handle(&names::owner("carol"));
-    out_kind(&carol, DEV, &theirs).await.unwrap();
-    let test = task(TaskRole::Test, "theirs", "1");
-    let patch = patch_by(&b, "bob", &test, ("tests/x.py", "# x\n")).await;
-    b.send("bob", &patch, None).await;
-    assert!(deferred(one(&actor).await).contains("no ticket theirs that counts"));
+    let answer = Job {
+        wants: Wants::Answer,
+        role: TaskRole::Answer,
+        ..open()
+    };
+    let over_by_now = [JobState::Done, JobState::Failed, JobState::Dropped];
+    let over_by_now = over_by_now.map(|state| job("2", state));
+    for new in over_by_now.into_iter().chain([elsewhere, answer]) {
+        let b = bench().await;
+        let flow = b.handle(names::FLOW);
+        let first = job("1", JobState::Open);
+        out_kind(&flow, DEV, &first).await.unwrap();
+        offer_code(&b, "2").await;
+        set_job(&flow, &new).await;
+        let _runner = b.runner(truth);
+        let why = over(one(&b.actor("b")).await, reason::NOT_ASKED_FOR);
+        assert!(why.contains(&format!("job 2 of {TICKET}")), "{why}");
+        assert!(b.tasks("b").await.is_empty() && b.problems().await.is_empty());
+        assert_eq!(b.moves("b"), 0);
+    }
+
+    // A job that waits is none that is over.
+    let b = bench().await;
+    offer_code(&b, "1").await;
+    set_job(&b.handle(names::FLOW), &job("1", JobState::Waiting)).await;
+    let _runner = b.runner(truth);
+    b.expect_merge("b").await;
+
+    // While the evidence is waited for.
+    let b = bench().await;
+    offer_code(&b, "1").await;
+    let actor = b.actor("b");
+    let (outcome, _runner) = tokio::join!(one(&actor), async {
+        b.requested().await;
+        set_job(&b.handle(names::FLOW), &job("1", JobState::Failed)).await;
+        b.runner(truth)
+    });
+    over(outcome, reason::NOT_ASKED_FOR);
+    assert_eq!(b.moves("b"), 0);
+}
+
+/// Alice may offer patches for the realm, and the tests in force for job 1 are hers.
+async fn tests_by_alice() -> (Bench, CommitId) {
+    let b = bench().await;
+    b.repolicy("b", |p| {
+        with_tickets(p);
+        p.version = 3;
+        p.patch_from.push("alice".into());
+    })
+    .await;
+    put_task(&b, "1", TaskRole::Test, None).await;
+    let agent = b.handle(&names::agent("alice"));
+    let (any, lease) = (Task::template(), Duration::from_secs(60));
+    let claimed = agent.claim(&any, lease, NOW).await.unwrap().unwrap();
+    let task = Task::from_tuple(&claimed.tuple.tuple).unwrap();
+    let patch = patch_by(&b, "alice", &task, ("tests/test_job1.py", "# hers\n")).await;
+    b.send("alice", &patch, Some(&claimed)).await;
+    let _runner = b.runner(truth);
+    let Outcome::TestsAccepted { commit } = one(&b.actor("b")).await else {
+        panic!("no tests")
+    };
+    (b, commit)
+}
+
+/// Tests reach the branch only with the code, and by then their author may have to go.
+#[tokio::test]
+async fn tests_count_only_as_long_as_their_author_does() {
+    for (is_revoked, waiting) in [(true, false), (false, false), (true, true), (false, true)] {
+        let (b, commit) = tests_by_alice().await;
+        put_task(&b, "1", TaskRole::Code, Some(commit)).await;
+        offer_file(&b, "1", ("stock_report/job1.py", "# code\n")).await;
+        let send_away = async {
+            if is_revoked {
+                return b.revoke(&names::agent("alice"), 0).await;
+            }
+            let without_her = |p: &mut Policy| {
+                with_tickets(p);
+                p.version = 4;
+            };
+            b.repolicy("b", without_her).await;
+        };
+        let actor = b.actor("b");
+        let outcome = match waiting {
+            true => {
+                let meanwhile = async {
+                    b.requested().await;
+                    send_away.await;
+                    b.runner(truth)
+                };
+                tokio::join!(one(&actor), meanwhile).0
+            }
+            false => {
+                send_away.await;
+                let _runner = b.runner(truth);
+                one(&actor).await
+            }
+        };
+        let why = over(outcome, reason::TESTS_DO_NOT_APPLY);
+        assert!(why.contains("by alice, do not count any more"), "{why}");
+        assert_eq!(b.moves("b"), 0);
+        assert!(b.tasks("b").await.is_empty() && b.problems().await.is_empty());
+    }
+
+    // Nothing is wrong with them otherwise.
+    let (b, commit) = tests_by_alice().await;
+    let head = b.head("b").await;
+    put_task(&b, "1", TaskRole::Code, Some(commit)).await;
+    offer_file(&b, "1", ("stock_report/job1.py", "# code\n")).await;
+    let _runner = b.runner(truth);
+    b.expect_merge("b").await;
+    landed_on(&b, "1", &head).await;
+}
+
+/// The lines for tickets of an owner who does not ask for the old tests.
+fn without_regression(policy: &mut Policy) {
+    with_tickets(policy);
+    policy.version = 3;
+    let old = |l: &RequireLine| l.phase == Phase::Regression && l.applies(TaskRole::Code);
+    policy.require.retain(|l| !old(l));
+}
+
+/// What is taken out of a test that is there would be missing from the old tests of the next patch.
+#[tokio::test]
+async fn tests_that_are_there_stay_as_they_are() {
+    const THERE: &str = "tests/test_stock_report.py";
+    for asks_for_them in [true, false] {
+        let b = bench().await;
+        if !asks_for_them {
+            b.repolicy("b", without_regression).await;
+        }
+        put_task(&b, "1", TaskRole::Test, None).await;
+        offer_file(&b, "1", (THERE, "# nothing\n")).await;
+        let _runner = b.runner(truth);
+        let outcome = one(&b.actor("b")).await;
+        if asks_for_them {
+            let (why, round) = reopened(outcome, reason::FORBIDDEN_PATH);
+            assert!(why.contains("may only add files"), "{why}");
+            assert!(why.contains(THERE), "{why}");
+            assert_eq!(round, 2);
+            assert!(b.all::<Tests>().await.is_empty());
+            continue;
+        }
+        let Outcome::TestsAccepted { commit } = outcome else {
+            panic!("{outcome:?}")
+        };
+        // The owner has asked for them since.
+        let as_before = |p: &mut Policy| {
+            with_tickets(p);
+            p.version = 4;
+        };
+        b.repolicy("b", as_before).await;
+        put_task(&b, "1", TaskRole::Code, Some(commit)).await;
+        offer_file(&b, "1", ("stock_report/job1.py", "# code\n")).await;
+        let why = over(one(&b.actor("b")).await, reason::TESTS_DO_NOT_APPLY);
+        assert!(why.contains(THERE), "{why}");
+        assert_eq!(b.moves("b"), 0);
+    }
+}
+
+/// A new file with tests can keep others from being run, or make them fail.
+#[tokio::test]
+async fn tests_that_hinder_others_are_out() {
+    const NO_IMPORT: &str = "unittest.loader._FailedTest.test_old";
+    const NEW_IMPORT: &str = "unittest.loader._FailedTest.test_new";
+    const VET: &str = "go vet ./...";
+    const OUT: &str = TestExecution::TIMED_OUT;
+    type Tests = Vec<&'static str>;
+    let hindered: [(Tests, Tests); 4] = [
+        (vec![NEW, VET], vec![]),
+        (vec![NEW, VET], vec![OLD]),
+        (vec![NEW, VET], vec![NO_IMPORT]),
+        // It is declared, but the run says nothing of it.
+        (vec![NEW, VET], vec!["mas-runner:declared-tests"]),
+    ];
+    // By these, it may just as well be the code.
+    let not_shown: [(Tests, Tests); 5] = [
+        (vec![VET], vec![OLD, NEW]),
+        (vec![VET], vec![NEW]),
+        (vec![VET], vec![NEW_IMPORT]),
+        (vec![], vec![VET, OLD, NEW]),
+        (vec![NEW, VET], vec![OLD, OUT]),
+    ];
+    let all = hindered.into_iter().map(|h| (h, true));
+    for ((passed, failed), is_hindered) in all.chain(not_shown.into_iter().map(|n| (n, false))) {
+        let b = bench().await;
+        offer_code(&b, "1").await;
+        let case = format!("{passed:?} {failed:?}");
+        let _runner = b.runner(move |r| match r.phase {
+            Phase::Control => Answer::Ran(vec![OLD, VET], vec![NEW]),
+            Phase::Green => Answer::Ran(passed.clone(), failed.clone()),
+            _ => Answer::Ran(vec![OLD, VET], vec![]),
+        });
+        let outcome = one(&b.actor("b")).await;
+        if is_hindered {
+            let why = over(outcome, reason::TESTS_DO_NOT_APPLY);
+            assert!(why.contains(OLD) && !why.contains(VET), "{case}: {why}");
+        } else {
+            reopened(outcome, reason::POLICY_UNSATISFIED);
+        }
+        assert_eq!(b.moves("b"), 0, "{case}");
+        assert!(b.problems().await.is_empty());
+    }
 }

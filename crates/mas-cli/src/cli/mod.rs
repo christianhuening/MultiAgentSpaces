@@ -16,7 +16,7 @@ use crate::actors::{self, AgentCommand, Ended, Extent, HarnessSpec, DEFAULT_CLAU
 use crate::evidence::{self, Bundle};
 use crate::text::{abbreviate, block};
 use crate::world::{Pace, WorldDir, WorldOptions};
-use crate::{demo, ledger, logging, owner, Error, Participant, Result, Span};
+use crate::{demo, ledger, logging, owner, tickets, Error, Participant, Result, Span};
 use args::*;
 
 /// How a command ended, apart from errors.
@@ -157,8 +157,16 @@ pub async fn run(cli: Cli) -> Result<End> {
         Command::Status { name } => ticket::status(&global.participant()?, name, &out).await?,
         Command::Ledger { name } => {
             let p = global.participant()?;
-            let (space, work) = (&p.profile.space, name.as_deref());
-            let (entries, unreadable) = ledger::ledger(p.space(), space, work).await?;
+            let work = match &name {
+                Some(name) => Some(tickets::called(&p, name).await?),
+                None => None,
+            };
+            let (space, id) = (&p.profile.space, work.as_ref().map(|(id, _)| id.as_str()));
+            let (entries, unreadable) = ledger::ledger(p.space(), space, id).await?;
+            // A ticket can be gone from the space, and what was done for it stays in the books.
+            if let (Some((name, false)), true) = (&work, entries.is_empty()) {
+                return Err(tickets::nothing_called(name));
+            }
             let json = serde_json::json!({
                 "note": ledger::CAVEAT, "entries": entries, "unreadable": unreadable,
             });
@@ -172,6 +180,7 @@ pub async fn run(cli: Cli) -> Result<End> {
         }
         Command::Evidence(Evidence::Export { contract, output }) => {
             let p = global.participant()?;
+            let (contract, _) = tickets::called(&p, &contract).await?;
             let (bundle, left_out) = evidence::export(&p, &contract).await?;
             for line in left_out {
                 tracing::warn!("left out {line}");

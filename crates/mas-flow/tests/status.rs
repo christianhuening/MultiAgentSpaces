@@ -160,7 +160,7 @@ async fn status_shows_work_in_progress() {
         "a expanded as 0000000000",
         "removal blocked: obligation of b is open, c is open, d is open",
         "open to owner, attempt 0/5, claimed by agent-bob",
-        "verify b adapt regression 0000000000 with pre-existing: waiting for a runner",
+        "verify b adapt regression 0000000000 with pre-existing: waiting for a runner (mas run runner)",
         "evidence b adapt green 0000000000 with pre-existing: PASSED",
         "unverified evidence tuple ",
         " by runner, about realm b: ",
@@ -566,7 +566,7 @@ async fn status_says_who_has_a_patch_and_why_work_was_given_back() {
     let line = format!("patch #{patch} b adapt");
     assert!(printed.contains(&line), "{printed}");
     assert!(
-        printed.contains("by bob: no merge actor of b has taken it yet"),
+        printed.contains("by bob: no merge actor of b has taken it yet (mas run merge)"),
         "{printed}"
     );
 

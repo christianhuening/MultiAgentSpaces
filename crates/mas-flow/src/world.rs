@@ -748,7 +748,7 @@ impl World {
 
     /// Whether the key of a problem begins with the id of a ticket. It is then for people to see
     /// to, whoever has raised it and about what.
-    fn is_about_a_ticket(&self, key: &str) -> bool {
+    pub fn is_about_a_ticket(&self, key: &str) -> bool {
         subject(key).is_some_and(|name| self.tickets.contains(name))
     }
 

@@ -132,13 +132,15 @@ fn a_ticket_can_be_started_followed_and_withdrawn() {
         &g,
         "owner-ann",
         &["ticket", "withdraw", "slow"],
-        "speak for realm shop",
+        "realm shop belongs to ben, and this takes the profile of the owner, not that of owner-ann. \
+         mas init has put it at people/ben/owner.toml",
     );
     refused(
         &g,
         "agent-ben",
         &["ticket", "withdraw", "slow"],
-        "speak for realm shop",
+        "this takes the profile of the owner, not that of agent-ben. mas init has put it at \
+         people/ben/owner.toml",
     );
     refused(
         &g,
@@ -197,9 +199,14 @@ fn a_ticket_that_would_be_mistaken_or_not_count_is_refused() {
             "shop",
             "x",
             &[][..],
-            "does not let owner-ann speak for realm shop",
+            "realm shop belongs to ben, and this takes the profile of the owner",
         ),
-        ("nowhere", "x", &[], "speak for realm nowhere"),
+        (
+            "nowhere",
+            "x",
+            &[],
+            "there is no realm nowhere. Yours: catalog, invoice. ",
+        ),
         ("catalog", " ", &[], "a title is one line"),
         ("catalog", "a\nb", &[], "a title is one line"),
         ("catalog", "a\u{1b}[2Jb", &[], "a title is one line"),
@@ -297,7 +304,14 @@ fn a_job_that_got_stuck_goes_on_when_an_owner_says_so() {
     );
     let ledger = g.json("flow", &["ledger", "round"]);
     assert_eq!(ledger["entries"][0]["person"], "ann");
-    assert_eq!(g.json("flow", &["ledger", "other"])["entries"], json!([]));
+    let unknown = "there is no ticket or contract other. ";
+    refused(&g, "flow", &["ledger", "other"], unknown);
+    refused(
+        &g,
+        "flow",
+        &["problem", "list", "--ticket", "other"],
+        unknown,
+    );
 
     // One of the merge actor's, which holds up no removal of a contract's either.
     let waits = Problem {
@@ -325,7 +339,7 @@ fn a_job_that_got_stuck_goes_on_when_an_owner_says_so() {
     // From somebody else it would mean nothing.
     for command in ["close", "retry"] {
         let args = ["problem", command, key, "--note", "Down."];
-        refused(&g, "owner-ben", &args, "does not let owner-ben speak");
+        refused(&g, "owner-ben", &args, "realm catalog belongs to ann");
     }
     let retry = ["problem", "retry", key, "--note", "Up, always."];
     let done = g.json("owner-ann", &retry);
@@ -355,6 +369,137 @@ fn a_job_that_got_stuck_goes_on_when_an_owner_says_so() {
     flow(&g);
     let task = tasks(&g, "round").remove(0);
     assert!(task["payload"].to_string().contains("Up!"), "{task}");
+}
+
+/// Without GitHub, the answer and whatever else was found are to be read nowhere else.
+#[test]
+fn an_answer_and_what_else_was_found_can_be_read_in_full() {
+    let mut g = set_up(NO_GITHUB);
+    let answer =
+        "Two places.\n\n".to_owned() + &"- prices/table.py\u{1b}[2J\n".repeat(40) + "The end.";
+    let report = json!({
+        "outcome": "done",
+        "summary": answer,
+        "found": [
+            { "title": "Ben's shop rounds", "description": "In shop.py.\nTwice.\u{1b}[2J",
+              "realm": "shop" },
+            { "title": "A typo", "realm": "invoice" },
+        ],
+    });
+    std::fs::write(g.path("report.json"), report.to_string()).unwrap();
+    let report = g.path("report.json");
+    g.agent("tell", &format!("cp {report:?} MAS_REPORT.json"));
+    let asked = new("catalog", "Where?", &["--answer", "--id", "where"]);
+    g.json("owner-ann", &asked);
+    g.start(&["flow"]);
+    g.worker_with("ann", &[("answer", "tell")]);
+    let state = |g: &Group| g.json("admin", &["ticket", "show", "where"])["state"].clone();
+    g.until("the answer is there", A_MINUTE, |g| state(g) == "done");
+    g.stop_actors();
+
+    let show =
+        |g: &Group, name: &[&str]| said(&g.run("owner-ben", &[&["ticket", "show"], name].concat()));
+    let text = show(&g, &["where"]);
+    for says in [
+        "  answer:\n    Two places.\n",
+        "\n    - prices/table.py\\u{1b}[2J\n",
+        "\n    The end.\n",
+        "follow-up 1, realm shop, not taken up: Ben's shop rounds\n",
+        "  text of follow-up 1:\n    In shop.py.\n    Twice.\\u{1b}[2J\n",
+        "  follow-up 1: nobody works on it unless the owner of shop makes a ticket of it: mas \
+         ticket new --realm shop --title 'Ben'\\''s shop rounds' --body FILE, with the text above in \
+         FILE\n",
+        "mas ticket new --realm invoice --title 'A typo'\n",
+    ] {
+        assert!(text.contains(says), "{says}: {text}");
+    }
+    assert!(
+        !text.contains('\u{1b}') && !text.contains("last said"),
+        "{text}"
+    );
+    assert!(!text.contains("bridge"), "{text}");
+    let whole = g.json("owner-ben", &["ticket", "show", "where"]);
+    assert_eq!(whole["jobs"][0]["summary"], answer);
+    assert_eq!(
+        whole["follow_ups"][0]["body"],
+        "In shop.py.\nTwice.\u{1b}[2J"
+    );
+
+    // Of a ticket that is done, too.
+    let left =
+        "\nfollow-ups that nobody has taken up: 2, of where. That is other work that agents \
+                have found; to read it: mas ticket show TICKET\n";
+    let status = said(&g.run("owner-ben", &["status"]));
+    assert!(status.contains(left), "{status}");
+    assert!(!status.contains("Two places"), "{status}");
+    let list = show(&g, &[]);
+    assert!(list.contains(left), "{list}");
+    let left = g.json("owner-ben", &["status"])["not_taken_up"].clone();
+    assert_eq!(left.as_array().unwrap().len(), 2, "{left}");
+    assert_eq!(left[0]["ticket"], "where");
+    assert_eq!(left[0]["follow_up"]["title"], "Ben's shop rounds");
+
+    let taken = new("shop", "Ben's shop rounds", &["--id", "rounds"]);
+    g.json("owner-ben", &taken);
+    let text = show(&g, &["where"]);
+    let says = "follow-up 1, realm shop, taken up as ticket rounds: Ben's shop rounds\n";
+    assert!(text.contains(says), "{text}");
+    assert!(!text.contains("--realm shop"), "{text}");
+    let status = said(&g.run("owner-ben", &["status"]));
+    assert!(status.contains("taken up: 1, of where"), "{status}");
+    g.nothing_has_leaked();
+}
+
+/// Neither has anything to do, and nobody could see why.
+#[test]
+fn whoever_no_policy_accepts_is_told() {
+    let mut g = Group::new();
+    let ben = g.own_keys("ben");
+    g.write_ticket_manifest(&ben, NO_GITHUB);
+    let people = "[[people]]\nname = \"sam\"\n[[people]]\nname = \"ben\"";
+    g.replace("space.toml", "[[people]]\nname = \"ben\"", people);
+    g.ok(&["init", "space.toml", "--out", "setup"]);
+    g.serve();
+    g.ok(&["apply", "space.toml", "--dir", "setup"]);
+    let says = "no repository has sam in patch_from, so your worker finds nothing to do. An owner \
+                enters sam there in space.toml; then mas reissue, which makes a new agent.toml for \
+                you, and mas apply";
+    let doctor = |g: &Group| {
+        let output = g.run("agent-sam", &["doctor", "--claude-bin", "/nowhere"]);
+        (code(&output), said(&output))
+    };
+    let (ended, text) = doctor(&g);
+    assert_eq!(ended, 1, "{text}");
+    assert!(
+        text.contains(&format!("FAILED   repositories: {says}")),
+        "{text}"
+    );
+    g.worker("sam", &["test"]);
+    g.until("the worker says so", A_MINUTE, |g| {
+        g.log_of("agent-sam").contains("finds nothing to do")
+    });
+    let log = g.log_of("agent-sam");
+    assert!(log.contains("WARN") && log.contains(says), "{log}");
+    g.stop_actors();
+
+    // Accepted by now, but still with the old profile.
+    let old = std::fs::read_to_string(g.path("setup/people/sam/agent.toml")).unwrap();
+    let shop = "name = \"shop\"\n";
+    let open = format!("{shop}policy = {{ patch_from = [\"ben\", \"sam\"] }}\n");
+    g.replace("space.toml", shop, &open);
+    g.ok(&["reissue", "space.toml", "--dir", "setup"]);
+    g.ok(&["apply", "space.toml", "--dir", "setup"]);
+    let new = std::fs::read_to_string(g.path("setup/people/sam/agent.toml")).unwrap();
+    assert_ne!(old, new);
+    std::fs::write(g.path("setup/people/sam/agent.toml"), &old).unwrap();
+    let (ended, text) = doctor(&g);
+    assert_eq!(ended, 1, "{text}");
+    let says = "These do: shop. Add them to realms in your profile";
+    assert!(text.contains(says), "{text}");
+    std::fs::write(g.path("setup/people/sam/agent.toml"), &new).unwrap();
+    let (_, text) = doctor(&g);
+    assert!(!text.contains("nothing to do"), "{text}");
+    assert!(text.contains("realm shop"), "{text}");
 }
 
 #[test]
@@ -420,6 +565,14 @@ fn the_bridge_says_what_it_lacks_and_works_with_what_it_has() {
     let shown = g.json("owner-ann", &["ticket", "show", &name]);
     assert_eq!(shown["ticket"], format!("acme.catalog.{issue}"));
     assert_eq!(shown["realm"], "catalog");
+    // Whatever takes a ticket takes the name that it has there.
+    assert_eq!(g.json("flow", &["ledger", &name])["entries"], json!([]));
+    assert_eq!(
+        g.json("flow", &["problem", "list", "--ticket", &name]),
+        json!([])
+    );
+    let exported = g.json("admin", &["evidence", "export", &name, "--output", "-"]);
+    assert_eq!(exported["contract"], format!("acme.catalog.{issue}"));
     assert!(
         shown["body"].as_str().unwrap().contains("Half of it."),
         "{shown}"

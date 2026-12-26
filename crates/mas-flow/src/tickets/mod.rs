@@ -8,4 +8,6 @@ mod text;
 mod verdict;
 
 pub(crate) use status::{lasted, Lines};
-pub use status::{tickets, Activity, FollowUpStatus, JobStatus, TicketStatus, Tickets};
+pub use status::{
+    shell_word, tickets, Activity, Awaits, FollowUpStatus, JobStatus, TicketStatus, Tickets,
+};

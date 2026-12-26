@@ -115,5 +115,7 @@ pub use status::{
     status, status_in, ChangeStatus, EvidenceStatus, ObligationStatus, PatchStatus, RealmStatus,
     Removal, RequestStatus, Status, TaskStatus,
 };
-pub use tickets::{tickets, Activity, FollowUpStatus, JobStatus, TicketStatus, Tickets};
+pub use tickets::{
+    shell_word, tickets, Activity, Awaits, FollowUpStatus, JobStatus, TicketStatus, Tickets,
+};
 pub use world::{Blocker, Unreadable, Unverified};

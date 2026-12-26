@@ -18,6 +18,9 @@ const MAX_WHY: usize = 16 << 10;
 /// How often a job can go back to have its tests written anew because they ask for the wrong
 /// thing.
 const MAX_RETURNS: usize = 2;
+/// How often the tests of a job are written, if only because those before were of no use for the
+/// code, before a person has to look at it.
+const MAX_TESTS: usize = 10;
 /// Introduces what is left out of the follow-ups in the result of a job.
 const UNFILED: &str =
     "\n\nFound as well, but beyond the limit of follow-ups, so there is no ticket \
@@ -50,7 +53,8 @@ enum Turn {
     Waits(Vec<String>),
     /// The round has led to nothing.
     Again(String),
-    TestsAnew,
+    /// Back to the tests, in this round and for this reason.
+    TestsAnew(u32, String),
     Fails(String),
 }
 
@@ -63,18 +67,34 @@ pub(super) fn failed(job: &Job, why: &str) -> Job {
     }
 }
 
+/// Why a job is not to have its tests written once more because the last are of no use for the
+/// code, if it was often enough. `why` says what was wrong with them.
+pub(super) fn had_enough_tests(desk: &Desk<'_>, job: &Job, why: &str) -> Option<String> {
+    let times = desk.times_tested(job);
+    (times >= MAX_TESTS).then(|| {
+        format!(
+            "Tests for it were accepted {times} times, and in the end were of no use for the \
+             code each time. The last time: {why}"
+        )
+    })
+}
+
 pub(super) fn judge(desk: &Desk<'_>, limits: &FlowConfig, job: &Job, report: &Report) -> Verdict {
     let found = Findings::sort(desk, limits, job, report);
-    let summary = with_unfiled(job, &report.summary, &found.unfiled);
-    let job = &Job {
-        result: Some(JobResult {
-            summary,
+    let result = match report.outcome {
+        // These are not the words of an agent: none has begun.
+        ReportOutcome::TestsDoNotApply => job.result.clone(),
+        _ => Some(JobResult {
+            summary: with_unfiled(job, &report.summary, &found.unfiled),
             commit: None,
         }),
+    };
+    let job = &Job {
+        result,
         ..job.clone()
     };
     let turn = match found.impossible.is_empty() {
-        true => turn(desk, job, report, &found.needed),
+        true => turn(desk, job, report, &found),
         false => Turn::Fails(found.why_impossible(limits)),
     };
     let turn = match turn {
@@ -105,14 +125,8 @@ pub(super) fn judge(desk: &Desk<'_>, limits: &FlowConfig, job: &Job, report: &Re
             next = Some(Next { round, why });
             job.clone()
         }
-        Turn::TestsAnew => {
-            let last = desk.round_of_tests(job);
-            next = Some(Next {
-                round: last.map_or(FIRST_ROUND, |round| round.saturating_add(1)),
-                why: "The agent that was to write the code says that the tests ask for the wrong \
-                      thing. So they have to be written anew."
-                    .into(),
-            });
+        Turn::TestsAnew(round, why) => {
+            next = Some(Next { round, why });
             Job {
                 role: TaskRole::Test,
                 ..job.clone()
@@ -128,7 +142,8 @@ pub(super) fn judge(desk: &Desk<'_>, limits: &FlowConfig, job: &Job, report: &Re
     }
 }
 
-fn turn(desk: &Desk<'_>, job: &Job, report: &Report, found: &[String]) -> Turn {
+fn turn(desk: &Desk<'_>, job: &Job, report: &Report, found: &Findings) -> Turn {
+    let last_tests = desk.round_of_tests(job);
     match report.outcome {
         ReportOutcome::Blocked => blocked(desk, job, report, found),
         ReportOutcome::TestsWrong => {
@@ -143,7 +158,17 @@ fn turn(desk: &Desk<'_>, job: &Job, report: &Report, found: &[String]) -> Turn {
                     report.summary
                 ));
             }
-            Turn::TestsAnew
+            let round = last_tests.map_or(FIRST_ROUND, |round| round.saturating_add(1));
+            let why = "The agent that was to write the code says that the tests ask for the wrong \
+                       thing. So they have to be written anew.";
+            Turn::TestsAnew(round, why.into())
+        }
+        ReportOutcome::TestsDoNotApply => {
+            if let Some(why) = had_enough_tests(desk, job, &report.summary) {
+                return Turn::Fails(why);
+            }
+            // As they did what they were to do when they were accepted, this uses no round.
+            Turn::TestsAnew(last_tests.unwrap_or(FIRST_ROUND), report.summary.clone())
         }
         ReportOutcome::Done if report.offers => Turn::Patched,
         ReportOutcome::Done => match report.role {
@@ -151,22 +176,24 @@ fn turn(desk: &Desk<'_>, job: &Job, report: &Report, found: &[String]) -> Turn {
                 Turn::Again("The agent said that it was done, but gave no answer.".into())
             }
             TaskRole::Answer => Turn::Done,
-            _ if others_did_it(desk, job, report.role) => Turn::Done,
+            _ if others_did_it(desk, job) => Turn::Done,
             _ => Turn::Again("The agent said that it was done, but changed nothing.".into()),
         },
     }
 }
 
-/// Whether the jobs that this one has waited for can have done its work. Its tests failed when
-/// they were accepted, so if there are any, one of these jobs has to be done since then.
-fn others_did_it(desk: &Desk<'_>, job: &Job, role: TaskRole) -> bool {
-    let tests = desk.tests_in_force(job).filter(|_| role == TaskRole::Code);
-    let since = tests.map_or(0, |t| t.id());
-    let mut needed = job.needs.iter().filter_map(|n| desk.job(n));
-    needed.any(|j| j.state == JobState::Done && j.id() > since)
+/// Whether the jobs that this one has waited for can have done its work: something was merged for
+/// one of them. Its tests failed when they were accepted, whichever role it has now, so if there
+/// are any, that has to be since then.
+fn others_did_it(desk: &Desk<'_>, job: &Job) -> bool {
+    let since = desk.tests_in_force(job).map_or(0, |t| t.id());
+    let needed = job.needs.iter().filter_map(|n| desk.job(n));
+    let mut merges = needed.filter_map(|j| desk.merge(j));
+    merges.any(|m| m.id() > since)
 }
 
-fn blocked(desk: &Desk<'_>, job: &Job, report: &Report, found: &[String]) -> Turn {
+fn blocked(desk: &Desk<'_>, job: &Job, report: &Report, all: &Findings) -> Turn {
+    let found = &all.needed;
     let says = report.summary.trim();
     if report.needs.is_empty() && report.found.is_empty() && !says.is_empty() {
         // It has a question. Other rounds would ask the same again, and somebody pays for each.
@@ -179,6 +206,14 @@ fn blocked(desk: &Desk<'_>, job: &Job, report: &Report, found: &[String]) -> Tur
     let mut named: Vec<_> = named.filter(|n| **n != job.job).cloned().collect();
     named.retain(|n| desk.job(n).is_some() || found.contains(n));
     let waits_for = desk.undone(&named);
+    if waits_for.is_empty() && !all.not_asked_for.is_empty() {
+        return Turn::Fails(format!(
+            "The agent cannot go on, and holds a change of code necessary, which this ticket does \
+             not ask for, as it wants an answer:\n{}\n\nThat takes a ticket of its own. What the \
+             agent said: {says}",
+            all.not_asked_for.join("\n")
+        ));
+    }
     if waits_for.is_empty() {
         return Turn::Again(
             "The agent could not go on, and of the jobs that are still to be done for the ticket it \
@@ -244,6 +279,9 @@ struct Findings {
     follow_ups: Vec<FollowUp>,
     /// What would be follow-ups, a line each.
     unfiled: Vec<String>,
+    /// Work on code that an agent holds necessary for a ticket that wants an answer, a line each.
+    /// Nothing is merged for one, so it is a follow-up.
+    not_asked_for: Vec<String>,
     /// Work that the ticket needs and that cannot become a job, a line each.
     impossible: Vec<String>,
     /// Other work that it needs, but for which there is no job for that reason, a line each.
@@ -259,6 +297,7 @@ impl Findings {
             needed: Vec::new(),
             follow_ups: Vec::new(),
             unfiled: Vec::new(),
+            not_asked_for: Vec::new(),
             impossible: Vec::new(),
             besides: Vec::new(),
             descriptions: Vec::new(),
@@ -268,7 +307,12 @@ impl Findings {
         for found in needed.into_iter().chain(others) {
             let known = |realm: &str| desk.world.realm(realm).is_some();
             let named = found.realm.as_deref().unwrap_or(&job.realm);
-            match (found.needed, known(named)) {
+            let is_asked_for = (desk.ticket.wants, found.wants) != (Wants::Answer, Wants::Code);
+            if found.needed && !is_asked_for {
+                let line = line(named, found.wants, &found.title);
+                all.not_asked_for.push(line);
+            }
+            match (found.needed && is_asked_for, known(named)) {
                 (true, true) => all.need(desk, limits, job, found, named),
                 (true, false) => all.cannot(named, found, "the space does not know this realm"),
                 (false, true) => all.follow_up(desk, limits, named, found, None),

@@ -17,6 +17,7 @@ use mas_vocab::{
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+use crate::blame::others_hindered;
 use crate::config::{reason, Checkpoint, Halt, Outcome};
 use crate::evidence::Gathered;
 use crate::rules::Rules;
@@ -543,6 +544,10 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
                     // The policy admits nothing at all, which is not the patch's fault.
                     return Err(Halt::Defer(why));
                 }
+                if let Some(halt) = others_hindered(&found).filter(|_| patch.role == TaskRole::Code)
+                {
+                    return Err(halt);
+                }
                 if !evaluation.satisfied {
                     // For a ticket, people read it as well if there is no other round, next to
                     // lines for contract changes that say nothing to them.
@@ -710,6 +715,9 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             .and_then(|framework| TestFiles::new(framework, dir).ok());
         if patch.role.is_for_ticket() {
             self.admit_paths_for_ticket(rules, patch.role, built, tests.as_ref())?;
+            if let Some(tests) = &built.tests {
+                self.admit_tests(rules, &tests.patch).await?;
+            }
             return self.admit_author(rules, patch, touched).await;
         }
         let mut forbidden = forbidden_paths(&rules.policy, touched)?;

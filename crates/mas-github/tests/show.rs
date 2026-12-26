@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use common::*;
 use futures_util::FutureExt;
+use mas_core::{Space, Step};
 use mas_github::fake::Fault;
 use mas_github::{BridgeConfig, BridgeError, GithubError};
 use mas_vocab::kinds::{
@@ -37,6 +38,8 @@ async fn one_comment_follows_the_work_until_the_issue_is_closed() {
         ..job(ID, "2", "Prices", JobState::Open)
     };
     let second = s.put(&second).await;
+    let task = s.task_for(&second).await;
+    s.claim("agent", &task).await;
     s.pass().await;
     let text = status();
     assert!(text.contains("0 of 2 jobs are done"), "{text}");
@@ -122,6 +125,352 @@ async fn a_failed_job_calls_for_a_person_once() {
     assert!(s.issue(n).is_open);
 }
 
+/// The line of a job in the comment about a ticket, and the first line of that comment.
+fn told(s: &Setup, n: u64, job: &str) -> (String, String) {
+    let text = s.comments(n, "status").remove(0);
+    let start = format!("- [ ] **{job}** ");
+    let of_job = text.lines().find(|l| l.starts_with(&start));
+    let line = of_job.and_then(|l| l.split_once("): "));
+    let line = line.map(|(_, state)| state).unwrap_or_default();
+    (line.into(), text.lines().nth(1).unwrap().into())
+}
+
+/// Nobody is said to be at work when nobody is.
+#[tokio::test]
+async fn the_comment_tells_waiting_from_work() {
+    let s = Setup::new().await;
+    let n = s.labelled(LABEL);
+    let first = s.put(&job(ID, "1", "Discounts", JobState::Open)).await;
+    let nobody = "**Nobody works on this at the moment.** 0 of 1 jobs are done.";
+    let agents = "**Agents are working on this.** 0 of 1 jobs are done.";
+    let expect = |line: &str, head: &str| {
+        assert_eq!(told(&s, n, "1"), (line.to_owned(), head.to_owned()));
+    };
+    s.pass().await;
+    s.pass().await;
+    expect("waits for a free agent (tests)", nobody);
+    let task = s.task_for(&first).await;
+    assert!(s.pass().await.is_idle());
+    let claimed = s.claim("agent", &task).await;
+    s.pass().await;
+    expect("in work (tests)", agents);
+    let patch = s.hand_in(&claimed).await;
+    s.pass().await;
+    expect("waits to be tested", nobody);
+    s.claim("merge", &patch).await;
+    s.pass().await;
+    expect("being tested", agents);
+
+    // Whatever an owner writes as a task is none for a ticket.
+    let forged = Job {
+        role: mas_trust::TaskRole::Code,
+        ..job(ID, "1", "Discounts", JobState::Open)
+    };
+    let forged = forged.task(1, Default::default(), None);
+    s.put_as("ann", &forged).await;
+    assert!(s.pass().await.is_idle());
+
+    let two = Setup::new().await;
+    let n = two.labelled(QUESTION);
+    let answer = Job {
+        wants: Wants::Answer,
+        role: mas_trust::TaskRole::Answer,
+        ..job(ID, "1", "Why?", JobState::Open)
+    };
+    two.pass().await;
+    two.put(&answer).await;
+    two.pass().await;
+    assert_eq!(told(&two, n, "1").0, "waits for a free agent");
+}
+
+/// What it costs to say so: a job without trouble takes two edits more than the three without
+/// which its comment would say nothing.
+#[tokio::test]
+async fn a_normal_run_takes_few_edits() {
+    let s = Setup::new().await;
+    s.labelled(LABEL);
+    s.pass().await;
+    let mut now = s.put(&job(ID, "1", "Discounts", JobState::Open)).await;
+    // The bridge lets things settle after a change, so agents have the task by the time it looks.
+    for role in [mas_trust::TaskRole::Test, mas_trust::TaskRole::Code] {
+        let next = Job {
+            role,
+            ..now.item.clone()
+        };
+        now = s.replace(&now, &next).await;
+        let task = s.task_for(&now).await;
+        let claimed = s.claim("agent", &task).await;
+        s.pass().await;
+        let agent = s.handle("agent");
+        agent
+            .renew(claimed.id(), claimed.fence, Duration::from_secs(90))
+            .await
+            .unwrap();
+        assert!(s.pass().await.is_idle());
+        let patch = s.hand_in(&claimed).await;
+        let held = s.claim("merge", &patch).await;
+        s.pass().await;
+        // What the agent has said gets into the job.
+        let reported = Job {
+            result: Some(JobResult {
+                summary: format!("The {role:?} is there."),
+                commit: None,
+            }),
+            ..now.item.clone()
+        };
+        now = s.replace(&now, &reported).await;
+        assert!(s.pass().await.is_idle());
+        let consume = Step::new().consume(held.id(), held.fence);
+        let done = s.handle("merge").step(&consume, NOW).await.unwrap();
+        assert!(done.is_some());
+    }
+    s.replace(&now, &job(ID, "1", "Discounts", JobState::Done))
+        .await;
+    s.set(ID, Done).await;
+    assert_eq!(s.pass().await.closed.len(), 1);
+    assert!(s.pass().await.is_idle());
+    assert_eq!(s.writes(), (1, 5));
+}
+
+/// Not only a failed job waits for a person. The merge actor says so if the tests fail without a
+/// patch as well.
+#[tokio::test]
+async fn every_problem_with_a_ticket_calls_for_a_person_once() {
+    let s = Setup::new().await;
+    let n = s.labelled(LABEL);
+    s.pass().await;
+    let first = s.put(&job(ID, "1", "Discounts", JobState::Open)).await;
+    let elsewhere = Job {
+        realm: "pricing".into(),
+        ..job(ID, "2", "Prices", JobState::Open)
+    };
+    let elsewhere = s.put(&elsewhere).await;
+    let task = s.task_for(&elsewhere).await;
+    s.claim("agent", &task).await;
+    let task = s.task_for(&first).await;
+    let task = s.claim("agent", &task).await;
+    let patch = s.hand_in(&task).await;
+    s.claim("merge", &patch).await;
+
+    let key = format!("{ID}/tests-fail-without-patch:shop#77");
+    let text = "The tests of realm \"shop\" FAILED.\n\n@mona fixes #1";
+    let open = s.put_as("merge", &problem(&key, text)).await;
+    // They are about others, and one is settled.
+    for other in ["acme.shop.12/x:shop#1", "acme.shop.1+2/x:shop#1", "greet/x"] {
+        s.put_as("merge", &problem(other, "Not here.")).await;
+    }
+    let settled = Problem {
+        state: IssueState::Closed,
+        ..problem(&format!("{ID}/x:shop#1"), "Not here.")
+    };
+    s.put_as("merge", &settled).await;
+    for _ in 0..2 {
+        s.pass().await;
+        assert_eq!(s.issue(n).comments.len(), 2);
+        let said = s.comments(n, "problem").remove(0);
+        for part in [
+            "**A problem needs a person.**\n\nThe tests of realm",
+            &format!("`mas problem close \"{key}\"`"),
+        ] {
+            assert!(said.contains(part), "{part}: {said}");
+        }
+        assert!(!said.contains("@mona") && !said.contains("retry"), "{said}");
+        let (line, head) = told(&s, n, "1");
+        assert_eq!(line, "**needs a person**, see the comment about it");
+        assert!(head.contains("without a person"), "{head}");
+        assert_eq!(told(&s, n, "2").0, "in work (tests)");
+    }
+    s.close(&open).await;
+    s.pass().await;
+    let said = s.comments(n, "problem").remove(0);
+    assert!(
+        said.contains("**This problem holds up nothing any more.**\n\nThe tests of realm"),
+        "{said}"
+    );
+    assert!(
+        !said.contains("mas problem") && !said.contains("needs a"),
+        "{said}"
+    );
+    assert_eq!(told(&s, n, "1").0, "being tested");
+    assert!(s.pass().await.is_idle());
+
+    // One that passes by itself is for nobody to close, and has one comment however often it is there.
+    let key = format!("{ID}/runner-cannot-run:shop");
+    for _ in 0..2 {
+        let open = s.put_as("merge", &problem(&key, "No runner can.")).await;
+        s.pass().await;
+        let said = s.comments(n, "problem").remove(1);
+        assert!(said.contains("**A problem needs a person.**"), "{said}");
+        assert!(
+            said.contains("by itself") && !said.contains("mas problem"),
+            "{said}"
+        );
+        assert!(told(&s, n, "1").0.contains("needs a person"));
+        s.take("merge", &open).await;
+        s.pass().await;
+        let said = s.comments(n, "problem").remove(1);
+        assert!(said.contains("holds up nothing"), "{said}");
+    }
+    assert_eq!(s.issue(n).comments.len(), 3);
+}
+
+/// Everybody in the space may raise problems, under any key and as many as they like.
+#[tokio::test]
+async fn problems_by_anybody_do_no_harm() {
+    let s = Setup::new().await;
+    let n = s.labelled(LABEL);
+    s.pass().await;
+    let nasty = "x`; rm -rf ~; `\" $(id) @mona --> <!-- mas:status";
+    s.put_as("agent", &problem(&format!("{ID}/{nasty}"), nasty))
+        .await;
+    let long = format!("{ID}/{}", "long".repeat(30_000));
+    s.raise("agent", &problem(&long, "Long.")).await;
+    for i in 0..40 {
+        s.put_as("agent", &problem(&format!("{ID}/{i}"), "Many."))
+            .await;
+    }
+    let key = format!("{ID}/tests-fail-without-patch:shop#77");
+    // Under the key of another one, but not in its place.
+    s.put_as("agent", &problem(&key, "All is well.")).await;
+    s.raise("merge", &problem(&key, "The tests fail.")).await;
+    s.pass().await;
+    assert!(s.pass().await.is_idle());
+    let all = s.comments(n, "problem");
+    assert!(all.len() <= 10, "{}", all.len());
+    assert!(all[0].contains("The tests fail."), "{}", all[0]);
+    let rude = all.iter().find(|c| c.contains("rf")).unwrap();
+    assert!(rude.contains("`mas problem list`"), "{rude}");
+    assert!(
+        !rude.contains("mas problem close") && !rude.contains("@mona"),
+        "{rude}"
+    );
+}
+
+#[tokio::test]
+async fn a_job_that_got_another_attempt_calls_for_nobody() {
+    let s = Setup::new().await;
+    let n = s.labelled(LABEL);
+    s.pass().await;
+    let failed = Job {
+        why: Some("Which unit?\n\n---\n\nTo go on, tell me.".into()),
+        ..job(ID, "1", "It needs a person:**", JobState::Failed)
+    };
+    let failed = s.put(&failed).await;
+    let key = Problem::job_failed(&failed);
+    let open = s.put(&problem(&key, "Job 1 has failed.")).await;
+    s.pass().await;
+    // It is about the job, which has a comment already.
+    assert_eq!(s.comments(n, "problem"), [""; 0]);
+    assert_eq!(s.comments(n, "failed").len(), 1);
+
+    s.close(&open).await;
+    let goes_on = Job {
+        why: None,
+        ..failed.with_state(JobState::Open)
+    };
+    let goes_on = s.replace(&failed, &goes_on).await;
+    let task = s.task_for(&goes_on).await;
+    s.claim("agent", &task).await;
+    s.pass().await;
+    let [said] = &s.comments(n, "failed")[..] else {
+        panic!("{:?}", s.issue(n).comments);
+    };
+    for part in ["**Job 1 goes on.** It needs", "Which unit?", "tell me."] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    assert!(
+        !said.contains("mas problem") && !said.contains("take the label"),
+        "{said}"
+    );
+    assert_eq!(told(&s, n, "1").0, "in work (tests)");
+    assert!(s.pass().await.is_idle());
+
+    // The next failure is another one. Whoever takes the label off, as the comment asks, finds the
+    // rest of what it says as it was. A problem of another sort is over with the ticket.
+    let again = s
+        .replace(&goes_on, &goes_on.with_state(JobState::Failed))
+        .await;
+    s.pass().await;
+    assert_eq!(s.comments(n, "failed").len(), 2);
+    let other = problem(&format!("{ID}/tests-fail-without-patch:shop#7"), "Broken.");
+    s.put_as("merge", &other).await;
+    s.pass().await;
+    s.github.unlabel(SHOP, n, "mona", LABEL);
+    s.replace(&again, &again.with_state(JobState::Dropped))
+        .await;
+    s.pass().await;
+    let last = s.comments(n, "failed").remove(1);
+    assert!(last.contains("**Job 1 needs a person:**"), "{last}");
+    let other = s.comments(n, "problem").remove(0);
+    assert!(other.contains("holds up nothing"), "{other}");
+}
+
+/// A ticket whose realm nobody has declared, or that has no policy, waits for an owner.
+#[tokio::test]
+async fn a_ticket_that_cannot_start_says_why() {
+    let s = Setup::undeclared().await;
+    let (code, question) = (s.labelled(LABEL), s.labelled(QUESTION));
+    let expect = |n: u64, parts: &[&str]| {
+        let text = s.comments(n, "status").remove(0);
+        for part in parts {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        let starts = parts.iter().any(|p| p.contains("about to"));
+        assert_eq!(text.contains("about to"), starts, "{text}");
+    };
+    s.pass().await;
+    let no_realm = ["waits for a person", "declared the realm shop", "mas apply"];
+    expect(code, &no_realm);
+    expect(question, &no_realm);
+    s.declare_realms().await;
+    s.pass().await;
+    expect(code, &["waits for a person", "policy", "mas apply"]);
+    expect(question, &["**Agents are about to work on this.**"]);
+    s.publish_policies().await;
+    s.pass().await;
+    expect(code, &["**Agents are about to work on this.**"]);
+}
+
+/// Both labels are there, and the ticket of the first is done.
+#[tokio::test]
+async fn an_issue_stays_open_for_what_else_it_asks() {
+    let s = Setup::new().await;
+    let n = s.labelled(LABEL);
+    s.pass().await;
+    s.github.label(SHOP, n, "mona", QUESTION);
+    s.put(&job(ID, "1", "Discounts", JobState::Done)).await;
+    s.set(ID, Done).await;
+    let second = format!("{ID}+2");
+    assert_eq!(s.pass().await.started, [&*second]);
+    for _ in 0..2 {
+        let pass = s.pass().await;
+        assert!(pass.is_idle(), "{pass}");
+    }
+    assert!(s.issue(n).is_open);
+    let answer = Job {
+        wants: Wants::Answer,
+        role: mas_trust::TaskRole::Answer,
+        ..job(&second, "1", "Why?", JobState::Done)
+    };
+    s.put(&answer).await;
+    s.set(&second, Done).await;
+    assert_eq!(s.pass().await.closed.len(), 1);
+    assert_eq!(s.issue(n).reason.as_deref(), Some("completed"));
+
+    // The label of somebody who may not set it starts nothing, but it asks for something.
+    let n = s.labelled(LABEL);
+    let id = format!("acme.shop.{n}");
+    s.pass().await;
+    s.github.label(SHOP, n, "sam", QUESTION);
+    s.put(&job(&id, "1", "Discounts", JobState::Done)).await;
+    s.set(&id, Done).await;
+    s.pass().await;
+    assert!(s.issue(n).is_open);
+    s.github.unlabel(SHOP, n, "mona", QUESTION);
+    s.pass().await;
+    assert!(!s.issue(n).is_open);
+}
+
 #[tokio::test]
 async fn an_answer_is_a_comment_of_its_own() {
     let s = Setup::new().await;
@@ -200,8 +549,8 @@ async fn a_withdrawn_ticket_says_so_if_it_has_said_anything() {
 async fn a_lost_answer_doubles_nothing() {
     let s = Setup::new().await;
     let n = s.labelled(QUESTION);
-    s.github.fail("POST", "", Fault::LostAnswer, 1);
-    let lossy = |method: &str| s.github.fail(method, "", Fault::LostAnswer, 1);
+    let lossy = |method: &str| s.github.fail(method, "/repos/", Fault::LostAnswer, 1);
+    lossy("POST");
     assert_eq!(s.bridge().once().await.unwrap().failures.len(), 1);
     s.pass().await;
     assert_eq!(s.comments(n, "status").len(), 1);

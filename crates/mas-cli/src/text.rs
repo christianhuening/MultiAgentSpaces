@@ -6,8 +6,9 @@ pub use mas_vocab::{block, one_line};
 /// How much of a digest or commit id is shown.
 const SHOWN: usize = 12;
 
-/// Before the digest of a blob, with the name of its hash function or without.
-const BLOB: [&str; 2] = ["blob ", "blob sha256:"];
+/// Before the digest of a blob, with the name of its hash function or without, and as part of the
+/// command that prints it.
+const BLOB: [&str; 4] = ["blob ", "blob sha256:", "blob get ", "blob get sha256:"];
 
 /// Shortens every run of 40 or more hexadecimal digits, that is commit ids, keys and
 /// digests, to the first twelve. Not those of blobs, which are there to be fetched: `mas blob
@@ -138,6 +139,8 @@ mod tests {
             &digest[7..]
         );
         assert_eq!(abbreviate(&text), shown);
+        let command = format!("log: mas blob get {digest}.");
+        assert_eq!(abbreviate(&command), command);
         for same in ["", "facade decade 1234567", "ünï"] {
             assert_eq!(abbreviate(same), same);
         }

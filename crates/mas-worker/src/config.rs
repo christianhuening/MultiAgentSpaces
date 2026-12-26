@@ -86,7 +86,8 @@ pub struct WorkerConfig {
     /// Longest time between two looks for work while idle; new tasks are noticed at once.
     pub poll_interval: Duration,
     /// Refusals by the model after which this worker leaves a task alone. Runs of the agent
-    /// that fail are counted by the space instead, for all workers together.
+    /// that fail are counted by the space instead, for all workers together, and so are refusals of
+    /// work for a ticket.
     pub max_refusals: u32,
     /// Pause before trying a task again that was released because the model declined it or
     /// because something failed before the agent's model did anything; doubles with each

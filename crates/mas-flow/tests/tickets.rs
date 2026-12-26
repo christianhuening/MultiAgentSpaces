@@ -12,7 +12,7 @@ use desk::{blocked, done, extra, need, owner_of, patched, said, ticket, Desk, Mo
 use mas_core::{OutOpts, Space, Step, Tuple};
 use mas_demo::names;
 use mas_flow::{status, tickets, Activity, FlowConfig};
-use mas_trust::{Role, TaskRole, TrustPolicy as Trusted};
+use mas_trust::{Revocation, Role, TaskRole, TrustPolicy as Trusted};
 use mas_vocab::kinds::*;
 use mas_vocab::{rd_kind, transition, with_run, Kind, StepExt, DEFAULT_SPACE};
 use tokio_util::sync::CancellationToken;
@@ -333,7 +333,7 @@ async fn a_report_counts_only_by_people_whose_work_the_realm_accepts() {
     d.open("b", Wants::Answer).await;
     d.settle().await;
     // Carol works for her own realm, and the hub lets her agent take any task.
-    let found = vec![need("a", "A trap"), extra("c", "Another")];
+    let found = vec![question("a", "A trap"), extra("c", "Another")];
     let report = Report {
         found,
         ..done("I say so.")
@@ -362,7 +362,7 @@ async fn a_task_by_an_owner_leads_to_nothing() {
     let d = Desk::new().await;
     d.open("b", Wants::Answer).await;
     d.settle().await;
-    d.hand_in("1", blocked(&[], vec![need("c", "Look at the logs")]))
+    d.hand_in("1", blocked(&[], vec![question("c", "Look at the logs")]))
         .await;
     d.settle().await;
     let planted = Task {
@@ -381,7 +381,7 @@ async fn a_task_by_an_owner_leads_to_nothing() {
     d.put(&names::owner("dave"), &planted).await;
     d.settle().await;
     assert_eq!(d.states().await, "waiting open");
-    assert_eq!(d.tasks().await, ["c/test/2/1"]);
+    assert_eq!(d.tasks().await, ["c/answer/2/1"]);
     assert!(d.s.all::<Report>().await.is_empty());
 }
 
@@ -460,6 +460,30 @@ async fn a_ticket_that_somebody_took_or_replaced_is_put_back() {
         assert_eq!((&*there.realm, there.state), ("b", TicketState::Open));
         assert_eq!(d.tasks().await, ["b/test/1/1"]);
     }
+}
+
+/// Before the bridge writes one, any owner could otherwise take the name of an issue, and so what
+/// is merged for it.
+#[tokio::test]
+async fn an_owner_starts_nothing_under_the_name_of_an_issue() {
+    let (d, bob) = (Desk::new().await, names::owner("bob"));
+    for (id, wants) in [
+        ("acme.pricing.7", Wants::Code),
+        ("acme.pricing.7+2", Wants::Answer),
+    ] {
+        d.put(&bob, &ticket(id, "b", wants)).await;
+    }
+    d.settle().await;
+    assert!(d.s.all::<Job>().await.is_empty() && d.live_tasks().await.is_empty());
+
+    // The same by the bridge, and one by the owner that is called like no issue.
+    d.put(BRIDGE, &ticket("acme.pricing.7+3", "b", Wants::Code))
+        .await;
+    d.put(&bob, &ticket("discounts", "b", Wants::Code)).await;
+    d.settle().await;
+    let mut jobs: Vec<_> = d.s.all::<Job>().await.iter().map(|j| j.key()).collect();
+    jobs.sort();
+    assert_eq!(jobs, ["acme.pricing.7+3/1", "discounts/1"]);
 }
 
 #[tokio::test]
@@ -716,6 +740,115 @@ async fn code_without_a_patch_is_not_done_if_its_tests_still_fail() {
     assert_eq!(d.tasks().await, ["b/code/1/2"]);
 }
 
+/// Work that wants an answer and no code.
+fn question(realm: &str, title: &str) -> Found {
+    Found {
+        wants: Wants::Answer,
+        ..need(realm, title)
+    }
+}
+
+#[tokio::test]
+async fn an_answer_has_done_nobody_elses_work() {
+    for with_tests in [false, true] {
+        let d = Desk::new().await;
+        d.open("b", Wants::Code).await;
+        d.settle().await;
+        if with_tests {
+            d.hand_in("1", patched("Tests.")).await;
+            d.accept_tests("1").await;
+            d.settle().await;
+        }
+        let role = if with_tests { "code" } else { "test" };
+        d.hand_in("1", blocked(&[], vec![question("a", "Which field?")]))
+            .await;
+        d.settle().await;
+        d.hand_in("2", done("It is ipFamily.")).await;
+        d.settle().await;
+        assert_eq!(d.tasks().await, [format!("b/{role}/1/1")]);
+        d.hand_in("1", done("")).await;
+        d.settle().await;
+        assert_eq!(d.states().await, "open done");
+        assert_eq!(d.tasks().await, [format!("b/{role}/1/2")]);
+    }
+}
+
+/// They failed with everything that was merged before they were accepted, so that something is
+/// missing whoever looks.
+#[tokio::test]
+async fn tests_that_were_right_do_not_end_a_job() {
+    let d = Desk::new().await;
+    d.open("b", Wants::Code).await;
+    d.settle().await;
+    d.hand_in("1", blocked(&[], vec![need("a", "Price field")]))
+        .await;
+    d.settle().await;
+    d.finish("2").await;
+    d.hand_in("1", patched("Tests.")).await;
+    d.accept_tests("1").await;
+    d.settle().await;
+    d.hand_in("1", said(ReportOutcome::TestsWrong, "They are wrong."))
+        .await;
+    d.settle().await;
+    assert_eq!(d.tasks().await, ["b/test/1/2"]);
+    d.hand_in("1", done("They were right as they are.")).await;
+    d.settle().await;
+    assert_eq!(d.states().await, "open done");
+    assert_eq!(d.tasks().await, ["b/test/1/3"]);
+}
+
+/// Whoever asks a question does not want the repositories changed.
+#[tokio::test]
+async fn a_ticket_that_asks_a_question_gets_no_code_merged() {
+    let d = Desk::new().await;
+    d.open("b", Wants::Answer).await;
+    d.settle().await;
+    let brief = d.task("1").await.brief.constraints.join("\n");
+    assert!(brief.contains("wants an answer and no code"), "{brief}");
+    // What is a question itself is part of it.
+    let found = vec![need("a", "Price field"), question("c", "Who reads it?")];
+    d.hand_in("1", blocked(&[], found)).await;
+    d.settle().await;
+    assert_eq!(d.states().await, "waiting open");
+    assert_eq!(d.tasks().await, ["c/answer/2/1"]);
+    let follow_ups = d.s.all::<FollowUp>().await;
+    assert_eq!(follow_ups.len(), 1);
+    assert_eq!(
+        (&*follow_ups[0].realm, &*follow_ups[0].title),
+        ("a", "Price field")
+    );
+    d.hand_in("2", done("Two do.")).await;
+    d.settle().await;
+
+    // If nothing else is in the way, only a person can say what is to come of it.
+    d.hand_in("1", blocked(&[], vec![need("a", "price  FIELD")]))
+        .await;
+    d.settle().await;
+    assert_eq!(d.states().await, "failed done");
+    assert_eq!(d.s.all::<FollowUp>().await.len(), 1);
+    let why = d.job("1").await.why.clone().unwrap();
+    for part in [
+        "change of code",
+        "does not ask for",
+        "- realm \"a\": price FIELD",
+        "Something is in the way.",
+    ] {
+        assert!(why.contains(part), "{part}: {why}");
+    }
+    let problem = d.problems().await.remove(0);
+    d.close("bob", &problem, Some("Then say what would have to change."))
+        .await;
+    d.settle().await;
+    let answer = Report {
+        found: vec![need("a", "Price field")],
+        ..done("Nobody has it.")
+    };
+    d.hand_in("1", answer).await;
+    d.settle().await;
+    assert_eq!(d.the_ticket().await.state, TicketState::Done);
+    assert_eq!(d.states().await, "done done");
+}
+
 #[tokio::test]
 async fn jobs_that_would_wait_for_each_other_are_shown_to_people() {
     let d = Desk::new().await;
@@ -832,49 +965,60 @@ async fn a_patch_that_is_turned_down_leaves_the_next_round_to_the_merge_actor() 
 /// The branch moves on, and the code cannot be blamed for that.
 #[tokio::test]
 async fn tests_that_do_not_apply_any_more_are_written_anew_without_using_a_round() {
-    let d = Desk::new().await;
-    d.open("b", Wants::Code).await;
-    d.settle().await;
-    for n in 1..=10 {
-        assert_eq!(d.tasks().await, ["b/test/1/1"], "{n}");
-        d.hand_in("1", patched(&format!("Tests {n}."))).await;
+    // The merge actor finds that, or the worker before any agent has begun.
+    for by_worker in [false, true] {
+        let d = Desk::new().await;
+        d.open("b", Wants::Code).await;
+        d.settle().await;
+        for n in 1..=10 {
+            assert_eq!(d.tasks().await, ["b/test/1/1"], "{n}");
+            d.hand_in("1", patched(&format!("Tests {n}."))).await;
+            d.accept_tests("1").await;
+            d.settle().await;
+            // Neither do those that write the code.
+            assert_eq!(d.tasks().await, ["b/code/1/1"], "{n}");
+            if by_worker {
+                let report = said(ReportOutcome::TestsDoNotApply, "The detail.");
+                d.hand_in("1", report).await;
+            } else {
+                d.hand_in("1", patched("Code.")).await;
+                d.turn_down("1", reason::TESTS_DO_NOT_APPLY, None).await;
+            }
+            d.settle().await;
+            if n < 10 {
+                // The merge actor knows why, and the rules do not.
+                let why = d.told("1", "why there are new tests").await;
+                assert!(why.contains("\n> The detail."), "{why}");
+                assert!(!why.contains("branch") && !why.contains("moved"), "{why}");
+                let last = d.told("1", "last tests").await;
+                assert!(last.contains(&format!("Tests {n}.")), "{last}");
+                let said = d.job("1").await.result.clone().unwrap().summary;
+                let last = if by_worker { "Tests" } else { "Code." };
+                assert!(said.starts_with(last), "{said}");
+            }
+        }
+        // Not for ever.
+        assert_eq!(d.states().await, "failed");
+        let why = d.job("1").await.why.clone().unwrap();
+        assert!(
+            why.contains("10 times") && why.ends_with("The detail."),
+            "{why}"
+        );
+
+        // One more attempt is one at the tests, however often there were some.
+        d.close("bob", &d.problems().await[0], None).await;
+        d.settle().await;
+        assert_eq!(d.tasks().await, ["b/test/1/3"]);
+        assert!(d.told("1", "last tests").await.contains("Tests 10."));
+        d.hand_in("1", patched("The last tests.")).await;
         d.accept_tests("1").await;
         d.settle().await;
-        // Neither do those that write the code.
-        assert_eq!(d.tasks().await, ["b/code/1/1"], "{n}");
+        assert_eq!(d.tasks().await, ["b/code/1/1"]);
         d.hand_in("1", patched("Code.")).await;
-        d.turn_down("1", reason::TESTS_DO_NOT_APPLY, None).await;
+        d.merge("1").await;
         d.settle().await;
-        if n < 10 {
-            // The merge actor knows why, and the rules do not.
-            let why = d.told("1", "why there are new tests").await;
-            assert!(why.contains("\n> The detail."), "{why}");
-            assert!(!why.contains("branch") && !why.contains("moved"), "{why}");
-            let last = d.told("1", "last tests").await;
-            assert!(last.contains(&format!("Tests {n}.")), "{last}");
-        }
+        assert_eq!(d.the_ticket().await.state, TicketState::Done);
     }
-    // Not for ever.
-    assert_eq!(d.states().await, "failed");
-    let why = d.job("1").await.why.clone().unwrap();
-    assert!(
-        why.contains("10 times") && why.ends_with("The detail."),
-        "{why}"
-    );
-
-    // One more attempt is one at the tests, however often there were some.
-    d.close("bob", &d.problems().await[0], None).await;
-    d.settle().await;
-    assert_eq!(d.tasks().await, ["b/test/1/3"]);
-    assert!(d.told("1", "last tests").await.contains("Tests 10."));
-    d.hand_in("1", patched("The last tests.")).await;
-    d.accept_tests("1").await;
-    d.settle().await;
-    assert_eq!(d.tasks().await, ["b/code/1/1"]);
-    d.hand_in("1", patched("Code.")).await;
-    d.merge("1").await;
-    d.settle().await;
-    assert_eq!(d.the_ticket().await.state, TicketState::Done);
 }
 
 /// If they were turned down before because the code was wrong, that counts.
@@ -1435,13 +1579,137 @@ async fn a_question_needs_no_policy() {
     d.open("new", Wants::Answer).await;
     d.settle().await;
     assert_eq!(d.tasks().await, ["new/answer/1/1"]);
-    // What it needs is another matter.
-    d.hand_in_by("carol", "1", blocked(&[], vec![need("new", "A field")]))
-        .await;
+    d.hand_in_by("carol", "1", done("Nobody does.")).await;
     d.settle().await;
-    assert_eq!(d.states().await, "waiting failed");
-    let why = d.job("2").await.why.clone().unwrap();
-    assert!(why.contains("has to publish one"), "{why}");
+    assert_eq!(d.the_ticket().await.state, TicketState::Done);
+}
+
+/// It is not asked for again in every pass, and closing the problem tries once more.
+#[tokio::test]
+async fn work_for_a_realm_that_was_withdrawn_is_for_people() {
+    for held in [false, true] {
+        let d = Desk::new().await;
+        d.open("b", Wants::Code).await;
+        d.settle().await;
+        d.hand_in("1", blocked(&[], vec![need("a", "Price field")]))
+            .await;
+        d.settle().await;
+        let claimed = match held {
+            true => Some(d.claim("2").await),
+            false => None,
+        };
+        let mut realms = d.s.all::<Realm>().await;
+        realms.retain(|r| r.realm == "a");
+        let realm = realms.remove(0);
+        let alice = d.s.owner("alice");
+        let gone = alice.step(&Step::new().take(realm.this()), NOW).await;
+        gone.unwrap().unwrap();
+        d.settle().await;
+        assert_eq!(d.states().await, "waiting failed");
+        if let Some((_, agent, claimed)) = claimed {
+            // Its worker sees that nobody wants the work any more.
+            let back = agent.release(claimed.id(), claimed.fence, "over").await;
+            back.unwrap();
+            d.settle().await;
+        }
+        assert_eq!(d.tasks().await, Vec::<String>::new());
+        let problem = d.problems().await.remove(0);
+        for part in [
+            "No owner declares realm \"a\"",
+            "mas apply",
+            "mas problem retry",
+        ] {
+            assert!(problem.text.contains(part), "{part}: {}", problem.text);
+        }
+        // Closed too early, it is the same once more.
+        d.close("bob", &problem, None).await;
+        d.settle().await;
+        assert_eq!(d.states().await, "waiting failed");
+        d.put(&names::owner("alice"), &realm.item).await;
+        let problem = d.problems().await.remove(0);
+        d.close("bob", &problem, None).await;
+        d.settle().await;
+        assert_eq!(d.states().await, "waiting open");
+        d.finish("2").await;
+        d.finish("1").await;
+        assert_eq!(d.the_ticket().await.state, TicketState::Done);
+    }
+}
+
+/// Nobody works on what somebody wrote with a stolen key.
+#[tokio::test]
+async fn a_ticket_whose_author_is_not_trusted_any_more_ends_there() {
+    for stage in ["task", "claimed", "patch", "waiting", "failed", "done"] {
+        let mut d = Desk::new().await;
+        d.id = "price-1".into();
+        let own = Ticket {
+            url: None,
+            shown: None,
+            ..ticket("price-1", "b", Wants::Code)
+        };
+        d.put(&names::owner("bob"), &own).await;
+        bring_on(&d, stage).await;
+        let before = d.states().await;
+        let distrust = |t: &mut Trusted| {
+            let mut keys = t.keys.iter();
+            let his = keys.find(|k| k.role == Role::Owner && k.subject == "bob");
+            let key_id = his.unwrap().key_id.clone();
+            t.revoked.push(Revocation {
+                key_id,
+                distrust_from_rev: 0,
+            });
+        };
+        d.s.trust(names::ROOT, 2, distrust).await;
+        d.settle().await;
+        if stage == "done" {
+            // The rules have written that it is.
+            assert_eq!(d.states().await, before);
+            assert!(d.problems().await.is_empty());
+            continue;
+        }
+        let dropped = before.split(' ').map(|_| "dropped");
+        let dropped: Vec<_> = dropped.collect();
+        assert_eq!(d.states().await, dropped.join(" "), "{stage}");
+        if stage == "claimed" {
+            let task = d.live_tasks().await.remove(0);
+            let fence = task.envelope.lease.clone().unwrap().fence;
+            let agent = d.s.handle(&names::agent("bob"));
+            agent.release(task.id(), fence, "over").await.unwrap();
+            d.settle().await;
+        }
+        assert_eq!(d.tasks().await, Vec::<String>::new(), "{stage}");
+        assert!(d.s.all::<FollowUp>().await.is_empty(), "{stage}");
+        let problems = d.problems().await;
+        let about: Vec<_> = problems
+            .iter()
+            .filter(|p| p.key.starts_with("price-1/ticket-does-not-count"))
+            .collect();
+        assert_eq!((about.len(), problems.len()), (1, 1), "{problems:#?}");
+        for part in ["price-1", "\"b\"", "mas ticket new", "close this problem"] {
+            assert!(about[0].text.contains(part), "{part}: {}", about[0].text);
+        }
+        // Nor does it hold up anything else, and once it is closed that is all.
+        d.close("bob", about[0], None).await;
+        assert!(d.settle().await.is_empty(), "{stage}");
+    }
+}
+
+/// Somebody has chosen the number, and it says nothing about how many runs there were.
+#[tokio::test]
+async fn a_large_number_in_a_name_costs_nothing() {
+    let mut d = Desk::new().await;
+    let bob = names::owner("bob");
+    for id in ["rollout+7", "rollout+4294967295"] {
+        d.id = id.into();
+        d.put(&bob, &ticket(id, "b", Wants::Code)).await;
+        let started = std::time::Instant::now();
+        d.settle().await;
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(5), "{id}: {took:?}");
+        assert_eq!(d.tasks().await, ["b/test/1/1"]);
+    }
+    let before = d.told("1", "earlier runs").await;
+    assert!(before.contains("Run 7, open:"), "{before}");
 }
 
 async fn status_of(d: &Desk) -> String {
@@ -1489,6 +1757,10 @@ async fn long_texts_are_cut() {
 /// Brings a ticket to a stage and leaves it there.
 async fn bring_to(d: &Desk, stage: &str) {
     d.open("b", Wants::Code).await;
+    bring_on(d, stage).await;
+}
+
+async fn bring_on(d: &Desk, stage: &str) {
     if stage == "nothing" {
         return;
     }
@@ -1514,6 +1786,7 @@ async fn bring_to(d: &Desk, stage: &str) {
             d.wear_out("1", "no").await;
             d.settle().await;
         }
+        "done" => drop(d.finish("1").await),
         _ => unreachable!(),
     }
 }
@@ -1560,6 +1833,44 @@ async fn nothing_is_left_of_a_ticket_that_is_withdrawn() {
             let end = "\n\nClosed: the ticket was withdrawn.";
             assert!(problem.text.ends_with(end), "{}", problem.text);
         }
+    }
+}
+
+/// A merge actor cannot see to it: it has no patch for the ticket any more.
+#[tokio::test]
+async fn nobody_is_asked_for_help_with_a_ticket_that_is_over() {
+    let raised = |ticket: &str, slug: &str| open_problem(&format!("{ticket}/{slug}"));
+    let shows_nothing = "tests-fail-without-patch:b#7";
+    for ends in ["withdrawn", "done"] {
+        let d = Desk::new().await;
+        d.open("b", Wants::Code).await;
+        d.settle().await;
+        let actor = names::merge_actor("b");
+        d.put(&actor, &raised(TICKET, shows_nothing)).await;
+        // Of these the first passes by itself, the second is about something in the branch, and
+        // the others are somebody else's or about another ticket.
+        for slug in ["runner-cannot-run:b", "merge-not-vouched-for:b#8"] {
+            d.put(&actor, &raised(TICKET, slug)).await;
+        }
+        d.put(&names::owner("bob"), &raised(TICKET, "budget")).await;
+        d.put(&actor, &raised("acme.shop.1", shows_nothing)).await;
+        d.settle().await;
+        assert_eq!(d.problems().await.len(), 5, "{ends}");
+        match ends {
+            "withdrawn" => d.withdraw().await,
+            _ => drop(d.finish("1").await),
+        }
+        d.settle().await;
+        let left = d.problems().await;
+        assert_eq!(left.len(), 4, "{ends}: {left:#?}");
+        let mut all = d.s.all::<Problem>().await;
+        all.retain(|p| p.state == IssueState::Closed);
+        assert_eq!(all[0].key, format!("{TICKET}/{shows_nothing}"));
+        let end = match ends {
+            "withdrawn" => "Closed: the ticket was withdrawn.",
+            _ => "Closed: the ticket is done.",
+        };
+        assert!(all[0].text.ends_with(end), "{}", all[0].text);
     }
 }
 
@@ -1664,7 +1975,8 @@ async fn the_status_says_what_each_job_is_about_to_do() {
         shown.contains("job 1, realm b, waiting for job 2"),
         "{shown}"
     );
-    assert!(shown.contains("by alice is being judged"), "{shown}");
+    let judged = format!("no merge actor has patch #{patch} by alice");
+    assert!(shown.contains(&judged), "{shown}");
 
     // The bridge has filed it.
     let follow_up = d.s.all::<FollowUp>().await.remove(0);
@@ -1724,13 +2036,11 @@ async fn the_status_says_since_when_and_what_a_person_can_do() {
         .release(claimed.id(), claimed.fence, "later")
         .await
         .unwrap();
-    d.hand_in("1", patched("Tests.")).await;
+    let patch = d.hand_in("1", patched("Tests.")).await;
     minutes(200);
     let (tickets, _) = shown().await;
-    assert!(
-        tickets.contains("by bob is being judged, for 3 h 20 min\n"),
-        "{tickets}"
-    );
+    let judged = format!("no merge actor has patch #{patch} by bob, for 3 h 20 min\n");
+    assert!(tickets.contains(&judged), "{tickets}");
 
     d.settle().await;
     d.turn_down("1", reason::TESTS_PASS_ALREADY, None).await;

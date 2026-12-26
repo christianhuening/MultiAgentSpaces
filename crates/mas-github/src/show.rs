@@ -4,13 +4,13 @@ use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
 use mas_core::{Envelope, Space};
-use mas_vocab::kinds::{FollowUp, FollowUpState, JobState, TicketState, Wants};
+use mas_vocab::kinds::{FollowUp, FollowUpState, JobState, Ticket, TicketState, Wants};
 use mas_vocab::{scan_kind, transition, Kind, Typed};
 
 use crate::account::Account;
 use crate::bridge::{Pass, Place};
-use crate::client::{Comment, Event, Issue};
-use crate::render::{self, has_mark, is_marked, mark};
+use crate::client::{Comment, Issue};
+use crate::render::{self, has_mark, is_marked, mark, mark_of_all};
 use crate::text;
 use crate::world::{Run, World};
 use crate::{Bridge, BridgeError};
@@ -20,6 +20,9 @@ use crate::{Bridge, BridgeError};
 const SHOWN_FOR: TimeDelta = TimeDelta::days(7);
 /// How far the clocks of the space and of GitHub may be apart.
 const CLOCKS: TimeDelta = TimeDelta::days(1);
+/// Most problems with a ticket that get a comment at the same time. Everybody in the space can
+/// raise them.
+const PROBLEMS: usize = 5;
 
 impl<S: Space> Bridge<S> {
     /// Opens an issue for each follow-up in one of the repositories that has none yet.
@@ -138,12 +141,9 @@ impl<S: Space> Bridge<S> {
         for place in places {
             self.github.next_repository();
             for run in &world.runs {
-                let number = run.issue.number();
                 let is_due = run.ticket.state == TicketState::Open
                     || now - written_at(&run.ticket.envelope) < SHOWN_FOR;
-                // See [`Bridge::may_write`].
-                let is_unsure = place.unsure.contains(&number);
-                if !place.repository.has(&run.issue) || !is_due || is_unsure {
+                if !place.repository.has(&run.issue) || !is_due {
                     continue;
                 }
                 let shown = self.show(place, run, account, world, pass).await;
@@ -169,8 +169,7 @@ impl<S: Space> Bridge<S> {
             TicketState::Open => self.github.comments(&place.path, number).await,
             _ => self.github.comments_of_old(&place.path, number).await,
         };
-        let seen = place.seen.get(&number).copied().unwrap_or(0);
-        let mut thread = Thread::new(place, number, account, world, seen);
+        let mut thread = Thread::new(place, number, account);
         thread.comments = match comments {
             Ok(comments) => comments,
             // Nobody is left to tell. If the ticket is open, `take_in` sees to it.
@@ -184,7 +183,10 @@ impl<S: Space> Bridge<S> {
         done?;
         let label = self.config.label_for(ticket.wants);
         let is_labelled = place.labelled.get(&number).is_some_and(|i| i.has(label));
-        if ticket.state == TicketState::Done && is_labelled && self.may_close(place, run).await? {
+        if ticket.state == TicketState::Done
+            && is_labelled
+            && self.may_close(place, run, world).await?
+        {
             self.github
                 .close_issue(&place.path, number, "completed")
                 .await?;
@@ -203,33 +205,74 @@ impl<S: Space> Bridge<S> {
     ) -> Result<(), BridgeError> {
         let ticket = &run.ticket;
         let jobs = world.jobs_of(&ticket.ticket);
+        // Marks of the comments about what waits for a person.
+        let mut waiting = Vec::new();
         if ticket.state == TicketState::Open {
             for job in jobs.iter().filter(|j| j.state == JobState::Failed) {
                 let mark = mark("failed", &format!("{}#{}", job.key(), job.id()));
                 let problem = world.problem_of(job);
                 let text = render::failure(&self.config, ticket, job, problem, &mark);
                 self.say(thread, &mark, &text, true).await?;
+                waiting.push(mark);
+            }
+            for (i, problem) in world.problems_with(&ticket.ticket).enumerate() {
+                let mark = mark("problem", &problem.key);
+                let text = render::problem(problem, &mark);
+                self.say(thread, &mark, &text, i < PROBLEMS).await?;
+                waiting.push(mark);
             }
         }
         if ticket.state == TicketState::Done && ticket.wants == Wants::Answer {
             let result = jobs.first().and_then(|j| j.result.as_ref());
             if let Some(result) = result {
                 let mark = mark("answer", &ticket.ticket);
-                let text = render::answer(&result.summary, &mark);
+                let label = &self.config.answer_label;
+                let text = render::answer(&result.summary, label, &mark);
                 self.say(thread, &mark, &text, true).await?;
             }
         }
-        let follow_ups = world.follow_ups_of(&ticket.ticket);
-        let text = render::status(&self.config, ticket, &jobs, &follow_ups);
+        let text = render::status(&self.config, world, ticket);
         // Whoever took the label off again at once need not be told anything.
         let is_news = ticket.state != TicketState::Withdrawn;
         let mark = mark("status", &ticket.ticket);
-        self.say(thread, &mark, &text, is_news).await
+        self.say(thread, &mark, &text, is_news).await?;
+        self.settle(thread, ticket, &waiting).await
+    }
+
+    /// Changes the comments about what has waited for a person and does not any more. `waiting`
+    /// has the marks of the others.
+    async fn settle(
+        &self,
+        thread: &mut Thread<'_>,
+        ticket: &Ticket,
+        waiting: &[String],
+    ) -> Result<(), BridgeError> {
+        let whats: &[&str] = match ticket.state {
+            // The comment about a job asks for the label to be taken off, which withdraws the
+            // ticket, and for more after that.
+            TicketState::Withdrawn => &["problem"],
+            _ => &["failed", "problem"],
+        };
+        let account = &thread.account.login;
+        let ticket = format!("{}/", ticket.ticket);
+        let all: Vec<_> = whats.iter().map(|w| mark_of_all(w, &ticket)).collect();
+        let is_about =
+            |c: &&Comment, mark: &str| is_marked(c.user.as_ref(), c.body.as_deref(), account, mark);
+        let comments = thread.comments.iter();
+        let own = comments.filter(|c| all.iter().any(|mark| is_about(c, mark)));
+        let over = own.filter(|c| !waiting.iter().any(|mark| is_about(c, mark)));
+        let texts = over.filter_map(|c| Some((c.id, render::settled(c.body.as_deref()?)?)));
+        for (id, text) in texts.collect::<Vec<_>>() {
+            self.github
+                .edit_comment(&thread.place.path, id, &text)
+                .await?;
+            thread.changed = true;
+        }
+        Ok(())
     }
 
     /// Sees to it that there is exactly one comment with this mark, and that it says this. If
-    /// there is none, it is written only with `create`. Nothing is written while the bridge must
-    /// not; the next pass does it then.
+    /// there is none, it is written only with `create`.
     pub(crate) async fn say(
         &self,
         thread: &mut Thread<'_>,
@@ -253,9 +296,6 @@ impl<S: Space> Bridge<S> {
             let similar = |c: &&Comment| has_mark(c.body.as_deref(), mark);
             let authors = thread.comments.iter().filter(similar);
             account.check_similar(authors.map(|c| c.user.as_ref()))?;
-            if !self.may_write(thread).await? {
-                return Ok(());
-            }
             let new = self.github.create_comment(&place.path, number, text);
             let new = new.await?;
             thread.changed = true;
@@ -265,9 +305,6 @@ impl<S: Space> Bridge<S> {
         // Two bridges at the same time have both found none.
         let surplus: Vec<u64> = own.map(|c| c.id).collect();
         let is_old = !says(first.body.as_deref().unwrap_or_default(), text);
-        if (surplus.is_empty() && !is_old) || !self.may_write(thread).await? {
-            return Ok(());
-        }
         for id in surplus {
             self.github.delete_comment(&place.path, id).await?;
             thread.changed = true;
@@ -281,40 +318,33 @@ impl<S: Space> Bridge<S> {
         Ok(())
     }
 
-    /// Whether the bridge may write on an issue. What it writes is a change to the issue. If
-    /// somebody has just set the label and the bridge has not looked at that yet, it would seem
-    /// later as if the text had been changed since, and the label would not count.
-    async fn may_write(&self, thread: &mut Thread<'_>) -> Result<bool, BridgeError> {
-        if let Some(known) = thread.may_write {
-            return Ok(known);
-        }
-        let events = self
-            .github
-            .events(&thread.place.path, thread.number)
-            .await?;
-        let mut labels = [Wants::Code, Wants::Answer]
-            .map(|w| self.config.label_for(w))
-            .into_iter();
-        let is_new = labels.any(|label| {
-            let about = |e: &&Event| e.is("labeled", label) || e.is("unlabeled", label);
-            let last = events.iter().filter(about).max_by_key(|e| e.id);
-            last.is_some_and(|e| {
-                e.event == "labeled" && e.id > thread.seen && !thread.world.is_used(e.id)
-            })
-        });
-        thread.may_write = Some(!is_new);
-        Ok(!is_new)
-    }
-
     /// Whether an issue may be closed for a ticket that is done: once, and only if nobody has set
-    /// the label again meanwhile. Who opens it again afterwards has a reason.
-    async fn may_close(&self, place: &Place<'_>, run: &Run) -> Result<bool, BridgeError> {
-        let label = self.config.label_for(run.ticket.wants);
+    /// the label again meanwhile, nor the other one, which asks for something else. Who opens it
+    /// again afterwards has a reason.
+    async fn may_close(
+        &self,
+        place: &Place<'_>,
+        run: &Run,
+        world: &World,
+    ) -> Result<bool, BridgeError> {
+        let is_open = |r: &Run| r.issue == run.issue && r.ticket.state == TicketState::Open;
+        if world.runs.iter().any(is_open) {
+            return Ok(false);
+        }
         let number = run.issue.number();
+        let label = self.config.label_for(run.ticket.wants);
+        let labels = [&self.config.label, &self.config.answer_label];
+        let issue = place.labelled.get(&number);
+        let is_there = |other: &String| other != label && issue.is_some_and(|i| i.has(other));
+        let others: Vec<_> = labels.into_iter().filter(|l| is_there(l)).collect();
         let events = self.github.events(&place.path, number).await?;
         let mut later = events.iter().filter(|e| e.id > run.approval);
-        Ok(!later
-            .any(|e| e.event == "closed" || e.is("labeled", label) || e.is("unlabeled", label)))
+        Ok(!later.any(|e| {
+            e.event == "closed"
+                || e.is("labeled", label)
+                || e.is("unlabeled", label)
+                || others.iter().any(|other| e.is("labeled", other))
+        }))
     }
 }
 
@@ -323,34 +353,20 @@ pub(crate) struct Thread<'a> {
     pub place: &'a Place<'a>,
     pub number: u64,
     pub account: &'a Account,
-    pub world: &'a World,
     pub comments: Vec<Comment>,
     /// Whether the bridge has changed anything.
     pub changed: bool,
-    /// The newest event that the bridge has looked at in this pass.
-    seen: u64,
-    /// As far as that is known.
-    may_write: Option<bool>,
 }
 
 impl<'a> Thread<'a> {
     /// Without comments yet.
-    pub fn new(
-        place: &'a Place<'a>,
-        number: u64,
-        account: &'a Account,
-        world: &'a World,
-        seen: u64,
-    ) -> Self {
+    pub fn new(place: &'a Place<'a>, number: u64, account: &'a Account) -> Self {
         Thread {
             place,
             number,
             account,
-            world,
             comments: Vec::new(),
             changed: false,
-            seen,
-            may_write: None,
         }
     }
 }

@@ -12,8 +12,8 @@ use mas_vocab::kinds::{
 };
 use mas_vocab::{
     answered_task, consumed_tasks, follow_up_counts, job_counts, out_kind, roles, scan_kind,
-    standard_rules, tests_in_force, ticket_counts, transition, CommitId, Kind, StepExt, Typed,
-    VocabError, DEFAULT_SPACE as DEV,
+    standard_rules, tests_in_force, ticket_counts, ticket_in_force, transition, CommitId, Kind,
+    StepExt, Typed, VocabError, DEFAULT_SPACE as DEV,
 };
 use serde_json::json;
 
@@ -236,7 +236,11 @@ fn a_report_is_about_one_task() {
     bad_field(&|r| r.job = "01".into(), "job");
     bad_field(&|r| r.role = TaskRole::Adapt, "role");
     // What is not done offers no patch.
-    for outcome in [ReportOutcome::Blocked, ReportOutcome::TestsWrong] {
+    for outcome in [
+        ReportOutcome::Blocked,
+        ReportOutcome::TestsWrong,
+        ReportOutcome::TestsDoNotApply,
+    ] {
         let edit = |r: &mut Report| (r.offers, r.outcome) = (true, outcome);
         bad_field(&edit, "offers");
     }
@@ -249,11 +253,16 @@ fn a_report_is_about_one_task() {
         ..about(TaskRole::Answer)
     };
     assert!(answer.to_tuple(DEV).is_err());
-    let wrong = Report {
-        outcome: ReportOutcome::TestsWrong,
-        ..about(TaskRole::Test)
-    };
-    assert!(wrong.to_tuple(DEV).is_err());
+    // Only whoever writes code is given tests.
+    for outcome in [ReportOutcome::TestsWrong, ReportOutcome::TestsDoNotApply] {
+        for (role, fits) in [(TaskRole::Code, true), (TaskRole::Test, false)] {
+            let wrong = Report {
+                outcome,
+                ..about(role)
+            };
+            assert_eq!(wrong.to_tuple(DEV).is_ok(), fits, "{outcome} by {role:?}");
+        }
+    }
 }
 
 #[test]
@@ -340,15 +349,30 @@ async fn a_job_that_fails_again_is_another_problem() {
 #[tokio::test]
 async fn unsigned_tuples_count_by_who_wrote_them() {
     let (k, v) = (kernel(), verifier());
-    for (who, counts) in [
-        ("bridge", true),
-        ("flow", true),
-        ("ann", true),
-        ("carl", false),
+    let (by_hand, again) = ("discounts-1a2b3c", "acme.shop.12+3");
+    let (open, withdrawn) = (TicketState::Open, TicketState::Withdrawn);
+    for (who, id, state, counts) in [
+        ("bridge", TICKET, open, true),
+        ("flow", TICKET, open, true),
+        ("ann", by_hand, open, true),
+        ("carl", by_hand, open, false),
+        // The name of an issue is not for an owner to give, whichever run it is.
+        ("ann", TICKET, open, false),
+        ("ann", again, open, false),
+        ("ann", again, TicketState::Done, false),
+        ("ann", "acme.shop.012", open, true),
+        // But one of the realm's can be withdrawn.
+        ("ann", TICKET, withdrawn, true),
+        ("carl", TICKET, withdrawn, false),
     ] {
-        let who = k.handle(who).unwrap();
-        let written = put(&who, &ticket()).await;
-        assert_eq!(ticket_counts(&v, &written), counts);
+        let of_who = k.handle(who).unwrap();
+        let of_id = Ticket {
+            ticket: id.into(),
+            state,
+            ..ticket()
+        };
+        let written = put(&of_who, &of_id).await;
+        assert_eq!(ticket_counts(&v, &written), counts, "{who} {id} {state}");
         // So a tuple that occupies the key can be taken away.
         let bridge = k.handle("bridge").unwrap();
         let taken = bridge.step(&Step::new().take(written.this()), NOW).await;
@@ -388,6 +412,28 @@ async fn unsigned_tuples_count_by_who_wrote_them() {
         let denied = matches!(out, Err(VocabError::Space(SpaceError::Denied { .. })));
         assert!(denied, "{who}");
     }
+}
+
+/// Another owner cannot have the ticket of an issue withdrawn before it has a job.
+#[tokio::test]
+async fn an_owners_ticket_does_not_come_before_the_bridges() {
+    let (k, v) = (kernel(), verifier());
+    let of_bridge = put(&k.handle("bridge").unwrap(), &ticket()).await;
+    let withdrawn = Ticket {
+        realm: "pricing".into(),
+        state: TicketState::Withdrawn,
+        ..ticket()
+    };
+    let tuple = withdrawn.to_tuple(DEV).unwrap();
+    let carl = k.handle("carl").unwrap();
+    let of_carl = carl.out(tuple, OutOpts::new()).await.unwrap().tuple;
+    let of_carl = Typed::<Ticket>::try_from(of_carl).unwrap();
+    assert!(ticket_counts(&v, &of_carl) && of_carl.id() > of_bridge.id());
+    let both = [of_bridge, of_carl];
+    let in_force = |tickets| ticket_in_force(&v, tickets, &[], TICKET).map(|t| t.id());
+    assert_eq!(in_force(&both[..]), Some(both[0].id()));
+    // The owner of the realm puts the successor in its place.
+    assert_eq!(in_force(&both[1..]), Some(both[1].id()));
 }
 
 #[tokio::test]

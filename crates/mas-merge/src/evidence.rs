@@ -10,7 +10,7 @@ use mas_trust::{
 use mas_vocab::kinds::{Evidence, IssueState, Patch, Problem, VerifyRequest};
 use mas_vocab::{
     out_kind, written_by_merge_actor, written_by_owner, BlobStore, CommitId, Kind, KitSelector,
-    Typed, NOTHING_TO_ADAPT, TESTS_USE_WHAT_IS_GONE,
+    Typed, NOTHING_TO_ADAPT, TESTS_FAIL_WITHOUT_PATCH, TESTS_USE_WHAT_IS_GONE,
 };
 
 use crate::plan::Plan;
@@ -34,6 +34,9 @@ pub(crate) const OWN_GO_MOD_LOG: [&str; 2] = [
     "It does not build with its own go.mod: ",
     "Its tests do not pass with its own go.mod: ",
 ];
+/// Begin of the test that the adapter for Python has in the place of those in a module that cannot
+/// be imported. The rest is the module.
+pub(crate) const FAILED_IMPORT: &str = "unittest.loader._FailedTest.";
 /// Begin of all that a runner adds to the tests.
 pub(crate) const BY_RUNNER: &str = "mas-runner:";
 
@@ -159,18 +162,16 @@ impl<'a> Gathered<'a> {
     }
 }
 
-/// The realm's tests fail without the patch as well.
-pub(crate) const UNUSABLE: &str = "tests-fail-without-patch";
 /// What the realm's tests show speaks against a merge that is in the branch already.
-pub(crate) const NOT_VOUCHED: &str = "merge-not-vouched-for";
+pub(crate) const NOT_VOUCHED: &str = "merge-not-vouched-for:";
 
 /// Two runners do not know the same tests of the realm.
-pub(crate) const DISAGREE: &str = "runners-disagree";
+pub(crate) const DISAGREE: &str = "runners-disagree:";
 
 /// Key of a problem with what the tests of a realm show, up to the id of the evidence. Once it
 /// is closed, everything the runner said about the realm until then is asked again.
 pub(crate) fn problem_prefix(contract: &str, what: &str, realm: &str) -> String {
-    Problem::key_for(contract, &format!("{what}:{realm}#"))
+    Problem::key_for(contract, &format!("{what}{realm}#"))
 }
 
 /// The run that tells whether the patch is to blame for a run of a realm's own tests that did
@@ -393,7 +394,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
     ) -> Result<Option<(u64, String)>, MergeError> {
         let mut last: Option<(u64, String)> = None;
         let (contract, realm) = (&request.contract, &request.realm);
-        let by_evidence = [UNUSABLE, NOT_VOUCHED, DISAGREE];
+        let by_evidence = [TESTS_FAIL_WITHOUT_PATCH, NOT_VOUCHED, DISAGREE];
         let by_evidence = by_evidence.map(|what| problem_prefix(contract, what, realm));
         let lasting = [TESTS_USE_WHAT_IS_GONE, NOTHING_TO_ADAPT];
         let lasting = lasting.map(|what| Problem::key_for(contract, &format!("{what}{realm}/")));

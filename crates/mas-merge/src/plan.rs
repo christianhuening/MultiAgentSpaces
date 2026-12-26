@@ -29,8 +29,8 @@ pub(crate) struct Plan {
     pub extra: Vec<RequireLine>,
     /// Head of the branch that the evidence is about.
     pub base: CommitId,
-    /// The ticket that it is for, as it must still be when the decision is written.
-    pub ticket: Option<Template>,
+    /// The ticket and the job that it is for, as they must still be when the decision is written.
+    pub rests_on: Vec<Template>,
 }
 
 impl Plan {
@@ -40,12 +40,9 @@ impl Plan {
         self.requests.iter().zip(expected).collect()
     }
 
-    /// Makes a step depend on the ticket being as it was.
+    /// Makes a step depend on ticket and job being as they were.
     pub fn rest_on_ticket(&self, step: Step) -> Step {
-        match &self.ticket {
-            Some(ticket) => step.read(ticket.clone()),
-            None => step,
-        }
+        self.rests_on.iter().cloned().fold(step, Step::read)
     }
 
     /// The result a request must have.
@@ -408,7 +405,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             context,
             extra,
             base: base.clone(),
-            ticket: None,
+            rests_on: Vec::new(),
         })
     }
 

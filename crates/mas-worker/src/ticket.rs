@@ -6,8 +6,8 @@ use std::io::{self, Read};
 use std::path::Path;
 
 use mas_trust::TaskRole;
-use mas_vocab::kinds::{Found, Report, ReportOutcome};
-use mas_vocab::{one_line, TestFiles};
+use mas_vocab::kinds::{Found, Report, ReportOutcome, Wants};
+use mas_vocab::{one_line, TestFiles, WorkspaceDiff};
 use serde::Deserialize;
 
 use crate::secrets::clip;
@@ -56,6 +56,11 @@ impl ReportFile {
         }
         let report: Self = serde_json::from_slice(&text)
             .map_err(|e| format!("{REPORT_FILE} is not as it was described: {e}"))?;
+        if let Some(outcome @ ReportOutcome::TestsDoNotApply) = report.outcome {
+            return Err(format!(
+                "{REPORT_FILE} has the outcome \"{outcome}\", which is not for an agent to say"
+            ));
+        }
         if report.needs.len() > MAX_NEEDS {
             return Err(format!(
                 "{REPORT_FILE} names {} jobs in \"needs\", at most {MAX_NEEDS} are allowed",
@@ -68,8 +73,13 @@ impl ReportFile {
 }
 
 /// What an agent with a task of this role is told besides the task's brief. `files` are the
-/// realm's tests, if the worker knows their kind.
-pub(crate) fn instructions(role: TaskRole, files: Option<&TestFiles>) -> Vec<String> {
+/// realm's tests, if the worker knows their kind. If `only_new`, those that are there have to stay
+/// as they are ([`mas_vocab::keeps_tests`]).
+pub(crate) fn instructions(
+    role: TaskRole,
+    files: Option<&TestFiles>,
+    only_new: bool,
+) -> Vec<String> {
     let tests = files.map_or_else(String::new, |files| {
         format!(
             ", which are those that match `{}`",
@@ -84,10 +94,20 @@ pub(crate) fn instructions(role: TaskRole, files: Option<&TestFiles>) -> Vec<Str
              the code does and not how, and nothing that is not asked for. The code has to pass the \
              tests that are there now as well, so do not contradict them."
                 .to_owned(),
-            format!(
-                "Change, add or delete only test files{tests}. Work that touches any other file is \
-                 turned down, so remove what running the tests leaves behind."
-            ),
+            match only_new {
+                true => format!(
+                    "Write your tests in new files{tests}. Work that changes, renames or deletes \
+                     any file that is there, or adds others, is turned down, so remove what running \
+                     the tests leaves behind. All tests that are there have to be run next to yours \
+                     as they are without them, so add nothing that leaves some out, such as a \
+                     `TestMain` or `load_tests`. If one of them contradicts what is asked for, \
+                     report `blocked` and say which."
+                ),
+                false => format!(
+                    "Change, add or delete only test files{tests}. Work that touches any other file \
+                     is turned down, so remove what running the tests leaves behind."
+                ),
+            },
         ],
         TaskRole::Code => vec![
             "The tests for this are in the repository already, and fail. Write the code that makes \
@@ -118,11 +138,16 @@ fn how_to_report(role: TaskRole) -> [String; 3] {
         }
         _ => "",
     };
-    let (kept, summary) = match role {
-        TaskRole::Answer => ("", "is the whole answer, or what is in the way of one"),
+    let (kept, summary, wants) = match role {
+        TaskRole::Answer => (
+            "",
+            "is the whole answer, or what is in the way of one",
+            Wants::Answer,
+        ),
         _ => (
             " Unless it is \"done\", no change of yours is kept.",
             "says what you did, or what is in the way",
+            Wants::Code,
         ),
     };
     [
@@ -130,7 +155,7 @@ fn how_to_report(role: TaskRole) -> [String; 3] {
             "To report more than your last message can say, write the file {REPORT_FILE} in the \
              directory you begin in, with a JSON object like {{\"outcome\": \"done\", \"summary\": \
              \"...\", \"needs\": [\"2\"], \"found\": [{{\"title\": \"...\", \"description\": \
-             \"...\", \"realm\": \"pricing\", \"wants\": \"code\", \"needed\": true}}]}}. All of it \
+             \"...\", \"realm\": \"pricing\", \"wants\": \"{wants}\", \"needed\": true}}]}}. All of it \
              is optional but the titles, and nothing else may be in it. The file does not become \
              part of your work."
         ),
@@ -168,25 +193,32 @@ fn not_at_the_root(path: &str) -> String {
     format!("the agent has left its report at {path}, not at the root of its workspace")
 }
 
-/// Why a patch that touches these files would be turned down, if it would: who writes the tests
-/// does not write the code, and who writes the code does not change what judges it.
+/// Why a patch with these changes would be turned down, if it would: who writes the tests does not
+/// write the code, and who writes the code does not change what judges it. For `only_new`, see
+/// [`instructions`].
 pub(crate) fn out_of_place(
     role: TaskRole,
     files: Option<&TestFiles>,
-    touched: &[String],
+    only_new: bool,
+    diff: &WorkspaceDiff,
 ) -> Option<String> {
     let is_report = |path: &&String| path.rsplit('/').next() == Some(REPORT_FILE);
-    if let Some(path) = touched.iter().find(is_report) {
+    if let Some(path) = diff.touched.iter().find(is_report) {
         return Some(not_at_the_root(path));
     }
     let files = files?;
-    let (what, writes_tests) = match role {
-        TaskRole::Test => ("was to change nothing but tests", true),
-        TaskRole::Code => ("was not to change any test", false),
+    let (tests, others): (Vec<_>, Vec<_>) = diff.touched.iter().partition(|p| files.is_test(p));
+    let (what, wrong) = match role {
+        TaskRole::Test if others.is_empty() && only_new => (
+            "was to leave the tests alone that are there",
+            diff.existing.iter().collect(),
+        ),
+        TaskRole::Test => ("was to change nothing but tests", others),
+        TaskRole::Code => ("was not to change any test", tests),
         _ => return None,
     };
-    let wrong = touched.iter().filter(|p| files.is_test(p) != writes_tests);
-    let wrong: Vec<_> = wrong.map(|p| clip(&one_line(p), MAX_PATH)).collect();
+    let wrong = wrong.into_iter().map(|p| clip(&one_line(p), MAX_PATH));
+    let wrong: Vec<_> = wrong.collect();
     let total = wrong.len();
     let named = wrong.into_iter().take(MAX_NAMED).collect();
     (total > 0).then(|| format!("the agent {what}, but has changed {}", listed(named, total)))
@@ -309,9 +341,21 @@ mod tests {
     fn each_role_keeps_to_its_files() {
         let python = files(Framework::PythonUnittest, "tests");
         let go = files(Framework::GoTest, ".");
-        let why = |role, files: &TestFiles, touched: &[&str]| {
+        // What is there has a name with "old" in it.
+        let changes = |touched: &[&str]| {
             let touched: Vec<_> = touched.iter().map(|p| (*p).to_owned()).collect();
-            out_of_place(role, Some(files), &touched)
+            let existing = touched.iter().filter(|p| p.contains("old")).cloned();
+            WorkspaceDiff {
+                diff: Vec::new(),
+                existing: existing.collect(),
+                touched,
+            }
+        };
+        let why = |role, files: &TestFiles, touched: &[&str]| {
+            let found =
+                [true, false].map(|n| out_of_place(role, Some(files), n, &changes(touched)));
+            assert_eq!(found[0], found[1]);
+            found[0].clone()
         };
         use TaskRole::{Code, Test};
         assert_eq!(
@@ -329,6 +373,13 @@ mod tests {
         assert_eq!(
             why(Code, &python, &["app.py", "tests/test_a.py"]).unwrap(),
             "the agent was not to change any test, but has changed tests/test_a.py"
+        );
+        let changed = changes(&["tests/new.json", "tests/old.json", "tests/test_old.py"]);
+        assert_eq!(out_of_place(Test, Some(&python), false, &changed), None);
+        assert_eq!(
+            out_of_place(Test, Some(&python), true, &changed).unwrap(),
+            "the agent was to leave the tests alone that are there, but has changed \
+             tests/old.json, tests/test_old.py"
         );
         let many = ["1", "2", "3", "4", "5", "6", "7"];
         let many = why(Test, &python, &many).unwrap();
@@ -354,7 +405,7 @@ mod tests {
     #[test]
     fn agents_are_told_their_part_and_no_other() {
         let go = files(Framework::GoTest, "op");
-        let told = |role| instructions(role, Some(&go)).join("\n");
+        let told = |role| instructions(role, Some(&go), false).join("\n");
         let globs = "`op/**/*_test.go` or `op/**/testdata/**`";
         let (test, code) = (told(TaskRole::Test), told(TaskRole::Code));
         assert!(
@@ -365,6 +416,12 @@ mod tests {
             code.contains("Do not change") && code.contains(globs),
             "{code}"
         );
+        let only_new = instructions(TaskRole::Test, Some(&go), true).join("\n");
+        assert!(
+            only_new.contains(&format!("in new files, which are those that match {globs}")),
+            "{only_new}"
+        );
+        assert!(!only_new.contains("Change, add or delete"), "{only_new}");
         for role in [TaskRole::Test, TaskRole::Code, TaskRole::Answer] {
             let text = told(role);
             assert!(text.contains(REPORT_FILE) && text.contains("\"blocked\""));
@@ -373,7 +430,7 @@ mod tests {
             let may_say = text.contains("tests-wrong");
             assert_eq!(may_say, role == TaskRole::Code, "{text}");
         }
-        assert!(instructions(TaskRole::Adapt, Some(&go)).is_empty());
+        assert!(instructions(TaskRole::Adapt, Some(&go), true).is_empty());
     }
 
     /// Whoever copies the example must not be turned down for it.

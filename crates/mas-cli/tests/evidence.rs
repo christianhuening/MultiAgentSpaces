@@ -289,8 +289,11 @@ fn the_books_are_right(g: &Group) {
     assert_eq!(books(&[]), expected(&all));
     assert_eq!(books(&[TICKET]), expected(&of_ticket));
     assert_eq!(books(&["question"]), expected(&of_ticket[2..]));
-    let none = said(&g.run("admin", &["ledger", "vouch"]));
-    assert!(none.contains("No worker has reported any work"), "{none}");
+    // The beginning of a name is not that name.
+    let none = g.run("admin", &["ledger", "vouch"]);
+    let says = "there is no ticket or contract vouch. ";
+    assert_eq!(none.status.code(), Some(1), "{}", said(&none));
+    assert!(said(&none).contains(says), "{}", said(&none));
 }
 
 #[test]
@@ -1040,6 +1043,20 @@ fn a_signature_alone_does_not_make_it_right() {
                 });
             },
             "not passed by green run",
+        ),
+        (
+            "a test from before that is not run next to the new ones",
+            |f| {
+                f.sign_run(TaskRole::Code, Phase::Green, |_, run| {
+                    let tests = &mut run.passed_tests;
+                    let old = tests.iter().position(|t| t.contains("test_receipt"));
+                    tests.remove(old.unwrap());
+                    // As with load_tests, by which the runner does not know that it is there.
+                    run.non_vacuity.declared -= 1;
+                    run.non_vacuity.executed -= 1;
+                });
+            },
+            "but not next to its own tests: ",
         ),
         (
             "a run with a provider",

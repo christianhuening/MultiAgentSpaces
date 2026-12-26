@@ -9,15 +9,15 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use mas_core::{Commit, MetaKey, OutOpts, SpaceError, Step, Template};
+use mas_core::{Commit, Constraint, MetaKey, OutOpts, SpaceError, Step, Template};
 use mas_harness::{Brief, ContextDoc, HarnessEvent, Limits, Work};
 use mas_trust::{sign_statement, Delegation, FixtureRef, Statement, TaskRole};
 use mas_vocab::kinds::{
     self, Found, IssueState, JobState, Patch, Problem, Realm, Report, ReportOutcome, Usage,
 };
 use mas_vocab::{
-    realm_by_owner, roles, scan_pages, CommitId, Git, GitError, Kind, NothingToAdapt, StepExt,
-    TestsUseWhatIsGone, VocabError,
+    keeps_tests, newest_policy, realm_by_owner, roles, scan_pages, CommitId, Git, GitError, Kind,
+    NothingToAdapt, StepExt, TestsUseWhatIsGone, Typed, VocabError,
 };
 use tempfile::TempDir;
 use tokio::sync::Notify;
@@ -56,6 +56,8 @@ const MAX_NAMED: usize = 20;
 const MAX_PATH: usize = 200;
 /// How long git may take to say which of them it leaves out anyway.
 const GIT_ANSWERS: Duration = Duration::from_secs(10);
+/// What is being done for longest before the agent begins.
+const CLONING: &str = "cloning the realm";
 /// How many of the compiler's lines a problem has, and how much of each.
 const MAX_LINES: usize = 10;
 const MAX_LINE: usize = 300;
@@ -108,13 +110,14 @@ pub(crate) struct Job<'a> {
     worker: &'a Worker,
     claim: Claim,
     key: String,
-    /// Ends the work: a child of the worker's token that a lost lease and a withdrawn ticket
-    /// cancel as well.
+    /// Ends the work: a child of the worker's token that a lost lease and the end of the job cancel
+    /// as well.
     stop: CancellationToken,
     /// The worker's token.
     cancel: CancellationToken,
     lost: AtomicBool,
-    withdrawn: AtomicBool,
+    /// How the job has ended while the work went on.
+    ended: OnceLock<JobState>,
     /// When to give up the writes that end the run, once the worker is cancelled.
     last_writes: OnceLock<Instant>,
     progress: Notify,
@@ -135,7 +138,7 @@ impl<'a> Job<'a> {
             worker,
             claim,
             lost: AtomicBool::new(false),
-            withdrawn: AtomicBool::new(false),
+            ended: OnceLock::new(),
             last_writes: OnceLock::new(),
             progress: Notify::new(),
         }
@@ -189,14 +192,21 @@ impl<'a> Job<'a> {
         let until = until.unwrap_or_else(chrono::Utc::now);
         let outcome = match end {
             End::Stopped if self.lost.load(Ordering::SeqCst) => Outcome::LeaseLost { task },
-            End::Stopped if self.withdrawn.load(Ordering::SeqCst) => {
-                self.release("the ticket was withdrawn").await;
-                Outcome::Withdrawn { task }
-            }
-            End::Stopped => {
-                self.release("the worker is stopping").await;
-                Outcome::Cancelled { task: Some(task) }
-            }
+            End::Stopped => match self.ended.get() {
+                Some(state) => {
+                    let why = match state {
+                        JobState::Failed => "the job has failed meanwhile",
+                        JobState::Done => "the job is done meanwhile",
+                        _ => "the ticket was withdrawn",
+                    };
+                    self.release(why).await;
+                    Outcome::Withdrawn { task }
+                }
+                None => {
+                    self.release("the worker is stopping").await;
+                    Outcome::Cancelled { task: Some(task) }
+                }
+            },
             End::Failed(reason) => {
                 let reason = self.secrets.reason(&reason);
                 if usage.is_some() {
@@ -224,7 +234,11 @@ impl<'a> Job<'a> {
             }
             End::Refused(reason) => {
                 let reason = self.secrets.reason(&format!("refused: {reason}"));
-                self.release(&reason).await;
+                match self.claim.task.role.is_for_ticket() {
+                    // Nobody else would hear of it, and the job would never end.
+                    true => self.fail(&reason).await,
+                    false => self.release(&reason).await,
+                }
                 Outcome::Refused {
                     task,
                     reason,
@@ -404,29 +418,34 @@ impl<'a> Job<'a> {
     }
 
     /// Waits until nobody wants the work any more, and stops it: the flow rules have dropped the
-    /// job, as its ticket was withdrawn. They cannot take the task away while it is leased, so
-    /// the agent would go on to its end, at the person's expense.
+    /// job, as its ticket was withdrawn, or given it up, or it is done. They cannot take the task
+    /// away while it is leased, so the agent would go on to its end, at the person's expense.
     async fn until_withdrawn(&self) {
         let (task, space) = (&self.claim.task, &self.worker.space);
         if !task.role.is_for_ticket() {
             return std::future::pending().await;
         }
         // Only the flow rules may write jobs.
-        let dropped: Template = kinds::Job::template_in(&self.worker.config.space)
+        let over = [JobState::Dropped, JobState::Failed, JobState::Done];
+        let over = over.map(|state| state.to_string().into()).to_vec();
+        let over: Template = kinds::Job::template_in(&self.worker.config.space)
             .ticket(&*task.contract)
             .job(&*task.target)
-            .state(JobState::Dropped)
+            .state(Constraint::In(over))
             .meta(MetaKey::Role, roles::FLOW)
             .into();
-        loop {
-            match space.rd(&dropped, WATCH).await {
-                Ok(Some(_)) => break,
+        let state = loop {
+            match space.rd(&over, WATCH).await {
+                Ok(Some(job)) => {
+                    let job = Typed::<kinds::Job>::try_from(job);
+                    break job.map_or(JobState::Dropped, |job| job.state);
+                }
                 Ok(None) => {}
                 // That it is out of reach, the renewal of the lease says.
                 Err(_) => tokio::time::sleep(RETRY).await,
             }
-        }
-        self.withdrawn.store(true, Ordering::SeqCst);
+        };
+        self.ended.get_or_init(|| state);
         self.stop.cancel();
     }
 
@@ -496,29 +515,27 @@ impl<'a> Job<'a> {
         let tests = Tests::of(&realm, task.role);
         let runs_programs = config.harness_for(task.role).caps().runs_programs;
         let git = Git::new();
-        let base = self.base(&git, &realm, deadline).await?;
+        let base = match self.clone(&git, &realm, &checkout, deadline).await? {
+            Ok(base) => base,
+            Err(why) => {
+                let outcome = Some(ReportOutcome::TestsDoNotApply);
+                let summary = Some(why);
+                let report = self.report_with(ReportFile {
+                    outcome,
+                    summary,
+                    ..ReportFile::default()
+                })?;
+                return self.tell(&report, None, deadline).await;
+            }
+        };
         let mut seconds = None;
         if let Some(tests) = tests.as_ref().filter(|_| runs_programs) {
-            // Before the rest, which would be in vain without the framework on this machine.
+            // The rest would be in vain without the framework on this machine.
             let leave = self.leave_check(tests, &base, dir, deadline).await;
             seconds = leave.map_err(|end| match end {
                 End::Failed(why) => End::Unavailable(format!("{COULD_NOT_WORK}: {why}")),
                 end => end,
             })?;
-        }
-        let cloning = "cloning the realm";
-        let clone =
-            async { Ok::<_, Infallible>(git.clone_at(&realm.repo_url, &base, &checkout).await) };
-        match self.step(cloning, deadline, clone).await? {
-            // That is not what is said of a repository out of reach. No other time will be better, as
-            // the merge actor publishes a commit before it names it.
-            Err(GitError::CommitNotFound(_)) if self.given_base().is_some() => {
-                return Err(End::InVain(format!(
-                    "the repository does not have commit {base} any more, on top of which this work \
-                     was to be done"
-                )));
-            }
-            result => result.map_err(|e| End::failed(cloning, e))?,
         }
         let before = {
             let checkout = checkout.clone();
@@ -539,9 +556,10 @@ impl<'a> Job<'a> {
         }
 
         let mut brief = self.brief();
+        let only_new = task.role == TaskRole::Test && self.keeps_tests(deadline).await?;
         if is_for_ticket {
             let files = tests.as_ref().and_then(Tests::files);
-            let told = ticket::instructions(task.role, files.as_ref());
+            let told = ticket::instructions(task.role, files.as_ref(), only_new);
             brief.constraints.extend(told);
         }
         brief.constraints.extend(before.0.about());
@@ -601,7 +619,8 @@ impl<'a> Job<'a> {
                 return self.tell(report, usage.as_ref(), until).await;
             }
             let files = tests.as_ref().and_then(Tests::files);
-            if let Some(why) = ticket::out_of_place(task.role, files.as_ref(), &diff.touched) {
+            let wrong = ticket::out_of_place(task.role, files.as_ref(), only_new, &diff);
+            if let Some(why) = wrong {
                 return Err(End::Failed(why));
             }
         }
@@ -661,22 +680,46 @@ impl<'a> Job<'a> {
             .await
     }
 
-    /// The commit that the agent begins with: the head of the branch, unless the task is for a
-    /// ticket and names another. That one has the tests for the job and is not on the branch.
-    async fn base(&self, git: &Git, realm: &Realm, until: Instant) -> Result<CommitId, End> {
-        if let Some(commit) = self.given_base() {
-            return Ok(commit.clone());
+    /// Clones what the agent begins with, and returns the commit: the head of the branch, and if
+    /// it is to write code for a ticket, the tests for that on top. The commit that the task names
+    /// has them, and is on no branch. The merge actor puts them on the head as well, so whatever
+    /// was merged since the task was put out is there. The inner error is why they do not apply to
+    /// the head any more.
+    async fn clone(
+        &self,
+        git: &Git,
+        realm: &Realm,
+        checkout: &Path,
+        until: Instant,
+    ) -> Result<Result<CommitId, String>, End> {
+        let (task, url) = (&self.claim.task, &realm.repo_url);
+        let head = git.branch_head(url, &realm.branch);
+        let head = self.step("reading the branch", until, head).await?;
+        let head =
+            head.ok_or_else(|| End::failed("realm", format!("no branch {}", realm.branch)))?;
+        let tests = task.base_hint.as_ref();
+        let Some(tests) = tests.filter(|_| task.role == TaskRole::Code) else {
+            let clone = git.clone_at(url, &head, checkout);
+            self.step(CLONING, until, clone).await?;
+            return Ok(Ok(head));
+        };
+        let clone = async { Ok::<_, Infallible>(git.clone_on(url, tests, &head, checkout).await) };
+        match self.step(CLONING, until, clone).await? {
+            // That is not what is said of a repository out of reach. No other time will be better, as
+            // the merge actor publishes a commit before it names it.
+            Err(GitError::CommitNotFound(gone)) if gone == *tests => Err(End::InVain(format!(
+                "the repository does not have commit {tests} any more, on top of which this work \
+                 was to be done"
+            ))),
+            Err(
+                e
+                @ (GitError::DoesNotApply(_) | GitError::EmptyDiff | GitError::Unsupported { .. }),
+            ) => Ok(Err(format!(
+                "the tests, which are in commit {tests}, do not apply to {head}, the head of the \
+                 branch: {e}"
+            ))),
+            result => result.map(Ok).map_err(|e| End::failed(CLONING, e)),
         }
-        let head = git.branch_head(&realm.repo_url, &realm.branch);
-        self.step("reading the branch", until, head)
-            .await?
-            .ok_or_else(|| End::failed("realm", format!("no branch {}", realm.branch)))
-    }
-
-    fn given_base(&self) -> Option<&CommitId> {
-        let task = &self.claim.task;
-        let given = task.base_hint.as_ref();
-        given.filter(|_| task.role.is_for_ticket())
     }
 
     /// Takes the agent's report on work for a ticket out of its workspace. What it does not say
@@ -685,18 +728,24 @@ impl<'a> Job<'a> {
         let workspace = checkout.to_owned();
         let read = blocking(move || Ok(ReportFile::take(&workspace)));
         let read = self.step("reading the report", until, read).await?;
+        let mut read = read.map_err(End::Failed)?;
+        let summary = read.summary.filter(|text| !text.trim().is_empty());
+        // The last message is not written as a report, so it need not have the size of one.
+        let said = || clip(&self.secrets.mask_report(said), Report::MAX_TEXT_BYTES);
+        read.summary = Some(summary.unwrap_or_else(said));
+        self.report_with(read)
+    }
+
+    /// The report that is handed in, with these contents but for secrets.
+    fn report_with(&self, contents: ReportFile) -> Result<Report, End> {
         let ReportFile {
             outcome,
             summary,
             needs,
             found,
-        } = read.map_err(End::Failed)?;
+        } = contents;
         let mask = |text: String| self.secrets.mask_report(&text);
-        let summary = match summary.filter(|text| !text.trim().is_empty()) {
-            Some(summary) => mask(summary),
-            // Not written as a report, so it need not have the size of one.
-            None => clip(&self.secrets.mask_report(said), Report::MAX_TEXT_BYTES),
-        };
+        let summary = mask(summary.unwrap_or_default());
         let found = found.into_iter().map(|found| Found {
             title: mask(found.title),
             description: mask(found.description),
@@ -816,7 +865,7 @@ impl<'a> Job<'a> {
         let git = Git::new();
         let checkout = dir.join(WORKSPACE);
         let clone = git.clone_at(&realm.repo_url, base, &checkout);
-        self.step("cloning the realm", deadline, clone).await?;
+        self.step(CLONING, deadline, clone).await?;
         self.export_fixture(fixture, &dir.join(FIXTURE), deadline)
             .await?;
         self.leave_check(tests, base, dir, deadline).await?;
@@ -898,6 +947,18 @@ impl<'a> Job<'a> {
         realm
             .map(|realm| realm.item)
             .ok_or_else(|| End::Failed(format!("no realm {name:?} was declared by its owner")))
+    }
+
+    /// Whether the realm's policy has the tests stay that are there. Without a way to read it, the
+    /// agent hears of it from the merge actor.
+    async fn keeps_tests(&self, until: Instant) -> Result<bool, End> {
+        let Some(verifier) = self.worker.verifier() else {
+            return Ok(false);
+        };
+        let (space, realm) = (&self.worker.config.space, &self.claim.task.realm);
+        let policy = newest_policy(&self.worker.space, space, &verifier, realm);
+        let policy = self.step("looking up the policy", until, policy).await?;
+        Ok(policy.is_some_and(|policy| keeps_tests(&policy)))
     }
 
     async fn export_fixture(

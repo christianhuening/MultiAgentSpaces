@@ -109,7 +109,13 @@ impl RepositoryCheck {
         }
         self.label = github.has_label(&path, &config.label).await?;
         self.answer_label = github.has_label(&path, &config.answer_label).await?;
-        github.may_read_issues(&path).await?;
+        let newest = github.newest_issue(&path).await?;
+        let ids: Vec<&str> = newest.iter().map(|i| i.node_id.as_str()).collect();
+        let edits = github.edits(&ids).await;
+        if let Err(e @ GithubError::Refused { .. }) = &edits {
+            return Ok(Some(no_edits(e)));
+        }
+        edits?;
         let login = one_line(&account.login);
         // Without this the bridge does not know whose label counts.
         if let Err(e) = github.may_label(&path, &account.login).await {
@@ -128,6 +134,15 @@ impl RepositoryCheck {
             )
         }))
     }
+}
+
+/// Why no ticket can start if GitHub does not tell who has changed a text.
+pub(crate) fn no_edits(e: &GithubError) -> String {
+    format!(
+        "GitHub does not tell with this token who has changed the text of an issue, and without \
+         that no ticket starts. The token needs the right to read issues by GitHub's GraphQL API \
+         ({e})"
+    )
 }
 
 /// Whether the account may write to issues with a token that has these scopes, as far as GitHub

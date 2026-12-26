@@ -11,10 +11,13 @@ use mas_trust::{
     forbidden_paths, Digest, Evaluation, EvaluationContext, Lineage, Phase, Policy,
     SubjectSelector, TaskRole,
 };
-use mas_vocab::kinds::{Job, Patch, Tests, Ticket, TicketState, VerifyRequest};
+use mas_vocab::kinds::{
+    Job, JobState, Patch, Task, Tests, Ticket, TicketState, VerifyRequest, Wants,
+};
 use mas_vocab::{
-    job_number, takes_tickets_for, tests_in_force, ticket_in_force, BlobError, BlobStore,
-    Candidate, CommitId, GitError, Kind, KitSelector, TestBehindLink, TestFiles, TicketWork, Typed,
+    job_counts, keeps_tests, takes_tickets_for, tests_in_force, ticket_in_force, BlobError,
+    BlobStore, Candidate, CommitId, GitError, Kind, KitSelector, TestBehindLink, TestFiles,
+    TicketWork, Typed,
 };
 
 use crate::config::{reason, Halt, Outcome, Refusal};
@@ -29,7 +32,15 @@ pub(crate) struct Built {
     pub base: CommitId,
     pub candidate: Candidate,
     /// For code, the tests between the two.
-    pub tests: Option<Candidate>,
+    pub tests: Option<InForce>,
+}
+
+/// The tests in force for a job.
+pub(crate) struct InForce {
+    /// Put on top of the head of the branch.
+    pub candidate: Candidate,
+    /// As they were offered.
+    pub patch: Typed<Patch>,
 }
 
 /// Whether git has refused a diff for what it is.
@@ -51,6 +62,22 @@ fn tests_are_out(why: impl std::fmt::Display) -> Halt {
     Halt::reject(reason::TESTS_DO_NOT_APPLY, why)
 }
 
+/// Turns a patch down that is no attempt at anything the ticket wants done. No job is to suffer
+/// for it.
+fn not_asked_for(why: impl std::fmt::Display) -> Halt {
+    Halt::Reject(Refusal {
+        is_free: true,
+        ..Refusal::new(reason::NOT_ASKED_FOR, why)
+    })
+}
+
+/// Whether code is wanted for a job from this realm. If it is over, only once a person has it opened
+/// again.
+pub(crate) fn wants_code(job: &Job, realm: &str) -> bool {
+    let goes_on = [JobState::Open, JobState::Waiting].contains(&job.state);
+    goes_on && job.wants == Wants::Code && job.realm == realm
+}
+
 impl<S: Space, B: BlobStore> MergeActor<S, B> {
     /// The ticket with this id that counts, whatever state it is in.
     pub(crate) async fn ticket(
@@ -68,6 +95,14 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
     /// The ticket a patch is for, as long as anybody wants work on it.
     async fn open_ticket(&self, rules: &Rules, id: &str) -> Result<Typed<Ticket>, Halt> {
         let Some(ticket) = self.ticket(rules, id).await? else {
+            let dropped = Job::template_in(&self.config.space).ticket(id);
+            let dropped = self.all(&dropped.state(JobState::Dropped)).await?;
+            if dropped.iter().any(job_counts) {
+                // The flow rules have found none to put back.
+                let why =
+                    format!("ticket {id} does not count any more, so nothing is merged for it");
+                return Err(Halt::reject(reason::TICKET_WITHDRAWN, why));
+            }
             return Err(Halt::Defer(format!("there is no ticket {id} that counts")));
         };
         if ticket.state != TicketState::Open {
@@ -80,6 +115,49 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         Ok(ticket)
     }
 
+    /// A job of a ticket, as the flow rules have written it.
+    pub(crate) async fn job(
+        &self,
+        ticket: &str,
+        job: &str,
+    ) -> Result<Option<Typed<Job>>, MergeError> {
+        let template = Job::template_in(&self.config.space).ticket(ticket).job(job);
+        let jobs = self.all(&template).await?.into_iter();
+        Ok(jobs.filter(job_counts).max_by_key(Typed::id))
+    }
+
+    /// The job a patch is for, as long as anybody wants code for it from this realm.
+    async fn open_job(&self, patch: &Patch) -> Result<Typed<Job>, Halt> {
+        let (own, ticket, number) = (&self.config.realm, &patch.contract, &patch.target);
+        match self.job(ticket, number).await? {
+            Some(job) if wants_code(&job, own) => Ok(job),
+            Some(job) => Err(not_asked_for(format!(
+                "job {number} of {ticket}, which is {}, wants no code from realm {own}",
+                job.state
+            ))),
+            None => Err(not_asked_for(format!("{ticket} has no job {number}"))),
+        }
+    }
+
+    /// Turns a patch down unless the step that offered it consumed the task for that work.
+    /// Whoever the realm accepts patches from could otherwise have anything merged in the name of
+    /// any ticket, or exchange the tests for code that somebody else writes.
+    async fn has_task(&self, rules: &Rules, patch: &Typed<Patch>) -> Result<(), Halt> {
+        let task = self.consumed_task(rules, &patch.envelope).await?;
+        let is_for_it = |task: &Task| {
+            (&task.contract, &task.target, task.role, task.round)
+                == (&patch.contract, &patch.target, patch.role, patch.round)
+        };
+        if task.as_ref().is_some_and(is_for_it) {
+            return Ok(());
+        }
+        Err(not_asked_for(format!(
+            "whoever offered the patch did not hold the task for round {} of role {:?} for job {} \
+             of {}",
+            patch.round, patch.role, patch.target, patch.contract
+        )))
+    }
+
     /// Puts a patch for a ticket on top of the branch as it is now.
     pub(crate) async fn build_for_ticket(
         &self,
@@ -87,22 +165,23 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         patch: &Typed<Patch>,
     ) -> Result<Built, Halt> {
         let (ticket, job) = (&patch.contract, &patch.target);
+        self.has_task(rules, patch).await?;
         self.open_ticket(rules, ticket).await?;
-        if patch.role == TaskRole::Answer || job_number(job).is_none() {
-            let why = format!(
-                "nothing is merged for role {:?} and job {job:?}",
-                patch.role
-            );
+        if patch.role == TaskRole::Answer {
+            let why = "nothing is merged for an answer";
             return Err(Halt::reject(reason::NOT_IN_POLICY, why));
         }
-        // Before anything else that can be wrong with it: only that costs the job no round.
+        // Before what can be wrong with the patch itself: that costs the job a round.
         self.admit_author(rules, patch, &[]).await?;
+        self.lines_for(rules, patch.role)?;
+        self.open_job(patch).await?;
         let head = self.head(rules).await?;
         let tests = match patch.role {
             TaskRole::Code => Some(self.tests_on(rules, ticket, job, &head).await?),
             _ => None,
         };
-        let beneath = tests.as_ref().map_or(&head, |tests| &tests.commit);
+        let beneath = tests.as_ref();
+        let beneath = beneath.map_or(&head, |tests| &tests.candidate.commit);
         let diff = match self.diff(&patch.diff).await {
             Err(e) if is_gone(&e) => return Err(Halt::reject(reason::DOES_NOT_APPLY, e)),
             diff => diff?,
@@ -154,6 +233,27 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         self.bounded(built).await
     }
 
+    /// Holds the tests in force against the rules as they are now. Their author can have lost his
+    /// standing since they were accepted, and they reach the branch only with the code.
+    pub(crate) async fn admit_tests(
+        &self,
+        rules: &Rules,
+        tests: &Typed<Patch>,
+    ) -> Result<(), Halt> {
+        let out = |why: String| {
+            let (job, author) = (&tests.target, &tests.author);
+            tests_are_out(format!(
+                "the tests of job {job}, by {author}, do not count any more: {why}"
+            ))
+        };
+        let signed = tests.verify(&rules.verifier);
+        signed.map_err(|e| out(e.to_string()))?;
+        match self.admit_author(rules, tests, &[]).await {
+            Err(Halt::Reject(why)) => Err(out(why.detail)),
+            other => other,
+        }
+    }
+
     /// `T`: the tests in force for a job on top of `head`, published.
     pub(crate) async fn tests_on(
         &self,
@@ -161,7 +261,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         ticket: &str,
         job: &str,
         head: &CommitId,
-    ) -> Result<Candidate, Halt> {
+    ) -> Result<InForce, Halt> {
         let template = Tests::template_in(&self.config.space)
             .ticket(ticket)
             .job(job);
@@ -171,20 +271,25 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             let why = format!("there are no tests for job {job} of {ticket} that count");
             return Err(tests_are_out(why));
         };
-        let diff = match self.diff(&tests.diff).await {
+        let offered = self.former_patch(tests.patch).await?;
+        let Some(Ok(patch)) = offered.map(Typed::<Patch>::try_from) else {
+            let why = format!("the patch with the tests of job {job} is nowhere to be found");
+            return Err(tests_are_out(why));
+        };
+        self.admit_tests(rules, &patch).await?;
+        let diff = match self.diff(&patch.diff).await {
             Err(e) if is_gone(&e) => return Err(tests_are_out(e)),
             diff => diff?,
         };
         // As when they were accepted: then it is the same commit if the branch is, too.
-        let offered = self.former_patch(tests.patch).await?;
-        let at = offered.map_or(tests.envelope.created_at, |p| p.envelope.created_at);
+        let at = patch.envelope.created_at;
         let work = TicketWork {
             ticket,
             job,
             role: TaskRole::Test,
         };
         let built = self.build_on(rules, head, &diff, at, work).await;
-        let built = built.map_err(|e| match is_unfit(&e) {
+        let candidate = built.map_err(|e| match is_unfit(&e) {
             true if tests.base == *head => tests_are_out(format!(
                 "the tests of job {job} do not apply to {head}, the head of the branch: {e}"
             )),
@@ -196,8 +301,8 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             false => e.into(),
         })?;
         // Git and the runner have to find it.
-        self.bounded(self.git.publish(&built)).await?;
-        Ok(built)
+        self.bounded(self.git.publish(&candidate)).await?;
+        Ok(InForce { candidate, patch })
     }
 
     /// Holds what a patch for a ticket touches against the policy, and tests and code apart:
@@ -215,6 +320,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         };
         let touched = &built.candidate.touched;
         let list = |paths: &[String]| paths.join(", ");
+        let stays = keeps_tests(&rules.policy);
         let beyond_tests = Policy {
             forbid_paths: tests.other_globs(&rules.policy.forbid_paths),
             ..rules.policy.clone()
@@ -237,18 +343,30 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
                 );
                 return Err(Halt::reject(reason::FORBIDDEN_PATH, why));
             }
+            let existing = &built.candidate.existing;
+            if stays && !existing.is_empty() {
+                let why = format!(
+                    "the tests that are there stay as they are, so a patch with tests may only add \
+                     files, and not change or take away {}",
+                    list(existing)
+                );
+                return Err(Halt::reject(reason::FORBIDDEN_PATH, why));
+            }
             return Ok(());
         }
         // They were admitted once, but the policy may be another one by now.
-        let with_tests = built.tests.iter().flat_map(|tests| &tests.touched);
-        let with_tests: Vec<_> = with_tests.collect();
-        let forbidden = forbidden_paths(&beyond_tests, &with_tests)?;
-        if !forbidden.is_empty() {
-            let why = format!(
-                "the tests of this job touch {}, which the policy forbids by now",
-                list(&forbidden)
-            );
-            return Err(tests_are_out(why));
+        if let Some(InForce { candidate, .. }) = &built.tests {
+            let mut forbidden = forbidden_paths(&beyond_tests, &candidate.touched)?;
+            if stays {
+                forbidden.extend(candidate.existing.iter().cloned());
+            }
+            if !forbidden.is_empty() {
+                let why = format!(
+                    "the tests of this job touch {}, which the policy forbids by now",
+                    list(&forbidden)
+                );
+                return Err(tests_are_out(why));
+            }
         }
         let mut forbidden = forbidden_paths(&rules.policy, touched)?;
         for path in touched.iter().filter(|path| tests.is_test(path)) {
@@ -272,6 +390,20 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         Ok(())
     }
 
+    /// The lines of the policy about patches of a ticket role. Judging one by a line that no request
+    /// can answer would turn down every patch, whatever its author does. So then patches wait, and
+    /// the flow rules tell people.
+    fn lines_for<'a>(&self, rules: &'a Rules, role: TaskRole) -> Result<Vec<Line<'a>>, Halt> {
+        let lines = applicable("line", &rules.policy.require, role);
+        if lines.is_empty() {
+            let own = &self.config.realm;
+            let why = format!("the policy of realm {own} has no line for {role:?} patches");
+            return Err(Halt::reject(reason::NOT_IN_POLICY, why));
+        }
+        takes_tickets_for(&rules.policy, role).map_err(Halt::Defer)?;
+        Ok(lines)
+    }
+
     /// The requests for a patch for a ticket: the new tests at `H`, where they have to fail,
     /// and for code all tests at `C`, those of `T` and those there were.
     pub(crate) async fn plan_for_ticket(
@@ -282,19 +414,15 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         landed: bool,
     ) -> Result<Plan, Halt> {
         let (own, role) = (&self.config.realm, patch.role);
-        let ticket = match landed {
-            // What was merged stays, whatever becomes of the ticket.
-            true => None,
-            false => Some(self.open_ticket(rules, &patch.contract).await?.this()),
-        };
-        let lines = applicable("line", &rules.policy.require, role);
-        if lines.is_empty() {
-            let why = format!("the policy of realm {own} has no line for {role:?} patches");
-            return Err(Halt::reject(reason::NOT_IN_POLICY, why));
+        let mut rests_on = Vec::new();
+        // What was merged stays, whatever becomes of the ticket.
+        if !landed {
+            rests_on.push(self.open_ticket(rules, &patch.contract).await?.this());
         }
-        // Judging a patch by a line that no request can answer would turn down every patch,
-        // whatever its author does. The flow rules tell people.
-        takes_tickets_for(&rules.policy, role).map_err(Halt::Defer)?;
+        let lines = self.lines_for(rules, role)?;
+        if !landed {
+            rests_on.push(self.open_job(patch).await?.this());
+        }
         let mut requests = Requests::default();
         for Line { line, .. } in &lines {
             let subject = match line.subject {
@@ -344,7 +472,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             },
             extra: Vec::new(),
             base: base.clone(),
-            ticket,
+            rests_on,
         })
     }
 

@@ -11,9 +11,9 @@ use mas_trust::{Digest, PublicKey, Role, TaskRole, TrustError, TrustedKey, Verif
 
 use crate::kinds::{
     Change, Dependency, FollowUp, FollowUpState, Job, MergeIntent, MergeRecord, Patch, Policy,
-    Realm, Report, Task, Tests, Ticket, TrustPolicy,
+    Realm, Report, Task, Tests, Ticket, TicketState, TrustPolicy,
 };
-use crate::{job_number, roles, scan_kind, CommitId, Kind, Typed, VocabError};
+use crate::{job_number, roles, scan_kind, CommitId, GithubIssue, Kind, Typed, VocabError};
 
 /// Events read at a time.
 const EVENTS: usize = 1_000;
@@ -118,6 +118,17 @@ pub fn in_charge(verifier: &Verifier, envelope: &Envelope, realm: &str) -> bool 
         || written_by_merge_actor(verifier, envelope, realm)
 }
 
+/// Whether anything follows from work on a task. One for a ticket has to be put out by the flow
+/// rules or the merge actor of its realm, an owner's word is not enough; for others, see
+/// [`in_charge`].
+pub fn task_counts(verifier: &Verifier, task: &Typed<Task>) -> bool {
+    let (envelope, realm) = (&task.envelope, &task.realm);
+    match task.role.is_for_ticket() {
+        true => envelope.role == roles::FLOW || written_by_merge_actor(verifier, envelope, realm),
+        false => in_charge(verifier, envelope, realm),
+    }
+}
+
 /// The newest policy for `realm` that an owner of it signed and that can be followed; `None` if
 /// there is none. Read from the space called `space_name`.
 pub async fn newest_policy(
@@ -134,9 +145,15 @@ pub async fn newest_policy(
 }
 
 /// Whether a ticket counts: the bridge, the flow rules or an owner of its realm wrote it.
+///
+/// The names of issues on GitHub are for the bridge to give. Any owner could write a ticket for
+/// their own realm under the name of somebody else's issue, before that is a ticket itself. All an
+/// owner can do with one of these is to withdraw it. The flow rules only write what counted before.
 pub fn ticket_counts(verifier: &Verifier, ticket: &Typed<Ticket>) -> bool {
     [roles::BRIDGE, roles::FLOW].contains(&ticket.envelope.role.as_str())
         || written_by_owner(verifier, &ticket.envelope, &ticket.realm)
+            && (GithubIssue::of_ticket(&ticket.ticket).is_none()
+                || ticket.state == TicketState::Withdrawn)
 }
 
 /// Whether a job counts: only the flow rules write jobs.
@@ -148,7 +165,9 @@ pub fn job_counts(job: &Typed<Job>) -> bool {
 /// of its first job, as far as there is one among `jobs`.
 ///
 /// By the hub's permissions any owner can put a ticket of their own realm in the place of any
-/// other, and it must not take over the jobs. The flow rules put the right one back.
+/// other, and it must not take over the jobs. The flow rules put the right one back. For the same
+/// reason one by the bridge or the flow rules comes before an owner's beside it: an owner who may
+/// withdraw a ticket puts the new one in its place.
 pub fn ticket_in_force<'a>(
     verifier: &Verifier,
     tickets: impl IntoIterator<Item = &'a Typed<Ticket>>,
@@ -162,7 +181,7 @@ pub fn ticket_in_force<'a>(
             && ticket_counts(verifier, t)
             && first.map_or(true, |job| job.realm == t.realm)
     });
-    of_id.max_by_key(|t| t.id())
+    of_id.max_by_key(|t| (t.envelope.role != roles::OWNER, t.id()))
 }
 
 /// Whether a follow-up counts: the flow rules wrote it, or the bridge that has filed it.
@@ -193,7 +212,7 @@ pub fn tests_in_force<'a>(
 /// The tasks that were consumed by the very step that wrote a tuple, by the space's history. That
 /// a tuple merely names a task says nothing: anybody can write that.
 ///
-/// Whether a task counts is another question, see [`in_charge`].
+/// Whether a task counts is another question, see [`task_counts`].
 pub async fn consumed_tasks<T>(
     space: &(impl Space + ?Sized),
     written: &Typed<T>,
@@ -222,11 +241,8 @@ pub async fn answered_task(
     if report.envelope.owner.as_ref() != Some(&report.author) {
         return Ok(None);
     }
-    let task = consumed_tasks(space, report).await?.into_iter().find(|t| {
-        t.key() == report.task
-            && (t.envelope.role == roles::FLOW
-                || written_by_merge_actor(verifier, &t.envelope, &t.realm))
-    });
+    let mut tasks = consumed_tasks(space, report).await?.into_iter();
+    let task = tasks.find(|t| t.key() == report.task && task_counts(verifier, t));
     let Some(task) = task else {
         return Ok(None);
     };

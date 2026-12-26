@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use mas_core::{Commit, Constraint, EventKind, MetaKey, Space, Step, Stored, Template};
-use mas_trust::{Role, TaskRole, Verifier};
+use mas_trust::{Role, TaskRole, TrustPolicy, TrustedKey, Verifier};
 use mas_vocab::kinds::{
     ContextDoc, Delegation, IssueState, Job, JobState, Obligation, ObligationState, Problem,
     Question, Realm, Task, Ticket,
@@ -16,6 +16,7 @@ use mas_vocab::{
 use serde::Serialize;
 
 use crate::participant::Participant;
+use crate::setup::Identity;
 use crate::{Error, Result};
 
 const NOW: Duration = Duration::ZERO;
@@ -25,27 +26,69 @@ const PAGE: usize = 1_000;
 /// is [`EXHAUSTED`].
 const GIVEN_UP: &str = "given-up:";
 
+/// The keys of owners in a trust policy that are not revoked.
+fn owners(trust: &TrustPolicy) -> impl Iterator<Item = &TrustedKey> {
+    let owners = trust.keys.iter().filter(|k| k.role == Role::Owner);
+    owners.filter(|k| !trust.revoked.iter().any(|r| r.key_id == k.key_id))
+}
+
 /// Fails unless the trust policy in the space lets the caller's key speak for the realm. What
 /// somebody else signs or writes would count for nothing.
 pub(crate) async fn speaks_for(p: &Participant, realm: &str) -> Result<Verifier> {
-    let person = p.person()?;
     let verifier = p.require_verifier().await?;
-    let id = p.key()?.key_id();
-    let trust = verifier.trust_policy();
-    let accepted = trust.keys.iter().any(|k| {
-        k.key_id == id
-            && k.role == Role::Owner
-            && k.subject == person
-            && k.realms.iter().any(|r| r == realm)
-            && !trust.revoked.iter().any(|r| r.key_id == id)
-    });
-    if !accepted {
-        return Err(Error::new(format!(
-            "trust policy version {} does not let {} speak for realm {realm}",
-            trust.version, p.profile.principal
+    if let (Some(person), true) = (&p.profile.person, p.profile.key.is_some()) {
+        let id = p.key()?.key_id();
+        let has = |k: &TrustedKey| k.realms.iter().any(|r| r == realm);
+        let counts = |k: &TrustedKey| k.key_id == id && k.subject == *person && has(k);
+        if owners(verifier.trust_policy()).any(counts) {
+            return Ok(verifier);
+        }
+    }
+    Err(may_not_speak(p, verifier.trust_policy(), realm).await?)
+}
+
+/// Why the caller does not speak for a realm, and what to do.
+async fn may_not_speak(p: &Participant, trust: &TrustPolicy, realm: &str) -> Result<Error> {
+    let (principal, person) = (&p.profile.principal, p.profile.person.as_deref());
+    let has = |k: &&TrustedKey| k.realms.iter().any(|r| r == realm);
+    if !trust.keys.iter().any(|k| has(&k)) {
+        let own = owners(trust).filter(|k| Some(k.subject.as_str()) == person);
+        let own: BTreeSet<&str> = own.flat_map(|k| &k.realms).map(String::as_str).collect();
+        let all = owners(trust).flat_map(|k| &k.realms).map(String::as_str);
+        let (what, realms) = match own.is_empty() {
+            true => ("There are", all.collect()),
+            false => ("Yours", own),
+        };
+        let realms: Vec<_> = realms.into_iter().collect();
+        return Ok(Error::new(format!(
+            "there is no realm {realm}. {what}: {}. If it is new in the manifest, mas reissue and \
+             then mas apply make it known",
+            realms.join(", ")
         )));
     }
-    Ok(verifier)
+    let Some(owner) = owners(trust).find(has).map(|k| k.subject.as_str()) else {
+        return Ok(Error::new(format!(
+            "by trust policy version {} no key counts any more for the owner of realm {realm}. mas \
+             reissue makes a new one",
+            trust.version
+        )));
+    };
+    let is_owner = p.confirm().await?.principal.role == roles::OWNER;
+    let profile = Identity::Owner(owner.to_owned()).profile_file();
+    Ok(Error::new(if person != Some(owner) || !is_owner {
+        format!(
+            "realm {realm} belongs to {owner}, and this takes the profile of the owner, not that \
+             of {principal}. mas init has put it at {}",
+            profile.display()
+        )
+    } else {
+        format!(
+            "trust policy version {} does not accept the key of {principal} for realm {realm}. It \
+             may have been replaced or revoked: use the profile and the key that mas reissue has \
+             made last",
+            trust.version
+        )
+    }))
 }
 
 /// A realm of the caller, who is accepted as its owner.
@@ -277,11 +320,21 @@ async fn failed_job(p: &Participant, problem: &Problem) -> Result<Option<Resumed
         match tickets.pop() {
             Some(ticket) if speaks_for(p, &ticket.realm).await.is_ok() => {}
             Some(ticket) => {
+                let of = |realm: &str| {
+                    let has = |k: &&TrustedKey| k.realms.iter().any(|r| r == realm);
+                    let owner = owners(verifier.trust_policy()).find(has);
+                    let owner = owner.map_or("nobody", |k| k.subject.as_str());
+                    format!("{realm} ({owner})")
+                };
                 return Err(Error::new(format!(
-                    "job {} of ticket {} goes on only if an owner of realm {} or {} closes the \
-                     problem, and the trust policy does not let {} speak for either",
-                    job.job, ticket.ticket, job.realm, ticket.realm, p.profile.principal
-                )))
+                    "job {} of ticket {} goes on only if the owner of realm {} or {} closes the \
+                     problem, and this is the profile of {}",
+                    job.job,
+                    ticket.ticket,
+                    of(&job.realm),
+                    of(&ticket.realm),
+                    p.profile.principal
+                )));
             }
             None => drop(of_job?),
         }

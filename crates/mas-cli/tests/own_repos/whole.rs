@@ -316,12 +316,9 @@ fn a_ticket_that_needs_work_elsewhere_is_done_and_closed() {
         format!("**1** {title} (shop): "),
         "**2** Quotes take the code of a voucher (pricing): ",
     );
-    has_said(&[
-        &format!("- [ ] {one}waits for 2"),
-        &format!("- [ ] {two}in work"),
-    ]);
+    has_said(&[&format!("- [ ] {one}waits for 2"), &format!("- [ ] {two}")]);
     let of_pricing = format!("- [x] {two}done with {PRICING}@{}", w.g.head_of("pricing"));
-    has_said(&[&format!("- [ ] {one}in work"), &of_pricing]);
+    has_said(&[&format!("- [ ] {one}"), &of_pricing]);
 
     // One comment, kept up to date. The other thing that is wrong got an issue of its own.
     let closed = w.github.issue(SHOP, issue);

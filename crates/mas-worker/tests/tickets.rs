@@ -18,7 +18,7 @@ use mas_trust::TaskRole;
 use mas_vocab::kinds::{
     ContextDoc, Job, JobState, OpenTo, Patch, Report, ReportOutcome, Task, Usage, Wants,
 };
-use mas_vocab::{answered_task, out_kind, Kind, StepExt, Typed, DEFAULT_SPACE};
+use mas_vocab::{answered_task, out_kind, CommitId, Kind, StepExt, Typed, DEFAULT_SPACE};
 use mas_worker::{test_env, Outcome, WorkerConfig};
 use serde_json::{json, Value};
 use wiremock::matchers::{method, path};
@@ -40,6 +40,13 @@ async fn work(s: &Setup, script: &str) -> Outcome {
 async fn work_with(s: &Setup, config: WorkerConfig) -> Outcome {
     let worker = s.worker_with("alice", config);
     worker.work_one(NOW, &token()).await.unwrap()
+}
+
+/// The same after an attempt that has failed.
+async fn retry(s: &Setup, script: &str) -> Outcome {
+    let worker = s.worker("alice", agent(script));
+    let outcome = worker.work_one(Duration::from_secs(20), &token()).await;
+    outcome.unwrap()
 }
 
 fn agent(script: &str) -> MockHarness {
@@ -165,6 +172,72 @@ async fn code_is_written_on_top_of_its_tests() {
     assert!(report.offers && report.found.is_empty());
 }
 
+/// The task was put out for an earlier head: the job has waited for another one, or an owner has
+/// opened it again. Whoever took it up there could not see what it has waited for.
+#[tokio::test(flavor = "multi_thread")]
+async fn code_begins_with_what_was_merged_since_its_tests_were_accepted() {
+    let s = Setup::new().await;
+    out(&s, "1", TaskRole::Test).await;
+    assert!(is_patched(&work(&s, NEW_TEST).await));
+    let tests = only::<Patch>(&s).await;
+    let with_tests = s.publish_tests(&tests).await;
+    let task = ticket_task("a", "1", TaskRole::Code, Some(with_tests.clone()));
+    s.out(&task).await;
+    s.push_script("a", "echo 'PRICE = 3' > inventory_api/prices.py");
+    let fails = work(&s, "git rev-parse HEAD > ../../first; exit 1").await;
+    assert!(failure(fails).contains("exit status: 1"));
+
+    // It moves on once more while an agent has the task.
+    let head = s.push_script("a", "echo 'PRICE = 4' > inventory_api/prices.py");
+    let script = format!(
+        "test \"$(git rev-parse HEAD^)\" = {head}; test -z \"$(git status --porcelain)\"
+         test \"$(git rev-parse HEAD)\" != \"$(cat ../../first)\"; rm ../../first
+         grep -q 'PRICE = 4' inventory_api/prices.py; test -e tests/test_count.py
+         if python3 ../check.py > /dev/null; then exit 1; fi
+         {NEW_CODE}
+         python3 ../check.py > ../said; grep -q 'all passed' ../said"
+    );
+    assert!(is_patched(&retry(&s, &script).await));
+    let mut patches = s.all::<Patch>().await;
+    patches.retain(|p| p.role == TaskRole::Code);
+    assert_eq!(patches[0].touched, ["inventory_api/__init__.py"]);
+    // That is what the merge actor puts it on.
+    let on_head = Patch {
+        base: CommitId::new(head).unwrap(),
+        ..tests.item.clone()
+    };
+    assert_eq!(patches[0].base, s.publish_tests(&on_head).await);
+}
+
+/// That is not for an agent to find out, at the expense of its person.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_agent_begins_with_tests_that_do_not_apply_any_more() {
+    let s = Setup::new().await;
+    out(&s, "1", TaskRole::Test).await;
+    assert!(is_patched(&work(&s, NEW_TEST).await));
+    let with_tests = s.publish_tests(&only::<Patch>(&s).await.item).await;
+    let task = ticket_task("a", "1", TaskRole::Code, Some(with_tests));
+    s.out(&task).await;
+    let head = s.push_script("a", "echo '# Mine.' > tests/test_count.py");
+    let outcome = work(&s, "touch ../../begun").await;
+    let said = ReportOutcome::TestsDoNotApply;
+    assert!(
+        matches!(outcome, Outcome::Reported { outcome, .. } if outcome == said),
+        "{outcome:?}"
+    );
+    let mut reports = s.all::<Report>().await;
+    reports.retain(|r| r.role == TaskRole::Code);
+    assert_eq!((reports.len(), reports[0].outcome), (1, said));
+    for part in [&*head, "tests/test_count.py", "already exists"] {
+        assert!(reports[0].summary.contains(part), "{}", reports[0].summary);
+    }
+    assert!(counts(&s, &reports[0]).await);
+    assert!(s.runs("alice").is_empty());
+    // Nothing was paid for.
+    assert_eq!(s.all::<Usage>().await.len(), 1);
+    assert!(s.all::<Task>().await.is_empty());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn without_a_patch_there_is_still_a_report() {
     use ReportOutcome::{Blocked, Done, TestsWrong};
@@ -279,6 +352,12 @@ async fn work_that_nobody_could_use_counts_as_a_failed_attempt() {
             test,
             report("{\"outcome\": \"tests-wrong\"}"),
             "only role code",
+        ),
+        // The worker sees to that, and the rules go by it without counting a round.
+        (
+            code,
+            "echo '{\"outcome\": \"tests-do-not-apply\"}' > MAS_REPORT.json".into(),
+            "is not for an agent to say",
         ),
         (
             test,
@@ -399,6 +478,13 @@ END"
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
 async fn an_agent_stops_once_the_ticket_is_withdrawn() {
+    for end in [JobState::Dropped, JobState::Failed, JobState::Done] {
+        stops_at(end).await;
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn stops_at(end: JobState) {
     let s = Setup::new().await;
     let task = out(&s, "1", TaskRole::Code).await;
     let [mut this, mut other] = ["1", "2"].map(|job| ticket_job("a", job, TaskRole::Code));
@@ -417,7 +503,7 @@ async fn an_agent_stops_once_the_ticket_is_withdrawn() {
     assert!(!s.processes("alice").is_empty());
 
     let there = Job::template_in(DEFAULT_SPACE).ticket(TICKET).job("1");
-    this.state = JobState::Dropped;
+    this.state = end;
     let step = Step::new()
         .take(there.into())
         .out_kind(DEFAULT_SPACE, &this);
@@ -427,7 +513,12 @@ async fn an_agent_stops_once_the_ticket_is_withdrawn() {
     let outcome = outcome.expect("it goes on").unwrap().unwrap();
     assert_eq!(outcome, Outcome::Withdrawn { task: task.key() });
     assert!(s.processes("alice").is_empty());
-    assert_eq!(s.release_reasons().await, ["the ticket was withdrawn"]);
+    let why = match end {
+        JobState::Dropped => "the ticket was withdrawn",
+        JobState::Failed => "the job has failed meanwhile",
+        _ => "the job is done meanwhile",
+    };
+    assert_eq!(s.release_reasons().await, [why]);
     assert_eq!(s.all::<Report>().await.len(), 0);
     // It is not taken again before the flow rules have taken it away.
     let next = worker.work_one(NOW, &token()).await.unwrap();
@@ -607,7 +698,7 @@ async fn a_base_that_is_gone_uses_up_the_task() {
     let away = repo.with_extension("away");
     std::fs::rename(&repo, &away).unwrap();
     let reason = work().await;
-    assert!(reason.starts_with("cloning the realm: "), "{reason}");
+    assert!(reason.starts_with("reading the branch: "), "{reason}");
     assert_eq!(only::<Task>(&s).await.envelope.attempt, 0);
     std::fs::rename(&away, &repo).unwrap();
 
@@ -665,6 +756,37 @@ async fn a_limit_leaves_the_task_and_no_report() {
     assert_eq!(only::<Task>(&s).await.envelope.attempt, 0);
 }
 
+/// Otherwise the job would be open for ever, and nobody would hear of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ticket_that_the_model_refuses_is_given_up_in_the_end() {
+    let s = Setup::new().await;
+    out(&s, "1", TaskRole::Answer).await;
+    let refuse = MockHarness::from_fn(|_, _| {
+        vec![HarnessEvent::Refused {
+            reason: "I do not do that.".into(),
+        }]
+    });
+    let config = WorkerConfig {
+        limit_default: Duration::from_millis(50),
+        failure_backoff: Duration::from_millis(1),
+        // This is about work for which nothing else counts.
+        max_refusals: 1,
+        ..s.config("alice", refuse)
+    };
+    let worker = s.worker_with("alice", config);
+    let attempts = s.kernel.config().default_max_attempts;
+    for n in 1..=attempts {
+        assert!(s.events_of(EventKind::Dead, "task").await.is_empty());
+        let outcome = worker.work_one(Duration::from_secs(20), &token()).await;
+        let outcome = outcome.unwrap();
+        assert!(matches!(outcome, Outcome::Refused { .. }), "{outcome:?}");
+        assert_eq!(s.fail_reasons().await.len(), n as usize);
+    }
+    assert_eq!(s.fail_reasons().await[0], "refused: I do not do that.");
+    assert_eq!(s.events_of(EventKind::Dead, "task").await.len(), 1);
+    assert!(s.release_reasons().await.is_empty());
+}
+
 /// Each role is told its own part, and none about a provider or an old behaviour that it has not.
 #[tokio::test(flavor = "multi_thread")]
 async fn agents_are_told_what_their_role_asks() {
@@ -679,18 +801,27 @@ async fn agents_are_told_what_their_role_asks() {
             }]
         })
     };
-    for (job, role, part) in [
+    let example = |wants: &str| format!("\"realm\": \"pricing\", \"wants\": \"{wants}\"");
+    for (job, role, part, example) in [
         (
             "1",
             TaskRole::Test,
             "Change, add or delete only test files, which are those that match `tests/**`",
+            example("code"),
         ),
         (
             "2",
             TaskRole::Code,
             "Do not change, add or delete test files, which are those that match `tests/**`",
+            example("code"),
         ),
-        ("3", TaskRole::Answer, "no change is kept"),
+        // One that wants code would lead to work that the ticket does not ask for.
+        (
+            "3",
+            TaskRole::Answer,
+            "no change is kept",
+            example("answer"),
+        ),
     ] {
         out(&s, job, role).await;
         let outcome = work_with(&s, s.config("alice", harness.clone())).await;
@@ -699,6 +830,7 @@ async fn agents_are_told_what_their_role_asks() {
         for part in [
             "Count the items.",
             part,
+            &example,
             "MAS_REPORT.json",
             "run `python3 ../check.py`",
         ] {
@@ -706,6 +838,72 @@ async fn agents_are_told_what_their_role_asks() {
         }
         for other in ["provider", "MAS_OLD_PATH", "MAS_FIXTURE_DIR"] {
             assert!(!told.contains(other), "{other:?} is in {told}");
+        }
+    }
+}
+
+/// If the owner asks for the tests that are there, nobody may change them on the way.
+#[tokio::test(flavor = "multi_thread")]
+async fn tests_for_a_ticket_go_into_new_files_if_the_old_ones_count() {
+    let s = Setup::new().await;
+    let mut policy = s.world.realm("a").unwrap().policy.clone();
+    let line = json!({"phase": "regression", "oracle": ["pre-existing"], "subject": "candidate",
+                      "expect": "PASSED", "applies_to": ["code"]});
+    policy.require.push(serde_json::from_value(line).unwrap());
+    policy.version += 1;
+    let owner = names::owner("alice");
+    let policy = mas_vocab::kinds::Policy::sign(&policy, s.world.key(&owner).unwrap()).unwrap();
+    // Until then, she does not.
+    for asked_for in [false, true] {
+        if asked_for {
+            let owner = s.handle(&owner);
+            out_kind(&owner, DEFAULT_SPACE, &policy).await.unwrap();
+        }
+        for (job, change) in [
+            ("1", "echo '# Mine.' >> tests/test_inventory.py"),
+            ("2", "rm tests/test_inventory.py"),
+            ("3", "mv tests/test_inventory.py tests/test_mine.py"),
+            ("4", "chmod +x tests/test_inventory.py"),
+            ("5", "true"),
+        ] {
+            let job = format!("{job}{}", u8::from(asked_for));
+            let task = out(&s, &job, TaskRole::Test).await;
+            let told = match asked_for {
+                true => "Write your tests in new files, which are those that match",
+                false => "Change, add or delete only test files, which are those that match",
+            };
+            let script = format!(
+                "grep -q '{told}' ../prompt\n{NEW_TEST}\necho '# {job}' >> tests/test_count.py
+                 {change}"
+            );
+            let harness = MockHarness::from_fn(move |brief, workspace| {
+                std::fs::write(workspace.join("../prompt"), brief.render_prompt()).unwrap();
+                let mut run = std::process::Command::new("/bin/sh");
+                let run = run.args(["-euc", &script]).current_dir(workspace).status();
+                assert!(run.unwrap().success(), "{script}");
+                vec![HarnessEvent::Done {
+                    summary: "Done.".into(),
+                }]
+            });
+            let config = WorkerConfig {
+                verifier: Some(s.world.verifier().clone()),
+                ..s.config("alice", harness)
+            };
+            let outcome = work_with(&s, config).await;
+            if !asked_for || change == "true" {
+                assert!(is_patched(&outcome), "{change}: {outcome:?}");
+                continue;
+            }
+            let why = "was to leave the tests alone that are there, but has changed \
+                       tests/test_inventory.py";
+            let reason = failure(outcome);
+            assert!(reason.ends_with(why), "{change}: {reason}");
+            let left = only::<Task>(&s).await;
+            assert_eq!((left.key(), left.envelope.attempt), (task.key(), 1));
+            let step = Step::new().take(left.this());
+            let flow = s.handle(names::FLOW);
+            let gone = flow.step(&step, Duration::from_secs(10)).await;
+            gone.unwrap().unwrap();
         }
     }
 }

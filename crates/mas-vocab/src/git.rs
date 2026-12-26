@@ -126,6 +126,8 @@ pub struct WorkspaceDiff {
     pub diff: Vec<u8>,
     /// Every path added, changed or deleted, both sides of a rename included.
     pub touched: Vec<String>,
+    /// Those of them that the commit has: all but the new ones.
+    pub existing: Vec<String>,
 }
 
 /// A candidate commit that exists only locally until [`Git::publish`]ed.
@@ -136,6 +138,8 @@ pub struct Candidate {
     /// Every path added, changed or deleted, computed from the trees and not from anything
     /// the patch author claims. Hold these against `forbid_paths`.
     pub touched: Vec<String>,
+    /// Those of them that the base has: all but the new ones.
+    pub existing: Vec<String>,
     url: RepoUrl,
     repo: Scratch,
     /// The base and the candidate.
@@ -479,6 +483,8 @@ struct Blob {
 
 const LINK: &str = "120000";
 const SUBMODULE: &str = "160000";
+/// The mode of what is not there.
+const NOTHING: &str = "000000";
 
 fn unsupported(path: &str, why: &'static str) -> GitError {
     GitError::Unsupported {
@@ -540,9 +546,10 @@ fn check_path(raw: &[u8]) -> Result<String, GitError> {
     Ok(path.to_owned())
 }
 
-/// Reads `--raw -z` output: the touched paths, after refusing what is unsupported.
-fn touched(command: &'static str, raw: &[u8]) -> Result<Vec<String>, GitError> {
-    let mut paths = Vec::new();
+/// Reads `--raw -z` output: the touched paths, and those of them that were there before, after
+/// refusing what is unsupported.
+fn touched(command: &'static str, raw: &[u8]) -> Result<(Vec<String>, Vec<String>), GitError> {
+    let (mut paths, mut existing) = (Vec::new(), Vec::new());
     let mut parts = raw.split(|b| *b == 0).filter(|p| !p.is_empty());
     while let Some(meta) = parts.next() {
         let path = check_path(parts.next().ok_or_else(|| unexpected(command))?)?;
@@ -552,9 +559,12 @@ fn touched(command: &'static str, raw: &[u8]) -> Result<Vec<String>, GitError> {
             return Err(unexpected(command));
         };
         check_modes(&path, old, new)?;
+        if old != NOTHING {
+            existing.push(path.clone());
+        }
         paths.push(path);
     }
-    Ok(paths)
+    Ok((paths, existing))
 }
 
 impl Git {
@@ -589,7 +599,8 @@ impl Git {
         shallow: bool,
     ) -> Result<Scratch, GitError> {
         let scratch = self.scratch().await?;
-        fetch_into(scratch.command("fetch"), url, commit, shallow).await?;
+        let from = url.as_str().as_ref();
+        fetch_into(scratch.command("fetch"), from, commit, shallow).await?;
         // An id can also name a tag or a tree.
         let peeled = scratch
             .command("rev-parse")
@@ -919,6 +930,16 @@ impl Git {
         commit: &CommitId,
         workspace: &Path,
     ) -> Result<(), GitError> {
+        self.clone_from(url.as_str().as_ref(), commit, workspace)
+            .await
+    }
+
+    async fn clone_from(
+        &self,
+        from: &OsStr,
+        commit: &CommitId,
+        workspace: &Path,
+    ) -> Result<(), GitError> {
         let what = || workspace.display().to_string();
         prepare_empty_dir(workspace).map_err(io_error(what()))?;
         let workspace = fs::canonicalize(workspace).map_err(io_error(what()))?;
@@ -929,12 +950,59 @@ impl Git {
             .run()
             .await?;
         override_attributes(&git_dir)?;
-        fetch_into(call("fetch"), url, commit, false).await?;
+        fetch_into(call("fetch"), from, commit, false).await?;
         call("checkout")
             .args(["--quiet", "--detach", commit.as_str(), "--"])
             .run()
             .await?;
         Ok(())
+    }
+
+    /// The same for `commit` as it is on top of `head`, another commit of the remote: with the
+    /// same change, author, date and message. That is the commit that [`Git::build_for_ticket`]
+    /// makes there, and `commit` itself if it has been made there. Returns which it is.
+    ///
+    /// If the change has no place on `head` any more, the error is one of those that
+    /// [`Git::build_candidate`] has for the patch.
+    pub async fn clone_on(
+        &self,
+        url: &RepoUrl,
+        commit: &CommitId,
+        head: &CommitId,
+        workspace: &Path,
+    ) -> Result<CommitId, GitError> {
+        let scratch = self.fetch(url, commit, false).await?;
+        let read = |what: &str| {
+            let call = scratch.command("show").args(["--no-patch", "--no-color"]);
+            let call = call.arg(format!("--format={what}")).arg(commit.as_str());
+            call.run_id()
+        };
+        let git_dir = scratch.git_dir();
+        let parent = read("%P").await?;
+        if parent == head.as_str() {
+            let from = git_dir.as_os_str();
+            self.clone_from(from, commit, workspace).await?;
+            return Ok(commit.clone());
+        }
+        let diff = scratch
+            .command("diff-tree")
+            .args(["-p", "--binary", "--full-index", "--no-renames"])
+            .args(["--no-ext-diff", "--no-textconv", &parent, commit.as_str()])
+            .run()
+            .await?;
+        let (who, at, message) = (read("%an"), read("%at"), read("%B"));
+        let made = Made {
+            who: who.await?,
+            date: format!("@{} +0000", at.await?),
+            message: message.await?,
+        };
+        let from = url.as_str().as_ref();
+        fetch_into(scratch.command("fetch"), from, head, false).await?;
+        let built = self.build_in(scratch, url, head, &diff, made).await?;
+        let from = built.repo.git_dir();
+        self.clone_from(from.as_os_str(), &built.commit, workspace)
+            .await?;
+        Ok(built.commit)
     }
 
     /// The difference between a workspace made by [`Git::clone_at`] and `base`, untracked
@@ -988,12 +1056,13 @@ impl Git {
                 .args(format)
                 .args([base.as_str(), "--"])
         };
-        let touched = touched("diff", &diff(&["--raw", "-z"]).run().await?)?;
+        let (touched, existing) = touched("diff", &diff(&["--raw", "-z"]).run().await?)?;
         let tree = scratch.command("write-tree").run_id().await?;
         self.before_and_after(&scratch, base, &tree).await?;
         Ok(WorkspaceDiff {
             diff: diff(&["--binary", "--full-index"]).run().await?,
             touched,
+            existing,
         })
     }
 
@@ -1100,7 +1169,29 @@ impl Git {
         if diff.is_empty() {
             return Err(GitError::EmptyDiff);
         }
+        let who = format!("mas-merge {realm}");
+        let mut message = format!("{who}: {}", Digest::of_bytes(diff));
+        if let Some(title) = title {
+            message = format!("{title}\n\n{message}");
+        }
+        let made = Made {
+            who,
+            date: format!("@{} +0000", at.0 / 1000),
+            message,
+        };
         let scratch = self.fetch(url, base, false).await?;
+        self.build_in(scratch, url, base, diff, made).await
+    }
+
+    /// Builds a candidate in a repository that has its base already.
+    async fn build_in(
+        &self,
+        scratch: Scratch,
+        url: &RepoUrl,
+        base: &CommitId,
+        diff: &[u8],
+        made: Made,
+    ) -> Result<Candidate, GitError> {
         scratch
             .command("read-tree")
             .arg(base.as_str())
@@ -1120,28 +1211,24 @@ impl Git {
             .args(["-r", "-z", "--raw", "--no-renames", base.as_str(), &tree])
             .run()
             .await?;
-        let touched = touched("diff-tree", &raw)?;
+        let (touched, existing) = touched("diff-tree", &raw)?;
         if touched.is_empty() {
             return Err(GitError::EmptyDiff);
         }
         let (before, after) = self.before_and_after(&scratch, base, &tree).await?;
-        let who = format!("mas-merge {realm}");
-        let mut message = format!("{who}: {}", Digest::of_bytes(diff));
-        if let Some(title) = title {
-            message = format!("{title}\n\n{message}");
-        }
         let call = scratch.command("commit-tree").args([
             tree.as_str(),
             "-p",
             base.as_str(),
             "-m",
-            &message,
+            &made.message,
         ]);
-        let date = format!("@{} +0000", at.0 / 1000);
-        let commit = commit_id("commit-tree", identity(call, &who, &date).run_id().await?)?;
+        let call = identity(call, &made.who, &made.date);
+        let commit = commit_id("commit-tree", call.run_id().await?)?;
         Ok(Candidate {
             commit,
             touched,
+            existing,
             url: url.clone(),
             repo: scratch,
             before,
@@ -1215,6 +1302,13 @@ impl Git {
     }
 }
 
+/// What is in a commit besides its files and its parent.
+struct Made {
+    who: String,
+    date: String,
+    message: String,
+}
+
 /// Attribute lines given here win over any `.gitattributes`.
 fn override_attributes(git_dir: &Path) -> Result<(), GitError> {
     let info = git_dir.join("info");
@@ -1247,14 +1341,16 @@ async fn init_bare(dir: &Path, branch: &str) -> Result<(), GitError> {
 /// Completes a `fetch` call and tells a missing commit from an unreachable repository.
 async fn fetch_into(
     call: Call,
-    url: &RepoUrl,
+    from: &OsStr,
     commit: &CommitId,
     shallow: bool,
 ) -> Result<(), GitError> {
     let result = call
         .args(["--quiet", "--no-tags", "--no-recurse-submodules"])
         .args(shallow.then_some("--depth=1"))
-        .args(["--", url.as_str(), commit.as_str()])
+        .arg("--")
+        .arg(from)
+        .arg(commit.as_str())
         .try_run()
         .await?;
     match result {

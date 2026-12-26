@@ -9,17 +9,20 @@ use mas_core::{
     Claimed, Commit, EventBatch, Lease, OutOpts, OutResult, Principal, Result, Snapshot, Space,
     SpaceError, Step, Stored, Template, Tuple,
 };
-use mas_github::fake::{FakeGithub, FakeIssue, Role};
+use mas_github::fake::{FakeGithub, FakeIssue, FakeRequest, Role};
 use mas_github::{Bridge, BridgeConfig, Pass, Repository};
 use mas_kernel::{Config, Handle, Kernel};
 use mas_trust::{
-    sign_statement, Audience, KeyPair, Statement, TaskRole, TrustPolicy, TrustedKey, Verifier,
+    sign_statement, Audience, Digest, KeyPair, OracleClass, Phase, RequireLine, Statement,
+    SubjectSelector, TaskRole, TestResult, TrustPolicy, TrustedKey, Verifier,
 };
 use mas_vocab::kinds::{
-    FollowUp, FollowUpState, Job, JobResult, JobState, Ticket, TicketState, Wants,
+    FollowUp, FollowUpState, GoSettings, IssueState, Job, JobResult, JobState, Patch, Policy,
+    Problem, Realm, Task, TaskBrief, Ticket, TicketState, Wants,
 };
 use mas_vocab::{
-    out_kind, roles, scan_kind, standard_rules, transition, CommitId, Kind, Typed, DEFAULT_SPACE,
+    out_kind, roles, scan_kind, standard_rules, transition, BranchName, CommitId, Kind, RepoDir,
+    RepoUrl, StepExt, Typed, DEFAULT_SPACE,
 };
 
 pub const NOW: Duration = Duration::ZERO;
@@ -35,18 +38,21 @@ pub struct Setup {
     pub github: FakeGithub,
 }
 
+/// The owners of the two realms, with the seeds of their keys.
+const OWNERS: [(&str, &str, u8); 2] = [("ann", "shop", 2), ("carl", "pricing", 3)];
+
 /// Knows ann as owner of shop and carl as that of pricing.
 fn verifier() -> Verifier {
     let root = KeyPair::from_seed([1; 32]);
-    let key = |n, subject, realm: &str| {
-        let public = KeyPair::from_seed([n; 32]).public();
+    let key = |(subject, realm, seed)| {
+        let public = KeyPair::from_seed([seed; 32]).public();
         TrustedKey::new(public, mas_trust::Role::Owner, subject, &[realm])
     };
     let policy = TrustPolicy {
         audience: Audience::new("hub"),
         version: 1,
         trust_domain: "test".into(),
-        keys: vec![key(2, "ann", "shop"), key(3, "carl", "pricing")],
+        keys: OWNERS.map(key).into(),
         revoked: vec![],
     };
     let envelope = sign_statement(&Statement::new(policy).unwrap(), &root).unwrap();
@@ -56,6 +62,13 @@ fn verifier() -> Verifier {
 impl Setup {
     /// Two repositories, in both of which mona may set labels.
     pub async fn new() -> Setup {
+        let s = Setup::undeclared().await;
+        s.declare().await;
+        s
+    }
+
+    /// The same before the owners have said anything in the space.
+    pub async fn undeclared() -> Setup {
         Setup::with(FakeGithub::start(ACCOUNT).await.unwrap())
     }
 
@@ -63,7 +76,9 @@ impl Setup {
     pub async fn app(account: &str) -> Setup {
         let github = FakeGithub::start(account).await.unwrap();
         github.is_app();
-        Setup::with(github)
+        let s = Setup::with(github);
+        s.declare().await;
+        s
     }
 
     fn with(github: FakeGithub) -> Setup {
@@ -75,6 +90,7 @@ impl Setup {
                 Principal::new("flow", roles::FLOW),
                 Principal::new("bridge", roles::BRIDGE),
                 Principal::new("agent", roles::AGENT).owner("bob"),
+                Principal::new("merge", roles::MERGE_ACTOR),
             ],
             rules: standard_rules(DEFAULT_SPACE),
             ..Config::default()
@@ -148,7 +164,128 @@ impl Setup {
         own.map(|c| c.body).collect()
     }
 
+    /// How often the bridge has written a comment, and how often it has changed one.
+    pub fn writes(&self) -> (usize, usize) {
+        let requests = self.github.requests();
+        let count = |method: &str| {
+            let of = |r: &&FakeRequest| r.method == method && r.path.contains("/comments");
+            requests.iter().filter(of).count()
+        };
+        (count("POST"), count("PATCH"))
+    }
+
     // --- the space ---
+
+    /// Everything is there that tickets need to be started.
+    pub async fn declare(&self) {
+        self.declare_realms().await;
+        self.publish_policies().await;
+    }
+
+    pub async fn declare_realms(&self) {
+        for (owner, realm, _) in OWNERS {
+            let realm = Realm {
+                realm: realm.into(),
+                owner: owner.into(),
+                repo_url: RepoUrl::new(format!("/srv/{realm}.git")).unwrap(),
+                branch: BranchName::new("main").unwrap(),
+                test_dir: RepoDir::new("tests").unwrap(),
+                framework: "python-unittest".into(),
+                provides: vec![],
+                go: GoSettings::default(),
+            };
+            self.put_as(owner, &realm).await;
+        }
+    }
+
+    pub async fn publish_policies(&self) {
+        for (owner, realm, seed) in OWNERS {
+            let line = RequireLine {
+                phase: Phase::Green,
+                oracle: vec![OracleClass::PreExisting],
+                subject: SubjectSelector::Candidate,
+                fixture_old_path: None,
+                expect: TestResult::Passed,
+                min_runs: 1,
+                applies_to: Some(vec![TaskRole::Code]),
+                kit: None,
+            };
+            let policy = mas_trust::Policy {
+                audience: Audience::new("hub"),
+                realm: realm.into(),
+                version: 1,
+                signers: Default::default(),
+                require: vec![line],
+                non_vacuity: Default::default(),
+                independence: Default::default(),
+                patch_from: vec![owner.into()],
+                forbid_paths: vec![],
+                human_approval: Default::default(),
+            };
+            let policy = Policy::sign(&policy, &KeyPair::from_seed([seed; 32]));
+            self.put_as(owner, &policy.unwrap()).await;
+        }
+    }
+
+    /// Puts out the task for the present role of a job.
+    pub async fn task_for(&self, job: &Job) -> Typed<Task> {
+        self.put(&job.task(1, TaskBrief::default(), None)).await
+    }
+
+    /// Somebody begins with a task, or with a patch, and has it from then on.
+    pub async fn claim<T: Kind>(&self, who: &str, tuple: &Typed<T>) -> Claimed {
+        let (this, lease) = (tuple.this(), Duration::from_secs(60));
+        let claimed = self.handle(who).claim(&this, lease, NOW).await;
+        claimed.unwrap().expect("nobody has it")
+    }
+
+    /// The patch for a task takes the place of the task.
+    pub async fn hand_in(&self, claimed: &Claimed) -> Typed<Patch> {
+        let task = Typed::<Task>::try_from(claimed.tuple.clone()).unwrap().item;
+        let diff = Digest::of_bytes(task.key());
+        let statement = Statement::new(mas_trust::Patch {
+            realm: task.realm.clone(),
+            base: commit('b').to_string(),
+            diff: diff.clone(),
+            task: task.key(),
+            author: "bob".into(),
+        });
+        let patch = Patch {
+            task: task.key(),
+            realm: task.realm,
+            contract: task.contract,
+            target: task.target,
+            author: "bob".into(),
+            role: task.role,
+            round: task.round,
+            base: commit('b'),
+            diff,
+            envelope: sign_statement(&statement.unwrap(), &KeyPair::from_seed([9; 32])).unwrap(),
+            summary: String::new(),
+            touched: vec![],
+        };
+        let step = Step::new().consume(claimed.id(), claimed.fence);
+        let step = step.out_kind(DEFAULT_SPACE, &patch).unwrap();
+        let done = self.handle("agent").step(&step, NOW).await.unwrap();
+        done.unwrap().outs.remove(0).tuple.try_into().unwrap()
+    }
+
+    /// Raises a problem without the key that keeps others from doing so, as merge actors do.
+    pub async fn raise(&self, who: &str, problem: &Problem) {
+        let step = Step::new().out(problem.to_tuple(DEFAULT_SPACE).unwrap());
+        let done = self.handle(who).step(&step, NOW).await.unwrap();
+        assert!(done.is_some());
+    }
+
+    /// An owner closes a problem.
+    pub async fn close(&self, problem: &Typed<Problem>) {
+        let closed = Problem {
+            state: IssueState::Closed,
+            ..problem.item.clone()
+        };
+        let done = transition(&self.handle("ann"), problem, &closed, NOW).await;
+        assert!(done.unwrap().is_some());
+    }
 
     pub async fn all<T: Kind>(&self) -> Vec<Typed<T>> {
         let flow = self.handle("flow");
@@ -224,6 +361,14 @@ pub fn job(ticket: &str, number: &str, title: &str, state: JobState) -> Job {
             commit: Some(commit('a')),
         }),
         why: (state == JobState::Failed).then(|| "The unit is not known.".into()),
+    }
+}
+
+pub fn problem(key: &str, text: &str) -> Problem {
+    Problem {
+        key: key.into(),
+        state: IssueState::Open,
+        text: text.into(),
     }
 }
 

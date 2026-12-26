@@ -6,7 +6,7 @@ use std::time::Duration;
 use futures_util::future::select_all;
 use mas_core::{Space, Template};
 use mas_trust::Verifier;
-use mas_vocab::kinds::{FollowUp, Job, Ticket};
+use mas_vocab::kinds::{FollowUp, Job, Problem, Ticket};
 use mas_vocab::{one_line, Kind};
 use tokio::sync::OnceCell;
 use tokio::time::sleep;
@@ -21,8 +21,9 @@ use crate::{BridgeConfig, BridgeError, GithubError, Repository, Token};
 /// Changes in the space often come several at a time. One pass is enough for them.
 const SETTLE: Duration = Duration::from_secs(5);
 
-/// Kinds that say something new about a ticket.
-const WATCHED: [&str; 3] = [Ticket::KIND, Job::KIND, FollowUp::KIND];
+/// Kinds that say something new about a ticket. That somebody has taken a task or a patch can wait
+/// for the next pass: it would be one more edit each time.
+const WATCHED: [&str; 4] = [Ticket::KIND, Job::KIND, FollowUp::KIND, Problem::KIND];
 
 /// What one pass did.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -108,10 +109,6 @@ pub(crate) struct Place<'a> {
     pub path: String,
     /// The open issues that have one of the labels.
     pub labelled: BTreeMap<u64, Issue>,
-    /// Issues that could not be looked at in this pass.
-    pub unsure: BTreeSet<u64>,
-    /// The newest event of each issue that was looked at in this pass.
-    pub seen: BTreeMap<u64, u64>,
 }
 
 /// The bridge between the issues of GitHub and the tickets of a space (section 14.7), to be run
@@ -251,6 +248,7 @@ impl<S: Space> Bridge<S> {
             }
         }
         let mut world = self.read().await?;
+        world.read_progress(&self.space, &self.config.space).await?;
         self.file_follow_ups(&places, account, &mut world, &mut pass)
             .await?;
         self.show_all(&places, account, &world, &mut pass).await?;
@@ -275,12 +273,10 @@ impl<S: Space> Bridge<S> {
             repository,
             path: repo.full_name,
             labelled: BTreeMap::new(),
-            unsure: BTreeSet::new(),
-            seen: BTreeMap::new(),
         })
     }
 
-    async fn read(&self) -> Result<World, BridgeError> {
+    pub(crate) async fn read(&self) -> Result<World, BridgeError> {
         let BridgeConfig {
             space,
             repositories,

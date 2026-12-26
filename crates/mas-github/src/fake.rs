@@ -1,13 +1,16 @@
 //! A simulated GitHub on this machine, for tests and the demo: repositories, people with
 //! permissions, issues with labels, events and comments, and the part of the REST API that the
-//! bridge uses. Tests play the people, look at everything and make requests fail.
+//! bridge uses, with its one question to the GraphQL API. Tests play the people, look at everything
+//! and make requests fail.
 //!
-//! Its clock goes on by some seconds with every change, so that what came first is always clear.
+//! Its clock goes on by a second with every change, or by more if [`FakeGithub::wait`] says so.
 //!
 //! # Panics
 //!
 //! What plays people or looks at something panics if the repository or issue does not exist: the
 //! test or demo is wrong then. Requests never do.
+
+mod html;
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet};
@@ -26,6 +29,7 @@ use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
+use crate::client::EDITS;
 use crate::config::same;
 use crate::text::{size, MAX_BODY};
 use crate::Token;
@@ -33,7 +37,7 @@ use crate::Token;
 /// What the token is, for a program that gets it as text.
 pub const TOKEN: &str = "simulated-token";
 /// Time between two changes.
-const STEP: Duration = Duration::seconds(10);
+const STEP: Duration = Duration::seconds(1);
 
 /// What somebody may do in a repository.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -122,6 +126,14 @@ pub struct FakeComment {
     /// How often it was changed.
     pub edits: u32,
     created_at: DateTime<Utc>,
+    edited: Option<FakeEdit>,
+}
+
+/// Who has changed a text last, and when.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FakeEdit {
+    by: String,
+    at: DateTime<Utc>,
 }
 
 /// A request that was answered.
@@ -150,6 +162,7 @@ struct Entry {
     is_pull_request: bool,
     events: Vec<FakeEvent>,
     updated_at: DateTime<Utc>,
+    edited: Option<FakeEdit>,
 }
 
 #[derive(Debug)]
@@ -190,6 +203,8 @@ struct State {
     last_id: u64,
     now: DateTime<Utc>,
     page_size: usize,
+    shows_nothing: bool,
+    may_ask_for_edits: bool,
     faults: Vec<Planned>,
     requests: Vec<FakeRequest>,
 }
@@ -225,6 +240,8 @@ impl FakeGithub {
             last_id: 1_000,
             now: Utc::now().trunc_subsecs(0),
             page_size: 100,
+            shows_nothing: false,
+            may_ask_for_edits: true,
             faults: Vec::new(),
             requests: Vec::new(),
         }));
@@ -336,6 +353,21 @@ impl FakeGithub {
         self.state().page_size = size.max(1);
     }
 
+    /// Has GitHub not say any more what it shows of a text, or say it again.
+    pub fn show_nothing(&self, nothing: bool) {
+        self.state().shows_nothing = nothing;
+    }
+
+    /// Has the token be refused by the GraphQL API, or accepted again.
+    pub fn allow_graphql(&self, allowed: bool) {
+        self.state().may_ask_for_edits = allowed;
+    }
+
+    /// Lets time pass.
+    pub fn wait(&self, seconds: i64) {
+        self.state().now += Duration::seconds(seconds);
+    }
+
     /// Has the next `times` requests fail that have this method and `part` in their path or
     /// query. Of several faults for a request, the first planned comes first.
     pub fn fail(&self, method: &str, part: &str, fault: Fault, times: usize) {
@@ -396,9 +428,28 @@ impl FakeGithub {
     }
 
     /// Somebody changes the text of an issue. GitHub keeps no event of that.
-    pub fn edit(&self, repository: &str, number: u64, body: &str) {
-        self.state().change(repository, number, |entry, _, _| {
+    pub fn edit(&self, repository: &str, number: u64, by: &str, body: &str) {
+        self.state().change(repository, number, |entry, at, _| {
             entry.issue.body = body.to_owned();
+            entry.edited = Some(FakeEdit { by: by.into(), at });
+        });
+    }
+
+    /// Somebody changes the title of an issue.
+    pub fn rename(&self, repository: &str, number: u64, by: &str, title: &str) {
+        self.state().change(repository, number, |entry, now, id| {
+            entry.issue.title = title.to_owned();
+            entry.happened(id, "renamed", by, None, now);
+        });
+    }
+
+    /// Somebody changes a comment, which can be that of somebody else.
+    pub fn edit_comment(&self, repository: &str, number: u64, comment: u64, by: &str, body: &str) {
+        self.state().change(repository, number, |entry, at, _| {
+            let mut comments = entry.issue.comments.iter_mut();
+            if let Some(comment) = comments.find(|c| c.id == comment) {
+                comment.change(by, body, at);
+            }
         });
     }
 
@@ -482,8 +533,7 @@ impl Entry {
             what,
             by: by.to_owned(),
             label: label.map(str::to_owned),
-            // The change to the issue itself is written down after that.
-            at: at - Duration::seconds(1),
+            at,
         });
     }
 
@@ -494,6 +544,7 @@ impl Entry {
             body: body.to_owned(),
             edits: 0,
             created_at: at,
+            edited: None,
         });
     }
 
@@ -506,14 +557,20 @@ impl Entry {
         }
     }
 
+    fn node_id(&self, repo: &Repo) -> String {
+        format!("I_{}_{}", repo.id, self.issue.number)
+    }
+
     fn json(&self, repo: &Repo, url: &str) -> Value {
         let issue = &self.issue;
         let html = format!("{url}/{}/issues/{}", repo.name, issue.number);
         let labels: Vec<Value> = issue.labels.iter().map(|l| json!({ "name": l })).collect();
         let mut json = json!({
+            "node_id": self.node_id(repo),
             "number": issue.number,
             "title": issue.title,
             "body": issue.body,
+            "body_html": html::html(&issue.body),
             "state": if issue.is_open { "open" } else { "closed" },
             "state_reason": issue.reason,
             "labels": labels,
@@ -545,10 +602,22 @@ impl FakeEvent {
 }
 
 impl FakeComment {
+    fn change(&mut self, by: &str, body: &str, at: DateTime<Utc>) {
+        self.body = body.to_owned();
+        self.edits += 1;
+        self.edited = Some(FakeEdit { by: by.into(), at });
+    }
+
+    fn node_id(&self) -> String {
+        format!("IC_{}", self.id)
+    }
+
     fn json(&self) -> Value {
         json!({
             "id": self.id,
+            "node_id": self.node_id(),
             "body": self.body,
+            "body_html": html::html(&self.body),
             "user": user(&self.author),
             "created_at": self.created_at,
         })
@@ -606,6 +675,7 @@ impl State {
             is_pull_request: pull,
             events: Vec::new(),
             updated_at: now,
+            edited: None,
         });
         repo.last_number
     }
@@ -673,7 +743,7 @@ async fn answer(
     let expected = format!("Bearer {}", state.token);
     let given = headers.get(header::AUTHORIZATION);
     let mut fault = None;
-    let reply = if given.map(|given| given.as_bytes()) != Some(expected.as_bytes()) {
+    let mut reply = if given.map(|given| given.as_bytes()) != Some(expected.as_bytes()) {
         refusal(401, "Bad credentials")
     } else {
         fault = state.fault(method.as_str(), &path);
@@ -692,6 +762,11 @@ async fn answer(
             Some(Fault::CutOff) | None => state.route(&method, &path, &body),
         }
     };
+    let accept = headers.get(header::ACCEPT);
+    let is_full = accept.is_some_and(|a| a.as_bytes() == b"application/vnd.github.full+json");
+    if !is_full || state.shows_nothing {
+        without_html(&mut reply.body);
+    }
     let mut response = finish(reply, &headers);
     if fault == Some(Fault::CutOff) {
         let cut =
@@ -708,6 +783,15 @@ async fn answer(
         status: response.status().as_u16(),
     });
     response
+}
+
+/// GitHub only says how it shows a text if it is asked for that.
+fn without_html(body: &mut Value) {
+    match body {
+        Value::Array(all) => all.iter_mut().for_each(without_html),
+        Value::Object(one) => drop(one.remove("body_html")),
+        _ => {}
+    }
 }
 
 /// A part of a path without the escapes of addresses.
@@ -774,6 +858,7 @@ impl State {
                 return refusal(403, "Resource not accessible by integration")
             }
             ["user"] => return reply(200, user(&self.account)),
+            ["graphql"] if method == Method::POST => return self.edits(&body),
             ["users", login] => {
                 let mut accounts = self.accounts.iter();
                 return match accounts.find(|a| same(a, login)) {
@@ -805,6 +890,55 @@ impl State {
             Some(at) => self.in_repository(at, method, rest, &query, &body),
             None => refusal(404, "Not Found"),
         }
+    }
+
+    /// The answer to the one question of the bridge to the GraphQL API, which says that something
+    /// is wrong in its own way.
+    fn edits(&self, body: &Value) -> Reply {
+        let error = |kind: &str, why: &str| {
+            let errors = json!([{ "type": kind, "message": why }]);
+            reply(200, json!({ "data": null, "errors": errors }))
+        };
+        if body["query"] != EDITS {
+            return error(
+                "undefinedField",
+                "This is not the question that is known here",
+            );
+        }
+        if !self.may_ask_for_edits {
+            let why = "Resource not accessible by personal access token";
+            return error("FORBIDDEN", why);
+        }
+        let mut nodes = Vec::new();
+        for id in body["variables"]["ids"].as_array().into_iter().flatten() {
+            let mut entries = self
+                .repositories
+                .iter()
+                .flat_map(|r| r.entries.iter().map(move |e| (r, e)));
+            let edited = entries.find_map(|(repo, entry)| {
+                let mut comments = entry.issue.comments.iter();
+                match *id == entry.node_id(repo) {
+                    true => Some(&entry.edited),
+                    false => comments.find(|c| *id == c.node_id()).map(|c| &c.edited),
+                }
+            });
+            let Some(edited) = edited else {
+                return error(
+                    "NOT_FOUND",
+                    "Could not resolve to a node with that global id",
+                );
+            };
+            let editor = edited.as_ref().map(|edit| {
+                // The GraphQL API names Apps without what the other one has at the end.
+                match edit.by.strip_suffix("[bot]") {
+                    Some(app) => json!({ "__typename": "Bot", "login": app }),
+                    None => json!({ "__typename": "User", "login": edit.by }),
+                }
+            });
+            let at = edited.as_ref().map(|edit| edit.at);
+            nodes.push(json!({ "lastEditedAt": at, "editor": editor }));
+        }
+        reply(200, json!({ "data": { "nodes": nodes } }))
     }
 
     fn in_repository(
@@ -889,9 +1023,9 @@ impl State {
             }
             ("PATCH", ["issues", "comments", id]) => {
                 let text = body["body"].as_str().unwrap_or_default().to_owned();
-                self.edit_comment(at, number(id), Some(&text))
+                self.patch_comment(at, number(id), Some(&text))
             }
-            ("DELETE", ["issues", "comments", id]) => self.edit_comment(at, number(id), None),
+            ("DELETE", ["issues", "comments", id]) => self.patch_comment(at, number(id), None),
             (_, ["issues", n, rest @ ..]) => {
                 let n = number(n);
                 let Some(entry) = repo.entry(n) else {
@@ -959,11 +1093,12 @@ impl State {
     }
 
     /// Changes a comment, or deletes it without a text.
-    fn edit_comment(&mut self, at: usize, id: u64, text: Option<&str>) -> Reply {
+    fn patch_comment(&mut self, at: usize, id: u64, text: Option<&str>) -> Reply {
         if text.is_some_and(|text| text.is_empty() || size(text) > MAX_BODY) {
             return refusal(422, "Validation Failed");
         }
         let now = self.tick();
+        let by = self.account.clone();
         for entry in &mut self.repositories[at].entries {
             let comments = &mut entry.issue.comments;
             let Some(i) = comments.iter().position(|c| c.id == id) else {
@@ -974,8 +1109,7 @@ impl State {
                 comments.remove(i);
                 return reply(204, Value::Null);
             };
-            comments[i].body = text.to_owned();
-            comments[i].edits += 1;
+            comments[i].change(&by, text, now);
             return reply(200, comments[i].json());
         }
         refusal(404, "Not Found")

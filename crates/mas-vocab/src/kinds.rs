@@ -1160,7 +1160,8 @@ pub mod reason {
     pub const DOES_NOT_APPLY: &str = "does-not-apply";
     /// A patch with code for a ticket whose tests in force are of no use for it: they do not apply
     /// to the branch, do not fail without the code, are gone, or touch what the policy forbids by
-    /// now, or there are none. The code may be all right; the tests have to be written anew.
+    /// now, their author does not count any more, they keep other tests from passing, or there are
+    /// none. The code may be all right; the tests have to be written anew.
     pub const TESTS_DO_NOT_APPLY: &str = "tests-do-not-apply";
     /// The tests in a patch for a ticket pass although nobody has written the code yet.
     pub const TESTS_PASS_ALREADY: &str = "tests-pass-already";
@@ -1584,6 +1585,9 @@ str_enum! {
         Blocked,
         /// The tests that it is to make pass ask for the wrong thing.
         TestsWrong,
+        /// They do not fit on the branch any more, as it has moved on. The worker says so, before
+        /// any agent has begun.
+        TestsDoNotApply,
     }
 }
 
@@ -1637,7 +1641,8 @@ fn check_report(report: &Report) -> Result<(), VocabError> {
     if report.offers && (!is_done || *role == TaskRole::Answer) {
         return bad("offers", "there is no patch with this role and outcome");
     }
-    if report.outcome == ReportOutcome::TestsWrong && *role != TaskRole::Code {
+    let about_tests = [ReportOutcome::TestsWrong, ReportOutcome::TestsDoNotApply];
+    if about_tests.contains(&report.outcome) && *role != TaskRole::Code {
         return bad("outcome", "only role code is given tests");
     }
     job_numbers(Report::KIND, "needs", &report.needs)?;

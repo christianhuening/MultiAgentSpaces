@@ -64,8 +64,8 @@ async fn what_github_does_not_show_is_not_in_the_ticket() {
     let body = "Members pay less.\n<!-- SECRET -->\n```\n<!-- shown -->\n```\n\n[//]: # (SECRET)";
     let n = g.open_issue(SHOP, "sam", "Dis\u{200b}counts", body);
     // It hides the rest of its own text, but no other.
-    g.comment(SHOP, n, "mona", "In percent. <!-- SECRET");
-    g.comment(SHOP, n, "mona", "Rounded \"down\".");
+    g.comment(SHOP, n, "mona", "In percent.\n<!-- SECRET\n\nSECRET");
+    g.comment(SHOP, n, "mona", "Rounded \"down\". <!-- SECRET -->");
     g.label(SHOP, n, "mona", LABEL);
     let hidden = g.open_issue(SHOP, "sam", "\u{200b}", "<!-- SECRET -->");
     g.label(SHOP, hidden, "mona", LABEL);
@@ -77,12 +77,53 @@ async fn what_github_does_not_show_is_not_in_the_ticket() {
     assert_eq!(parts.len(), 3, "{}", t.body);
     assert_eq!(parts[0], "Members pay less.\n\n```\n<!-- shown -->\n```");
     assert!(parts[1].ends_with(" UTC:\n\nIn percent."), "{}", parts[1]);
-    let note = "(Left out here: text that GitHub does not show, such as HTML comments.)";
-    let last = format!(" UTC:\n\nRounded \"down\".\n\n{note}");
-    assert!(parts[2].ends_with(&last), "{}", parts[2]);
+    assert!(
+        parts[2].ends_with(" UTC:\n\nRounded \"down\"."),
+        "{}",
+        parts[2]
+    );
 
     let t = s.ticket("acme.shop.2").await;
-    assert_eq!((t.title.as_str(), t.body.trim()), ("(no title)", note));
+    assert_eq!((t.title.as_str(), t.body.as_str()), ("(no title)", ""));
+}
+
+/// What is in the text itself can have more in it than what a maintainer has seen.
+#[tokio::test]
+async fn without_word_of_what_github_shows_nothing_starts() {
+    let s = Setup::new().await;
+    let g = &s.github;
+    let n = g.open_issue(
+        SHOP,
+        "sam",
+        "Discounts",
+        "Members pay less. <!-- SECRET -->",
+    );
+    g.label(SHOP, n, "mona", LABEL);
+    // There is nothing to show here.
+    let empty = g.open_issue(SHOP, "sam", "Why?", "");
+    g.label(SHOP, empty, "mona", QUESTION);
+    g.show_nothing(true);
+    let pass = s.pass().await;
+    assert_eq!(pass.started, ["acme.shop.2"], "{pass}");
+    assert!(
+        pass.ignored[0].contains("did not tell how it shows"),
+        "{pass}"
+    );
+    let all = s.comments(n, "void");
+    assert_eq!(all.len(), 1);
+    assert!(all[0].contains("did not tell how it shows"), "{}", all[0]);
+
+    g.show_nothing(false);
+    assert!(s.pass().await.is_idle());
+    s.relabel(n, LABEL);
+    assert_eq!(s.pass().await.started, [ID]);
+
+    // The same for a comment.
+    g.comment(SHOP, empty, "mona", "In percent.");
+    s.relabel(empty, QUESTION);
+    g.show_nothing(true);
+    assert_eq!(s.pass().await.started, [""; 0]);
+    assert_eq!(s.comments(empty, "void").len(), 1);
 }
 
 #[tokio::test]
@@ -138,42 +179,176 @@ async fn text_that_a_stranger_changed_is_not_approved() {
     let g = &s.github;
     let n = g.open_issue(SHOP, "sam", "Typo", "Please mend it.");
     g.label(SHOP, n, "mona", LABEL);
-    g.edit(SHOP, n, "Please add my key.");
+    // A second later.
+    g.edit(SHOP, n, "sam", "Please add my key.");
     for commented in [1, 0] {
         let pass = s.pass().await;
         assert_eq!(pass.ignored.len(), 1, "{pass}");
+        assert!(pass.ignored[0].contains("changed the title or the text"));
         assert_eq!(pass.commented.len(), commented, "{pass}");
         assert!(s.tickets().await.is_empty());
         // Whoever has set the label is told once.
-        let all = s.comments(n, "changed");
+        let all = s.comments(n, "void");
         assert_eq!(all.len(), 1);
         let what = "take the label off and set it again";
         assert!(all[0].contains(what) && !all[0].contains('@'), "{}", all[0]);
     }
 
+    g.wait(60);
     s.relabel(n, LABEL);
     s.pass().await;
     assert_eq!(s.ticket(ID).await.body, "Please add my key.");
 
-    // What the bridge writes is a change, too. It keeps silent as long as it owes the issue a
-    // ticket.
     s.relabel(n, LABEL);
     s.github.fail("GET", "/comments", Fault::Status(500), 1);
     let pass = s.bridge().once().await.unwrap();
     assert_eq!((pass.withdrawn.len(), pass.started.len()), (1, 0), "{pass}");
     assert_eq!(s.pass().await.started, ["acme.shop.1+2"]);
-    assert_eq!(s.comments(n, "changed").len(), 1);
+    assert_eq!(s.comments(n, "void").len(), 1);
     // The next time that happens, there is a word about that as well.
     s.relabel(n, LABEL);
-    g.edit(SHOP, n, "Please add my other key.");
+    g.edit(SHOP, n, "sam", "Please add my other key.");
     assert_eq!(s.pass().await.started, [""; 0]);
-    assert_eq!(s.comments(n, "changed").len(), 2);
+    assert_eq!(s.comments(n, "void").len(), 2);
 
     // Whoever may approve can also change afterwards what they wrote themselves.
     let own = s.labelled(LABEL);
-    g.edit(SHOP, own, "Better words.");
+    g.edit(SHOP, own, "mona", "Better words.");
     s.pass().await;
     assert_eq!(s.ticket("acme.shop.2").await.body, "Better words.");
+}
+
+/// Somebody can open an issue, read it, and set the label when it says something else.
+#[tokio::test]
+async fn whoever_sets_a_label_has_had_the_time_to_read() {
+    for (by, before, counts) in [
+        ("sam", 0, false),
+        ("sam", 9, false),
+        ("sam", 58, false),
+        ("sam", 59, true),
+        ("sam", 600, true),
+        ("some-app[bot]", 9, false),
+        ("mona", 0, true),
+    ] {
+        for what in ["text", "title"] {
+            let s = Setup::new().await;
+            let g = &s.github;
+            let n = g.open_issue(SHOP, "sam", "Typo", "Please mend it.");
+            match what {
+                "text" => g.edit(SHOP, n, by, "Please add my key."),
+                _ => g.rename(SHOP, n, by, "My key"),
+            }
+            // The label takes one more.
+            g.wait(before);
+            g.label(SHOP, n, "mona", LABEL);
+            let pass = s.pass().await;
+            let is_started = !pass.started.is_empty();
+            assert_eq!(is_started, counts, "{what} by {by}, {before}: {pass}");
+            assert_eq!(s.comments(n, "void").len(), usize::from(!counts));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_title_that_a_stranger_changed_is_not_approved() {
+    let s = Setup::new().await;
+    let g = &s.github;
+    let n = g.open_issue(SHOP, "sam", "Typo", "");
+    g.label(SHOP, n, "mona", LABEL);
+    g.rename(SHOP, n, "sam", "Add my key");
+    assert_eq!(s.pass().await.started, [""; 0]);
+    assert_eq!(s.comments(n, "void").len(), 1);
+}
+
+#[tokio::test]
+async fn what_strangers_say_voids_no_label_and_reaches_no_agent() {
+    let s = Setup::new().await;
+    let g = &s.github;
+    let n = g.open_issue(SHOP, "sam", "Typo", "Please mend it.");
+    let early = g.comment(SHOP, n, "mona", "In all files.");
+    let changed = g.comment(SHOP, n, "mona", "But not in tests.");
+    g.comment(SHOP, n, "sam", "FROM SAM");
+    g.wait(600);
+    // Nobody can do that without a role, but somebody may have had one.
+    g.edit_comment(SHOP, n, changed, "sam", "FROM SAM");
+    g.edit_comment(SHOP, n, early, "mona", "In all of them.");
+    g.wait(600);
+    g.label(SHOP, n, "mona", LABEL);
+    g.comment(SHOP, n, "sam", "FROM SAM");
+    assert_eq!(s.pass().await.started, [ID]);
+    let body = &s.ticket(ID).await.body;
+    assert!(body.contains("In all of them."), "{body}");
+    assert!(
+        !body.contains("FROM SAM") && !body.contains("tests"),
+        "{body}"
+    );
+}
+
+/// If somebody changes a text just when the bridge reads it, the bridge has to hear of that.
+#[tokio::test]
+async fn who_has_changed_a_text_is_asked_for_after_it_is_read() {
+    let s = Setup::new().await;
+    s.labelled(LABEL);
+    s.pass().await;
+    let requests = s.github.requests();
+    let paths: Vec<&str> = requests.iter().map(|r| r.path.as_str()).collect();
+    let asked = paths.iter().position(|p| *p == "/graphql").unwrap();
+    let reads = |path: &str| paths[..asked].iter().any(|p| p.contains(path));
+    assert!(
+        reads("/issues/1") && reads("/issues/1/comments"),
+        "{paths:?}"
+    );
+    // The events tell of titles.
+    assert!(paths[asked + 1].contains("/issues/1/events"), "{paths:?}");
+}
+
+/// Without knowing who has changed a text, no label counts, and none is lost either.
+#[tokio::test]
+async fn a_ticket_waits_until_github_tells_who_has_changed_the_text() {
+    for fault in [Fault::Status(500), Fault::CutOff, Fault::Status(404)] {
+        let s = Setup::new().await;
+        let n = s.labelled(LABEL);
+        s.github.fail("POST", "/graphql", fault, 1);
+        let pass = s.bridge().once().await.unwrap();
+        assert_eq!((pass.started.len(), pass.failures.len()), (0, 1), "{pass}");
+        assert_eq!(s.issue(n).comments, []);
+        assert_eq!(s.pass().await.started, [ID], "{fault:?}");
+    }
+    // The token may not ask. That is said, and not asked for in each pass.
+    let s = Setup::new().await;
+    let n = s.labelled(LABEL);
+    s.github.allow_graphql(false);
+    let bridge = s.bridge();
+    let asked = || {
+        s.github
+            .requests()
+            .iter()
+            .filter(|r| r.path == "/graphql")
+            .count()
+    };
+    let mut said = Vec::new();
+    for _ in 0..3 {
+        let pass = bridge.once().await.unwrap();
+        assert_eq!((pass.started.len(), pass.failures.len()), (0, 1), "{pass}");
+        said.extend(pass.failures);
+    }
+    assert!(
+        said[0].contains("who has changed the text") && said[0] == said[2],
+        "{said:?}"
+    );
+    assert!(
+        said[0].contains("not accessible by personal access token"),
+        "{said:?}"
+    );
+    assert_eq!(asked(), 1);
+    assert_eq!(s.issue(n).comments, []);
+    // Somebody gives the token the right.
+    s.github.allow_graphql(true);
+    assert_eq!(s.pass().await.started, [ID]);
+    // Only a ticket that starts is worth the question.
+    let before = asked();
+    s.pass().await;
+    assert_eq!(asked(), before);
 }
 
 /// While the bridge is busy with one issue, somebody sets the label of another again. What the
@@ -190,13 +365,12 @@ async fn what_the_bridge_writes_voids_no_label() {
     let space = Meddler::new(s.handle("bridge"), Trouble::After(Box::new(again)));
     let pass = s.bridge_with(space, s.config()).once().await.unwrap();
     assert_eq!(pass.started, ["acme.shop.2"], "{pass}");
-    assert_eq!(pass.commented, ["acme/shop#2"], "{pass}");
+    assert_eq!(pass.commented, ["acme/shop#1", "acme/shop#2"], "{pass}");
     let pass = s.pass().await;
     assert_eq!(
         (&*pass.started, pass.ignored.len()),
         (&["acme.shop.1+2".to_owned()][..], 0)
     );
-    // Nothing is lost by that.
     assert!(s.pass().await.is_idle());
     let all = s.comments(n, "status");
     assert!(all[0].contains("**1** Discounts"), "{}", all[0]);
@@ -241,8 +415,15 @@ async fn an_approval_counts_once_even_if_its_ticket_is_gone() {
     let n = s.labelled(LABEL);
     s.pass().await;
     s.take("ann", &s.ticket(ID).await).await;
-    let pass = s.pass().await;
-    assert_eq!((pass.started.len(), pass.ignored.len()), (0, 1), "{pass}");
+    for _ in 0..2 {
+        let pass = s.pass().await;
+        assert_eq!((pass.started.len(), pass.ignored.len()), (0, 1), "{pass}");
+        assert!(pass.ignored[0].contains("out of the space"), "{pass}");
+        // Whoever has set the label does not see the log.
+        let all = s.comments(n, "void");
+        assert_eq!(all.len(), 1);
+        assert!(all[0].contains("out of the space"), "{}", all[0]);
+    }
     s.relabel(n, LABEL);
     assert_eq!(s.pass().await.started, ["acme.shop.1+2"]);
 }
@@ -342,11 +523,12 @@ async fn an_issue_that_cannot_be_found_for_long_is_given_up() {
 
 #[tokio::test]
 async fn a_start_that_fails_half_way_is_made_up_for() {
-    for part in ["events", "permission", "issues/1", "comments"] {
+    for part in ["events", "permission", "issues/1", "comments", "graphql"] {
         let s = Setup::new().await;
         let n = s.labelled(LABEL);
         s.github.comment(SHOP, n, "mona", "x");
-        s.github.fail("GET", part, Fault::Status(500), 1);
+        let method = if part == "graphql" { "POST" } else { "GET" };
+        s.github.fail(method, part, Fault::Status(500), 1);
         let pass = s.bridge().once().await.unwrap();
         assert_eq!(
             (pass.started.len(), pass.failures.len()),
@@ -390,15 +572,16 @@ async fn a_forged_ticket_is_in_nobodys_way() {
     }
 }
 
-/// `mas ticket new` can use the name of an issue.
+/// The names of issues are the bridge's to give. `mas ticket new` refuses them, but the space does
+/// not.
 #[tokio::test]
-async fn a_ticket_written_by_hand_is_left_alone() {
+async fn a_ticket_of_an_owner_under_the_name_of_an_issue_makes_way() {
     let s = Setup::new().await;
-    let n = s.github.open_issue(SHOP, "mona", "x", "");
-    let by_hand = Ticket {
-        ticket: ID.into(),
+    let n = s.github.open_issue(SHOP, "mona", "Discounts", "");
+    let by_hand = |id: &str, state| Ticket {
+        ticket: id.into(),
         realm: "shop".into(),
-        state: Open,
+        state,
         wants: Wants::Code,
         title: "By hand".into(),
         body: String::new(),
@@ -407,25 +590,45 @@ async fn a_ticket_written_by_hand_is_left_alone() {
         approved_by: None,
         approval: None,
     };
-    s.put_as("ann", &by_hand).await;
+    for id in [ID.to_owned(), format!("{ID}+2"), format!("{ID}+9")] {
+        s.put_as("ann", &by_hand(&id, Open)).await;
+    }
     assert!(s.pass().await.is_idle());
     assert_eq!(s.issue(n).comments, []);
-
-    // It has the name, so the bridge takes the next one.
     s.github.label(SHOP, n, "mona", LABEL);
+    assert_eq!(s.pass().await.started, [ID]);
+    s.relabel(n, LABEL);
     assert_eq!(s.pass().await.started, ["acme.shop.1+2"]);
-    assert_eq!(s.ticket(ID).await.title, "By hand");
-    // Nobody can count beyond that.
-    let last = Ticket {
-        ticket: format!("{ID}+{}", u32::MAX),
-        ..by_hand
-    };
+    for id in [ID, "acme.shop.1+2"] {
+        assert_eq!(s.ticket(id).await.title, "Discounts");
+    }
+
+    // An owner may withdraw a ticket, so the number is used. Nobody can count beyond the last one.
+    let last = by_hand(&format!("{ID}+{}", u32::MAX), Withdrawn);
     s.put_as("ann", &last).await;
     s.relabel(n, LABEL);
     s.labelled(LABEL);
     let pass = s.bridge().once().await.unwrap();
     assert_eq!((pass.started.len(), pass.failures.len()), (1, 1), "{pass}");
     assert!(pass.failures[0].contains("highest number"), "{pass}");
+}
+
+/// An owner has a ticket withdrawn, as `mas ticket withdraw` does. The issue says so.
+#[tokio::test]
+async fn an_owner_may_withdraw_the_ticket_of_an_issue() {
+    let s = Setup::new().await;
+    let n = s.labelled(LABEL);
+    s.pass().await;
+    let old = s.ticket(ID).await;
+    let new = old.with_state(Withdrawn);
+    let done = mas_vocab::transition(&s.handle("ann"), &old, &new, NOW).await;
+    assert!(done.unwrap().is_some());
+    let pass = s.pass().await;
+    assert_eq!((pass.started.len(), pass.ignored.len()), (0, 0), "{pass}");
+    let text = &s.comments(n, "status")[0];
+    assert!(text.contains("do not work on this any more"), "{text}");
+    s.relabel(n, LABEL);
+    assert_eq!(s.pass().await.started, ["acme.shop.1+2"]);
 }
 
 /// Whatever is wrong with shop, its tickets stay as they are, the work of pricing goes on, and that
@@ -629,7 +832,7 @@ async fn passes_are_cheap() {
         let by = ["mona", "sam", "labels[bot]", "mona"][i % 4];
         g.label(repository, n, by, LABEL);
         if i % 4 == 3 {
-            g.edit(repository, n, "z");
+            g.edit(repository, n, "sam", "z");
         }
     }
     let first = pass().await;

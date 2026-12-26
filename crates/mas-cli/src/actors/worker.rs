@@ -6,6 +6,7 @@ use mas_worker::{Outcome, Worker, WorkerConfig};
 use tokio_util::sync::CancellationToken;
 
 use super::{join, pause, set, Deadline, Ended, Extent, HarnessSpec};
+use crate::doctor::nothing_to_do;
 use crate::participant::Participant;
 use crate::Result;
 
@@ -59,6 +60,12 @@ pub async fn worker(
         Ok(verifier) => verifier,
         Err(ended) => return Ok(ended),
     };
+    // It may still come, as a delegation.
+    match nothing_to_do(p, &verifier).await {
+        Ok(Some(why)) => tracing::warn!("{why}"),
+        Ok(None) => {}
+        Err(e) => tracing::warn!("cannot tell whether there will be anything to do: {e}"),
+    }
     config.verifier = Some(verifier);
     let space = Arc::new(p.space().clone());
     let worker = Worker::new(config, space, Arc::new(p.blobs()))?;

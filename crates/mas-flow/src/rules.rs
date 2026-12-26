@@ -138,7 +138,8 @@ pub struct Tick {
     /// that no consumer is left to prove, and about tasks given up for which nobody else is
     /// left, neither delegates nor another realm, and about jobs that have failed.
     pub problems: Vec<String>,
-    /// Keys of the problems about jobs that were closed, as their tickets are withdrawn.
+    /// Keys of the problems about jobs that were closed, as nothing is to be done for their tickets
+    /// any more.
     pub closed: Vec<String>,
     /// Tickets that have come to an end.
     pub tickets: Vec<(String, TicketState)>,

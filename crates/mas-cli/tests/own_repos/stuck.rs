@@ -643,7 +643,7 @@ fn test_data_that_has_the_old_ends_the_rounds_and_is_named() {
         )],
     );
     // What it names can be fetched as it stands there.
-    let (_, blob) = list.split_once("blob sha256:").unwrap();
+    let (_, blob) = list.split_once("mas blob get sha256:").unwrap();
     let digest = format!(
         "sha256:{}",
         blob.split(|c: char| !c.is_ascii_hexdigit()).next().unwrap()

@@ -20,6 +20,9 @@ pub const EXHAUSTED: &str = "exhausted:";
 /// Begins the slug of a problem that a job of a ticket has failed; the number of the job follows,
 /// and the id of its tuple.
 pub const JOB_FAILED: &str = "failed:";
+/// Begins the slug of a problem that the tests of a realm fail without the patch as well; the realm
+/// follows, and the id of the evidence. A merge actor raises it.
+pub const TESTS_FAIL_WITHOUT_PATCH: &str = "tests-fail-without-patch:";
 
 impl Problem {
     /// Key of the problem that there is nothing to adapt, see [`NothingToAdapt`].

@@ -1243,8 +1243,8 @@ async fn the_problem_quotes_what_matters_of_the_log() {
         problems.retain(|p| p.state == IssueState::Open);
         let text = &problems[0].text;
         let end = match shown.is_empty() {
-            true => format!("Log: blob {log}."),
-            false => format!("Log: blob {log}. From it:\n\n{shown}"),
+            true => format!("Log: mas blob get {log}."),
+            false => format!("Log: mas blob get {log}. From it:\n\n{shown}"),
         };
         assert!(text.ends_with(&end), "{text}");
         close(&b, &problems[0]).await;

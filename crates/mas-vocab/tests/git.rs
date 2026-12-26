@@ -227,6 +227,9 @@ async fn diff_covers_untracked_binary_deleted_and_renamed_files() {
         .await
         .unwrap();
     assert_eq!(c.touched, d.touched);
+    for existing in [&d.existing, &c.existing] {
+        assert_eq!(existing, &["app/old.py"]);
+    }
     Git.publish(&c).await.unwrap();
     let out = r.path("out");
     Git.export_commit(&r.url, &c.commit, &out).await.unwrap();
@@ -236,6 +239,29 @@ async fn diff_covers_untracked_binary_deleted_and_renamed_files() {
 
     let clean = r.diff("clean", |_| {}).await;
     assert!(clean.diff.is_empty() && clean.touched.is_empty());
+}
+
+/// Whatever is done to a file, it was there before.
+#[cfg(unix)]
+#[tokio::test]
+async fn new_files_are_told_from_those_that_are_changed() {
+    use std::os::unix::fs::PermissionsExt;
+    let r = Repo::new().await;
+    let edit = |ws: &Path| {
+        let executable = fs::Permissions::from_mode(0o755);
+        fs::set_permissions(ws.join("app/main.py"), executable).unwrap();
+        // A directory in the place of a file.
+        fs::remove_file(ws.join("app/old.py")).unwrap();
+        write(ws, &[("app/old.py/x.py", b"x\n"), ("app/new.py", b"y\n")]);
+    };
+    let d = r.diff("ws", edit).await;
+    let build = Git.build_candidate(&r.url, "B", &r.base, &d.diff, AT);
+    let c = build.await.unwrap();
+    for (touched, existing) in [(d.touched, d.existing), (c.touched, c.existing)] {
+        let all = ["app/main.py", "app/new.py", "app/old.py", "app/old.py/x.py"];
+        assert_eq!(touched, all);
+        assert_eq!(existing, ["app/main.py", "app/old.py"]);
+    }
 }
 
 #[tokio::test]
@@ -410,6 +436,63 @@ async fn a_message_names_the_ticket_and_nothing_that_somebody_wrote() {
     ] {
         let built = Git.build_for_ticket(&r.url, "B", &r.base, &diff, AT, work);
         assert!(matches!(built.await, Err(GitError::Invalid(_))), "{work:?}");
+    }
+}
+
+/// Whoever writes the code begins with what has been merged since its tests were accepted.
+#[tokio::test]
+async fn tests_can_be_cloned_on_top_of_another_head() {
+    let r = Repo::new().await;
+    let binary: &[(&str, &[u8])] = &[
+        ("tests/test_a.py", b"changed\n"),
+        ("tests/data", BINARY),
+        ("tests/new.py", b"x = 1\r\n"),
+    ];
+    let diff = r.diff_on(&r.base, "tests", binary).await;
+    let tests = r.for_ticket(&r.base, &diff, TaskRole::Test).await.unwrap();
+    Git.publish(&tests).await.unwrap();
+    let there = r.path("there");
+    let on = Git.clone_on(&r.url, &tests.commit, &r.base, &there).await;
+    assert_eq!(on.unwrap(), tests.commit);
+    assert_eq!(git(&there, &["rev-parse", "HEAD"]), tests.commit.as_str());
+
+    let head = r.candidate("merged", b"merged\n").await;
+    let ws = r.path("moved");
+    let on = Git.clone_on(&r.url, &tests.commit, &head, &ws).await;
+    let on = on.unwrap();
+    let built = r.for_ticket(&head, &diff, TaskRole::Test).await.unwrap();
+    assert_eq!(on, built.commit, "the one that the merge actor makes");
+    assert_eq!(git(&ws, &["rev-parse", "HEAD"]), on.as_str());
+    assert_eq!(git(&ws, &["rev-parse", "HEAD^"]), head.as_str());
+    assert_eq!(git(&ws, &["status", "--porcelain"]), "");
+    assert_eq!(fs::read(ws.join("app/main.py")).unwrap(), b"merged\n");
+    for (path, content) in binary {
+        assert_eq!(fs::read(ws.join(path)).unwrap(), *content, "{path}");
+    }
+    write(&ws, &[("app/new.py", b"")]);
+    let work = Git.diff_workspace(&ws, &on).await.unwrap();
+    assert_eq!(work.touched, ["app/new.py"]);
+
+    // Where it has no place any more, nothing is cloned.
+    let other = r.diff_on(&r.base, "other", &[("tests/test_a.py", b"no\n")]);
+    let other = other.await;
+    for (diff, name) in [(other, "changed"), (diff, "there already")] {
+        let head = r.for_ticket(&r.base, &diff, TaskRole::Test).await.unwrap();
+        Git.publish(&head).await.unwrap();
+        // The other one has the same content, and a commit of its own.
+        let on_top = r.diff_on(&head.commit, name, &[("app/x.py", b"x\n")]).await;
+        let head = r.for_ticket(&head.commit, &on_top, TaskRole::Code).await;
+        let head = head.unwrap();
+        Git.publish(&head).await.unwrap();
+        let ws = r.path(&format!("{name} on"));
+        let on = Git.clone_on(&r.url, &tests.commit, &head.commit, &ws).await;
+        assert!(matches!(on, Err(GitError::DoesNotApply(_))), "{on:?}");
+        assert!(!ws.exists());
+    }
+    let gone = CommitId::new("1".repeat(40)).unwrap();
+    for (commit, head) in [(&gone, &head), (&tests.commit, &gone)] {
+        let on = Git.clone_on(&r.url, commit, head, &r.path("no")).await;
+        assert!(matches!(on, Err(GitError::CommitNotFound(c)) if c == gone));
     }
 }
 

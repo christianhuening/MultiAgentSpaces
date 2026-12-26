@@ -90,8 +90,9 @@ the old; adapt, to move a consumer to it; contract, to remove the old. An agent 
 to report what it found, and which other work it needs, in its task.
 
 What follows -- depends on the harness. command: the program with its arguments, for all tasks \
-without a program of their own. claude: arguments for the CLI, instead of --add-dir .. \
---permission-mode acceptEdits --allowedTools \
+without a program of their own. The last line that it prints counts as its message; an agent \
+for a ticket that has more to say writes MAS_REPORT.json. claude: arguments for the CLI, instead of \
+--add-dir .. --permission-mode acceptEdits --allowedTools \
 'Bash(python3:*),Bash(../check/run:*),Bash(go:*),Bash(gofmt:*)', which lets it run the tests. That \
 is no confinement: python3 and go can start any program, with all your rights.
 
@@ -174,7 +175,8 @@ pub enum Command {
     /// Demo worlds: repositories, keys, a server configuration and a profile per principal.
     #[command(subcommand)]
     World(World),
-    /// Tell the whole story of a breaking change with real processes. Needs no profile.
+    /// Play a whole story with real processes and scripted agents: a ticket from its label to the
+    /// closed issue, or a breaking change of a contract. Needs no profile.
     Demo(Demo),
 
     /// Run an actor until SIGINT, SIGTERM or SIGHUP. A second SIGINT or SIGTERM ends it at once,
@@ -217,7 +219,8 @@ pub enum Command {
     },
     /// Who worked for whom and on whose account, as the workers report it.
     Ledger {
-        /// Only the work for this ticket or contract.
+        /// Only the work for this ticket, by its id or as on GitHub, such as acme/shop#12, or for
+        /// this contract.
         name: Option<String>,
     },
 
@@ -414,10 +417,10 @@ pub enum World {
 /// What the demo's services are written in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum DemoLanguage {
-    /// Packages that import each other. Needs python3.
+    /// Python packages. Needs python3.
     Python,
-    /// A Kubernetes operator with a custom resource, and controllers that read it, reduced to
-    /// what the change touches. Needs Go, and no cluster.
+    /// Go modules. For the story contract, a Kubernetes operator with a custom resource and
+    /// controllers that read it, reduced to what the change touches. Needs Go, and no cluster.
     Go,
 }
 
@@ -838,7 +841,7 @@ pub struct Delegate {
 pub enum Evidence {
     /// Write everything behind the merges for a ticket or a contract to one file.
     Export {
-        /// The id of the ticket, or the contract.
+        /// The ticket, by its id or as on GitHub, such as acme/shop#12, or the contract.
         #[arg(value_name = "NAME")]
         contract: String,
         /// The file to write; - for standard output.
@@ -958,6 +961,20 @@ mod tests {
         let tools = args[args.len() - 1];
         assert!(super::WORKER.contains(tools), "{tools}");
         assert!(tools.contains(&format!("Bash(../{}:*)", mas_go::CHECK)));
+    }
+
+    #[test]
+    fn the_help_on_the_demo_is_about_both_stories() {
+        let mut all = super::Cli::command();
+        let help = all.render_long_help().to_string();
+        let demo = all.find_subcommand_mut("demo").unwrap();
+        let of_demo = demo.render_long_help().to_string();
+        for says in ["ticket", "contract"] {
+            let line = help.lines().skip_while(|l| !l.starts_with("  demo"));
+            let line: String = line.take_while(|l| !l.is_empty()).collect();
+            assert!(line.contains(says), "{line}");
+        }
+        assert!(of_demo.contains("For the story contract, a Kubernetes operator"));
     }
 
     #[test]

@@ -1,13 +1,16 @@
 //! What the bridge reads in the space.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, PoisonError};
 
 use mas_core::Space;
 use mas_trust::Verifier;
-use mas_vocab::kinds::{FollowUp, IssueState, Job, JobState, Problem, Ticket, TrustPolicy};
+use mas_vocab::kinds::{
+    FollowUp, IssueState, Job, Patch, Problem, Realm, Task, Ticket, TicketState, TrustPolicy, Wants,
+};
 use mas_vocab::{
-    adopt, follow_up_counts, job_counts, roles, scan_pages, ticket_counts, GithubIssue, Kind,
-    Typed, VocabError,
+    adopt, follow_up_counts, job_counts, newest_policy, roles, scan_pages, task_counts,
+    ticket_counts, written_by_owner, GithubIssue, Kind, Typed, VocabError, JOB_FAILED,
 };
 use tracing::debug;
 
@@ -15,6 +18,9 @@ use crate::Repository;
 
 /// Tuples read at a time.
 const PAGE: usize = 200;
+/// Longest key of a problem that is looked at. Keys are made of at most two names and a few words,
+/// but everybody in the space can choose one.
+const MAX_KEY: usize = 600;
 
 /// A ticket that the bridge has made from an issue.
 #[derive(Debug)]
@@ -45,9 +51,8 @@ impl Run {
     }
 }
 
-/// The issue whose name a ticket has, if it has a right to it. Owners can write tickets for their
-/// realms under any name. For another realm than that of the repository, such a ticket is no
-/// business of the issue.
+/// The issue whose name a ticket has, if it has a right to it. Owners can write tickets under any
+/// name, but only those count by which the owner of a realm withdraws one of its own.
 pub(crate) fn issue_of(
     ticket: &Typed<Ticket>,
     repositories: &[Repository],
@@ -77,8 +82,39 @@ pub(crate) struct World {
     pub by_hand: Vec<Typed<Ticket>>,
     pub jobs: Vec<Typed<Job>>,
     pub follow_ups: Vec<Typed<FollowUp>>,
-    /// Keys of the open problems that jobs have failed.
-    problems: Vec<String>,
+    /// Those for tickets that somebody works on or can take.
+    tasks: Vec<Typed<Task>>,
+    /// Those for tickets that a merge actor has yet to decide on.
+    patches: Vec<Typed<Patch>>,
+    /// The open ones about open tickets, one for each key. Those by agents come last: they can say
+    /// anything under any key.
+    problems: Vec<Typed<Problem>>,
+    /// Realms whose tickets cannot be started, and what they lack.
+    lacking: Vec<(String, Lack)>,
+}
+
+/// What an owner has to do before a ticket for a realm can be started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Lack {
+    /// To declare the realm.
+    Realm,
+    /// To publish a policy, without which no code is taken.
+    Policy,
+}
+
+/// What is under way for an open job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Activity {
+    /// Nobody has its task.
+    Free,
+    /// An agent has it.
+    Working,
+    /// No merge actor has the patch yet.
+    HandedIn,
+    /// The patch is tested.
+    Judged,
+    /// The patch waits for a person, as there is a problem with the tests of the realm.
+    Stuck,
 }
 
 impl World {
@@ -109,7 +145,10 @@ impl World {
             by_hand: Vec::new(),
             jobs: Vec::new(),
             follow_ups: Vec::new(),
+            tasks: Vec::new(),
+            patches: Vec::new(),
             problems: Vec::new(),
+            lacking: Vec::new(),
         };
         for m in tickets.malformed {
             let name = m.stored.tuple.get_str("ticket").map(str::to_owned);
@@ -137,19 +176,60 @@ impl World {
             .await?
             .items;
         world.jobs.retain(job_counts);
-        let failed = world.jobs.iter().filter(|j| j.state == JobState::Failed);
-        let keys: Vec<String> = failed.map(Problem::job_failed).collect();
-        if !keys.is_empty() {
-            let open = Problem::template_in(name).state(IssueState::Open);
-            let problems = scan_pages(space, &open, PAGE).await?.items;
-            let problems = problems.into_iter().map(|p| p.item.key);
-            world.problems = problems.filter(|key| keys.contains(key)).collect();
-        }
         let follow_ups = scan_pages(space, &FollowUp::template_in(name), PAGE).await?;
         world.follow_ups = follow_ups.items;
         world.follow_ups.retain(follow_up_counts);
         world.follow_ups.sort_by_key(|f| f.number);
         Ok(world)
+    }
+
+    /// Reads what is under way for the open tickets, and what keeps them from getting on. Until
+    /// then nothing is.
+    pub async fn read_progress(
+        &mut self,
+        space: &(impl Space + ?Sized),
+        name: &str,
+    ) -> Result<(), VocabError> {
+        let open = self.runs.iter().map(|r| &r.ticket);
+        let open: Vec<&Ticket> = open
+            .filter(|t| t.state == TicketState::Open)
+            .map(|t| &t.item)
+            .collect();
+        if open.is_empty() {
+            return Ok(());
+        }
+        // In this order, as a patch takes the place of its task.
+        let mut tasks = scan_pages(space, &Task::template_in(name), PAGE).await?;
+        tasks.items.retain(|t| {
+            t.role.is_for_ticket() && !t.envelope.dead && task_counts(&self.verifier, t)
+        });
+        self.tasks = tasks.items;
+        let mut patches = scan_pages(space, &Patch::template_in(name), PAGE).await?;
+        patches.items.retain(|p| p.role.is_for_ticket());
+        self.patches = patches.items;
+
+        let problems = Problem::template_in(name).state(IssueState::Open);
+        let mut problems = scan_pages(space, &problems, PAGE).await?.items;
+        problems.retain(|p| {
+            let ticket = p.key.split_once('/').map(|(ticket, _)| ticket);
+            p.key.len() <= MAX_KEY && open.iter().any(|t| Some(&*t.ticket) == ticket)
+        });
+        problems.sort_by_key(|p| (p.envelope.role == roles::AGENT, p.id()));
+        let mut keys = BTreeSet::new();
+        problems.retain(|p| keys.insert(p.key.clone()));
+        self.problems = problems;
+
+        let mut lacking = BTreeMap::new();
+        for ticket in open {
+            let is_known = lacking.contains_key(&ticket.realm);
+            if !is_known && !self.jobs.iter().any(|j| j.ticket == ticket.ticket) {
+                let lack = lack_of(space, name, &self.verifier, &ticket.realm).await?;
+                lacking.insert(ticket.realm.clone(), lack);
+            }
+        }
+        let lacking = lacking.into_iter();
+        self.lacking = lacking.filter_map(|(r, l)| Some((r, l?))).collect();
+        Ok(())
     }
 
     /// Whether a ticket was started by this approval already.
@@ -184,7 +264,55 @@ impl World {
     pub fn problem_of(&self, job: &Typed<Job>) -> Option<&str> {
         let key = Problem::job_failed(job);
         let mut problems = self.problems.iter();
-        problems.find(|p| **p == key).map(String::as_str)
+        problems.find(|p| p.key == key).map(|p| p.key.as_str())
+    }
+
+    /// The open problems with a ticket, but for those that say that a job has failed: the job says
+    /// so itself.
+    pub fn problems_with<'a>(
+        &'a self,
+        ticket: &'a str,
+    ) -> impl Iterator<Item = &'a Typed<Problem>> {
+        self.problems.iter().filter(move |p| {
+            let parts = p.key.split_once('/');
+            parts.is_some_and(|(of, slug)| of == ticket && !slug.starts_with(JOB_FAILED))
+        })
+    }
+
+    /// What is under way for an open job.
+    pub fn activity(&self, job: &Job) -> Activity {
+        let job_is = |ticket: &str, number: &str, realm: &str| {
+            (ticket, number, realm) == (&*job.ticket, &*job.job, &*job.realm)
+        };
+        let mut tasks = self.tasks.iter();
+        if let Some(task) = tasks.find(|t| job_is(&t.contract, &t.target, &t.realm)) {
+            return match task.envelope.lease {
+                Some(_) => Activity::Working,
+                None => Activity::Free,
+            };
+        }
+        let mut problems = self.problems_with(&job.ticket);
+        if problems.any(|p| is_with_tests_of(p, &job.realm)) {
+            return Activity::Stuck;
+        }
+        let mut patches = self.patches.iter();
+        // The space has given up those of another role, and they stay.
+        let patch =
+            patches.find(|p| p.role == job.role && job_is(&p.contract, &p.target, &p.realm));
+        match patch.map(|p| &p.envelope.lease) {
+            Some(Some(_)) => Activity::Judged,
+            Some(None) => Activity::HandedIn,
+            // The flow rules are about to go on.
+            None => Activity::Free,
+        }
+    }
+
+    /// Why an open ticket without a job cannot be started, if so.
+    pub fn lack_of(&self, ticket: &Ticket) -> Option<Lack> {
+        let mut lacking = self.lacking.iter();
+        let (_, lack) = lacking.find(|(realm, _)| *realm == ticket.realm)?;
+        let needs_policy = ticket.wants == Wants::Code;
+        Some(*lack).filter(|lack| needs_policy || *lack == Lack::Realm)
     }
 
     /// What was found with a ticket that it does not need itself.
@@ -192,4 +320,28 @@ impl World {
         let all = self.follow_ups.iter();
         all.filter(|f| f.ticket == ticket).collect()
     }
+}
+
+/// Whether a problem is with the tests of a realm, so that no patch gets on there: the merge actor
+/// calls it `<ticket>/<what>:<realm>`, with a number after it if there can be several.
+fn is_with_tests_of(problem: &Problem, realm: &str) -> bool {
+    let of = problem.slug().and_then(|slug| slug.split_once(':'));
+    let rest = of.and_then(|(_, of)| of.strip_prefix(realm));
+    rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('#'))
+}
+
+/// What keeps the flow rules from starting tickets for a realm.
+async fn lack_of(
+    space: &(impl Space + ?Sized),
+    name: &str,
+    verifier: &Verifier,
+    realm: &str,
+) -> Result<Option<Lack>, VocabError> {
+    let declared = scan_pages(space, &Realm::template_in(name).realm(realm), PAGE).await?;
+    let mut declared = declared.items.iter();
+    if !declared.any(|r| written_by_owner(verifier, &r.envelope, &r.realm)) {
+        return Ok(Some(Lack::Realm));
+    }
+    let policy = newest_policy(space, name, verifier, realm).await?;
+    Ok(policy.is_none().then_some(Lack::Policy))
 }

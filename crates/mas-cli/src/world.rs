@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use mas_core::Principal;
-use mas_demo::{names, DemoOptions, DemoWorld, Language};
+use mas_demo::{names, DemoOptions, DemoWorld, Language, CONSUMERS, PROVIDER};
 use mas_server::{ServerConfig, TokenEntry};
 use mas_vocab::{roles, DEFAULT_SPACE};
 
@@ -61,12 +61,15 @@ pub struct WorldDir {
 }
 
 impl WorldDir {
-    /// Builds a world below `dir`, which must be missing or empty.
-    pub async fn create(dir: &Path, options: &WorldOptions) -> Result<Self> {
+    /// Fails if no world can be built there. Makes nothing.
+    pub fn check(dir: &Path, options: &WorldOptions) -> Result<()> {
         if options.listen.port() == 0 {
             return Err(Error::new("the hub of a world needs a fixed port"));
         }
-        if !options.fixtures.is_dir() {
+        let services = [PROVIDER].into_iter().chain(CONSUMERS);
+        let services = services.map(|realm| format!("service-{realm}"));
+        let mut needed = services.chain(["agents".to_owned(), "kits".to_owned()]);
+        if !needed.all(|name| options.fixtures.join(name).is_dir()) {
             let name = match options.language {
                 Language::Python => "demo/fixtures",
                 Language::Go => "demo/fixtures-go",
@@ -82,6 +85,12 @@ impl WorldDir {
                 return Err(Error::new(format!("{} is not empty", dir.display())));
             }
         }
+        Ok(())
+    }
+
+    /// Builds a world below `dir`, which must be missing or empty.
+    pub async fn create(dir: &Path, options: &WorldOptions) -> Result<Self> {
+        Self::check(dir, options)?;
         create_private_dir(dir)?;
         let scenario = DemoOptions {
             language: options.language,

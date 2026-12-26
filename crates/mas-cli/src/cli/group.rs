@@ -18,7 +18,7 @@ use crate::moves::{self, Resumed, Retried};
 use crate::rehearsal::{is_about_the_module, LINES};
 use crate::setup::{self, Applied, Issued, Manifest, Revoke, Source, TRUST_POLICY_FILE};
 use crate::text::{ending, indented, table};
-use crate::{Error, Proposal, Result};
+use crate::{tickets, Error, Proposal, Result};
 
 /// What there is to know about a kit that is wrong.
 const A_PINNED_KIT: &str = "a change pins its kits, so a wrong one cannot be exchanged, and no \
@@ -505,8 +505,16 @@ async fn run_problem(global: &Global, problem: Problem, out: &Output) -> Result<
     let p = global.participant()?;
     match problem {
         Problem::List { contract, all } => {
-            let found = moves::problems(&p, contract.as_deref(), all).await?;
-            let tickets = moves::ticket_ids(&p).await?;
+            let work = match &contract {
+                Some(name) => Some(tickets::called(&p, name).await?),
+                None => None,
+            };
+            let id = work.as_ref().map(|(id, _)| id.as_str());
+            let found = moves::problems(&p, id, all).await?;
+            if let (Some((name, false)), true) = (&work, found.is_empty()) {
+                return Err(tickets::nothing_called(name));
+            }
+            let ids = moves::ticket_ids(&p).await?;
             // They name no contract that one could go by.
             let unreadable = moves::unreadable(&p).await?;
             let mut json: Vec<_> = found
@@ -547,7 +555,7 @@ async fn run_problem(global: &Global, problem: Problem, out: &Output) -> Result<
                 for (id, said) in texts.chain(errors) {
                     text.push_str(&format!("\n#{id}:\n{}\n", indented(said, "  ")));
                 }
-                text.push_str(&ways_out(&found, &tickets));
+                text.push_str(&ways_out(&found, &ids));
                 if !unreadable.is_empty() {
                     text.push_str(
                         "\nWhat is unreadable holds things up like the others; mas problem close \

@@ -4,24 +4,21 @@ use mas_core::{MetaKey, OutOpts, Space, SpaceError, Step, Template};
 use mas_trust::TaskRole;
 use mas_vocab::kinds::{
     reason, ContextDoc, FollowUpState, IssueState, Job, JobResult, JobState, MergeRecord, Problem,
-    Rejection, Report, Task, Ticket, TicketState, Wants,
+    Rejection, Report, ReportOutcome, Task, Ticket, TicketState, Wants,
 };
 use mas_vocab::{
-    answered_task, newest_policy, one_line, roles, scan_kind, takes_tickets, ticket_counts,
-    written_by_merge_actor, written_by_owner, Kind, Returned, StepExt, Typed, VocabError,
-    FIRST_ROUND, JOB_FAILED,
+    answered_task, newest_policy, one_line, roles, scan_kind, takes_tickets, task_counts,
+    ticket_counts, written_by_merge_actor, written_by_owner, Kind, Returned, StepExt, Typed,
+    VocabError, FIRST_ROUND, JOB_FAILED, TESTS_FAIL_WITHOUT_PATCH,
 };
 
-use super::board::{is_ours, open_job, Board, Desk};
+use super::board::{open_job, Board, Desk};
 use super::briefs::{document, said, Scene};
 use super::text::{cut, quote, title};
-use super::verdict::{failed, judge, MAX_DESCRIPTION};
+use super::verdict::{failed, had_enough_tests, judge, MAX_DESCRIPTION};
 use crate::rules::{note, out_problem, Rules, Tick};
 use crate::world::{after, last_out, taken_by, times_out, World};
 
-/// How often the tests of a job are written, if only because those before were of no use for the
-/// code, before a person has to look at it.
-const MAX_TESTS: usize = 10;
 /// How often a task that vanished is put out in all, before a person has to look at it. Whoever
 /// takes it may do so again and again, and each time an agent has worked for nothing.
 const MAX_LOST: usize = 10;
@@ -31,6 +28,9 @@ const MAX_SAID: usize = 4 << 10;
 /// Why tests that had been accepted are of no use, if it is not for how they fit the branch.
 const NONE_COUNT: &str = "None that count are left: the key of the merge actor that had accepted \
                           them is not trusted any more.";
+/// Why nothing is done for a ticket: whoever wrote it may not do so any more. The id of its first
+/// job follows.
+const DOES_NOT_COUNT: &str = "ticket-does-not-count#";
 /// What `mas problem close --note` puts between the text of a problem and the note.
 const CLOSED: &str = "\n\nClosed: ";
 
@@ -58,6 +58,15 @@ impl<S: Space> Rules<S> {
                 }
                 TicketState::Done => {}
             }
+            let end = match desk.ticket.state {
+                TicketState::Open => continue,
+                TicketState::Withdrawn => "the ticket was withdrawn.",
+                TicketState::Done => "the ticket is done.",
+            };
+            let same = Step::new().read(desk.ticket.this());
+            let done = self.close_problems(world, desk.id(), &same, end, tick);
+            let done = done.await;
+            note(tick, format!("closing problems of {}", desk.id()), done)?;
         }
         Ok(())
     }
@@ -87,7 +96,7 @@ impl<S: Space> Rules<S> {
         for t in tasks.filter(|t| !t.envelope.dead && t.envelope.lease.is_none()) {
             // Of one by an owner, no report would count.
             let mut step = Step::new().take(t.this());
-            if is_ours(&world.verifier, &t.envelope, &t.realm) {
+            if task_counts(&world.verifier, t) {
                 if board.is_open(&t.contract, &t.target, &t.realm) {
                     continue;
                 }
@@ -101,19 +110,24 @@ impl<S: Space> Rules<S> {
     }
 
     /// Puts a ticket back that somebody took although it is not theirs, or put one of their own
-    /// realm in the place of. `job` is its first.
+    /// realm in the place of. If there never was one that counts, nobody is to work on it any more.
+    /// `job` is its first.
     async fn put_back(
         &self,
         world: &World,
         board: &Board,
-        job: &Job,
+        job: &Typed<Job>,
         tick: &mut Tick,
     ) -> Result<(), VocabError> {
         let (space, ticket) = (&world.space, &job.ticket);
+        let was_dropped = board.jobs(ticket).any(|j| j.state == JobState::Dropped);
+        if was_dropped && board.is_over(ticket) {
+            return Ok(());
+        }
         let same = Ticket::template_in(space).ticket(ticket).realm(&job.realm);
         let counts = |t: &Typed<Ticket>| ticket_counts(&world.verifier, t);
         let Some(last) = last_out(&self.space, &same, 0, counts).await? else {
-            return Ok(());
+            return self.disown(world, board, job, tick).await;
         };
         if last.state != TicketState::Open && board.is_over(ticket) {
             // Nothing is left to do for it.
@@ -128,6 +142,54 @@ impl<S: Space> Rules<S> {
             .is_some()
         {
             tick.restored.push(ticket.clone());
+        }
+        Ok(())
+    }
+
+    /// Ends the work on a ticket that does not count any more, and tells people, once.
+    async fn disown(
+        &self,
+        world: &World,
+        board: &Board,
+        first: &Typed<Job>,
+        tick: &mut Tick,
+    ) -> Result<(), VocabError> {
+        let (space, ticket) = (&world.space, &first.ticket);
+        let mut step = Step::new()
+            .absent(board.newer_ticket(space, ticket))
+            .absent(board.newer_job(space, ticket));
+        let end = "the ticket does not count any more.";
+        self.close_problems(world, ticket, &step, end, tick).await?;
+        let mut dropped = Vec::new();
+        let left = board.jobs(ticket).filter(|j| j.state != JobState::Done);
+        for job in left {
+            let new = job.with_state(JobState::Dropped);
+            step = step.replace(job, &new)?;
+            dropped.push((new.key(), new.state));
+        }
+        for follow_up in board.follow_ups(ticket) {
+            if follow_up.state == FollowUpState::Wanted {
+                step = step.take(follow_up.this());
+            }
+        }
+        if dropped.is_empty() {
+            return Ok(());
+        }
+        let problem = Problem {
+            key: Problem::key_for(ticket, &format!("{DOES_NOT_COUNT}{}", first.id())),
+            state: IssueState::Open,
+            text: format!(
+                "Nobody works on the ticket {ticket} any more: the key of whoever wrote it is not \
+                 trusted any more, or not for realm {0:?}. What was merged for it stays. If the \
+                 rest is still wanted, an owner of realm {0:?} writes it once more, with mas \
+                 ticket new and under another id. Then close this problem.",
+                first.realm
+            ),
+        };
+        let step = out_problem(step, space, &problem)?;
+        if self.step(&step).await?.is_some() {
+            tick.jobs.extend(dropped);
+            tick.problems.push(problem.key);
         }
         Ok(())
     }
@@ -174,6 +236,9 @@ impl<S: Space> Rules<S> {
             let step = desk.unchanged().read(merge.this());
             return self.turn(step, job, &merged(job, merge), tick).await;
         }
+        if let Err(why) = is_declared(desk.world, &job.realm) {
+            return self.give_up(desk, job, &why, tick).await;
+        }
         if desk.is_busy(job) {
             return self.wait(desk, job, tick).await;
         }
@@ -195,8 +260,7 @@ impl<S: Space> Rules<S> {
         let Some(Err(why)) = policy.map(|p| takes_tickets(&p)) else {
             return Ok(false);
         };
-        let why = format!("{} The last patch waits for that.", unfit(&job.realm, &why));
-        let new = failed(job, &why);
+        let new = failed(job, &unfit(&job.realm, &why));
         self.turn(desk.unchanged(), job, &new, tick).await
     }
 
@@ -252,7 +316,13 @@ impl<S: Space> Rules<S> {
     /// The job, or a failed one if its realm takes no work of this kind: then no agent has to
     /// find that out.
     async fn admitted(&self, world: &World, job: Job) -> Result<Job, VocabError> {
-        if job.wants == Wants::Answer || job.state != JobState::Open {
+        if job.state != JobState::Open {
+            return Ok(job);
+        }
+        if let Err(why) = is_declared(world, &job.realm) {
+            return Ok(failed(&job, &why));
+        }
+        if job.wants == Wants::Answer {
             return Ok(job);
         }
         let why = match self.policy(world, &job.realm).await? {
@@ -336,10 +406,15 @@ impl<S: Space> Rules<S> {
         let mut step = desk.unchanged().take(report.this()).replace(job, new)?;
         let mut tasks = Vec::new();
         // A merge actor that was quick may have put out the next round itself. And if there are no
-        // tests for the code, the next pass has some written.
-        let next = verdict.next;
-        if let Some(next) = next.filter(|_| !desk.is_busy(job) && !desk.lacks_tests(new)) {
-            let mut news = vec![said(report.round, &next.why, &report.summary)];
+        // tests for the code, the next pass has some written; if the realm is gone, it says so.
+        let is_ready = !desk.is_busy(job)
+            && !desk.lacks_tests(new)
+            && is_declared(desk.world, &job.realm).is_ok();
+        if let Some(next) = verdict.next.filter(|_| is_ready) {
+            let mut news = vec![match report.outcome {
+                ReportOutcome::TestsDoNotApply => why_new_tests(&next.why),
+                _ => said(report.round, &next.why, &report.summary),
+            }];
             let same_role = new.role == job.role;
             if !same_role {
                 news.extend(self.last_tests(desk, job).await);
@@ -428,9 +503,8 @@ impl<S: Space> Rules<S> {
             Some(role) => tasks.role(role),
             None => tasks,
         };
-        let counts = |t: &Typed<Task>| {
-            t.role.is_for_ticket() && is_ours(&desk.world.verifier, &t.envelope, &t.realm)
-        };
+        let counts =
+            |t: &Typed<Task>| t.role.is_for_ticket() && task_counts(&desk.world.verifier, t);
         // The ticket was there before its tasks, unless it had to be put back.
         let since = desk.ticket.envelope.rev;
         let last = last_out(&self.space, &tasks, since, counts).await?;
@@ -572,6 +646,8 @@ impl<S: Space> Rules<S> {
         self.open(desk, job, attempt, tick).await
     }
 
+    /// Whether nothing came of the code of a task because the tests did not apply to the branch any
+    /// more, by what the merge actor said or the worker.
     async fn had_useless_tests(
         &self,
         desk: &Desk<'_>,
@@ -579,7 +655,18 @@ impl<S: Space> Rules<S> {
         task: &Typed<Task>,
     ) -> Result<bool, VocabError> {
         let rejection = self.last_rejection(desk, job, task).await?;
-        Ok(rejection.is_some_and(|r| r.reason == reason::TESTS_DO_NOT_APPLY))
+        if let Some(rejection) = rejection {
+            return Ok(rejection.reason == reason::TESTS_DO_NOT_APPLY);
+        }
+        let reports = Report::template_in(&desk.world.space).ticket(&job.ticket);
+        let reports = reports.job(&job.job).realm(&job.realm).task(task.key());
+        let any = |_: &Typed<Report>| true;
+        let last = last_out(&self.space, &reports, task.envelope.rev, any).await?;
+        let Some(last) = last.filter(|r| r.outcome == ReportOutcome::TestsDoNotApply) else {
+            return Ok(false);
+        };
+        let answered = answered_task(&self.space, &desk.world.verifier, &last);
+        Ok(answered.await?.is_some())
     }
 
     /// Ends the work on a job for which nothing is under way, until a person has looked at it.
@@ -659,12 +746,7 @@ impl<S: Space> Rules<S> {
     /// at last, the job has failed.
     async fn tests_anew(&self, desk: &Desk<'_>, job: Job, why: &str) -> Attempt {
         let round = desk.round_of_tests(&job).unwrap_or(FIRST_ROUND);
-        let times = desk.times_tested(&job);
-        if times >= MAX_TESTS {
-            let why = format!(
-                "Tests for it were accepted {times} times, and in the end were of no use for the \
-                 code each time. The last time: {why}"
-            );
+        if let Some(why) = had_enough_tests(desk, &job, why) {
             return Attempt::new(failed(&job, &why), round);
         }
         let mut news = vec![why_new_tests(why)];
@@ -812,26 +894,39 @@ impl<S: Space> Rules<S> {
                 tick.withdrawn.push(follow_up.key());
             }
         }
-        self.close_problems(desk, tick).await
+        Ok(())
     }
 
-    /// Closes what the rules have raised about jobs of a withdrawn ticket: it asks people for help
-    /// that nobody needs any more.
-    async fn close_problems(&self, desk: &Desk<'_>, tick: &mut Tick) -> Result<(), VocabError> {
-        let failed = Problem::key_for(desk.id(), JOB_FAILED);
-        let open = desk.world.problems.iter().filter(|p| {
-            p.state == IssueState::Open
-                && p.envelope.role == roles::FLOW
-                && p.key.starts_with(&failed)
+    /// Closes what the rules and merge actors have raised about the jobs of a ticket for which
+    /// nothing is to be done any more: it asks people for help that nobody needs. `same` makes sure
+    /// of that, and `end` says why it is so.
+    async fn close_problems(
+        &self,
+        world: &World,
+        ticket: &str,
+        same: &Step,
+        end: &str,
+        tick: &mut Tick,
+    ) -> Result<(), VocabError> {
+        // Other problems are about more than the ticket, or pass by themselves.
+        let raised = [
+            (roles::FLOW, JOB_FAILED),
+            (roles::MERGE_ACTOR, TESTS_FAIL_WITHOUT_PATCH),
+        ];
+        let raised = raised.map(|(by, slug)| (by, Problem::key_for(ticket, slug)));
+        let open = world.problems.iter().filter(|p| {
+            let mut raised = raised.iter();
+            world.is_about_a_ticket(&p.key)
+                && raised.any(|(by, key)| p.envelope.role == *by && p.key.starts_with(key))
         });
         for problem in open {
             let closed = Problem {
                 state: IssueState::Closed,
-                text: format!("{}{CLOSED}the ticket was withdrawn.", problem.text),
+                text: format!("{}{CLOSED}{end}", problem.text),
                 ..problem.item.clone()
             };
-            let step = Step::new().read(desk.ticket.this()).take(problem.this());
-            let step = out_problem(step, &desk.world.space, &closed)?;
+            let step = same.clone().take(problem.this());
+            let step = out_problem(step, &world.space, &closed)?;
             match self.step(&step).await {
                 Ok(Some(_)) => tick.closed.push(closed.key),
                 Ok(None) => {}
@@ -884,11 +979,22 @@ fn why_new_tests(why: &str) -> ContextDoc {
         "There were tests for this job already, and they had been accepted. But they are of \
                 no use for the code as things are now, so they have to be written anew. That says \
                 nothing against what they ask for.";
-    let who = "the merge actor or the flow rules, with names from the repository";
+    let who = "the merge actor, a worker or the flow rules, with names from the repository";
     document(
         "why there are new tests",
         format!("{text}\n\n{}", quote(who, why)),
     )
+}
+
+/// Or why a job has failed for which nobody is there to work.
+fn is_declared(world: &World, realm: &str) -> Result<(), String> {
+    if world.realm(realm).is_some() {
+        return Ok(());
+    }
+    Err(format!(
+        "No owner declares realm {realm:?} any more, so nobody can work in it. If this is still to \
+         be done, whoever owns the realm has to declare it again, with mas apply."
+    ))
 }
 
 /// Why a job has failed whose realm takes no work for tickets.

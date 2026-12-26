@@ -1,25 +1,19 @@
 //! What the space says about tickets, besides what [`World`] has read of it already, and the
 //! questions the rules and the status ask of it.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use mas_core::{Constraint, Envelope, MetaKey, Space, Step, Template};
+use mas_core::{Constraint, MetaKey, Space, Step, Template};
 use mas_trust::{TaskRole, Verifier};
 use mas_vocab::kinds::{
     FollowUp, Job, JobState, MergeRecord, Patch, Report, Task, Tests, Ticket, Wants,
 };
 use mas_vocab::{
-    follow_up_counts, job_counts, job_number, roles, tests_in_force, ticket_counts,
-    ticket_in_force, written_by_merge_actor, Kind, TemplateOf, Typed, VocabError,
+    follow_up_counts, job_counts, job_number, split_run, task_counts, tests_in_force,
+    ticket_counts, ticket_in_force, written_by_merge_actor, Kind, TemplateOf, Typed, VocabError,
 };
 
 use crate::world::{after, Scanner, Unreadable, World};
-
-/// Whether a task for a ticket counts: the flow rules put it out, or the merge actor of its
-/// realm, after it had turned the last patch down. [`mas_vocab::answered_task`] goes by the same.
-pub(super) fn is_ours(verifier: &Verifier, envelope: &Envelope, realm: &str) -> bool {
-    envelope.role == roles::FLOW || written_by_merge_actor(verifier, envelope, realm)
-}
 
 /// The tuples about tickets, or about one.
 ///
@@ -106,6 +100,14 @@ impl Board {
         self.jobs.iter().filter(move |j| j.ticket == ticket)
     }
 
+    /// The runs of a ticket that have jobs, by their numbers, with their ids.
+    pub fn runs(&self, base: &str) -> BTreeMap<u32, &str> {
+        let ids = self.jobs.iter().map(|j| j.ticket.as_str());
+        let runs = ids.map(|id| (split_run(id), id));
+        let runs = runs.filter(|((of, _), _)| *of == base);
+        runs.map(|((_, run), id)| (run, id)).collect()
+    }
+
     /// The ticket with this id, see [`ticket_in_force`].
     pub fn ticket(&self, verifier: &Verifier, id: &str) -> Option<&Typed<Ticket>> {
         ticket_in_force(verifier, &self.tickets, &self.jobs, id)
@@ -140,6 +142,11 @@ impl Board {
         self.jobs(ticket).all(ended)
     }
 
+    pub fn follow_ups<'a>(&'a self, ticket: &'a str) -> impl Iterator<Item = &'a Typed<FollowUp>> {
+        let all = self.follow_ups.iter();
+        all.filter(move |f| f.ticket == ticket)
+    }
+
     /// What stands in the place of a ticket that is gone.
     pub fn in_the_place_of<'a>(
         &'a self,
@@ -151,6 +158,10 @@ impl Board {
 
     pub fn newer_ticket(&self, space: &str, ticket: &str) -> Template {
         newer(Ticket::template_in(space).ticket(ticket), self.last_ticket)
+    }
+
+    pub fn newer_job(&self, space: &str, ticket: &str) -> Template {
+        newer(Job::template_in(space).ticket(ticket), self.last_job)
     }
 
     /// Whether somebody is to work on a job, given by what a task or report says of it.
@@ -226,9 +237,7 @@ impl<'a> Desk<'a> {
     }
 
     pub fn follow_ups(&self) -> impl Iterator<Item = &'a Typed<FollowUp>> {
-        let id = self.id();
-        let all = self.board.follow_ups.iter();
-        all.filter(move |f| f.ticket == id)
+        self.board.follow_ups(self.id())
     }
 
     /// The first report on a job that nobody has looked at yet.
@@ -245,7 +254,7 @@ impl<'a> Desk<'a> {
             (&t.contract, &t.target, &t.realm) == (&job.ticket, &job.job, &job.realm)
                 && t.role.is_for_ticket()
                 && !t.envelope.dead
-                && is_ours(&self.world.verifier, &t.envelope, &t.realm)
+                && task_counts(&self.world.verifier, t)
         })
     }
 
@@ -290,8 +299,7 @@ impl<'a> Desk<'a> {
     }
 
     pub fn newer_job(&self) -> Template {
-        let jobs = Job::template_in(&self.world.space).ticket(self.id());
-        newer(jobs, self.board.last_job)
+        self.board.newer_job(&self.world.space, self.id())
     }
 
     pub fn newer_follow_up(&self) -> Template {

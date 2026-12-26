@@ -221,7 +221,12 @@ async fn tests_that_use_what_is_gone_are_for_the_owner() {
         assert_eq!(problem.key, key);
         assert!(why.contains(&key), "{why}");
         let text = &problem.text;
-        for part in ["\"bob\"", "go.mod", "branch main", "Log: blob"] {
+        for part in [
+            "\"bob\"",
+            "go.mod",
+            "branch main",
+            "Log: mas blob get sha256:",
+        ] {
             assert!(text.contains(part), "{part}: {text}");
         }
         assert_eq!(text.contains("--withdraw"), only_tests, "{text}");

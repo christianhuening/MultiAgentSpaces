@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use mas_core::{Constraint, EventKind, Space, Step, Template};
-use mas_flow::{TicketStatus, Tickets};
+use mas_flow::Tickets;
 use mas_trust::Verifier;
 use mas_vocab::kinds::{Change, Realm, Ticket, TicketState, Wants};
 use mas_vocab::{
@@ -162,19 +162,31 @@ pub async fn withdraw(p: &Participant, ticket: &str) -> Result<Typed<Ticket>> {
     Ok(old)
 }
 
-/// Where the ticket called `ticket` stands, by its id or by what people call it, with its text.
+/// Where the ticket called `ticket` stands, by its id or by what people call it, with its text. No
+/// other is among the tickets.
 pub async fn show(
     p: &Participant,
     verifier: &Verifier,
     ticket: &str,
-) -> Result<Option<(TicketStatus, String)>> {
+) -> Result<Option<(Tickets, String)>> {
     let Some(ticket) = find(p, verifier, ticket).await? else {
         return Ok(None);
     };
     let (name, id) = (&p.profile.space, Some(ticket.ticket.as_str()));
     let found = mas_flow::tickets(p.space(), verifier, name, id).await?;
-    let status = found.tickets.into_iter().next();
-    Ok(status.map(|status| (status, ticket.item.body)))
+    Ok(Some((found, ticket.item.body)))
+}
+
+/// What tuples call the work that people call `name`: the id for a ticket, which may be given as on
+/// GitHub, or the contract. And whether there is such a ticket or contract; if not, the name is as
+/// it was.
+pub(crate) async fn called(p: &Participant, name: &str) -> Result<(String, bool)> {
+    let verifier = p.require_verifier().await?;
+    if let Some(ticket) = find(p, &verifier, name).await? {
+        return Ok((ticket.item.ticket, true));
+    }
+    let is_contract = contracts(p, &verifier).await?.contains(name);
+    Ok((name.to_owned(), is_contract))
 }
 
 /// All tickets, the open ones first.

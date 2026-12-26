@@ -6,7 +6,7 @@
 //! 1. starts a ticket for every open issue on which somebody who may has set the label, and
 //!    withdraws those whose issue was closed or has lost it,
 //! 2. opens issues for the follow-ups that agents found,
-//! 3. says in one comment per ticket where it stands, in further ones why a job needs a person and
+//! 3. says in one comment per ticket where it stands, in further ones what waits for a person and
 //!    what the answer is, and closes the issues of tickets that are done.
 //!
 //! [`check`] looks without changing anything whether that could work, for people who set it up.
@@ -40,14 +40,16 @@
 //! # Whom the bridge believes
 //!
 //! A label counts if whoever set it has the permission to triage. What strangers write reaches
-//! agents only if such a person set the label afterwards, and without what GitHub does not show, as
-//! that person has not seen it. On the way back, whatever agents wrote is made harmless first: it
-//! calls nobody, closes nothing and hides nothing.
+//! agents only if such a person set the label afterwards, and at least a minute after the last
+//! change by a stranger. Agents get what GitHub shows of a text, as that person has not seen more.
+//! On the way back, whatever agents wrote is made harmless first: it calls nobody, closes nothing
+//! and hides nothing.
 //!
 //! # Requests
 //!
 //! GitHub allows 5000 in an hour, but does not count those to which it answers that nothing has
 //! changed. So a pass without news costs nothing, and one with news as many as there are changes.
+//! Who has changed a text is asked for only when a ticket is about to start.
 //! What GitHub refuses, it counts, so that is not asked for again for some minutes.
 //!
 //! # A simulated GitHub

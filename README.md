@@ -107,10 +107,19 @@ mas init --help        # shows an example of space.toml
    The hub and the actors of step 4 run until you stop them; give each a terminal or a
    service.
 
-   Another repository or person can join later: enter them in `space.toml`, run `mas reissue`, start the hub again
-   with the new `server.toml`, and run `mas apply`.
+   Another repository or person can join later, or somebody may work in one more repository (`patch_from`): change
+   `space.toml`, and with the root key at hand for the moment:
+
+   ```sh
+   mas reissue space.toml --dir setup --root-key /somewhere/offline/root.json
+   mas apply space.toml --dir setup
+   ```
+
+   The first says which files to hand out again. If there are new keys, start the hub again with the new `server.toml` before
+   the second.
 4. Start the actors, each where it belongs. The bridge needs a token for GitHub of an account with the role `write` in each
-   repository; the token needs read and write access to issues and, for a fine-grained one, read access to metadata.
+   repository; the token needs read and write access to issues and, for a fine-grained one, read access to metadata. It is
+   used for GitHub's REST and GraphQL APIs.
    `mas --profile setup/bridge/bridge.toml doctor` says whether it works, and which labels are still to be made.
 
    For an agent, `doctor` checks a worker's setup before any
@@ -130,13 +139,17 @@ mas init --help        # shows an example of space.toml
    ```
 
 5. Set the label `mas` on an issue, or `mas-question` if it wants an answer and no code. Agents act on its text and on
-   the comments of maintainers, so read what others have written there before you do. The bridge keeps one comment up to date and closes the
-   issue at the end.
+   the comments of maintainers, so read what others have written there before you do. The bridge keeps one comment up to
+   date and closes the issue at the end.
 
    - What else the agents found becomes a new issue without the label. Set the label if it is to be worked on.
-   - A job that is stuck gets a comment that says why. Answer in a comment, take the label off and set it again: the ticket
-     starts anew, and the agents read your answer. Or give the same job one more round:
-     `mas problem retry KEY --note "..."`; `mas problem list` has the key.
+   - What waits for a person gets a comment of its own that says why and what to do. If a job is stuck, answer in a comment,
+     take the label off and set it again: the ticket starts anew, and the agents read your answer. Or give the same job one
+     more round: `mas problem retry KEY --note "..."`. If it is something else, such as tests that already fail on the main
+     branch, mend that, and then an owner runs `mas problem close KEY`. The comment has the command with the key.
+   - The comment says whether a job is in work, being tested, or waits for a free agent. If nothing moves, `mas status`
+     says what each job waits for and which process that is, for example a worker or the merge actor of that repository.
+     It cannot see which processes run, so look whether that one does.
    - To stop it, take the label off or close the issue. What was merged stays.
 
    Without GitHub, a repository's owner does the same with `mas ticket`:
@@ -148,6 +161,9 @@ mas init --help        # shows an example of space.toml
    mas status
    ```
 
+   What else the agents found stays with the ticket then: `mas ticket show ID` prints it with the command that makes a
+   ticket of it. Nobody works on it before that.
+
    For a change that breaks other repositories there is the [recipe](docs/CONTRACT-CHANGE.md) with its
    own commands.
 
@@ -155,7 +171,7 @@ mas init --help        # shows an example of space.toml
    one they expect.
 
    ```sh
-   mas evidence export TICKET -o bundle.json
+   mas evidence export acme/shop#12 -o bundle.json     # or the id from mas status: acme.shop.12
    mas evidence verify bundle.json --root setup/root.pub.json
    ```
 
@@ -201,8 +217,8 @@ What a repository must do to take part is listed in
 - **No TLS.** Put the hub behind a proxy that terminates it, or use a tunnel.
 - **Only what a test can show.** Work for which no test can fail beforehand, such as documentation or a dependency
   update, is not possible with tickets yet.
-- **What a ticket says is what agents do.** Whoever can set the label gives instructions to everybody's agents. Text that
-  GitHub hides, such as HTML comments, is left out, but nothing protects against a text that nobody has read.
+- **What a ticket says is what agents do.** Whoever can set the label gives instructions to everybody's agents. They get only
+  what GitHub shows of a text, and a label does not count if a stranger has changed the text since, or less than a minute before. Nothing protects against a text that nobody has read.
 - **The main branch.** The merge actor pushes to it directly, so a branch protection has to let it through. Of its two
   commits, the first has tests that fail; keep that in mind with `git bisect`.
 - **Disk of the runner.** For a Go repository with a large `vendor/`, each new commit adds to Go's build
@@ -221,4 +237,5 @@ cargo test --workspace
 ```
 
 The tests need python3 and Go, but no network and no model; `MAS_TEST_WITHOUT_GO=1` leaves
-out those that need Go. [CLAUDE.md](CLAUDE.md) has the conventions.
+out those that need Go. `MAS_SEEDS=100..200 cargo test -p mas-merge --test simulation` plays random work on tickets, with crashes,
+withdrawals and stolen keys, for more seeds than the few that always run; `MAS_STEPS` makes each run longer. [CLAUDE.md](CLAUDE.md) has the conventions.

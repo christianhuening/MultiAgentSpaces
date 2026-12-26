@@ -10,13 +10,16 @@ use std::time::Duration;
 
 use mas_core::EventKind;
 use mas_demo::{names, Language};
+use mas_flow::shell_word;
 use mas_github::fake::{FakeGithub, Role, TOKEN};
 use mas_trust::{Phase, TaskRole, TestExecution, TestResult};
 use mas_vocab::kinds::{
-    Evidence, FollowUp, FollowUpState, Job, JobState, Report, ReportOutcome, Task, Tests, Ticket,
-    TicketState,
+    Evidence, FollowUp, FollowUpState, Job, JobState, MergeRecord, Report, ReportOutcome, Task,
+    Tests, Ticket, TicketState,
 };
-use mas_vocab::{newest_policy, one_line, scan_kind, BlobStore, Kind, Typed, DEFAULT_SPACE};
+use mas_vocab::{
+    newest_policy, one_line, scan_kind, BlobStore, CommitId, Kind, Typed, DEFAULT_SPACE,
+};
 
 use super::agents::{self, Agents, Notes};
 use super::code;
@@ -90,12 +93,12 @@ pub(super) async fn play(
 
 /// Where to look afterwards, and what to type.
 fn what_to_try(dir: &Path, ticket: &str) -> String {
-    let mas = super::this_program();
+    let mas = shell_word(&super::this_program());
     let admin = group::profile(&Identity::Admin);
     let ask = format!("{mas} --profile {}", admin.display());
     let lines = [
         "Everything is still there. To look at it, begin with:".to_owned(),
-        format!("cd {}", dir.display()),
+        format!("cd {}", shell_word(&dir.display().to_string())),
         "What the agents have written, and what each process has logged:".to_owned(),
         format!("git -C git/{}.git log -p main", SHOP.realm),
         "ls logs".to_owned(),
@@ -216,6 +219,51 @@ fn jobs(seen: &Seen) -> Vec<Typed<Job>> {
         }
     }
     jobs
+}
+
+/// The first report, with the jobs that the first one waits for because of it. `None` until all of
+/// them have been seen: the flow puts them out in one step, but they arrive one after the other.
+fn first_report(seen: &Seen) -> Option<(Typed<Report>, Vec<Typed<Job>>)> {
+    let report = seen.first::<Report>(|_| true)?;
+    if report.outcome != ReportOutcome::Blocked {
+        return Some((report, Vec::new()));
+    }
+    let waiting = seen.first::<Job>(|j| j.job == report.job && j.state == JobState::Waiting)?;
+    let jobs = jobs(seen);
+    let one = |name: &String| jobs.iter().find(|j| j.job == *name).cloned();
+    let needed = waiting.needs.iter().map(one).collect::<Option<_>>()?;
+    Some((report, needed))
+}
+
+/// The task for the first job after it has waited, the job that it needed, and the last report
+/// about that. `None` until all of them have been seen.
+#[allow(clippy::type_complexity)]
+fn goes_on(seen: &Seen, first: &Job) -> Option<(Typed<Task>, Typed<Job>, Option<Typed<Report>>)> {
+    let task = seen.first::<Task>(|t| {
+        let mut documents = t.brief.context.iter();
+        t.target == first.job && documents.any(|d| d.name.starts_with("result of job"))
+    })?;
+    // It has a result before it is done, too: that of its tests.
+    let is_over = |j: &Typed<Job>| first.needs.contains(&j.job) && j.state == JobState::Done;
+    let needed = jobs(seen).into_iter().find(is_over)?;
+    let result = needed.result.as_ref()?;
+    let summary = result.summary.trim();
+    let report = seen.first::<Report>(|r| r.job == needed.job && r.summary.trim() == summary);
+    if report.is_none() && result.commit.is_some() {
+        return None;
+    }
+    Some((task, needed, report))
+}
+
+/// The jobs of a ticket that is done, once their ends and their merges have all been seen.
+fn all_done(seen: &Seen) -> Option<Vec<Typed<Job>>> {
+    let jobs = jobs(seen);
+    let is_seen = |j: &Typed<Job>| {
+        let merged = j.result.as_ref().and_then(|r| r.commit.as_ref());
+        let record = |commit: &CommitId| seen.first::<MergeRecord>(|r| r.candidate == *commit);
+        j.state == JobState::Done && merged.map_or(true, |commit| record(commit).is_some())
+    };
+    (!jobs.is_empty() && jobs.iter().all(is_seen)).then_some(jobs)
 }
 
 struct Story<'a> {
@@ -439,17 +487,7 @@ impl Story<'_> {
 
     async fn first_report(&mut self) -> Told {
         let (report, needed) = self
-            .until("the first report of an agent", &[ANN, FLOW], |seen| {
-                let report = seen.first::<Report>(|_| true)?;
-                let found = |j: &Typed<Job>| j.found_by.as_ref() == Some(&report.job);
-                let needed: Vec<_> = jobs(seen).into_iter().filter(found).collect();
-                // The flow answers in one step.
-                let is_blocked = report.outcome == ReportOutcome::Blocked;
-                let is_waiting = seen
-                    .first::<Job>(|j| j.state == JobState::Waiting)
-                    .is_some();
-                (is_waiting || !is_blocked).then_some((report, needed))
-            })
+            .until("the first report of an agent", &[ANN, FLOW], first_report)
             .await?;
         let who = person(&report.author);
         if report.outcome != ReportOutcome::Blocked {
@@ -581,18 +619,21 @@ impl Story<'_> {
                     if seen.first::<Ticket>(is_over).is_some() {
                         return Some(None);
                     }
-                    let agent = agents::pid_in(&file)?;
-                    let claims = seen.of::<Task>(EventKind::Claimed, |_| true);
-                    let mut own = claims.filter(|(e, _)| e.principal.as_ref() == Some(&ben));
-                    let task = own.next_back()?.1;
-                    Some(Some((task, agent)))
+                    agents::pid_in(&file).map(Some)
                 },
             )
             .await?;
         // Unless nobody has asked for anything in pricing.
-        let Some((task, agent)) = at_work else {
+        let Some(agent) = at_work else {
             return Ok(());
         };
+        // The agent can be there before anybody has seen that its worker took the task.
+        let tasks = Task::template_in(DEFAULT_SPACE);
+        let tasks = scan_kind(self.stage.observer.space(), &tasks, usize::MAX).await?;
+        let holder = |t: &Typed<Task>| t.envelope.lease.as_ref().map(|l| l.holder.clone());
+        let mut own = tasks.items.into_iter();
+        let task = own.find(|t| holder(t).as_ref() == Some(&ben));
+        let task = task.ok_or_else(|| Error::new("ben's agent is at work, but not on any task"))?;
         let (who, next) = (person(PRICING.owner), person(GUEST));
         self.tell.step(&format!(
             "{who} is cut off in the middle of the work, and {next} takes over"
@@ -649,11 +690,11 @@ impl Story<'_> {
         if !is_code {
             self.first_tests(&task.realm, &task.target).await?;
         }
-        let merged = self.merged(&task.realm, &[CLEO, RUNNER, &merge]).await?;
+        let (merged, report) = self.merged(&task.realm, &[CLEO, RUNNER, &merge]).await?;
         self.tell.paragraph(&format!(
             "{} That is what the policy of {} asks for, so {} has pushed the tests and the code to \
              main. No person had to look at them.",
-            self.how_it_went(&merged)?,
+            self.how_it_went(&merged, &report)?,
             merged.record.realm,
             merged.record.envelope.author,
         ))?;
@@ -677,14 +718,19 @@ impl Story<'_> {
         self.why_they_failed(&tests).await
     }
 
-    async fn merged(&mut self, realm: &str, on: &[&str]) -> Told<Merged> {
+    /// A merge, and the report that came with the patch.
+    async fn merged(&mut self, realm: &str, on: &[&str]) -> Told<(Merged, Typed<Report>)> {
         let what = format!("the change of {realm} to be merged");
-        let look = |seen: &Seen| Merged::find(seen, realm, TaskRole::Code);
+        let look = |seen: &Seen| {
+            let merged = Merged::find(seen, realm, TaskRole::Code)?;
+            let report = seen.first::<Report>(|r| r.task == merged.record.task && r.offers)?;
+            Some((merged, report))
+        };
         self.until(&what, on, look).await
     }
 
     /// What the agent of a merged patch said, and why the patch was merged.
-    fn how_it_went(&self, merged: &Merged) -> Told<String> {
+    fn how_it_went(&self, merged: &Merged, report: &Report) -> Told<String> {
         let runs = |phase, result| {
             let of_phase = merged.evidence.iter().filter(|e| e.request.phase == phase);
             let (good, bad): (Vec<_>, Vec<_>) = of_phase.partition(|e| e.result == result);
@@ -708,15 +754,11 @@ impl Story<'_> {
                 record.realm
             ),
         )?;
-        let seen = self.stage.history.so_far();
-        let report = seen.first::<Report>(|r| r.task == record.task && r.offers);
-        let summary = report.map_or_else(String::new, |r| {
-            format!("The agent's report: {} ", said(&r.summary))
-        });
         Ok(format!(
-            "{summary}The runner has tested the result and signed what came out: without the code \
+            "The agent's report: {} The runner has tested the result and signed what came out: without the code \
              the new tests fail, with it they pass ({green} runs), and all tests from before still \
              pass.",
+            said(&report.summary),
         ))
     }
 
@@ -732,27 +774,15 @@ impl Story<'_> {
         } else {
             self.tell
                 .step(&format!("{who}'s agent goes on with what it knows now"))?;
-            let knows = |t: &Typed<Task>| {
-                let mut documents = t.brief.context.iter();
-                t.target == first.job && documents.any(|d| d.name.starts_with("result of job"))
-            };
-            let look = |seen: &Seen| {
-                let task = seen.first::<Task>(knows)?;
-                let mut jobs = jobs(seen).into_iter();
-                let needed = jobs.find(|j| first.needs.contains(&j.job) && j.result.is_some())?;
-                Some((task, needed))
-            };
             let what = "the first job to go on";
-            let (task, needed) = self.until(what, &[FLOW], look).await?;
+            let look = |seen: &Seen| goes_on(seen, &first);
+            let (task, needed, by) = self.until(what, &[FLOW], look).await?;
             let summary = needed.result.as_ref().map_or("", |r| r.summary.trim());
             let mut documents = task.brief.context.iter();
             ensure(
                 documents.any(|d| d.content.contains(summary)),
                 "the brief of the waiting job has the result of the one it needed",
             )?;
-            let seen = self.stage.history.so_far();
-            let report = |r: &Typed<Report>| r.job == needed.job && r.summary.trim() == summary;
-            let by = seen.first::<Report>(report);
             self.tell.paragraph(&format!(
                 "As soon as job {} was done, job {} went out again, with the last report of {} \
                  agent in its brief. So {who}'s agent knows what to expect from {} without having \
@@ -765,8 +795,8 @@ impl Story<'_> {
         }
         self.first_tests(SHOP.realm, &first.job).await?;
         let merge = names::merge_actor(SHOP.realm);
-        let merged = self.merged(SHOP.realm, &[ANN, RUNNER, &merge]).await?;
-        let went = self.how_it_went(&merged)?;
+        let (merged, report) = self.merged(SHOP.realm, &[ANN, RUNNER, &merge]).await?;
+        let went = self.how_it_went(&merged, &report)?;
         self.tell.paragraph(&format!(
             "Then comes the code. {went} So {} has pushed this, too.",
             merged.record.envelope.author
@@ -775,15 +805,16 @@ impl Story<'_> {
 
     async fn done(&mut self) -> Told {
         let (github, issue) = (&self.github, self.issue);
-        let closed = |_: &Seen| {
+        let closed = |seen: &Seen| {
             let issue = github.issue(SHOP.github, issue);
-            (!issue.is_open).then_some(issue)
+            let jobs = all_done(seen)?;
+            (!issue.is_open).then(|| (issue, jobs, seen.clone()))
         };
         let what = "the issue to be closed";
         let closed = self.stage.until(what, &[FLOW, BRIDGE], closed).await?;
+        let (closed, jobs, seen) = closed;
         self.tell.step("The issue is closed")?;
-        let seen = self.stage.history.so_far();
-        let heads: Vec<_> = jobs(&seen)
+        let heads: Vec<_> = jobs
             .iter()
             .filter_map(|j| j.result.as_ref()?.commit.as_ref().map(ToString::to_string))
             .collect();
@@ -801,7 +832,7 @@ impl Story<'_> {
         let mut rows = vec![["repository", "commit", "what", "files"].map(String::from)];
         for Repository { realm, github, .. } in REPOSITORIES.into_iter().rev() {
             let head = self.stage.main_head(realm).await?;
-            let last = seen.all::<mas_vocab::kinds::MergeRecord>(|r| r.realm == realm);
+            let last = seen.all::<MergeRecord>(|r| r.realm == realm);
             let last = last.last().map(|r| r.candidate.to_string());
             ensure(
                 last.map_or(true, |last| last == head),
@@ -883,7 +914,185 @@ impl Story<'_> {
 
 #[cfg(test)]
 mod tests {
+    use mas_core::Event;
+    use mas_trust::DsseEnvelope;
+    use mas_vocab::kinds::{ContextDoc, JobResult, OpenTo, TaskBrief, Wants};
+    use serde_json::json;
+
     use super::*;
+
+    /// What arrives when somebody puts out a tuple.
+    fn put_out<T: Kind>(item: &T) -> Event {
+        let envelope = json!({
+            "id": 1, "rev": 1, "author": "flow", "role": "flow", "created_at": 0, "attempt": 0,
+            "max_attempts": 5,
+        });
+        let tuple = item.to_tuple(DEFAULT_SPACE).unwrap();
+        let tuple = json!({ "envelope": envelope, "tuple": tuple });
+        let event = json!({ "rev": 1, "at": 0, "kind": "out", "tuple": tuple });
+        serde_json::from_value(event).unwrap()
+    }
+
+    fn a_job(job: &str, state: JobState, needs: &[&str]) -> Job {
+        Job {
+            ticket: "t".into(),
+            job: job.into(),
+            realm: "shop".into(),
+            state,
+            wants: Wants::Code,
+            role: TaskRole::Test,
+            depth: 0,
+            title: "Vouchers".into(),
+            description: String::new(),
+            found_by: None,
+            needs: needs.iter().map(|n| n.to_string()).collect(),
+            result: None,
+            why: None,
+        }
+    }
+
+    fn a_report(job: &str, outcome: ReportOutcome, summary: &str) -> Report {
+        Report {
+            ticket: "t".into(),
+            job: job.into(),
+            realm: "shop".into(),
+            author: "ann".into(),
+            role: TaskRole::Code,
+            round: 1,
+            task: format!("shop/code/t/{job}/1"),
+            outcome,
+            offers: false,
+            summary: summary.into(),
+            needs: Vec::new(),
+            found: Vec::new(),
+        }
+    }
+
+    fn commit(digit: &str) -> CommitId {
+        serde_json::from_value(json!(digit.repeat(40))).unwrap()
+    }
+
+    /// Whatever arrives first, `look` finds nothing in what was `before` until all has arrived.
+    fn takes_all<T>(before: &[Event], step: &[Event], look: impl Fn(&Seen) -> Option<T>) -> T {
+        for first in 0..step.len() {
+            let mut turned = step.to_vec();
+            turned.rotate_left(first);
+            for order in [turned.clone(), turned.into_iter().rev().collect()] {
+                for arrived in 0..step.len() {
+                    let seen = Seen([before, &order[..arrived]].concat());
+                    assert!(look(&seen).is_none(), "{first}, {arrived}: {seen:?}");
+                }
+                assert!(look(&Seen([before, &order[..]].concat())).is_some());
+            }
+        }
+        look(&Seen([before, step].concat())).unwrap()
+    }
+
+    #[test]
+    fn the_first_report_is_told_with_all_that_came_of_it() {
+        let before = [put_out(&a_job("1", JobState::Open, &[]))];
+        let blocked = put_out(&a_report("1", ReportOutcome::Blocked, "Not yet."));
+        let step = [
+            blocked,
+            put_out(&a_job("1", JobState::Waiting, &["2", "3"])),
+            put_out(&a_job("2", JobState::Open, &[])),
+            put_out(&a_job("3", JobState::Open, &[])),
+        ];
+        let (_, needed) = takes_all(&before, &step, first_report);
+        let needed: Vec<_> = needed.iter().map(|j| j.job.as_str()).collect();
+        assert_eq!(needed, ["2", "3"]);
+        // Nothing comes of this one.
+        let done = [put_out(&a_report("1", ReportOutcome::Done, "Tests."))];
+        assert_eq!(takes_all(&before, &done, first_report).1, []);
+    }
+
+    #[test]
+    fn a_job_goes_on_with_what_the_other_one_ended_with() {
+        let with = |state, summary: &str, commit| Job {
+            result: Some(JobResult {
+                summary: summary.into(),
+                commit,
+            }),
+            ..a_job("2", state, &[])
+        };
+        let first = a_job("1", JobState::Waiting, &["2"]);
+        // The tests of the other job were reported on earlier.
+        let before = [
+            put_out(&first),
+            put_out(&with(JobState::Open, "Tests.", None)),
+            put_out(&a_report("2", ReportOutcome::Done, "Tests.")),
+        ];
+        let task = Task {
+            realm: "shop".into(),
+            contract: "t".into(),
+            target: "1".into(),
+            role: TaskRole::Test,
+            round: 1,
+            open_to: OpenTo::Owner,
+            obligation: None,
+            brief: TaskBrief {
+                context: vec![ContextDoc {
+                    name: "result of job 2".into(),
+                    content: "discount()".into(),
+                }],
+                ..TaskBrief::default()
+            },
+            base_hint: None,
+            fixture: None,
+        };
+        let step = [
+            put_out(&with(JobState::Done, "discount()", Some(commit("a")))),
+            put_out(&task),
+            put_out(&a_report("2", ReportOutcome::Done, "discount()")),
+        ];
+        let (_, needed, report) = takes_all(&before, &step, |seen| goes_on(seen, &first));
+        assert_eq!(needed.result.as_ref().unwrap().summary, "discount()");
+        assert_eq!(report.unwrap().summary, "discount()");
+    }
+
+    #[test]
+    fn the_end_is_told_with_all_merges() {
+        let done = |job: &str, commit| Job {
+            result: Some(JobResult {
+                summary: "Done.".into(),
+                commit: Some(commit),
+            }),
+            ..a_job(job, JobState::Done, &[])
+        };
+        let merge = |job: &str, commit: CommitId| MergeRecord {
+            realm: "shop".into(),
+            contract: "t".into(),
+            target: job.into(),
+            base: commit.clone(),
+            candidate: commit,
+            role: TaskRole::Code,
+            envelope: DsseEnvelope::unsigned("text", b"nobody reads it here"),
+            patch: 1,
+            task: "shop/code/t/1/1".into(),
+        };
+        let before = [
+            put_out(&a_job("1", JobState::Waiting, &["2"])),
+            put_out(&a_job("2", JobState::Open, &[])),
+        ];
+        let step = [
+            put_out(&done("1", commit("a"))),
+            put_out(&done("2", commit("b"))),
+            put_out(&merge("1", commit("a"))),
+            put_out(&merge("2", commit("b"))),
+        ];
+        assert_eq!(takes_all(&before, &step, all_done).len(), 2);
+    }
+
+    #[test]
+    fn a_path_is_one_word_of_the_commands() {
+        let text = what_to_try(Path::new("/tmp/two words/it's"), "acme.shop.1");
+        assert!(
+            text.contains("\n  cd '/tmp/two words/it'\\''s'\n"),
+            "{text}"
+        );
+        let text = what_to_try(Path::new("/tmp/demo"), "acme.shop.1");
+        assert!(text.contains("\n  cd /tmp/demo\n"), "{text}");
+    }
 
     #[test]
     fn a_comment_is_shown_as_people_see_it() {

@@ -553,7 +553,10 @@ impl Status {
             let state = match (&p.lease, &p.given_back) {
                 (Some(l), _) => format!("being judged by {}", l.holder),
                 (None, Some(_)) => "undecided".into(),
-                (None, None) => format!("no merge actor of {} has taken it yet", p.realm),
+                (None, None) => {
+                    let realm = &p.realm;
+                    format!("no merge actor of {realm} has taken it yet (mas run merge)")
+                }
             };
             lines.push(format!(
                 "  patch #{} {} {} {} round {} by {}: {state}{}{}",
@@ -570,7 +573,7 @@ impl Status {
         for r in &self.pending {
             let state = match &r.claimed_by {
                 Some(who) => format!("running at {who}"),
-                None => "waiting for a runner".into(),
+                None => "waiting for a runner (mas run runner)".into(),
             };
             lines.push(format!(
                 "  verify {} {} {} {} with {}: {state}{}",

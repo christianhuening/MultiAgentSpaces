@@ -607,6 +607,12 @@ async fn repositories(
                 ),
             }
         }
+        if wanted.is_empty() {
+            if let Some(why) = nothing_to_do(p, verifier).await? {
+                report.fail("repositories", why);
+            }
+            return Ok(());
+        }
         // With a delegation, there are tasks to do nevertheless.
         let own = p
             .profile
@@ -1235,6 +1241,44 @@ fn explained(e: &TrialError, framework: Framework) -> (String, String) {
         | TrialError::NotCounted { output, .. } => (gist(&e.to_string()), output.clone()),
         TrialError::NotRun(_) | TrialError::NoTests => (gist(&e.to_string()), String::new()),
     }
+}
+
+/// Why the worker of this person finds nothing to do, if that is so: it looks into no realm whose
+/// policy accepts the person, and nobody has delegated anything.
+pub(crate) async fn nothing_to_do(p: &Participant, verifier: &Verifier) -> Result<Option<String>> {
+    let person = p.person()?;
+    let delegated = Delegation::template_in(&p.profile.space).grantee(person);
+    let delegated = scan_pages(p.space(), &delegated, PAGE).await?.items;
+    let mut delegated = delegated.iter();
+    if delegated
+        .any(|d| written_by_owner(verifier, &d.envelope, &d.realm) && d.verify(verifier).is_ok())
+    {
+        return Ok(None);
+    }
+    let policies = policies(p, verifier).await?;
+    // One without a policy has not been published yet.
+    let may = |realm: &String| {
+        let policy = policies.get(realm);
+        policy.map_or(true, |p| p.patch_from.iter().any(|name| name == person))
+    };
+    if p.profile.realms.iter().any(may) {
+        return Ok(None);
+    }
+    let open: Vec<String> = policies.keys().filter(|r| may(r)).cloned().collect();
+    Ok(Some(if open.is_empty() {
+        format!(
+            "no repository has {person} in patch_from, so your worker finds nothing to do. An \
+             owner enters {person} there in space.toml; then mas reissue, which makes a new \
+             agent.toml for you, and mas apply"
+        )
+    } else {
+        format!(
+            "your profile names no realm that accepts patches of {person}, so your worker finds \
+             nothing to do. These do: {}. Add them to realms in your profile, or take the \
+             agent.toml that mas reissue has made last",
+            named(&open)
+        )
+    }))
 }
 
 /// The newest policy of each realm that has one.

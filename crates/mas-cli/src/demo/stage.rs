@@ -339,6 +339,9 @@ impl Stage {
 
     /// Waits until `look` finds what it looks for in the events so far. `on` names the
     /// processes that have to bring it about.
+    ///
+    /// What was one step in the space arrives here one event after the other, and those about
+    /// different kinds of tuples in any order. So `look` has to name everything that is told of it.
     pub(super) async fn until<T>(
         &mut self,
         what: &str,

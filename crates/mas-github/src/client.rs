@@ -1,4 +1,4 @@
-//! The few requests to GitHub's REST API that the bridge needs.
+//! The few requests to GitHub that the bridge needs: all to its REST API but one.
 //!
 //! No request is repeated here. After one that changes something and has no usable answer, nobody
 //! knows whether it took effect, so the next pass looks what there is before it writes again.
@@ -38,6 +38,14 @@ const LONGEST_WAIT: Duration = Duration::from_secs(65 * 60);
 const MAX_PAGES: usize = 100;
 /// How long GitHub is taken at its word that it refuses something.
 const HOLD: Duration = Duration::from_secs(10 * 60);
+/// Has an answer say in `body_html` what GitHub shows of a text.
+const SHOWN: &str = "application/vnd.github.full+json";
+/// Who has changed the texts of issues and comments last, and when. Only GitHub's GraphQL API says
+/// that.
+pub(crate) const EDITS: &str = "query($ids: [ID!]!) { nodes(ids: $ids) { \
+    ... on Comment { lastEditedAt editor { __typename login } } } }";
+/// Most texts that GitHub can be asked about at once.
+const MAX_IDS: usize = 100;
 /// So many answers in a row may be missing before the rest of a repository is left for the next
 /// pass. Each takes [`TIMEOUT`], and the other repositories wait.
 const MAX_LOST: u32 = 3;
@@ -175,16 +183,18 @@ fn yes() -> bool {
 
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct Issue {
+    /// Its name in GitHub's GraphQL API.
+    pub node_id: String,
     pub number: u64,
     pub title: String,
     pub body: Option<String>,
+    /// See [`Github::shown_issue`].
+    pub body_html: Option<String>,
     state: String,
     labels: Vec<Label>,
     /// Missing if the account was deleted.
     pub user: Option<User>,
     pub html_url: String,
-    /// Of any change, be it a comment.
-    pub updated_at: DateTime<Utc>,
     /// GitHub lists pull requests among the issues.
     pull_request: Option<IgnoredAny>,
 }
@@ -203,7 +213,7 @@ impl Issue {
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct Event {
     pub id: u64,
-    /// `labeled`, `closed` and so on.
+    /// `labeled`, `closed`, `renamed` and so on.
     pub event: String,
     pub actor: Option<User>,
     label: Option<Label>,
@@ -220,9 +230,40 @@ impl Event {
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct Comment {
     pub id: u64,
+    pub node_id: String,
     pub body: Option<String>,
+    /// See [`Github::shown_comments`].
+    pub body_html: Option<String>,
     pub user: Option<User>,
     pub created_at: DateTime<Utc>,
+}
+
+/// The last change to the text of an issue or comment, if there was one.
+#[derive(Debug, Deserialize)]
+pub(crate) struct Edit {
+    // Without these lines, an answer that does not say it would mean that there was none.
+    #[serde(rename = "lastEditedAt", deserialize_with = "Option::deserialize")]
+    pub at: Option<DateTime<Utc>>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    editor: Option<Editor>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Editor {
+    #[serde(rename = "__typename")]
+    kind: String,
+    login: String,
+}
+
+impl Edit {
+    /// Under the name that the REST API has for the account. `None` if that was deleted.
+    pub fn by(&self) -> Option<String> {
+        let Editor { kind, login } = self.editor.as_ref()?;
+        Some(match kind == "Bot" {
+            true => format!("{login}[bot]"),
+            false => login.clone(),
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -267,6 +308,7 @@ struct Known {
 pub(crate) struct Github {
     http: reqwest::Client,
     api: Url,
+    graphql: Url,
     token: Token,
     known: Mutex<HashMap<Url, Known>>,
     /// What GitHub has refused, and until when it is not asked for that again.
@@ -325,9 +367,19 @@ impl Github {
         let http = builder
             .build()
             .map_err(|e| BridgeError::Config(format!("cannot set up HTTP: {}", e.without_url())))?;
+        // On a server of one's own, both APIs are below /api.
+        let mut graphql = api.clone();
+        if let Ok(mut path) = graphql.path_segments_mut() {
+            path.pop_if_empty();
+            if api.path().trim_end_matches('/').ends_with("/v3") {
+                path.pop();
+            }
+            path.push("graphql");
+        }
         Ok(Github {
             http,
             api,
+            graphql,
             token,
             known: Mutex::default(),
             held: Mutex::default(),
@@ -442,6 +494,66 @@ impl Github {
         self.read(url).await
     }
 
+    /// The same with `body_html`.
+    pub async fn shown_issue(&self, repo: &str, number: u64) -> Result<Issue> {
+        let url = self.within(repo, &["issues", &number.to_string()]);
+        parse(&self.page(url, true).await?.body)
+    }
+
+    /// The comments with `body_html`.
+    pub async fn shown_comments(&self, repo: &str, number: u64) -> Result<Vec<Comment>> {
+        let url = self.within(repo, &["issues", &number.to_string(), "comments"]);
+        self.pages(url, true).await
+    }
+
+    /// The last changes to the texts of issues and comments, in the order of their `node_id`s.
+    pub async fn edits(&self, ids: &[&str]) -> Result<Vec<Edit>> {
+        let mut edits = Vec::new();
+        let mut rest = ids;
+        loop {
+            let (part, more) = rest.split_at(rest.len().min(MAX_IDS));
+            let query = json!({"query": EDITS, "variables": {"ids": part}}).to_string();
+            let is_refusal =
+                |e: &GithubError| matches!(e, GithubError::Refused { .. } | GithubError::NotFound);
+            let found = self.held(query.clone(), is_refusal, self.ask(query));
+            let found = found.await?;
+            if found.len() != part.len() {
+                return Err(failed("it has not said of each text who changed it"));
+            }
+            edits.extend(found);
+            if more.is_empty() {
+                return Ok(edits);
+            }
+            rest = more;
+        }
+    }
+
+    /// Asks the GraphQL API, which has its own way to say that something is wrong.
+    async fn ask(&self, query: String) -> Result<Vec<Edit>> {
+        #[derive(Deserialize)]
+        struct Answer {
+            data: Data,
+        }
+        #[derive(Deserialize)]
+        struct Data {
+            nodes: Vec<Edit>,
+        }
+        let request = self.http.post(self.graphql.clone()).body(query);
+        let answer = self.send(request.header(CONTENT_TYPE, "application/json"));
+        let answer = answer.await?;
+        let headers = answer.headers().clone();
+        let text = self.text(answer).await?;
+        let error = &parse::<Value>(&text)?["errors"][0];
+        match error.is_null() {
+            true => Ok(parse::<Answer>(&text)?.data.nodes),
+            false => Err(graphql_error(
+                error["type"].as_str(),
+                &headers,
+                self.message(&text),
+            )),
+        }
+    }
+
     /// What was done to an issue, the oldest first.
     pub async fn events(&self, repo: &str, number: u64) -> Result<Vec<Event>> {
         let number = number.to_string();
@@ -464,16 +576,20 @@ impl Github {
         self.held(what, GithubError::is_gone, ask).await
     }
 
-    /// Fails if the token may not read issues.
-    pub async fn may_read_issues(&self, repo: &str) -> Result<()> {
+    /// The newest issue, if there is any.
+    pub async fn newest_issue(&self, repo: &str) -> Result<Option<Issue>> {
         let mut url = self.within(repo, &["issues"]);
         url.query_pairs_mut().append_pair("per_page", "1");
-        self.page(url).await.map(drop)
+        let newest: Vec<Issue> = self.read(url).await?;
+        Ok(newest.into_iter().next())
     }
 
     /// Whether the repository has the label, so that somebody can set it.
     pub async fn has_label(&self, repo: &str, label: &str) -> Result<bool> {
-        match self.page(self.within(repo, &["labels", label])).await {
+        match self
+            .page(self.within(repo, &["labels", label]), false)
+            .await
+        {
             Ok(_) => Ok(true),
             Err(GithubError::NotFound) => Ok(false),
             Err(e) => Err(e),
@@ -562,15 +678,19 @@ impl Github {
     }
 
     async fn read<T: DeserializeOwned>(&self, url: Url) -> Result<T> {
-        parse(&self.page(url).await?.body)
+        parse(&self.page(url, false).await?.body)
+    }
+
+    async fn list<T: DeserializeOwned>(&self, url: Url) -> Result<Vec<T>> {
+        self.pages(url, false).await
     }
 
     /// All pages of a list.
-    async fn list<T: DeserializeOwned>(&self, mut url: Url) -> Result<Vec<T>> {
+    async fn pages<T: DeserializeOwned>(&self, mut url: Url, shown: bool) -> Result<Vec<T>> {
         url.query_pairs_mut().append_pair("per_page", "100");
         let mut all = Vec::new();
         for _ in 0..MAX_PAGES {
-            let page = self.page(url).await?;
+            let page = self.page(url, shown).await?;
             all.extend(parse::<Vec<T>>(&page.body)?);
             match page.next {
                 None => return Ok(all),
@@ -582,9 +702,17 @@ impl Github {
         Err(failed("a list does not end"))
     }
 
-    async fn page(&self, url: Url) -> Result<Page> {
-        let tag = lock(&self.known).get(&url).map(|k| k.tag.clone());
+    /// One page. With `shown`, texts are there as GitHub shows them, too. That is asked for only
+    /// when a ticket is about to start, so it is not kept.
+    async fn page(&self, url: Url, shown: bool) -> Result<Page> {
         let mut request = self.http.get(url.clone());
+        if shown {
+            let answer = self.send(request.header(ACCEPT, SHOWN)).await?;
+            let next = answer.headers().get(LINK).and_then(next_page);
+            let body = self.text(answer).await?;
+            return Ok(Page { body, next });
+        }
+        let tag = lock(&self.known).get(&url).map(|k| k.tag.clone());
         if let Some(tag) = tag {
             request = request.header(IF_NONE_MATCH, tag);
         }
@@ -716,6 +844,18 @@ fn refused(status: StatusCode, message: String) -> GithubError {
     }
 }
 
+/// What an error of the GraphQL API means. The status is that of success then.
+fn graphql_error(kind: Option<&str>, headers: &HeaderMap, message: String) -> GithubError {
+    match kind.unwrap_or_default() {
+        "RATE_LIMITED" | "RATE_LIMIT" => GithubError::Limited {
+            wait: limit(StatusCode::TOO_MANY_REQUESTS, headers, "").unwrap_or(UNKNOWN_WAIT),
+        },
+        "FORBIDDEN" | "INSUFFICIENT_SCOPES" => refused(StatusCode::FORBIDDEN, message),
+        "NOT_FOUND" => GithubError::NotFound,
+        _ => failed(&message),
+    }
+}
+
 fn failed(why: &str) -> GithubError {
     GithubError::Failed(why.into())
 }
@@ -839,6 +979,72 @@ mod tests {
             ),
         ] {
             assert_eq!(limit(status, &headers(&given), message), wait, "{given:?}");
+        }
+    }
+
+    #[test]
+    fn errors_of_the_graphql_api_mean_the_same_as_others() {
+        let none_left = [
+            ("x-ratelimit-remaining", "0"),
+            ("date", "Wed, 21 Oct 2015 07:28:00 GMT"),
+            ("x-ratelimit-reset", "1445412490"),
+        ];
+        let error = |kind, given: &[_]| graphql_error(kind, &headers(given), "why".into());
+        for (given, seconds) in [(&none_left[..], 11), (&[], 60)] {
+            let wait = Duration::from_secs(seconds);
+            let limited = error(Some("RATE_LIMITED"), given);
+            assert_eq!(limited, GithubError::Limited { wait });
+        }
+        let refused = error(Some("FORBIDDEN"), &[]);
+        assert!(matches!(refused, GithubError::Refused { status: 403, .. }));
+        for other in [Some("SOMETHING"), None] {
+            assert_eq!(error(other, &[]), GithubError::Failed("why".into()));
+        }
+    }
+
+    /// Otherwise a text that a stranger has changed would seem to be as it was.
+    #[test]
+    fn an_answer_that_does_not_tell_of_edits_is_none() {
+        let edit = |text: &str| parse::<Edit>(text).ok().map(|e| (e.at.is_some(), e.by()));
+        let known = r#"{"lastEditedAt": "2026-01-01T00:00:00Z", "editor": EDITOR}"#;
+        for (editor, by) in [
+            (r#"{"__typename": "User", "login": "sam"}"#, Some("sam")),
+            (r#"{"__typename": "Bot", "login": "sam"}"#, Some("sam[bot]")),
+            ("null", None),
+        ] {
+            let by = by.map(str::to_owned);
+            assert_eq!(edit(&known.replace("EDITOR", editor)), Some((true, by)));
+        }
+        let never = r#"{"lastEditedAt": null, "editor": null}"#;
+        assert_eq!(edit(never), Some((false, None)));
+        for bad in [
+            "{}",
+            r#"{"editor": null}"#,
+            r#"{"lastEditedAt": null}"#,
+            "null",
+        ] {
+            assert_eq!(edit(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn where_the_graphql_api_is() {
+        for (api, graphql) in [
+            ("https://api.github.com", "https://api.github.com/graphql"),
+            (
+                "https://git.example/api/v3",
+                "https://git.example/api/graphql",
+            ),
+            (
+                "https://git.example/api/v3/",
+                "https://git.example/api/graphql",
+            ),
+            ("http://127.0.0.1:1", "http://127.0.0.1:1/graphql"),
+        ] {
+            let github = Github::new(api, Token::new("secret").unwrap())
+                .ok()
+                .unwrap();
+            assert_eq!(github.graphql.as_str(), graphql);
         }
     }
 

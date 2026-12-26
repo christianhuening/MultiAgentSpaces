@@ -2,7 +2,7 @@
 //! that is what reads the report.
 
 use mas_trust::TaskRole;
-use mas_vocab::kinds::{ContextDoc, Job, JobState, Realm, Task, TaskBrief, Ticket};
+use mas_vocab::kinds::{ContextDoc, Job, JobState, Realm, Task, TaskBrief, Ticket, Wants};
 use mas_vocab::{one_line, split_run, Typed};
 
 use super::board::Desk;
@@ -94,6 +94,14 @@ impl Scene<'_> {
              missing in another realm, do not make up for it here: report what is needed there, \
              and that you are blocked if you cannot go on without it."
         ));
+        if self.desk.ticket.wants == Wants::Answer {
+            constraints.push(
+                "The ticket wants an answer and no code. So nothing is changed for it anywhere: a \
+                 change that you hold necessary belongs into the answer, and becomes a ticket of its \
+                 own if you report it."
+                    .to_owned(),
+            );
+        }
         let mut context = self.documents(job);
         let is_former = |doc: &&ContextDoc| {
             let new = context.iter().chain(&news);
@@ -155,13 +163,10 @@ impl Scene<'_> {
     fn earlier_runs(&self) -> Option<ContextDoc> {
         let (base, run) = split_run(self.desk.id());
         let mut text = String::new();
-        for earlier in 1..run {
-            let id = mas_vocab::with_run(base, earlier).ok()?;
-            let jobs: Vec<_> = self.desk.board.jobs(&id).collect();
-            if jobs.is_empty() {
-                continue;
-            }
-            let ticket = self.desk.board.ticket(&self.desk.world.verifier, &id);
+        // Of those that there are: somebody may have chosen the number.
+        for (earlier, id) in self.desk.board.runs(base).range(..run) {
+            let jobs = self.desk.board.jobs(id);
+            let ticket = self.desk.board.ticket(&self.desk.world.verifier, id);
             let state = ticket.map(|t| t.state.to_string());
             let state = state.map_or_else(String::new, |s| format!(", {s}"));
             text.push_str(&format!("Run {earlier}{state}:\n"));

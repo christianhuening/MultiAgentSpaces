@@ -69,6 +69,19 @@ pub fn takes_tickets_for(policy: &Policy, role: TaskRole) -> Result<(), String> 
     Ok(())
 }
 
+/// Whether the tests that a realm has stay as they are in work for tickets: the policy has the code
+/// tested with those of the base as well. What is changed about them together with new tests would
+/// be in the base of the next patch, so then a patch with tests may only add files.
+pub fn keeps_tests(policy: &Policy) -> bool {
+    let mut lines = policy.require.iter().filter(|l| l.applies(TaskRole::Code));
+    let shows = (
+        Phase::Regression,
+        TestResult::Passed,
+        SubjectSelector::Candidate,
+    );
+    lines.any(|l| (l.phase, l.expect, l.subject) == shows)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -112,6 +125,13 @@ mod tests {
         let mut lax = policy();
         lax.require.pop();
         takes_tickets(&lax).unwrap();
+        assert!(keeps_tests(&policy()) && !keeps_tests(&lax));
+        // Such a line for contract changes says nothing about tickets.
+        lax.require.push(RequireLine {
+            applies_to: None,
+            ..policy().require.remove(2)
+        });
+        assert!(!keeps_tests(&lax));
         // What is asked of a contract change is another matter.
         let mut strict = policy();
         strict.require.push(RequireLine {

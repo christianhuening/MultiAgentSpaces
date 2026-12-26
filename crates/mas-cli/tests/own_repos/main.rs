@@ -547,7 +547,7 @@ fn an_owner_gets_on_after_trouble() {
     let output = g.run("owner-ben", &undelegate);
     assert_eq!(code(&output), 1);
     assert!(
-        said(&output).contains("does not let owner-ben speak for realm catalog"),
+        said(&output).contains("realm catalog belongs to ann, and this takes the profile of"),
         "{}",
         said(&output)
     );
@@ -755,7 +755,7 @@ fn a_task_rejected_for_the_last_time_gets_another_round() {
     let output = g.run("owner-ann", &["problem", "retry", key]);
     assert_eq!(code(&output), 1);
     assert!(
-        said(&output).contains("does not let owner-ann speak for realm shop"),
+        said(&output).contains("realm shop belongs to ben, and this takes the profile of"),
         "{}",
         said(&output)
     );

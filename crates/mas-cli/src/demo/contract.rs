@@ -19,7 +19,7 @@ use crate::world::{WorldDir, WorldOptions};
 use crate::{Error, Result};
 use mas_core::{EventKind, Space, Stored, Template};
 use mas_demo::{names, Language, CONSUMERS, CONTRACT, PROVIDER};
-use mas_flow::Removal;
+use mas_flow::{shell_word, Removal};
 use mas_trust::{Phase, TaskRole, TestExecution, TestResult};
 use mas_vocab::kinds::{
     Change, Delegation, MergeRecord, Obligation, ObligationState, OpenTo, Patch, Question,
@@ -48,15 +48,16 @@ pub(super) async fn play(
     tell: &mut Teller,
     stage: &mut Option<Stage>,
 ) -> Told<String> {
+    let options = WorldOptions {
+        language: setting.code.language(),
+        fixtures: setting.fixtures.clone(),
+        listen: setting.listen,
+        pace: Some(setting.pace),
+        worker: setting.worker.clone(),
+    };
+    WorldDir::check(&setting.dir, &options)?;
     introduce(setting, tell).await?;
     let made = async {
-        let options = WorldOptions {
-            language: setting.code.language(),
-            fixtures: setting.fixtures.clone(),
-            listen: setting.listen,
-            pace: Some(setting.pace),
-            worker: setting.worker.clone(),
-        };
         let world = WorldDir::create(&setting.dir, &options).await?;
         let stage = open(setting, &world).await?;
         Ok((world, stage))
@@ -75,15 +76,21 @@ pub(super) async fn play(
         used: BTreeMap::new(),
     };
     story.tell().await?;
-    Ok(format!(
-        "Look at the evidence:  {mas} evidence verify {0}/evidence.json --root \
-         {0}/keys/root.pub.json\nOpen the space again:  {mas} serve --config \
-         {0}/server.toml\nand ask it questions:  {mas} --profile \
-         {0}/profiles/{1}.toml status {CONTRACT}",
-        setting.dir.display(),
-        names::ADMIN,
-        mas = super::this_program(),
-    ))
+    Ok(what_to_try(&setting.dir))
+}
+
+/// Where to look afterwards, and what to type.
+fn what_to_try(dir: &Path) -> String {
+    let file = |name: &str| shell_word(&dir.join(name).display().to_string());
+    format!(
+        "Look at the evidence:  {mas} evidence verify {} --root {}\nOpen the space again:  {mas} \
+         serve --config {}\nand ask it questions:  {mas} --profile {} status {CONTRACT}",
+        file("evidence.json"),
+        file("keys/root.pub.json"),
+        file("server.toml"),
+        file(&format!("profiles/{}.toml", names::ADMIN)),
+        mas = shell_word(&super::this_program()),
+    )
 }
 
 async fn introduce(setting: &Setting, tell: &Teller) -> Told {
@@ -890,5 +897,22 @@ impl Story<'_> {
         self.tell.paragraph(&format!(
             "All processes have stopped when asked to. The log of the hub is checked last: {replay}."
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_path_is_one_word_of_the_commands() {
+        let text = what_to_try(Path::new("/tmp/two words"));
+        for says in [
+            " evidence verify '/tmp/two words/evidence.json' --root '/tmp/two words/keys/root.pub.json'\n",
+            " serve --config '/tmp/two words/server.toml'\n",
+            " --profile '/tmp/two words/profiles/admin.toml' status inventory",
+        ] {
+            assert!(text.contains(says), "{says}: {text}");
+        }
     }
 }
