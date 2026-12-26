@@ -79,7 +79,8 @@ impl fmt::Display for Pass {
             ("started", &self.started),
             ("withdrew", &self.withdrawn),
             ("opened", &self.filed),
-            ("commented on", &self.commented),
+            // New comments and changes to those there are.
+            ("wrote on", &self.commented),
             ("closed", &self.closed),
             ("ignored", &self.ignored),
             ("failed", &self.failures),

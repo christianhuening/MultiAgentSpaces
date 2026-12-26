@@ -90,6 +90,9 @@ pub async fn ledger(
 
 /// The ledger as a table, with [`CAVEAT`] below it.
 pub fn render(entries: &[Entry]) -> String {
+    if entries.is_empty() {
+        return "No worker has reported any work here.".into();
+    }
     let heading = [
         "person", "realm", "provider", "billing", "runs", "input", "output", "time", "cost",
     ];

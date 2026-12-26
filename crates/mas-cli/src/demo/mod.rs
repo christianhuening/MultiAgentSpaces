@@ -1,35 +1,35 @@
-//! `mas demo`: the reference scenario of the specification's section 6, with a process for
-//! every actor.
+//! `mas demo`: stories that are played by a process for every actor. [`tickets`] is the general way
+//! of working, [`contract`] the reference scenario of the specification's section 6.
 
+mod agents;
 mod code;
+mod contract;
+mod group;
 mod history;
+mod merged;
 mod stage;
-mod story;
 mod tell;
+mod tickets;
 
-use std::collections::BTreeMap;
-use std::io::IsTerminal;
+use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use mas_demo::{names, Language, CONTRACT};
+use mas_demo::{names, Language};
 use tokio_util::sync::CancellationToken;
 
 use crate::actors::WorkDir;
-use crate::cli::args::{Demo, DemoHarness};
+use crate::cli::args::{Demo, DemoHarness, DemoStory};
 use crate::cli::End;
 use crate::profile::WorkerTuning;
-use crate::world::{Pace, WorldDir, WorldOptions};
+use crate::world::Pace;
 use crate::{process, Error, Result, Span};
+use agents::{Agents, MAX_TURNS, MAX_WALL_CLOCK};
 use code::Toolchain;
 use history::{Stop, Told};
 use stage::Stage;
-use story::{describe_agents, Agents, Story, MAX_TURNS, MAX_WALL_CLOCK};
 use tell::Teller;
-
-/// Time to think again before a subscription is used.
-const SECOND_THOUGHTS: Duration = Duration::from_secs(5);
 
 /// Why there is no happy end.
 struct Failure {
@@ -38,9 +38,94 @@ struct Failure {
     look: bool,
 }
 
-impl From<Error> for Failure {
-    fn from(why: Error) -> Self {
-        Failure { why, look: false }
+/// What a story is played with.
+struct Setting {
+    /// Where everything goes. Must be missing or empty.
+    dir: PathBuf,
+    code: Toolchain,
+    /// The directory with the services and the scripted agents.
+    fixtures: PathBuf,
+    agents: Agents,
+    /// Further settings for all workers.
+    worker: WorkerTuning,
+    pace: Pace,
+    /// For one step of the story, not for a request of the actors.
+    patience: Duration,
+    /// Address of the hub.
+    listen: SocketAddr,
+    verbose: bool,
+    cancel: CancellationToken,
+}
+
+impl Setting {
+    async fn new(
+        args: &Demo,
+        code: Toolchain,
+        dir: &Path,
+        verbose: bool,
+        cancel: &CancellationToken,
+    ) -> Result<Self> {
+        let seconds = |n| Span(Duration::from_secs(n));
+        let mut worker = WorkerTuning::default();
+        let (agents, patience, pace) = match args.harness {
+            DemoHarness::Scripted => {
+                let pace = Pace {
+                    lease: seconds(4),
+                    stall_after: seconds(8),
+                    poll: Span(Duration::from_millis(500)),
+                    backoff_ms: 200,
+                };
+                let patience = match code.language() {
+                    Language::Python => Duration::from_secs(60),
+                    // Much of the standard library may have to be built, on one slow processor.
+                    Language::Go => Duration::from_secs(5 * 60),
+                };
+                (Agents::Scripted, patience, pace)
+            }
+            DemoHarness::Claude => {
+                let program = args.claude_bin.clone().unwrap_or_else(|| "claude".into());
+                check_claude(&program).await?;
+                worker.max_turns = Some(MAX_TURNS);
+                worker.max_wall_clock = Some(Span(MAX_WALL_CLOCK));
+                let agents = Agents::Claude {
+                    program,
+                    model: args.model.clone(),
+                };
+                let pace = Pace {
+                    lease: seconds(10),
+                    stall_after: seconds(20),
+                    poll: seconds(1),
+                    backoff_ms: 500,
+                };
+                (agents, Duration::from_secs(45 * 60), pace)
+            }
+        };
+        let port = args.port.map_or_else(free_port, Ok)?;
+        let usual = || match args.story {
+            DemoStory::Tickets => code.language().tickets_dir(),
+            DemoStory::Contract => code.language().fixtures_dir(),
+        };
+        Ok(Setting {
+            dir: dir.to_owned(),
+            fixtures: args.fixtures.clone().unwrap_or_else(usual),
+            code,
+            agents,
+            worker,
+            pace,
+            patience,
+            listen: SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+            verbose,
+            cancel: cancel.clone(),
+        })
+    }
+
+    /// Does something that takes a while. If the user does not want to wait for it, what is half
+    /// done is dropped, and that stops the processes it has started.
+    async fn unless_cancelled<T>(&self, work: impl Future<Output = Result<T>>) -> Told<T> {
+        match self.cancel.run_until_cancelled(work).await {
+            Some(done) => Ok(done?),
+            None => Err(Stop::Interrupted),
+        }
     }
 }
 
@@ -67,22 +152,40 @@ async fn check_claude(program: &Path) -> Result<()> {
     )))
 }
 
+/// Fails if an option would have no effect: somebody expects one.
+fn check(args: &Demo) -> Result<()> {
+    if args.harness != DemoHarness::Claude {
+        for (option, is_there) in [
+            ("--claude-bin", args.claude_bin.is_some()),
+            ("--model", args.model.is_some()),
+        ] {
+            if is_there {
+                return Err(Error::new(format!(
+                    "{option} is for --harness claude. Without that the agents are scripts, and no \
+                     model is involved"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Runs the demo. Fails if anything in the story does not come true.
 pub async fn run(args: Demo, verbose: bool) -> Result<End> {
+    check(&args)?;
     let cancel = crate::stop_token(false)?;
     // For everything temporary, so that it is found after a crash. The world is in there as
     // well unless it was given a place.
     let scratch = WorkDir::open(None)?;
     let _ = tempfile::env::override_temp_dir(scratch.path());
     let code = Toolchain::find(args.language.into(), scratch.path()).await?;
-    let (given, keep) = (args.dir.clone(), args.keep);
-    let world = given.clone().unwrap_or(scratch.path().join("world"));
+    let world = args.dir.clone().unwrap_or(scratch.path().join("world"));
 
     // When this returns, every process has ended or was killed.
-    let ended = play(args, code, &world, verbose, &cancel).await;
-    let keep = given.is_none()
+    let ended = play(&args, code, &world, verbose, &cancel).await;
+    let keep = args.dir.is_none()
         && match &ended {
-            Ok(_) => keep,
+            Ok(_) => args.keep,
             Err(failure) => failure.look,
         };
     let left = if keep {
@@ -100,103 +203,25 @@ pub async fn run(args: Demo, verbose: bool) -> Result<End> {
 }
 
 async fn play(
-    args: Demo,
+    args: &Demo,
     code: Toolchain,
-    world: &Path,
+    dir: &Path,
     verbose: bool,
     cancel: &CancellationToken,
 ) -> std::result::Result<End, Failure> {
-    let seconds = |n| Span(Duration::from_secs(n));
-    let mut worker = WorkerTuning::default();
-    let (agents, patience, pace) = match args.harness {
-        DemoHarness::Scripted => {
-            let pace = Pace {
-                lease: seconds(4),
-                stall_after: seconds(8),
-                poll: Span(Duration::from_millis(500)),
-                backoff_ms: 200,
-            };
-            // For one step of the story, not for a request of the actors.
-            let patience = match code.language() {
-                Language::Python => Duration::from_secs(60),
-                // Much of the standard library may have to be built, on one slow processor.
-                Language::Go => Duration::from_secs(5 * 60),
-            };
-            (Agents::Scripted, patience, pace)
-        }
-        DemoHarness::Claude => {
-            check_claude(&args.claude_bin).await?;
-            worker.max_turns = Some(MAX_TURNS);
-            worker.max_wall_clock = Some(Span(MAX_WALL_CLOCK));
-            let agents = Agents::Claude {
-                program: args.claude_bin,
-                model: args.model,
-            };
-            let pace = Pace {
-                lease: seconds(10),
-                stall_after: seconds(20),
-                poll: seconds(1),
-                backoff_ms: 500,
-            };
-            (agents, Duration::from_secs(45 * 60), pace)
-        }
-    };
-
+    let setting = Setting::new(args, code, dir, verbose, cancel).await;
+    let setting = setting.map_err(|why| Failure { why, look: false })?;
     let mut tell = Teller::new(verbose);
-    let port = args.port.map_or_else(free_port, Ok)?;
-    let options = WorldOptions {
-        language: code.language(),
-        fixtures: args
-            .fixtures
-            .unwrap_or_else(|| code.language().fixtures_dir()),
-        listen: SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
-        pace: Some(pace),
-        worker,
+    let mut stage = None;
+    let told = match args.story {
+        DemoStory::Tickets => tickets::play(&setting, &mut tell, &mut stage).await,
+        DemoStory::Contract => contract::play(&setting, &mut tell, &mut stage).await,
     };
-    if let Err(stop) = introduce(&tell, code.language(), &agents, cancel).await {
-        return Err(report(&tell, None, stop).await.into());
-    }
-
-    let made = async {
-        let world = WorldDir::create(world, &options).await?;
-        Stage::open(world, patience, verbose, cancel.clone()).await
-    };
-    // Dropping what is half done stops the processes.
-    let Some(made) = cancel.run_until_cancelled(made).await else {
-        return Err(report(&tell, None, Stop::Interrupted).await.into());
-    };
-    let mut stage = made?;
-
-    tell.paragraph(&format!(
-        "Repositories, keys, the hub's database and all logs are in {}.",
-        world.display()
-    ))
-    .map_err(into_error)?;
-
-    let mut story = Story {
-        stage: &mut stage,
-        tell,
-        agents,
-        code,
-        used: BTreeMap::new(),
-    };
-    let told = story.tell().await;
-    tell = story.tell;
     match told {
-        Ok(()) => {
+        Ok(what_to_try) => {
             let end = format!("\nThe demo took {:.0} s.", tell.seconds());
             let more = if args.keep || args.dir.is_some() {
-                // Perhaps it was started by cargo and is not in PATH.
-                let mas = std::env::current_exe();
-                let mas = mas.map_or_else(|_| "mas".into(), |p| p.display().to_string());
-                format!(
-                    "\nLook at the evidence:  {mas} evidence verify {0}/evidence.json --root \
-                     {0}/keys/root.pub.json\nOpen the space again:  {mas} serve --config \
-                     {0}/server.toml\nand ask it questions:  {mas} --profile \
-                     {0}/profiles/{1}.toml status {CONTRACT}",
-                    world.display(),
-                    names::ADMIN
-                )
+                format!("\n{what_to_try}")
             } else {
                 " The directory is removed; keep it with --keep or --dir DIR.".into()
             };
@@ -207,6 +232,14 @@ async fn play(
             })
         }
         Err(stop) => {
+            // Nothing has happened yet.
+            let Some(mut stage) = stage else {
+                let why = match stop {
+                    Stop::Failed(why) => why,
+                    stop => report(&tell, None, stop).await,
+                };
+                return Err(Failure { why, look: false });
+            };
             let look = !matches!(stop, Stop::Interrupted);
             let why = report(&tell, Some(&mut stage), stop).await;
             for error in stage.stop_all().await {
@@ -217,6 +250,12 @@ async fn play(
     }
 }
 
+/// How to start this program. Perhaps it was started by cargo and is not in PATH.
+fn this_program() -> String {
+    let mas = std::env::current_exe();
+    mas.map_or_else(|_| "mas".into(), |p| p.display().to_string())
+}
+
 fn into_error(stop: Stop) -> Error {
     match stop {
         Stop::Failed(e) => e,
@@ -224,51 +263,6 @@ fn into_error(stop: Stop) -> Error {
         Stop::Ended { name, how } => Error::new(format!("{name} ended with {how}")),
         Stop::Interrupted => Error::new("interrupted"),
     }
-}
-
-async fn introduce(
-    tell: &Teller,
-    language: Language,
-    agents: &Agents,
-    cancel: &CancellationToken,
-) -> Told {
-    tell.title("A breaking change travels through four services of four people\n")?;
-    match language {
-        Language::Python => tell.paragraph(
-            "Service a belongs to alice and provides the contract \"inventory\". Services b \
-             (bob), c (carol) and d (dave) consume it. Each has its own repository and its own \
-             policy, signed by its owner, for what may be merged. Alice wants to rename the \
-             field qty to quantity.",
-        )?,
-        Language::Go => {
-            tell.paragraph(
-                "Service a is a Kubernetes operator in Go. It belongs to alice and owns the \
-                 custom resource Item, whose definition is the contract \"inventory\". Services \
-                 b (bob), c (carol) and d (dave) are controllers that read items: b and d with \
-                 the operator's Go types, c as JSON. Each has its own repository and its own \
-                 policy, signed by its owner, for what may be merged. Alice wants to rename the \
-                 field qty in the spec of an item to quantity.",
-            )?;
-            tell.paragraph(
-                "Of operator and controllers there is only what the change touches, so no \
-                 cluster is needed, and nothing is downloaded. If little has been built with Go \
-                 on this machine so far, the first steps take longer: its standard library is \
-                 built along with them.",
-            )?;
-        }
-    }
-    tell.paragraph(&describe_agents(agents))?;
-    if matches!(agents, Agents::Claude { .. }) && std::io::stdout().is_terminal() {
-        let seconds = SECOND_THOUGHTS.as_secs();
-        tell.paragraph(&format!(
-            "Press Ctrl-C within {seconds} seconds if you do not want that."
-        ))?;
-        let wait = tokio::time::sleep(SECOND_THOUGHTS);
-        if cancel.run_until_cancelled(wait).await.is_none() {
-            return Err(Stop::Interrupted);
-        }
-    }
-    Ok(())
 }
 
 /// Says how things stand, and returns why the story ended early.
@@ -282,7 +276,7 @@ async fn report(tell: &Teller, stage: Option<&mut Stage>, stop: Stop) -> Error {
     if let Some(stage) = stage {
         let admin = Some(names::ADMIN);
         let status = stage
-            .command(admin, vec!["status".into(), CONTRACT.into()])
+            .command(admin, vec!["status".into()])
             .await
             .unwrap_or_else(|e| e.to_string());
         eprintln!("\nWhere things stand:\n{}", crate::text::block(&status));

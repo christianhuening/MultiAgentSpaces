@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use mas_core::{Claimed, Constraint, MetaKey, Range, Space, SpaceError, Step, Template};
 use mas_go::Missing;
-use mas_trust::{Digest, KeyPair, Role, TestResult, TrustPolicy, Verifier};
+use mas_trust::{Digest, KeyPair, Phase, Role, TestResult, TrustPolicy, Verifier};
 use mas_vocab::kinds::{self, VerifyRequest};
 use mas_vocab::{adopt, scan_kind, BlobStore, Kind, StepExt, Typed, VocabError, DEFAULT_SPACE};
 use tokio::time::Instant;
@@ -340,18 +340,26 @@ impl Runner {
     /// of permission, or the trust policy no longer accepts its key. The latter is
     /// [`SpaceError::Invalid`].
     pub async fn run(&self, cancel: &CancellationToken) -> Result<(), SpaceError> {
+        // What keeps the runner from its work is said once.
+        let mut told = String::new();
         while !cancel.is_cancelled() {
             match self.run_once(cancel).await {
-                Ok(Some(done)) => {
-                    tracing::info!("request #{}: {}", done.request, done.outcome);
+                Ok(done) => {
+                    told.clear();
+                    if let Some(done) = done {
+                        tracing::info!("request #{}: {}", done.request, done.outcome);
+                    }
                 }
-                Ok(None) => {}
                 Err(
                     error @ (SpaceError::Unavailable { .. }
                     | SpaceError::Internal { .. }
                     | SpaceError::Limit { .. }),
                 ) => {
-                    tracing::warn!(%error, "cannot claim a request");
+                    let error = error.to_string();
+                    if error != told {
+                        tracing::warn!(%error, "cannot claim a request, will try again");
+                        told = error;
+                    }
                     tokio::select! {
                         () = cancel.cancelled() => {}
                         () = tokio::time::sleep(self.config.retry_base) => {}
@@ -481,8 +489,13 @@ impl Runner {
         let attempt = claimed.tuple.envelope.attempt.saturating_add(1);
         let work = async {
             let request = Typed::<VerifyRequest>::try_from(claimed.tuple.clone())?;
+            // Or whoever reads the log takes the result for trouble.
+            let aim = match request.phase {
+                Phase::Control => ", where tests are to fail",
+                _ => "",
+            };
             tracing::info!(
-                "request #{id}: {:?} run of realm {} at {}",
+                "request #{id}: {:?} run of realm {} at {}{aim}",
                 request.phase,
                 request.realm,
                 request.subject

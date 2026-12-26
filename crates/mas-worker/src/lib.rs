@@ -132,6 +132,7 @@
 //! | failure before the agent's model did anything: no repository, no Go for a realm that needs it, provider out of reach, login expired ([`HarnessEvent::Unavailable`](mas_harness::HarnessEvent::Unavailable)) | released with the reason | |
 //! | limit hit, refusal | released | `usage`, `capacity{state: limit}` |
 //! | lease lost | not touched | `usage` |
+//! | the ticket was withdrawn meanwhile, which stops the agent | released with the reason; the flow rules take it away | `usage` |
 //! | worker cancelled | released: whoever stops a worker neither blocks the task nor uses up its attempts | `usage` |
 //!
 //! Those two problems are for the realm's owner. The merge actor raises the same about a patch

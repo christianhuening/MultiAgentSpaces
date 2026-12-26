@@ -589,6 +589,32 @@ async fn a_round_that_led_to_nothing_is_done_again_a_few_times() {
         .told("1", "report of round 1")
         .await
         .contains("Nothing to do."));
+    let lost = Report {
+        summary: "The price list is not there.".into(),
+        ..blocked(&["9"], vec![])
+    };
+    d.hand_in("1", lost).await;
+    d.settle().await;
+    let job = d.job("1").await;
+    assert_eq!((job.state, d.tasks().await.len()), (JobState::Failed, 0));
+    let why = job.why.clone().unwrap();
+    for part in ["Round 3", "named none", "The price list is not there."] {
+        assert!(why.contains(part), "{why}");
+    }
+}
+
+/// Asking an agent the same three times costs somebody three runs.
+#[tokio::test]
+async fn a_question_goes_to_a_person_at_once() {
+    let d = Desk::new().await;
+    d.open("b", Wants::Code).await;
+    d.settle().await;
+    // What it found is no question, even if it forgot to say that the work needs it.
+    let forgot = blocked(&[], vec![extra("c", "Price list")]);
+    d.hand_in("1", forgot).await;
+    d.settle().await;
+    assert_eq!(d.tasks().await, ["b/test/1/2"]);
+
     let asks = Report {
         summary: "Which of the two addresses is meant?".into(),
         ..blocked(&[], vec![])
@@ -598,9 +624,10 @@ async fn a_round_that_led_to_nothing_is_done_again_a_few_times() {
     let job = d.job("1").await;
     assert_eq!((job.state, d.tasks().await.len()), (JobState::Failed, 0));
     let why = job.why.clone().unwrap();
-    for part in ["Round 3", "named none", "Which of the two addresses"] {
-        assert!(why.contains(part), "{why}");
-    }
+    assert!(
+        why.contains("Which of the two addresses is meant?"),
+        "{why}"
+    );
 }
 
 /// The merge actor may have put out another task when the job goes back to its tests.
@@ -965,6 +992,8 @@ async fn a_patch_turned_down_for_the_last_time_leads_to_one_problem() {
             assert_eq!(problems.len(), 1, "{mode:?}");
             assert_eq!(problems[0].key, Problem::job_failed(&d.job("1").await));
             assert!(problems[0].text.contains(reason::TESTS_PASS_ALREADY));
+            // It may have said itself what it lacks.
+            assert!(problems[0].text.contains("What the agent said: Tests.\n"));
             assert_eq!(d.history::<Problem>().await.len(), 1);
         }
     }
@@ -1523,6 +1552,14 @@ async fn nothing_is_left_of_a_ticket_that_is_withdrawn() {
         assert!(d.s.all::<Report>().await.is_empty(), "{stage}");
         assert!(d.s.all::<FollowUp>().await.is_empty(), "{stage}");
         assert_eq!(d.the_ticket().await.state, TicketState::Withdrawn);
+        // Nobody is asked for help any more.
+        let problems = d.s.all::<Problem>().await;
+        assert_eq!(problems.len(), usize::from(stage == "failed"), "{stage}");
+        for problem in problems {
+            assert_eq!(problem.state, IssueState::Closed);
+            let end = "\n\nClosed: the ticket was withdrawn.";
+            assert!(problem.text.ends_with(end), "{}", problem.text);
+        }
     }
 }
 

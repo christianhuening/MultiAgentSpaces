@@ -137,3 +137,14 @@ impl<E: Into<crate::Error>> From<E> for Stop {
 }
 
 pub(super) type Told<T = ()> = Result<T, Stop>;
+
+/// Fails unless something the story is about to claim is so.
+pub(super) fn ensure(so: bool, claim: &str) -> Told {
+    match so {
+        true => Ok(()),
+        false => {
+            let why = format!("the story does not hold; it needs that {claim}");
+            Err(crate::Error::new(why).into())
+        }
+    }
+}

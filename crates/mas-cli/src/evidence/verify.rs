@@ -5,19 +5,20 @@ use std::path::Path;
 use mas_core::Stored;
 use mas_trust::{
     evaluate_with, is_patch_author_admitted, Admission, ConsumerRef, Digest, EvaluationContext,
-    FixtureRef, Lineage, OnOff, OracleClass, Phase, PublicKey, TaskRole, TestResult,
+    FixtureRef, Lineage, OnOff, OracleClass, Phase, PublicKey, RequireLine, TaskRole, TestResult,
     VerifiedStatement, Verifier,
 };
 use mas_vocab::kinds::{
-    self, Change, Delegation, Dependency, Evidence, MergeIntent, MergeRecord, Obligation, Patch,
-    Policy, Realm, TestKit, TrustPolicy,
+    self, Change, Delegation, Dependency, Evidence, Job, MergeIntent, MergeRecord, Obligation,
+    Patch, Policy, Realm, TestKit, Tests, Ticket, TrustPolicy,
 };
 use mas_vocab::{
-    check_change, decided_at, in_charge, obligation_key, one_line, verifier_from,
-    written_by_merge_actor, written_by_owner, Kind, SignedKind, Typed,
+    check_change, decided_at, in_charge, obligation_key, one_line, takes_tickets_for,
+    verifier_from, written_by_merge_actor, written_by_owner, CommitId, Kind, SignedKind, Typed,
 };
 use serde::{Deserialize, Serialize};
 
+use super::ticket::{self, JobTests, TicketView};
 use super::Bundle;
 use crate::text::abbreviate;
 use crate::{Error, Result};
@@ -40,12 +41,23 @@ pub const LIMITS: [&str; 7] = [
     "What each repository's main branch is at today is not looked at.",
 ];
 
-/// What it does not show besides if the merges were for a ticket. Printed with such a report.
-pub const TICKET_LIMITS: [&str; 2] = [
-    "The tests failed without the code and pass with it. Which of them are new, and whether they \
-     say what the ticket asks for, is not shown.",
-    "The tests and the code are from separate tasks. That two people's agents did them is not shown: \
-     the same one may have done both.",
+/// What it does not show if the merges were for a ticket. Printed with every report about one,
+/// instead of [`LIMITS`].
+pub const TICKET_LIMITS: [&str; 10] = [
+    "That the tests say what the ticket asks for. They failed without the change and pass with it, \
+     and that is all. Which of them are new is not shown either.",
+    "Answers. What an agent has found out is its own word.",
+    "The text of the ticket and the list of its jobs with their states. They are the hub's word, and \
+     no signature covers them. A bundle from which somebody has removed a job can look the same.",
+    "That two people's agents did the tests and the code. They are from separate tasks, but the \
+     same agent may have done both.",
+    LIMITS[0],
+    LIMITS[1],
+    LIMITS[2],
+    "That a commit is what its patches make of its base, and which files they touch, is not \
+     recomputed here. That takes the repositories.",
+    LIMITS[5],
+    LIMITS[6],
 ];
 
 /// A test run that a merge relies on.
@@ -105,6 +117,9 @@ pub struct Merge {
     pub extra_lines: usize,
     /// The runs that satisfy the policy.
     pub runs: Vec<Run>,
+    /// For a ticket: the tests that came before the code.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tests: Option<JobTests>,
     /// For a removal: all consumers that the bundle knows of.
     pub consumers: Vec<Consumer>,
     /// Revision at which the hub saw the merge record.
@@ -122,6 +137,9 @@ pub struct Report {
     pub contract: String,
     /// Whether it is a ticket.
     pub is_ticket: bool,
+    /// What the hub says of the ticket and its jobs, if it is one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ticket: Option<TicketView>,
     /// The newest trust policy in the bundle.
     pub trust_policy: Option<u64>,
     /// Number of signed tuples whose signature holds.
@@ -154,19 +172,22 @@ type Signed<T> = Vec<(Typed<T>, VerifiedStatement)>;
 
 /// The contents of a bundle, sorted by kind.
 #[derive(Default)]
-struct Contents {
+pub(super) struct Contents {
     realms: Vec<Typed<Realm>>,
     changes: Vec<Typed<Change>>,
     dependencies: Vec<Typed<Dependency>>,
     obligations: Vec<Typed<Obligation>>,
-    intents: Vec<Typed<MergeIntent>>,
+    pub(super) intents: Vec<Typed<MergeIntent>>,
+    pub(super) tickets: Vec<Typed<Ticket>>,
+    pub(super) jobs: Vec<Typed<Job>>,
+    pub(super) tests: Vec<Typed<Tests>>,
     policies: Signed<Policy>,
     delegations: Signed<Delegation>,
     kits: Signed<TestKit>,
-    patches: Signed<Patch>,
+    pub(super) patches: Signed<Patch>,
     evidence: Signed<Evidence>,
     verdicts: Signed<kinds::Verdict>,
-    records: Signed<MergeRecord>,
+    pub(super) records: Signed<MergeRecord>,
 }
 
 fn plain<T: Kind>(stored: &Stored, into: &mut Vec<Typed<T>>) -> Result<(), String> {
@@ -195,6 +216,9 @@ impl Contents {
             Dependency::KIND => plain(stored, &mut self.dependencies),
             Obligation::KIND => plain(stored, &mut self.obligations),
             MergeIntent::KIND => plain(stored, &mut self.intents),
+            Ticket::KIND => plain(stored, &mut self.tickets),
+            Job::KIND => plain(stored, &mut self.jobs),
+            Tests::KIND => plain(stored, &mut self.tests),
             Policy::KIND => signed(stored, v, &mut self.policies),
             Delegation::KIND => signed(stored, v, &mut self.delegations),
             TestKit::KIND => signed(stored, v, &mut self.kits),
@@ -227,6 +251,94 @@ impl Contents {
         announced.map_or(record.envelope.rev, |rev| rev.min(record.envelope.rev))
     }
 
+    /// The policy of a realm at a revision: the newest version that its owner had signed by then.
+    pub(super) fn policy_at(&self, realm: &str, rev: u64) -> Option<&mas_trust::Policy> {
+        let by_then = |p: &Typed<Policy>| p.realm == realm && p.envelope.rev <= rev;
+        let policies = self.policies.iter().filter(|(p, _)| by_then(p));
+        let newest = policies.max_by_key(|(p, _)| (p.version, p.envelope.rev));
+        newest.and_then(|(_, statement)| statement.get())
+    }
+
+    /// The last decision for a commit up to a revision, with the policy that it goes by.
+    pub(super) fn decision(
+        &self,
+        realm: &str,
+        commit: &CommitId,
+        role: TaskRole,
+        until: u64,
+    ) -> Result<Decision<'_>, String> {
+        let verdicts = self.verdicts.iter().filter(|(v, _)| {
+            v.realm == *realm && v.subject == *commit && v.satisfied && v.envelope.rev <= until
+        });
+        // A decision that was not carried out at once is made again before the merge.
+        let (verdict, statement) = verdicts
+            .max_by_key(|(v, _)| v.envelope.rev)
+            .ok_or("the bundle has no positive verdict on this commit from before the merge")?;
+        let says: &mas_trust::Verdict = statement
+            .get()
+            .ok_or("the verdict's statement is of another type")?;
+
+        let rev = verdict.envelope.rev;
+        let policy = self.policies.iter().find(|(p, _)| {
+            p.digest == says.policy_digest && p.realm == *realm && p.envelope.rev <= rev
+        });
+        let (_, policy) = policy.ok_or_else(|| {
+            format!(
+                "the bundle does not have the policy {} that the verdict was made by",
+                says.policy_digest
+            )
+        })?;
+        let policy: &mas_trust::Policy = policy
+            .get()
+            .ok_or("the policy's statement is of another type")?;
+        if role.is_for_ticket() {
+            let in_force = self.policy_at(realm, rev).map_or(0, |p| p.version);
+            if in_force != policy.version {
+                return Err(format!(
+                    "the verdict was made by version {} of the policy, but version {in_force} was \
+                     in force by then",
+                    policy.version
+                ));
+            }
+            // The merge actor decides nothing by such a policy.
+            takes_tickets_for(policy, role)?;
+        }
+        Ok(Decision {
+            verdict,
+            says,
+            policy,
+        })
+    }
+
+    /// The runs that a verdict names, and the statements about them.
+    pub(super) fn named(
+        &self,
+        decision: &Decision<'_>,
+        role: TaskRole,
+        change: Option<&Change>,
+    ) -> Result<Named, String> {
+        let digests = decision.named();
+        let (mut runs, mut statements) = (Vec::new(), Vec::new());
+        for digest in &digests {
+            let found = self.evidence.iter().find(|(e, s)| {
+                s.digest() == digest && e.envelope.rev <= decision.verdict.envelope.rev
+            });
+            let (evidence, statement) =
+                found.ok_or_else(|| format!("the bundle does not have the evidence {digest}"))?;
+            if role.is_for_ticket() {
+                ticket::check_labels(evidence, statement, role)
+                    .map_err(|why| format!("the evidence {digest} {why}"))?;
+            }
+            runs.push(check_run(self, change, evidence, statement)?);
+            statements.push(statement.clone());
+        }
+        Ok(Named {
+            digests,
+            runs,
+            statements,
+        })
+    }
+
     /// Valid merges for the same change that were decided on before, newest first.
     fn earlier(
         &self,
@@ -253,6 +365,71 @@ impl Contents {
     }
 }
 
+/// A positive verdict and the policy that it was made by.
+pub(super) struct Decision<'a> {
+    verdict: &'a Typed<kinds::Verdict>,
+    says: &'a mas_trust::Verdict,
+    pub(super) policy: &'a mas_trust::Policy,
+}
+
+/// What a verdict rests on.
+pub(super) struct Named {
+    digests: Vec<Digest>,
+    pub(super) runs: Vec<Run>,
+    pub(super) statements: Vec<VerifiedStatement>,
+}
+
+impl Decision<'_> {
+    /// The digests of the evidence that it names, in their order.
+    fn named(&self) -> Vec<Digest> {
+        let named = named_statements(&self.verdict.evaluation);
+        named.into_iter().collect()
+    }
+
+    /// Whether the evidence listed is what was signed: the list itself is not.
+    pub(super) fn check_named(&self) -> Result<(), String> {
+        match mas_trust::bundle_digest(&self.named()) == self.says.bundle_digest {
+            true => Ok(()),
+            false => {
+                Err("the evidence listed with the verdict is not what the verdict signed".into())
+            }
+        }
+    }
+
+    /// Evaluates the policy once more, on what the verdict names and nothing else. One of the
+    /// contexts has to fit.
+    pub(super) fn check(
+        &self,
+        extra: &[RequireLine],
+        contexts: &[EvaluationContext],
+        named: &Named,
+    ) -> Result<(), String> {
+        let mut last = None;
+        for context in contexts {
+            let evaluation = evaluate_with(self.policy, extra, context, &named.statements);
+            if evaluation.extra_lines_digest != self.says.extra_lines_digest {
+                return Err(
+                    "the change does not make the demands that the verdict was made with".into(),
+                );
+            }
+            if evaluation.satisfied {
+                if evaluation.evidence_digests() != named.digests {
+                    return Err("the policy is satisfied, but not by the evidence named".into());
+                }
+                return Ok(());
+            }
+            last.get_or_insert(evaluation);
+        }
+        Err(match last {
+            None => "there is nothing to evaluate the policy for".into(),
+            Some(evaluation) => format!(
+                "the evidence does not satisfy the policy: {}",
+                evaluation.explain().trim_end()
+            ),
+        })
+    }
+}
+
 /// The digests that a verdict's explanation names. It is not signed itself, but a digest
 /// over exactly these is.
 pub(crate) fn named_statements(evaluation: &serde_json::Value) -> BTreeSet<Digest> {
@@ -275,6 +452,7 @@ pub fn verify(bundle: &Bundle, root: &PublicKey) -> Report {
         space_id: bundle.space_id.clone(),
         contract: bundle.contract.clone(),
         is_ticket: false,
+        ticket: None,
         trust_policy: None,
         signed: 0,
         merges: Vec::new(),
@@ -325,22 +503,30 @@ pub fn verify(bundle: &Bundle, root: &PublicKey) -> Report {
         }
     }
     report.signed = trust.len() + contents.signed_count();
-    let mut records = contents.records.iter();
-    report.is_ticket = records.any(|(r, _)| r.role.is_for_ticket());
+    report.is_ticket = ticket::is_about_one(&contents);
 
     if contents.records.is_empty() {
-        report
-            .failures
-            .push("the bundle has no valid merge record".into());
+        let mut line = String::from("the bundle has no valid merge record");
+        if report.is_ticket {
+            line += ", so it proves nothing about the ticket";
+        }
+        report.failures.push(line);
     }
     for (record, _) in &contents.records {
         match check_merge(bundle, &verifier, &contents, record) {
+            // A valid record can be there twice: anybody may put it there again.
+            Ok(merge) if report.is_ticket && report.has(&merge) => {}
             Ok(merge) => report.merges.push(merge),
             Err(e) => report.failures.push(format!(
                 "merge of {} into realm {}: {e}",
                 record.candidate, record.realm
             )),
         }
+    }
+    if report.is_ticket {
+        let (ticket, failures) = ticket::view(bundle, &verifier, &contents, &report.merges);
+        report.ticket = ticket;
+        report.failures.extend(failures);
     }
     report.verified = report.failures.is_empty();
     report
@@ -357,6 +543,9 @@ fn check_merge(
         return Err(format!("it is about {contract}"));
     }
     let for_ticket = record.role.is_for_ticket();
+    if for_ticket {
+        ticket::check_record(verifier, contents, record)?;
+    }
 
     // Who wrote it, and whether he may.
     let patch = contents.patches.iter().find(|(p, _)| {
@@ -371,35 +560,9 @@ fn check_merge(
     let (patch, _) = patch.ok_or("the bundle does not have its signed patch")?;
 
     // The decision.
-    let verdicts = contents.verdicts.iter().filter(|(v, _)| {
-        v.realm == *realm
-            && v.subject == record.candidate
-            && v.satisfied
-            && v.envelope.rev <= record.envelope.rev
-    });
-    // A decision that was not carried out at once is made again before the merge.
-    let (verdict, statement) = verdicts
-        .max_by_key(|(v, _)| v.envelope.rev)
-        .ok_or("the bundle has no positive verdict on this commit from before the merge")?;
-    let verdict_says: &mas_trust::Verdict = statement
-        .get()
-        .ok_or("the verdict's statement is of another type")?;
-
-    let policy = contents.policies.iter().find(|(p, _)| {
-        p.digest == verdict_says.policy_digest
-            && p.realm == *realm
-            && p.envelope.rev <= verdict.envelope.rev
-    });
-    let (_, policy) = policy.ok_or_else(|| {
-        format!(
-            "the bundle does not have the policy {} that the verdict was made by",
-            verdict_says.policy_digest
-        )
-    })?;
-    let policy: &mas_trust::Policy = policy
-        .get()
-        .ok_or("the policy's statement is of another type")?;
-
+    let until = record.envelope.rev;
+    let decision = contents.decision(realm, &record.candidate, record.role, until)?;
+    let (verdict, policy) = (decision.verdict, decision.policy);
     let delegations: Vec<VerifiedStatement> = contents
         .delegations
         .iter()
@@ -410,36 +573,10 @@ fn check_merge(
         .filter(|(d, _)| d.envelope.rev <= verdict.envelope.rev)
         .map(|(_, statement)| statement.clone())
         .collect();
-    let offered = patch.observed().time.ok_or("the patch has no valid time")?;
-    let admission = is_patch_author_admitted(
-        policy,
-        &patch.author,
-        &delegations,
-        offered,
-        contract,
-        &patch.touched,
-    );
-    let delegation = match admission {
-        Admission::PatchFrom => None,
-        Admission::Delegated(digest) => Some(digest),
-        Admission::Refused(why) => {
-            let why: Vec<_> = why.iter().map(|(d, r)| format!("; {d}: {r}")).collect();
-            return Err(format!(
-                "its author {} is neither named by the policy nor covered by a delegation{}",
-                patch.author,
-                why.concat()
-            ));
-        }
-    };
+    let delegation = check_author(policy, patch, &delegations)?;
 
     // What the decision rests on.
-    let named = named_statements(&verdict.evaluation);
-    let named_list: Vec<Digest> = named.iter().cloned().collect();
-    if mas_trust::bundle_digest(&named_list) != verdict_says.bundle_digest {
-        return Err("the evidence listed with the verdict is not what the verdict signed".into());
-    }
-    let mut runs = Vec::new();
-    let mut statements = Vec::new();
+    decision.check_named()?;
     let change = contents
         .changes
         .iter()
@@ -449,54 +586,30 @@ fn check_merge(
     if !for_ticket && change.is_none() {
         return Err("the bundle has no change to this version by the owner of the contract".into());
     }
-    for digest in &named {
-        let found = contents
-            .evidence
-            .iter()
-            .find(|(e, s)| s.digest() == digest && e.envelope.rev <= verdict.envelope.rev);
-        let (evidence, statement) =
-            found.ok_or_else(|| format!("the bundle does not have the evidence {digest}"))?;
-        runs.push(check_run(contents, change, evidence, statement)?);
-        statements.push(statement.clone());
-    }
+    let mut named = contents.named(&decision, record.role, change)?;
 
+    let decided = contents.decided(verifier, record);
     let consumers = match record.role {
         TaskRole::Contract => {
-            let decided = contents.decided(verifier, record);
             let decided = decided.min(verdict.envelope.rev);
-            consumers(verifier, contents, record, decided, &runs)?
+            consumers(verifier, contents, record, decided, &named.runs)?
         }
         _ => Vec::new(),
     };
 
     // The policy, once more.
     let extra = change.map_or(&[][..], |c| c.require.lines(record.role));
-    let mut last = None;
-    for context in contexts(
+    let contexts = contexts(
         bundle, verifier, contents, record, patch, change, &consumers,
-    )? {
-        let evaluation = evaluate_with(policy, extra, &context, &statements);
-        if evaluation.extra_lines_digest != verdict_says.extra_lines_digest {
-            return Err(
-                "the change does not make the demands that the verdict was made with".into(),
-            );
-        }
-        if evaluation.satisfied {
-            if evaluation.evidence_digests() != named_list {
-                return Err("the policy is satisfied, but not by the evidence named".into());
-            }
-            last = None;
-            break;
-        }
-        last.get_or_insert(evaluation);
-    }
-    if let Some(evaluation) = last {
-        return Err(format!(
-            "the evidence does not satisfy the policy: {}",
-            evaluation.explain().trim_end()
-        ));
-    }
-    runs.sort_by(|a, b| (a.phase as u8, &a.realm).cmp(&(b.phase as u8, &b.realm)));
+    )?;
+    decision.check(extra, &contexts, &named)?;
+    let tests = match for_ticket {
+        true => Some(ticket::check_tests(
+            bundle, verifier, contents, record, decided, &named,
+        )?),
+        false => None,
+    };
+    sort(&mut named.runs);
 
     Ok(Merge {
         realm: realm.clone(),
@@ -508,10 +621,45 @@ fn check_merge(
         delegation,
         policy: policy.version,
         extra_lines: extra.len(),
-        runs,
+        runs: named.runs,
+        tests,
         consumers,
         rev: record.envelope.rev,
     })
+}
+
+/// In the order in which a report has them.
+pub(super) fn sort(runs: &mut [Run]) {
+    runs.sort_by(|a, b| (a.phase as u8, &a.realm).cmp(&(b.phase as u8, &b.realm)));
+}
+
+/// Whether the realm accepts patches from the author. If it takes a delegation, which one.
+pub(super) fn check_author(
+    policy: &mas_trust::Policy,
+    patch: &Typed<Patch>,
+    delegations: &[VerifiedStatement],
+) -> Result<Option<Digest>, String> {
+    let offered = patch.observed().time.ok_or("the patch has no valid time")?;
+    let admission = is_patch_author_admitted(
+        policy,
+        &patch.author,
+        delegations,
+        offered,
+        &patch.contract,
+        &patch.touched,
+    );
+    match admission {
+        Admission::PatchFrom => Ok(None),
+        Admission::Delegated(digest) => Ok(Some(digest)),
+        Admission::Refused(why) => {
+            let why: Vec<_> = why.iter().map(|(d, r)| format!("; {d}: {r}")).collect();
+            Err(format!(
+                "its author {} is neither named by the policy nor covered by a delegation{}",
+                patch.author,
+                why.concat()
+            ))
+        }
+    }
 }
 
 /// Checks the kit behind a piece of evidence and sums the evidence up. `change` is what the
@@ -705,6 +853,30 @@ fn word<T: Serialize>(value: &T) -> String {
 }
 
 impl Report {
+    fn has(&self, merge: &Merge) -> bool {
+        let commit = (&merge.realm, &merge.candidate);
+        self.merges
+            .iter()
+            .any(|m| (&m.realm, &m.candidate) == commit)
+    }
+
+    /// The first and the last line of the text.
+    fn verdict(&self) -> String {
+        let (name, space) = (&self.contract, &self.space_id);
+        match (self.verified, self.is_ticket) {
+            (true, true) => {
+                let merges = count(self.merges.len(), "merge", "merges");
+                let undone = self.ticket.as_ref().map(TicketView::undone);
+                let undone = undone.filter(|line| !line.is_empty());
+                let undone = undone.map_or_else(String::new, |line| format!(". {line}"));
+                format!("VERIFIED: {merges} for ticket {name} in space {space}{undone}")
+            }
+            (true, false) => format!("VERIFIED: contract {name} in space {space}"),
+            (false, true) => format!("NOT VERIFIED: ticket {name} in space {space}"),
+            (false, false) => format!("NOT VERIFIED: contract {name} in space {space}"),
+        }
+    }
+
     /// The merges for each version, in the order they happened.
     fn by_target(&self) -> BTreeMap<&str, Vec<&Merge>> {
         let mut targets = BTreeMap::<&str, Vec<&Merge>>::new();
@@ -720,17 +892,7 @@ impl fmt::Display for Report {
     /// wrote, so each line is made safe as a whole.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut lines = Vec::new();
-        let verdict = format!(
-            "{}: {} {} in space {}",
-            if self.verified {
-                "VERIFIED"
-            } else {
-                "NOT VERIFIED"
-            },
-            if self.is_ticket { "ticket" } else { "contract" },
-            self.contract,
-            self.space_id
-        );
+        let verdict = self.verdict();
         lines.push(verdict.clone());
         for failure in &self.failures {
             for (i, line) in failure.lines().enumerate() {
@@ -745,6 +907,10 @@ impl fmt::Display for Report {
                  lists, which the root key signed.",
                 self.signed
             ));
+        }
+        if let Some(ticket) = &self.ticket {
+            lines.push(String::new());
+            ticket.describe(&self.contract, &mut lines);
         }
         for (target, merges) in self.by_target() {
             lines.push(String::new());
@@ -766,18 +932,57 @@ impl fmt::Display for Report {
                  this report."
                     .into(),
             );
+            if self.is_ticket {
+                lines.push(
+                    "For each of these merges, the tests failed without the change and pass with it."
+                        .into(),
+                );
+            }
         }
         lines.push(String::new());
         lines.push("What this does not prove:".into());
-        let of_tickets = TICKET_LIMITS.iter().filter(|_| self.is_ticket);
-        let limits = LIMITS.iter().chain(of_tickets);
-        lines.extend(limits.map(|limit| format!("  - {limit}")));
+        let limits: &[&str] = match self.is_ticket {
+            true => &TICKET_LIMITS,
+            false => &LIMITS,
+        };
+        lines.extend(limits.iter().map(|limit| format!("  - {limit}")));
         lines.push(String::new());
         lines.push(verdict);
         for line in lines {
             writeln!(f, "{}", one_line(&abbreviate(&line)))?;
         }
         Ok(())
+    }
+}
+
+/// A number of things.
+fn count(n: usize, one: &str, more: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { more })
+}
+
+impl Run {
+    /// A line of the report. `role` is that of the patch that was tested.
+    pub(super) fn describe(&self, role: TaskRole) -> String {
+        let old = match self.old_path {
+            Some(OnOff::On) => ", old path on",
+            Some(OnOff::Off) => ", old path off",
+            None => "",
+        };
+        let tests = match self.oracle {
+            OracleClass::PreExisting if role.is_for_ticket() && self.phase != Phase::Regression => {
+                "the tests with those written for the ticket".into()
+            }
+            OracleClass::PreExisting => "the tests it had before the patch".into(),
+            class => format!("kit {} (class {})", self.kit, word(&class)),
+        };
+        format!(
+            "    {}: {} at {} {} {tests}{old} (signed by {})",
+            word(&self.phase),
+            self.realm,
+            self.subject,
+            self.result,
+            self.runner
+        )
     }
 }
 
@@ -800,29 +1005,15 @@ impl Merge {
             line += ", and so is what the change demands on top";
         }
         lines.push(line + ":");
-        for r in &self.runs {
-            let old = match r.old_path {
-                Some(OnOff::On) => ", old path on",
-                Some(OnOff::Off) => ", old path off",
-                None => "",
-            };
-            let tests = match r.oracle {
-                OracleClass::PreExisting
-                    if self.role.is_for_ticket() && r.phase != Phase::Regression =>
-                {
-                    "the tests with those written for the ticket".into()
-                }
-                OracleClass::PreExisting => "the tests it had before the patch".into(),
-                class => format!("kit {} (class {})", r.kit, word(&class)),
-            };
-            lines.push(format!(
-                "    {}: {} at {} {} {tests}{old} (signed by {})",
-                word(&r.phase),
-                r.realm,
-                r.subject,
-                r.result,
-                r.runner
-            ));
+        lines.extend(self.runs.iter().map(|run| run.describe(self.role)));
+        let is_kept = |run: &Run| run.phase == Phase::Regression;
+        if self.role.is_for_ticket() && !self.runs.iter().any(is_kept) {
+            let why = "the policy does not ask whether the tests from before still pass, so they \
+                       may say something else now";
+            lines.push(format!("    {why}"));
+        }
+        if let Some(tests) = &self.tests {
+            tests.describe(lines);
         }
         if self.role != TaskRole::Contract {
             return;

@@ -16,6 +16,10 @@ patch when the realm's signed policy is satisfied by signed evidence, with no mo
 no human in that decision. The hub is trusted for ordering and availability only,
 because evidence is verifiable offline.
 
+What the work is comes from tickets (§14): a ticket becomes a job, agents that work on it report what else has to
+be done, and that becomes further jobs or tickets. The change of a contract that others depend on is a recipe beside
+it (§6); it was built first, so sections 4 to 13 often take it as their example.
+
 ## 2. Crates
 
 ```
@@ -29,21 +33,22 @@ crates/
   mas-server    HTTP/JSON front end over a kernel; mas-client implements Space over HTTP
   mas-client
   mas-runner    trusted runner: executes kits, signs test-execution evidence
-  mas-flow      deterministic rules: fan-out, stall detection, removal gate
+  mas-flow      deterministic rules: tickets and jobs; fan-out, stall detection, removal gate
   mas-merge     per-realm merge actor: admission, verification requests, two-phase merge, reconciler
   mas-worker    realm agent: claims tasks, drives a harness, offers patches
   mas-github    bridge to GitHub: labelled issues in, one status comment, follow-up issues out
-  mas-demo      the reference scenario's world: repositories, keys, policies, kits
+  mas-demo      the world of `mas demo contract`: repositories, keys, policies, kits; where the
+                repositories of both stories are
   mas-cli       the `mas` binary; holds no rules of the protocol. Setup: key | init | reissue |
-                apply | doctor. Hub and actors: serve | run {flow,runner,merge,worker}. Owners:
-                kit | propose | delegate | undelegate | ask | close | problem. Insight: status |
+                apply | doctor. Hub and actors: serve | run {flow,runner,merge,worker,bridge}. Owners:
+                ticket | kit | propose | delegate | undelegate | ask | close | problem. Insight: status |
                 ledger | info | evidence | watch | log | replay. By hand: out | rd | scan | claim |
                 renew | release | fail | step | blob. Demo: world | demo
 ```
 
 Dependency direction: `mas-core` ← `mas-kernel`, `mas-client`, `mas-vocab`;
 `mas-trust`, `mas-harness` and `mas-go` depend on neither kernel nor each other;
-`mas-vocab` ← `mas-runner`, `mas-flow`, `mas-merge`, `mas-worker`; `mas-cli` depends on all.
+`mas-vocab` ← `mas-runner`, `mas-flow`, `mas-merge`, `mas-worker`, `mas-github`; `mas-cli` depends on all.
 Everything above the kernel is written against the `Space` trait, so it runs
 in-process or over HTTP unchanged.
 
@@ -383,6 +388,9 @@ One space, `dev`, in the prototype. `payload` carries the DSSE envelope where "s
 | `capacity` | `person`, `mode`, `provider`, `state` | person/mode | workers (leased by TTL) | no |
 | `usage` | `person`, `realm`, `task`, `provider`, `billing_path` | principal/task id/fence | workers | no |
 
+The kinds for tickets, `ticket`, `job`, `report`, `tests` and `follow-up`, are in §14.3. In the kinds above, `contract` and
+`target` name the ticket and the job if the work is for a ticket.
+
 The records of a merge actor (verdict, merge intent, merge record, rejection) and the
 problems that the rules raise carry no dedup key: permissions are per kind, not per realm,
 so another merge actor could occupy the key and a stale tuple would silently absorb the
@@ -418,7 +426,7 @@ Unsigned tuples count by who wrote them:
   is about what a runner cannot do and passes by itself: the merge actor that raised it closes
   it, and no merge waits for it. That is why merge actors may take `problem` tuples; permissions
   are per kind, so any merge actor could take any problem. Closing one dismisses no evidence,
-  but it stops holding up removals. Merge actors may take `verify-request` tuples as well, to take
+  but it stops holding up removals. The flow may take them, too: it closes what it raised about a job once the ticket is withdrawn. Merge actors may take `verify-request` tuples as well, to take
   back what nobody waits for any more (§11.6). If one takes a request that somebody else waits for,
   that actor asks again.
 - A `delegation` counts only while the tuple that the realm's owner put out is there. A new
@@ -432,12 +440,12 @@ realm can still prove the obligation.
 `supersede` is only recorded: nothing acts on it in v0.1, and an absorbed problem has to be
 closed as well.
 
-`task.role`: `expand`, `adapt`, `contract`. Large artefacts (diffs, kits, logs) live in a
+`task.role`: `expand`, `adapt` and `contract` for the change of a contract, `test`, `code` and `answer` for tickets. Large artefacts (diffs, kits, logs) live in a
 content-addressed blob store; tuples carry digests.
 
-## 6. Flow for the reference scenario
+## 6. Flow for the change of a contract
 
-Service A changes an API contract in a breaking way; B, C and D consume it.
+The reference scenario: service A changes an API contract in a breaking way; B, C and D consume it.
 
 1. **Propose.** A's owner:
    `step{ take(lineage{contract, head: d0}) → out(lineage{head: d1}), out(change{d0→d1}), out(task{realm: A, role: expand}) }`.
@@ -1086,7 +1094,20 @@ the packages that the runner's user has installed.
 ## 12. Evidence bundles
 
 A bundle is about one contract or one ticket. For a ticket the patch may have been made for an older head than the merge names; there is no change, fixture or delegation, and what the policy asks is evaluated for role `code`.
-Not shown is which tests are new, that they say what the ticket asks for, or that two people's agents did tests and code.
+Instead, the bundle has the ticket, its jobs, and the tests accepted for them with their signed patches. Export reads what refers to something before what
+it refers to, so work may go on meanwhile.
+
+Only role `code` counts as a merge of a ticket. The verdict has to go by the policy version in force at that time, and that policy has to take tickets. The merge
+intent has to be there, and so do the tests in force before the merge: their signed patch by an author the realm accepts, and the run by which they were
+accepted. The unsigned fields of an evidence tuple (role, `tests_from`, policy) have to agree with what is signed. If the key by which the tests were accepted has been revoked
+for that time, the merge still counts once it has been judged and recorded again with a new key; who wrote the tests has to be shown all the same, and the report says so.
+
+The headline counts merges and says how many jobs are not done: `VERIFIED: 2 merges for ticket X in space Y. NOT DONE: 1 of its 3 jobs`. Jobs that are done without a merge
+are listed as such. A bundle without a valid merge record does not verify.
+
+Not shown for a ticket is that the tests say what it asks for, or that two people's agents did tests and code; the report names the tests that failed without the change and pass
+with it. The ticket's text, the list of its jobs and their states are the hub's word and unsigned, and answers are not proven. A missing job number, or a missing job that something else in the
+bundle names, makes verification fail; a last job that was removed with every trace of it cannot be noticed, so the report never says that the ticket is complete.
 
 `mas evidence export` writes the trust policies, realms (with the addresses of their
 repositories), realm policies, kits, changes, dependencies, obligations, patches,
@@ -1253,7 +1274,7 @@ writers and have no such key, as somebody else could occupy it; the flow takes r
 occupies the key of one is taken away by the bridge before it writes its own.
 
 Role `bridge` is new among the principals. Permissions besides reading, and raising questions and problems like every role: bridge out/take `ticket` and
-`follow-up`; owner out/take `ticket`; flow out/take `ticket`, `job`, `follow-up` and take `report`;
+`follow-up`; owner out/take `ticket`; flow out/take `ticket`, `job`, `follow-up` and take `report` and `problem`;
 agent out `report`; merge actor out `tests`.
 
 What counts (§5, "unsigned tuples count by who wrote them"):
@@ -1286,7 +1307,8 @@ run twice.
      realm, `wants` and title (ignoring case and spacing), that one is meant instead.
    - Found work without it becomes a follow-up, once per realm and title and ticket, and not if a job of the ticket is the same, one of this report included.
    - `outcome: blocked`: the job becomes `waiting` for the found `needed` jobs and those in `needs`. Naming
-     none that exists, only itself, or only jobs that are done, counts as a failed round. Jobs that would wait for each
+     none that exists, only itself, or only jobs that are done, counts as a failed round. A report that names and finds no work at all is a question: the job becomes `failed` at
+     once with the agent's words, so that a person is asked, as other rounds would only ask the same. Jobs that would wait for each
      other in a circle: the reporting job becomes `failed` and says which.
    - `outcome: tests-wrong` (role `code` only): the job goes back to `test`, the reason in the brief, the last tests as a document;
      at most twice, then it becomes `failed`.
@@ -1303,13 +1325,15 @@ run twice.
 6. **Stuck.** A job becomes `failed` if its task was given up by the space, or if the merge actor turned the patch down for its last task and put
    out no other (rounds used up, `not-in-policy`). Two of its reasons are different: after `tests-do-not-apply` the job goes back to `test`,
    which uses a round neither of the tests nor of the code, at most 10 times per job; after `ticket-withdrawn` the task goes out again, without using a round, if the ticket is open nevertheless. If no tests that count are left, as the merge actor's key is no longer trusted, it goes back to `test` too.
+   If the last patch was turned down, the reason has the words of the agent's last report, cut to 4 KiB, and then what the merge actor says; for ticket roles that names only the lines of the policy that are not satisfied, as people read it on GitHub.
    The flow raises the problem `<ticket>/failed:<job>#<id of the job tuple>`; the merge actor raises none for ticket roles, so that there is one to close. When an owner of the
    job's realm or of the ticket's closes it (`mas problem retry KEY --note TEXT`, or `close`), the job is `open` again and gets one more attempt with the owner's note in the brief, at its present `role`, or at `code` if there are
    tests in force that no `code` task has followed yet.
 7. **Done.** An `open` ticket all of whose jobs are `done`, with no report left, becomes `done`.
 8. **Withdrawn.** The jobs of a `withdrawn` ticket that are not done become `dropped`, their tasks are taken,
    and `wanted` follow-ups too. What was merged stays. An undecided patch is turned down by the merge actor (`ticket-withdrawn`, no new round), also if the ticket is `done`.
-   If the ticket's tuple is missing, a patch waits.
+   If the ticket's tuple is missing, a patch waits. The flow closes the problems that it raised about failed jobs of the ticket, as nobody has to help any more.
+   A task that a worker holds cannot be taken: the worker sees that its job is `dropped`, stops the agent and gives the task back, and then the flow takes it. What was used is recorded.
 9. **Lost.** A ticket with unfinished jobs that somebody took, or replaced by one of another realm, is put back from the space's history, also if its jobs are done but it had not become `done` yet. Tasks
    of a ticket role that an owner wrote are taken away, as no report on them would count.
 
@@ -1452,7 +1476,10 @@ there, and `mas ticket new` and `mas doctor` say so. `max_rounds` in `[flow]` of
 - `mas status` shows the open tickets with their jobs, then the contracts, or only what is named. `mas ledger`, `mas problem list` and `mas evidence export` take the id of a ticket as well.
 - `mas problem retry` and `mas problem close` give a job that has failed one more attempt; what `--note` says goes to its agent. Both refuse if the caller owns neither the realm of the job nor that of the ticket.
 - For the bridge, `mas doctor` asks GitHub about the token, the repositories and the labels. On the runner it also runs each realm's tests without a provider, as for tickets.
-- `mas demo` plays a whole story against a simulated GitHub, `mas demo contract` that of §6.
+- `mas demo [tickets|contract]` plays a whole story with a process for every actor. `tickets`, the default, sets up a group with `mas init`, `mas serve` and `mas apply` and runs a ticket against a simulated
+  GitHub in the demo's own process; `contract` is the scenario of §6. Both take `--language python|go` and `--harness scripted|claude`; `--model` and `--claude-bin` need the latter. The simulated GitHub
+  (feature `fake` of `mas-github`) is in the program for this only.
+- `mas ledger` and `mas evidence export` take the ticket's id, not its name on GitHub.
 
 ### 14.9 What is left out for now
 

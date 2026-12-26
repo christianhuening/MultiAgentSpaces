@@ -317,13 +317,13 @@ def count():
 END
 ";
 
-/// The task that the flow rules put out for a job of [`TICKET`].
-pub fn ticket_task(realm: &str, job: &str, role: TaskRole, base_hint: Option<CommitId>) -> Task {
+/// A job of [`TICKET`].
+pub fn ticket_job(realm: &str, job: &str, role: TaskRole) -> Job {
     let wants = match role {
         TaskRole::Answer => Wants::Answer,
         _ => Wants::Code,
     };
-    let job = Job {
+    Job {
         ticket: TICKET.into(),
         job: job.into(),
         realm: realm.into(),
@@ -337,12 +337,16 @@ pub fn ticket_task(realm: &str, job: &str, role: TaskRole, base_hint: Option<Com
         needs: Vec::new(),
         result: None,
         why: None,
-    };
+    }
+}
+
+/// The task that the flow rules put out for it.
+pub fn ticket_task(realm: &str, job: &str, role: TaskRole, base_hint: Option<CommitId>) -> Task {
     let brief = TaskBrief {
         objective: "Count the items.".into(),
         ..TaskBrief::default()
     };
-    job.task(1, brief, base_hint)
+    ticket_job(realm, job, role).task(1, brief, base_hint)
 }
 
 pub fn token() -> CancellationToken {

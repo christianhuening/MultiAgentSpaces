@@ -167,6 +167,13 @@ fn others_did_it(desk: &Desk<'_>, job: &Job, role: TaskRole) -> bool {
 }
 
 fn blocked(desk: &Desk<'_>, job: &Job, report: &Report, found: &[String]) -> Turn {
+    let says = report.summary.trim();
+    if report.needs.is_empty() && report.found.is_empty() && !says.is_empty() {
+        // It has a question. Other rounds would ask the same again, and somebody pays for each.
+        return Turn::Fails(format!(
+            "The agent cannot go on, and no other work would help it. What it says: {says}"
+        ));
+    }
     let named = report.needs.iter().chain(found);
     // It cannot be in its own way.
     let mut named: Vec<_> = named.filter(|n| **n != job.job).cloned().collect();
@@ -174,8 +181,8 @@ fn blocked(desk: &Desk<'_>, job: &Job, report: &Report, found: &[String]) -> Tur
     let waits_for = desk.undone(&named);
     if waits_for.is_empty() {
         return Turn::Again(
-            "The agent said that it could not go on before other jobs of the ticket are done, but \
-             named none that is still to be done."
+            "The agent could not go on, and of the jobs that are still to be done for the ticket it \
+             named none to wait for."
                 .into(),
         );
     }

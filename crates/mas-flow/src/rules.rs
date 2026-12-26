@@ -138,6 +138,8 @@ pub struct Tick {
     /// that no consumer is left to prove, and about tasks given up for which nobody else is
     /// left, neither delegates nor another realm, and about jobs that have failed.
     pub problems: Vec<String>,
+    /// Keys of the problems about jobs that were closed, as their tickets are withdrawn.
+    pub closed: Vec<String>,
     /// Tickets that have come to an end.
     pub tickets: Vec<(String, TicketState)>,
     /// Keys of the jobs of tickets that are new or have changed, with their state now.
@@ -170,6 +172,7 @@ impl Tick {
             && self.stalled.is_empty()
             && self.removals.is_empty()
             && self.problems.is_empty()
+            && self.closed.is_empty()
             && self.tickets.is_empty()
             && self.jobs.is_empty()
             && self.ticket_tasks.is_empty()
@@ -191,6 +194,7 @@ impl fmt::Display for Tick {
             ("stalled", &self.stalled),
             ("removal task", &self.removals),
             ("problem", &self.problems),
+            ("closed", &self.closed),
             ("ticket", &with_state(&self.tickets)),
             ("job", &with_state(&self.jobs)),
             ("task", &self.ticket_tasks),
@@ -297,9 +301,12 @@ impl<S: Space> Rules<S> {
     }
 
     async fn run_forever(&self) -> Result<(), VocabError> {
+        // What keeps the rules from going on is said once.
+        let mut told = String::new();
         loop {
             let result = match self.tick().await {
                 Ok(tick) => {
+                    told.clear();
                     if !tick.is_idle() {
                         info!(rev = tick.rev, "{tick}");
                     }
@@ -318,7 +325,11 @@ impl<S: Space> Rules<S> {
             match result {
                 Ok(()) => {}
                 Err(e) if is_temporary(&e) => {
-                    warn!(error = %e, "will try again");
+                    let e = e.to_string();
+                    if e != told {
+                        warn!(error = %e, "will try again");
+                        told = e;
+                    }
                     tokio::time::sleep(self.config.retry_pause).await;
                 }
                 Err(e) => return Err(e),

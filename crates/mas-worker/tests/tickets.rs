@@ -15,8 +15,10 @@ use mas_harness::{
     MockHarness,
 };
 use mas_trust::TaskRole;
-use mas_vocab::kinds::{ContextDoc, OpenTo, Patch, Report, ReportOutcome, Task, Usage, Wants};
-use mas_vocab::{answered_task, out_kind, Kind, Typed, DEFAULT_SPACE};
+use mas_vocab::kinds::{
+    ContextDoc, Job, JobState, OpenTo, Patch, Report, ReportOutcome, Task, Usage, Wants,
+};
+use mas_vocab::{answered_task, out_kind, Kind, StepExt, Typed, DEFAULT_SPACE};
 use mas_worker::{test_env, Outcome, WorkerConfig};
 use serde_json::{json, Value};
 use wiremock::matchers::{method, path};
@@ -391,6 +393,45 @@ END"
     assert_eq!(reports[0].found[0].description, "[redacted]");
     let log = format!("{:?}", s.kernel.log(0, 10_000).await.unwrap());
     assert!(!log.contains("planted-value"));
+}
+
+/// Whoever closes an issue does not want an agent to go on with it for an hour.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_stops_once_the_ticket_is_withdrawn() {
+    let s = Setup::new().await;
+    let task = out(&s, "1", TaskRole::Code).await;
+    let [mut this, mut other] = ["1", "2"].map(|job| ticket_job("a", job, TaskRole::Code));
+    s.out(&this).await;
+    let config = s.config("alice", agent("echo x > begun; exec sleep 60"));
+    let worker = Arc::new(s.worker_with("alice", config));
+    let run = tokio::spawn({
+        let worker = worker.clone();
+        async move { worker.work_one(NOW, &token()).await }
+    });
+    until("the agent to run", || !s.processes("alice").is_empty()).await;
+    // That another one is over makes no difference.
+    other.state = JobState::Dropped;
+    s.out(&other).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!s.processes("alice").is_empty());
+
+    let there = Job::template_in(DEFAULT_SPACE).ticket(TICKET).job("1");
+    this.state = JobState::Dropped;
+    let step = Step::new()
+        .take(there.into())
+        .out_kind(DEFAULT_SPACE, &this);
+    let step = s.handle(names::FLOW).step(&step.unwrap(), NOW).await;
+    assert!(step.unwrap().is_some());
+    let outcome = tokio::time::timeout(Duration::from_secs(10), run).await;
+    let outcome = outcome.expect("it goes on").unwrap().unwrap();
+    assert_eq!(outcome, Outcome::Withdrawn { task: task.key() });
+    assert!(s.processes("alice").is_empty());
+    assert_eq!(s.release_reasons().await, ["the ticket was withdrawn"]);
+    assert_eq!(s.all::<Report>().await.len(), 0);
+    // It is not taken again before the flow rules have taken it away.
+    let next = worker.work_one(NOW, &token()).await.unwrap();
+    assert_eq!(next, Outcome::Idle);
 }
 
 /// The step is made, but the worker does not hear of it: once, and never.

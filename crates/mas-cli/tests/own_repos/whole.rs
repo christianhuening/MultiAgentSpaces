@@ -7,7 +7,6 @@
 use std::cell::RefCell;
 use std::path::Path;
 use std::process::Command;
-use std::time::Duration;
 
 use mas_github::fake::{FakeGithub, FakeIssue, Role, TOKEN};
 use serde_json::{json, Value};
@@ -20,9 +19,17 @@ const BOT: &str = "mas-bot";
 const SHOP: &str = "acme/shop";
 const PRICING: &str = "acme/pricing";
 const LABEL: &str = "mas";
+const QUESTION: &str = "mas-question";
 /// Everybody but the workers.
 const ACTORS: [&str; 5] = ["flow", "runner", "merge-shop", "merge-pricing", "bridge"];
+/// Those that a ticket needs which is about pricing alone.
+const OF_PRICING: [&str; 4] = ["flow", "runner", "merge-pricing", "bridge"];
 const AGENTS: [(&str, &str); 2] = [("test", "test"), ("code", "code")];
+/// What the scripted agents can do in pricing without needing anything else.
+const VOUCHERS: &str = "Quotes take the code of a voucher";
+
+/// Its id, its message and the files that it changes.
+type Commit = (String, String, Vec<String>);
 
 /// The group and its GitHub.
 struct Work {
@@ -35,6 +42,12 @@ struct Work {
 impl Work {
     /// A group whose hub is running and has everything in it that "mas apply" puts there.
     fn begin() -> Self {
+        Self::begin_with(&[])
+    }
+
+    /// The same with more realms and their owners. They take no tickets from GitHub, and have
+    /// repositories like that of pricing.
+    fn begin_with(others: &[(&str, &str)]) -> Self {
         let runtime = Runtime::new().unwrap();
         let github = runtime.block_on(FakeGithub::start(BOT)).unwrap();
         for (repository, owner) in [(SHOP, "ann"), (PRICING, "ben")] {
@@ -49,7 +62,7 @@ impl Work {
         let (port, api) = (free_port(), github.url());
         let git = g.path("git");
         let git = git.display();
-        let manifest = format!(
+        let mut manifest = format!(
             r#"
 space_id = "acme-dev"
 trust_domain = "acme"
@@ -79,6 +92,13 @@ github = "{PRICING}"
 patch_from = ["cleo"]
 "#
         );
+        for (realm, owner) in others {
+            g.repository(realm, "pricing");
+            manifest.push_str(&format!(
+                "[[realms]]\nname = \"{realm}\"\nowner = \"{owner}\"\n\
+                 repo = \"{git}/{realm}.git\"\ngithub = \"\"\n"
+            ));
+        }
         std::fs::write(g.path("space.toml"), manifest).unwrap();
         g.ok(&["init", "space.toml", "--out", "setup"]);
         g.retry_at_once();
@@ -111,6 +131,37 @@ patch_from = ["cleo"]
         issue
     }
 
+    /// Lines for a script that say that it has come to this place, and then wait for
+    /// [`Self::go_on`]. If the test ends before that, so do they.
+    fn stops_at(&self, place: &str) -> String {
+        let at = self.g.path(place);
+        let at = at.display();
+        format!(
+            "echo $$ > {at}.new\nmv {at}.new {at}\n\
+             while [ -e {at} ] && [ ! -e {at}.on ]; do sleep 0.05; done\n"
+        )
+    }
+
+    /// Waits until a script has come to a place. Returns the id of its process.
+    fn until_at(&mut self, place: &str) -> String {
+        let at = self.g.path(place);
+        self.g.until(place, 2 * A_MINUTE, |_| at.exists());
+        std::fs::read_to_string(at).unwrap().trim().to_owned()
+    }
+
+    fn go_on(&self, place: &str) {
+        std::fs::write(self.g.path(&format!("{place}.on")), "").unwrap();
+    }
+
+    /// Waits until a process has ended.
+    fn until_gone(&mut self, process: &str) {
+        self.g.until("the process ends", A_MINUTE, |_| {
+            let command = std::fs::read(format!("/proc/{process}/cmdline"));
+            // That of one that nobody has waited for yet is empty.
+            command.is_ok_and(|c| c.is_empty()) || !Path::new("/proc").join(process).exists()
+        });
+    }
+
     /// Waits until an issue looks like this.
     fn until(&mut self, what: &str, repository: &str, issue: u64, is: impl Fn(&FakeIssue) -> bool) {
         let github = &self.github;
@@ -127,9 +178,8 @@ patch_from = ["cleo"]
         });
     }
 
-    /// The commits of a branch after the one that it began with, oldest first: id, message and the
-    /// files that it changes.
-    fn landed(&self, realm: &str) -> Vec<(String, String, Vec<String>)> {
+    /// The commits of a branch after the one that it began with, oldest first.
+    fn landed(&self, realm: &str) -> Vec<Commit> {
         let repo = format!("git/{realm}.git");
         let git = |args: &[&str]| self.g.git(&[&["-C", &repo], args].concat());
         let ids = git(&["rev-list", "--reverse", "main"]);
@@ -160,10 +210,17 @@ patch_from = ["cleo"]
         output.status.success()
     }
 
-    /// One job was done in this repository: its tests, which failed there, and the code for them.
+    /// One job was done in this repository, and nothing else.
     fn has_one_job(&self, realm: &str, ticket: &str, job: &str) {
         let commits = self.landed(realm);
-        let [(tests, of_tests, in_tests), (code, of_code, in_code)] = &commits[..] else {
+        assert_eq!(commits.len(), 2, "{realm}: {commits:#?}");
+        self.is_job(realm, &commits, ticket, job);
+        assert_eq!(self.g.head_of(realm), commits[1].0);
+    }
+
+    /// These commits are a job: its tests, which failed there, and the code for them.
+    fn is_job(&self, realm: &str, commits: &[Commit], ticket: &str, job: &str) {
+        let [(tests, of_tests, in_tests), (code, of_code, in_code)] = commits else {
             panic!("{realm}: {commits:#?}");
         };
         let is_test = |file: &String| file.starts_with("tests/");
@@ -179,10 +236,16 @@ patch_from = ["cleo"]
             assert!(message.contains(ticket), "{message}");
             assert!(message.contains(&format!("job {job}")), "{message}");
         }
-        assert_eq!(self.g.head_of(realm), *code);
         assert!(self.passes(realm, &format!("{tests}^")));
         assert!(!self.passes(realm, tests));
         assert!(self.passes(realm, code));
+    }
+
+    /// All tuples of a kind that are there about a ticket.
+    fn about(&self, kind: &str, ticket: &str) -> Vec<Value> {
+        let of_ticket = format!("contract={ticket}");
+        let found = self.g.json("admin", &["scan", kind, &of_ticket]);
+        found["tuples"].as_array().unwrap().clone()
     }
 
     /// Who has finished which task of a ticket, by the books, sorted.
@@ -203,10 +266,7 @@ patch_from = ["cleo"]
     /// No task, patch, request or report is left of a ticket.
     fn nothing_is_left(&self, ticket: &str) {
         for kind in ["task", "patch", "verify-request", "report"] {
-            let left = self
-                .g
-                .json("admin", &["scan", kind, &format!("contract={ticket}")]);
-            assert_eq!(left["tuples"], json!([]), "{kind}");
+            assert_eq!(self.about(kind, ticket), Vec::<Value>::new(), "{kind}");
         }
     }
 }
@@ -311,4 +371,380 @@ fn a_ticket_that_needs_work_elsewhere_is_done_and_closed() {
     w.nothing_is_left(&ticket);
     assert_eq!(w.g.json("admin", &["problem", "list"]), json!([]));
     w.g.nothing_has_leaked();
+}
+
+#[test]
+fn another_person_takes_over_when_a_worker_is_killed() {
+    let mut w = Work::begin();
+    let slow = "echo '# Half of it.' >> pricing/__init__.py\n".to_owned() + &w.stops_at("busy");
+    w.g.agent("slow", &slow);
+    w.g.start(&OF_PRICING);
+    w.g.worker_with("ben", &[("test", "test"), ("code", "slow")]);
+    let issue = w.ask(PRICING, "ben", VOUCHERS, LABEL);
+    let ticket = format!("acme.pricing.{issue}");
+
+    let agent = w.until_at("busy");
+    w.g.crash("agent-ben");
+    // Nobody is left to hand in what it does.
+    w.until_gone(&agent);
+    w.g.worker_with("cleo", &AGENTS);
+    w.until("the issue is closed", PRICING, issue, is_closed);
+    w.g.stop_actors();
+
+    w.has_one_job("pricing", &ticket, "1");
+    assert_eq!(
+        w.work_on(&ticket),
+        [
+            format!("ben pricing/test/{ticket}/1/1"),
+            format!("cleo pricing/code/{ticket}/1/1"),
+        ]
+    );
+    assert_eq!(w.about("merge-record", &ticket).len(), 1);
+    w.nothing_is_left(&ticket);
+    w.g.nothing_has_leaked();
+}
+
+#[test]
+fn what_an_owner_notes_about_a_stuck_job_reaches_its_agent() {
+    let mut w = Work::begin();
+    let note = "The percentage of a voucher is in the price list; take it off per quote.";
+    // Gets it wrong until somebody says that.
+    let unsure = format!(
+        r#"brief=$(cat)
+case "$brief" in
+*"{note}"*) echo "$brief" | "$(dirname "$0")/code.sh" ;;
+*) echo '# No idea.' >> pricing/__init__.py; echo "I do not know what a voucher takes off." ;;
+esac"#
+    );
+    w.g.agent("unsure", &unsure);
+    w.g.start(&OF_PRICING);
+    w.g.worker_with("ben", &[("test", "test"), ("code", "unsure")]);
+    let issue = w.ask(PRICING, "ben", VOUCHERS, LABEL);
+    let ticket = format!("acme.pricing.{issue}");
+
+    let command = "mas problem retry \"";
+    w.until("somebody is told", PRICING, issue, |i| {
+        has_comment(i, command)
+    });
+    let stuck = w.github.issue(PRICING, issue);
+    let told = comments(&stuck);
+    let told = told.iter().find(|c| c.contains(command)).unwrap();
+    for part in [
+        "**Job 1 needs a person:**",
+        "failed: test_voucher.VoucherTest.test_a_voucher_takes_something_off, ",
+        "What the agent said: I do not know what a voucher takes off.",
+        "answer here what is missing",
+    ] {
+        assert!(told.contains(part), "{part}: {told}");
+    }
+    // Only what is wrong, not every line of the policy.
+    assert!(!told.contains("not applicable"), "{told}");
+    // To be typed as it is there.
+    let (_, key) = told.split_once(command).unwrap();
+    let (key, _) = key.split_once('"').unwrap();
+    let done =
+        w.g.run("owner-ben", &["problem", "retry", key, "--note", note]);
+    assert_eq!(code(&done), 0, "{}", said(&done));
+    w.until("the issue is closed", PRICING, issue, is_closed);
+    w.g.stop_actors();
+
+    w.has_one_job("pricing", &ticket, "1");
+    let code = |round: u32| format!("ben pricing/code/{ticket}/1/{round}");
+    let tests = format!("ben pricing/test/{ticket}/1/1");
+    assert_eq!(
+        w.work_on(&ticket),
+        [code(1), code(2), code(3), code(4), tests]
+    );
+    w.nothing_is_left(&ticket);
+    assert_eq!(w.g.json("admin", &["problem", "list"]), json!([]));
+}
+
+#[test]
+fn an_agent_that_asks_gets_the_answer_of_a_maintainer() {
+    let mut w = Work::begin();
+    let question = "Does a voucher take off a percentage or an amount?";
+    let answer = "A percentage, which is in the price list.";
+    // Asks unless the ticket says it. Nobody else can tell, so it names no job to wait for.
+    let asks = format!(
+        r#"brief=$(cat)
+if echo "$brief" | sed -n '/^<document name="ticket"/,/^<\/document>/p' | grep -q "{answer}"; then
+    echo "$brief" | "$(dirname "$0")/test.sh"
+else
+    echo '{{"outcome": "blocked", "summary": "{question}"}}' > MAS_REPORT.json
+fi"#
+    );
+    w.g.agent("asks", &asks);
+    w.g.start(&OF_PRICING);
+    w.g.worker_with("ben", &[("test", "asks"), ("code", "code")]);
+    let issue = w.ask(PRICING, "ben", VOUCHERS, LABEL);
+    let ticket = format!("acme.pricing.{issue}");
+
+    let needs = "**Job 1 needs a person:**";
+    w.until("somebody is asked", PRICING, issue, |i| {
+        has_comment(i, needs)
+    });
+    let asked = comments(&w.github.issue(PRICING, issue));
+    let asked = asked.iter().find(|c| c.contains(needs)).unwrap();
+    for part in [question, "answer here", "take the label `mas` off"] {
+        assert!(asked.contains(part), "{part}: {asked}");
+    }
+    // One run is enough to know that.
+    let tests = format!("ben pricing/test/{ticket}/1/1");
+    assert_eq!(w.work_on(&ticket), [tests]);
+    w.github.comment(PRICING, issue, "ben", answer);
+    w.github.unlabel(PRICING, issue, "ben", LABEL);
+    w.github.label(PRICING, issue, "ben", LABEL);
+    w.until("the issue is closed", PRICING, issue, is_closed);
+    w.g.stop_actors();
+
+    let again = format!("{ticket}+2");
+    w.has_one_job("pricing", &again, "1");
+    let tests = format!("ben pricing/test/{again}/1/1");
+    assert_eq!(
+        w.work_on(&again),
+        [format!("ben pricing/code/{again}/1/1"), tests]
+    );
+    let shown = comments(&w.github.issue(PRICING, issue));
+    let [first, _, last] = &shown[..] else {
+        panic!("{shown:#?}");
+    };
+    assert!(first.contains("**Agents do not work on this any more.**"));
+    assert!(last.contains("**Done.**"), "{last}");
+    for ticket in [&ticket, &again] {
+        w.nothing_is_left(ticket);
+    }
+    // Nor is anybody asked for help with the first run any more.
+    assert_eq!(w.g.json("admin", &["problem", "list"]), json!([]));
+}
+
+#[test]
+fn closing_an_issue_ends_all_work_on_it() {
+    let mut w = Work::begin();
+    // One job waits for two others: one is in work, and nobody tests what is handed in for the
+    // other, as the runner is not there.
+    let busy = w.stops_at("busy");
+    let finds = format!(
+        r#"if grep -q 'Receipts have a date'; then
+    {busy}
+    exit 1
+fi
+cat > MAS_REPORT.json <<'JSON'
+{{"outcome": "blocked", "summary": "Both have to be there first.", "found": [
+  {{"title": "Receipts have a date", "description": "", "wants": "code", "needed": true}},
+  {{"title": "{VOUCHERS}", "description": "", "realm": "pricing", "wants": "code", "needed": true}},
+  {{"title": "Receipts are hard to read", "description": "", "wants": "code", "needed": false}}
+]}}
+JSON"#
+    );
+    w.g.agent("finds", &finds);
+    w.g.start(&["flow", "merge-shop", "merge-pricing", "bridge"]);
+    w.g.worker_with("ann", &[("test", "finds")]);
+    w.g.worker_with("ben", &AGENTS);
+    let issue = w.ask(SHOP, "ann", "Customers can use a voucher", LABEL);
+    let ticket = format!("acme.shop.{issue}");
+    let agent = w.until_at("busy");
+    w.g.until("a patch waits for its tests", A_MINUTE, |g| {
+        g.log_of("agent-ben").contains("offered patch")
+    });
+
+    w.github.close(SHOP, issue, "ann");
+    let all_dropped = |issue: &FakeIssue| {
+        let is_over = |c: &String| c.contains("**Agents do not work on this any more.**");
+        let comment = comments(issue).into_iter().find(is_over);
+        comment.is_some_and(|c| c.matches("): dropped\n").count() == 3)
+    };
+    w.until("the comment says so", SHOP, issue, all_dropped);
+    // Nobody pays for an agent any longer whose work is not wanted.
+    w.until_gone(&agent);
+    w.until_status("nothing goes on", &ticket, |status| {
+        let jobs = status["jobs"].as_array().unwrap();
+        status["state"] == "withdrawn" && jobs.iter().all(|j| j["activity"].is_null())
+    });
+    w.g.stop_actors();
+    w.nothing_is_left(&ticket);
+    for realm in ["shop", "pricing"] {
+        assert_eq!(w.landed(realm), []);
+    }
+    assert_eq!(comments(&w.github.issue(SHOP, issue)).len(), 1);
+}
+
+#[test]
+fn a_question_is_answered_with_what_two_other_realms_know() {
+    let mut w = Work::begin_with(&[("stock", "cleo")]);
+    let asks = r#"brief=$(cat)
+days() { echo "$brief" | sed -n "s/.*$1 \([0-9]*\) days.*/\1/p" | head -n 1; }
+quotes=$(days "Quotes hold for")
+tea=$(days "There is tea again in")
+if [ -n "$quotes" ] && [ "$quotes" -ge "$tea" ]; then
+    echo "Yes. Quotes hold for $quotes days, and there is tea again in $tea."
+    exit 0
+fi
+cat > MAS_REPORT.json <<'JSON'
+{"outcome": "blocked", "summary": "Two others have to say how long.", "found": [
+  {"title": "How long do quotes hold?", "description": "", "realm": "pricing", "wants": "answer", "needed": true},
+  {"title": "When is there tea again?", "description": "", "realm": "stock", "wants": "answer", "needed": true}
+]}
+JSON"#;
+    w.g.agent("asks", asks);
+    // The objective has the title in quotation marks.
+    let knows = r#"case "$(cat)" in
+*'"How long do quotes hold?"'*) echo "Quotes hold for 30 days." ;;
+*'"When is there tea again?"'*) echo "There is tea again in 14 days." ;;
+*) exit 1 ;;
+esac"#;
+    w.g.agent("knows", knows);
+    w.g.start(&["flow", "bridge"]);
+    w.g.worker_with("ann", &[("answer", "asks")]);
+    w.g.worker_with("cleo", &[("answer", "knows")]);
+    let question = "Can whoever has a quote for tea still buy it at that price?";
+    let issue = w.ask(SHOP, "ann", question, QUESTION);
+    let ticket = format!("acme.shop.{issue}");
+    w.until("the issue is closed", SHOP, issue, is_closed);
+    w.g.stop_actors();
+
+    let closed = w.github.issue(SHOP, issue);
+    assert_eq!(closed.reason.as_deref(), Some("completed"));
+    let shown = comments(&closed);
+    let [status, answer] = &shown[..] else {
+        panic!("{shown:#?}");
+    };
+    assert!(status.contains("**Done.**"), "{status}");
+    let whole = "\n\nYes. Quotes hold for 30 days, and there is tea again in 14.\n\n";
+    assert!(answer.contains(whole), "{answer}");
+    assert_eq!(
+        w.work_on(&ticket),
+        [
+            format!("ann shop/answer/{ticket}/1/1"),
+            format!("ann shop/answer/{ticket}/1/1"),
+            format!("cleo pricing/answer/{ticket}/2/1"),
+            format!("cleo stock/answer/{ticket}/3/1"),
+        ]
+    );
+    w.nothing_is_left(&ticket);
+    for realm in ["shop", "pricing", "stock"] {
+        assert_eq!(w.landed(realm), []);
+    }
+}
+
+#[test]
+fn a_hub_that_is_killed_costs_no_work_and_nothing_is_done_twice() {
+    let mut w = Work::begin();
+    for actor in ["agent-ben", "merge-pricing"] {
+        // It is about what is lost, not about what somebody else takes over.
+        let file = w.g.profile(actor);
+        w.g.replace(&file, "lease = \"3s\"", "lease = \"60s\"");
+    }
+    let slow = w.stops_at("busy") + "\"$(dirname \"$0\")/code.sh\" < /dev/null";
+    w.g.agent("slow", &slow);
+    let hook = "[ \"$1\" = refs/heads/main ] || exit 0\n".to_owned() + &w.stops_at("pushing");
+    w.g.hook("pricing", "update", &hook);
+    w.g.start(&OF_PRICING);
+    w.g.worker_with("ben", &[("test", "test"), ("code", "slow")]);
+    let issue = w.ask(PRICING, "ben", VOUCHERS, LABEL);
+    let ticket = format!("acme.pricing.{issue}");
+
+    // While an agent works, which ends when nobody is there to take what it has done.
+    let agent = w.until_at("busy");
+    w.g.crash_hub();
+    w.go_on("busy");
+    w.until_gone(&agent);
+    w.g.serve();
+    // Between the decision to merge and the record of it.
+    let first = w.g.head_of("pricing");
+    w.until_at("pushing");
+    w.g.crash_hub();
+    w.go_on("pushing");
+    w.g.until("the branch has moved", A_MINUTE, |g| {
+        g.head_of("pricing") != first
+    });
+    w.g.serve();
+    w.until("the issue is closed", PRICING, issue, is_closed);
+    w.g.stop_actors();
+
+    w.has_one_job("pricing", &ticket, "1");
+    assert_eq!(
+        w.work_on(&ticket),
+        [
+            format!("ben pricing/code/{ticket}/1/1"),
+            format!("ben pricing/test/{ticket}/1/1"),
+        ]
+    );
+    for kind in ["tests", "merge-record"] {
+        let there = w.g.json("admin", &["scan", kind]);
+        assert_eq!(there["tuples"].as_array().unwrap().len(), 1, "{kind}");
+    }
+    assert_eq!(comments(&w.github.issue(PRICING, issue)).len(), 1);
+    w.nothing_is_left(&ticket);
+}
+
+#[test]
+fn two_tickets_at_the_same_time_land_one_upon_the_other() {
+    let mut w = Work::begin();
+    let items = "Somebody can ask what is sold";
+    let met = w.g.path("met");
+    std::fs::create_dir(&met).unwrap();
+    // Each waits until the other one is there as well, so both begin with the same commit.
+    let meets = |role: &str| {
+        let at = format!("{}/{role}", met.display());
+        format!(
+            "brief=$(cat)\n: > {at}-$$\nuntil [ $(ls {at}-* | wc -l) -ge 2 ]; do sleep 0.05; done\n"
+        )
+    };
+    let tests = meets("test")
+        + &format!(
+            r#"case "$brief" in *"{items}"*) ;; *) exec "$(dirname "$0")/test.sh" < /dev/null ;; esac
+cat > tests/test_items.py <<'PY'
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from pricing.items import items  # noqa: E402
+
+
+class ItemsTest(unittest.TestCase):
+    def test_they_are_sorted(self):
+        self.assertEqual(items(), ["mug", "tea"])
+PY"#
+        );
+    let code = meets("code")
+        + &format!(
+            r#"case "$brief" in *"{items}"*) ;; *) exec "$(dirname "$0")/code.sh" < /dev/null ;; esac
+cat > pricing/items.py <<'PY'
+from pricing import _CENTS
+
+
+def items():
+    return sorted(_CENTS)
+PY"#
+        );
+    w.g.agent("meets-test", &tests);
+    w.g.agent("meets-code", &code);
+    w.g.start(&OF_PRICING);
+    for person in ["ben", "cleo"] {
+        w.g.worker_with(person, &[("test", "meets-test"), ("code", "meets-code")]);
+    }
+    let first = w.g.head_of("pricing");
+    let issues = [VOUCHERS, items].map(|title| w.ask(PRICING, "ben", title, LABEL));
+    for issue in issues {
+        w.until("both issues are closed", PRICING, issue, is_closed);
+    }
+    w.g.stop_actors();
+
+    let commits = w.landed("pricing");
+    assert_eq!(commits.len(), 4, "{commits:#?}");
+    let mut tickets = issues.map(|issue| format!("acme.pricing.{issue}"));
+    if !commits[0].1.contains(&tickets[0]) {
+        tickets.reverse();
+    }
+    for (ticket, commits) in tickets.iter().zip(commits.chunks(2)) {
+        w.is_job("pricing", commits, ticket, "1");
+        // Both were written for the branch as it was at first.
+        let of_ticket = format!("ticket={ticket}");
+        let tests = w.g.json("admin", &["scan", "tests", &of_ticket]);
+        assert_eq!(tests["tuples"][0]["tuple"]["fields"]["base"], json!(first));
+        w.nothing_is_left(ticket);
+        // Nobody had to do anything again.
+        assert_eq!(w.work_on(ticket).len(), 2, "{:?}", w.work_on(ticket));
+    }
 }

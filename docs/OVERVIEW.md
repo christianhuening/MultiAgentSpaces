@@ -1,70 +1,100 @@
 # How MultiAgentSpaces works
 
-MultiAgentSpaces (MAS) coordinates work that is spread over several people and their AI agents. What
-there is to do lies in a shared tuple space. Each person's own agent takes what it can do, and what has
-to wait for something starts by itself once that is there.
+MultiAgentSpaces (MAS) lets the AI agents of several people work through tickets together. A maintainer
+labels a GitHub issue, and it becomes a job in a shared space. Whoever's agent is free takes it. If the
+agent finds that more has to be done, that becomes further jobs, which other agents take. MAS keeps the
+issue up to date and closes it when everything is done.
 
-It is a prototype (v0.1). Built in from end to end is one kind of work: changing something that several
-Go or Python repositories share, where signed test runs decide what is merged. That works with scripted
-agents, also on local copies of openMCP repositories. It has not been run with a real model yet.
+It is a prototype (v0.1). All of this works with scripted agents against a simulated GitHub. It has not been
+run with a real model or on github.com yet.
 
-## The problem it solves
+## What it is for
 
-When many people work on one thing, parts of it wait for each other, and somebody has to keep track of
-who waits for what. Three examples:
+One ticket often needs work in several places, and nobody knows all of it at the start. Three examples:
 
-| Example | What the agents take | What waits, and for what |
+| Ticket | What an agent finds out | What happens |
 |---|---|---|
-| **A release.** Version 2.4 needs a text, its translation, test data and an upgrade guide. | One job each, whoever is free and can do it. If an agent dies, its job goes to another. | The translation waits for the text. The release waits for all four. |
-| **A vulnerability.** A library has a security hole, and twelve repositories of five people may use it. Two scanners report it; that makes one record, not two. | One repository each: check it, then fix it or note that it is not affected. | The case is closed when every repository has a result. |
-| **A shared field.** `openmcp-operator` wants to rename a field in `ClusterSpec`. `platform-service-dns` and `platform-service-gateway` use it and belong to other people. | One repository each: move it to the new field. | The old field goes when both are proven to work without it. |
+| **A feature.** "Gateway: support IPv6" | The operator's API has no field for it. And another setting does not work as described. | The field becomes a job in the operator's repository, and the gateway waits for it. The other setting becomes a ticket of its own. |
+| **A security hole.** "Crash on a crafted header" | Two more services parse the same header. | One job for each of them. The ticket is closed when all three are fixed. |
+| **A question.** "Who still uses the old login?" | Four repositories have to be searched. | One job for each. The first agent then puts the results together, and the answer goes into the ticket. |
 
-The third is the kind that is built in, and the rest of this document follows it. The owner of the
-operator describes the change once, with tests for it. Agents then adapt the consumers, tests prove each
-adaptation, and the old field is removed when the last consumer is proven to work without it.
+## How a ticket runs
 
-For work like the first two, the space already does the coordination, with records of your own:
-`mas out`, `mas claim` and `mas step`, and a permission for them in the hub's `server.toml`. Two things
-are still missing: a worker that starts an agent for such a job, and proof that it is done. Until then the
-space takes the word of whoever did it.
+```mermaid
+flowchart TB
+    label(["Maintainer sets<br/>the label <b>mas</b>"])
+    job["<b>Job 1</b><br/>platform-service-gateway"]
+    agent{"What does the<br/>agent report?"}
+    need["<b>Job 2</b><br/>openmcp-operator"]
+    other["<b>New ticket</b>,<br/>without the label"]
+    merge["Tests prove it,<br/>it is merged"]
+    done(["Ticket is closed when<br/>all its jobs are done"])
+
+    label --> job --> agent
+    agent -->|"something else has<br/>to be done first"| need
+    agent -->|"something else<br/>is wrong, too"| other
+    agent -->|"it is done"| merge
+    need -->|"merged:<br/>job 1 goes on"| job
+    merge --> done
+```
+
+- **Agents only do jobs and report.** What follows from a report is a fixed rule, not another model: what the
+  ticket needs becomes a job, everything else a new ticket. Nobody works on that until a maintainer labels it.
+- **Jobs run at the same time** unless one needs another. A job that waits goes on by itself, with the
+  results of the others in its brief.
+- **If an agent dies,** its hold on the job runs out and another one takes over.
+- **It cannot get out of hand:** at most 20 jobs, 4 levels and 10 new tickets for each ticket.
+
+MAS keeps one comment in the ticket up to date:
+
+> **Agents are working on this.** 1 of 2 jobs are done.
+>
+> - [ ] **1** Support IPv6 (gateway): in work (tests)
+> - [x] **2** Add ipFamily to the spec (operator): done with acme/openmcp-operator@3f2a9c1
+>
+> Found on the way, and not needed for this:
+>
+> - Timeout is ignored for idle connections: acme/platform-service-gateway#58
 
 ## The parts
 
 ```mermaid
 flowchart TB
+    github[("GitHub issues")]
+    bridge["<b>Bridge</b><br/>brings tickets in,<br/>keeps them up to date"]
+    flow["<b>Flow</b><br/>turns tickets and<br/>reports into jobs"]
+    space[("<b>Space</b><br/>on the group's server:<br/>jobs, reports, evidence")]
     worker["<b>Worker</b><br/>on each person's machine,<br/>starts their own agent"]
-    merge["<b>Merge actor</b><br/>one per repository, merges<br/>what the evidence proves"]
-    space[("<b>Space</b><br/>on the group's server:<br/>tasks, patches, evidence")]
-    git[("Git repositories")]
-    flow["<b>Flow</b><br/>on the group's server,<br/>makes tasks when due"]
     runner["<b>Runner</b><br/>on a machine all trust,<br/>runs tests, signs results"]
+    merge["<b>Merge actor</b><br/>one per repository, merges<br/>what the evidence proves"]
+    git[("Git repositories")]
 
-    worker <-->|"claims a task,<br/>offers a patch"| space
-    merge <-->|"claims a patch,<br/>asks for tests"| space
+    github <--> bridge
+    bridge <--> space
+    flow <--> space
+    space <-->|"claims a job, offers<br/>a patch and a report"| worker
+    space <--> runner
+    space <--> merge
     merge -->|"pushes<br/>to main"| git
-    space <-->|"watches,<br/>adds tasks"| flow
-    space <-->|"claims a test request,<br/>adds signed evidence"| runner
 ```
 
 | Part | Started with | Trusted with |
 |---|---|---|
 | Hub, holds the space | `mas serve` | order and availability, not with results |
-| Flow | `mas run flow` | creating tasks |
+| Bridge | `mas run bridge` | the GitHub token, which nobody else has |
+| Flow | `mas run flow` | deciding which jobs there are |
 | Worker | `mas run worker` | nothing: its patches have to be proven |
 | Runner | `mas run runner` | running the tests and reporting honestly |
 | Merge actor | `mas run merge` | pushing to its repository |
 
-Workers, runner and merge actors read the repositories directly. Only the merge actor writes to
-them. It pushes to the main branch itself; there are no pull requests.
-
-Subscriptions and API keys stay on their owners' machines. They never enter the space.
+Everybody's agent works in the repositories that accept patches from that person. Subscriptions and API keys
+stay on their owners' machines and never enter the space.
 
 ## How the space coordinates
 
-The space holds small records, called tuples. `task {realm: gateway, role: adapt, contract: clusters}`
-asks for the repository `gateway` (a *realm*) to be adapted to the new version of `clusters` (a
-*contract*: what a provider promises its consumers). Each part describes what it can work on and takes
-what matches, as in David Gelernter's Linda.
+The space holds small records, called tuples. `task {realm: gateway, role: code, …}` asks for code in the
+repository `gateway` (a *realm*). Nobody hands out work: each part describes what it can do and takes what
+matches, as in David Gelernter's Linda.
 
 | Operation | What it is for |
 |---|---|
@@ -73,78 +103,41 @@ what matches, as in David Gelernter's Linda.
 | `claim` | Take a tuple for a limited time. If the holder dies, the claim runs out and the tuple can be taken again. |
 | `step` | Take and add several tuples at once, or none, as soon as all conditions hold. |
 
-This takes the place of a scheduler. The removal of the old field, for example, is one `step` with
-the condition "no consumer is unproven, no question and no problem is open".
-
-## How a change runs
-
-```mermaid
-flowchart TB
-    propose["<b>1. Propose</b><br/>The provider's owner writes<br/>tests and proposes"]
-    expand["<b>2. Expand</b><br/>The provider's agent adds<br/>the new field, keeps the old"]
-    dns["<b>3. Adapt</b><br/>platform-service-dns"]
-    gateway["<b>3. Adapt</b><br/>platform-service-gateway"]
-    gate{"All<br/>proven?"}
-    remove["<b>4. Remove</b><br/>The provider's agent<br/>deletes the old field"]
-    done(["Change finished"])
-
-    propose --> expand
-    expand -->|merged| dns
-    expand -->|merged| gateway
-    dns -->|merged| gate
-    gateway -->|merged| gate
-    gate -->|yes| remove
-    remove -->|"merged, tested with<br/>every consumer"| done
-```
-
-Consumers are adapted at the same time. In step 2 the provider puts the old
-field behind a switch, so that a consumer can be tested as if the field were gone already. In Go that
-is the build tag `mas_old_path_off`, in Python the variable `MAS_OLD_PATH=off`.
-
-Every patch, the provider's as well as the consumers', takes the same way:
-
-```mermaid
-sequenceDiagram
-    participant W as Worker and agent
-    participant S as Space
-    participant M as Merge actor
-    participant R as Runner
-    participant G as Main branch
-    W->>S: claim the task
-    W->>W: agent edits a checkout
-    W->>S: offer a signed patch
-    S->>M: patch
-    M->>S: ask for test runs
-    S->>R: test requests
-    R->>R: run the tests
-    R->>S: signed results
-    S->>M: results
-    alt the owner's policy is met
-        M->>G: push
-        M->>S: record the merge
-    else a test failed
-        M->>S: reject, with the reason
-        S->>W: next round, three at most
-    end
-```
+The last one keeps the parts out of each other's way. An agent hands in its patch and its report in one step. The
+flow takes the report and adds the jobs that follow from it in one step. Whatever crashes in between, nothing is
+lost and nothing is started twice.
 
 ## What counts as proof
 
-The tests are the repository's own, taken from before the patch. A patch cannot change them. For an
-adapted consumer the merge actor needs three results from the runner:
+No review is waited for. Code is written tests first, in two tasks:
 
-| Run | Code | Old field | Has to |
+```mermaid
+sequenceDiagram
+    participant A as Agents
+    participant M as Merge actor
+    participant R as Runner
+    participant G as Main branch
+    A->>M: tests for the job
+    M->>R: run them on the code as it is
+    R->>M: signed: they fail
+    Note over A,M: The tests are accepted. The patch that<br/>follows may not change any test.
+    A->>M: code that makes them pass
+    M->>R: run all of it
+    R->>M: signed results
+    alt all three runs are as they have to be
+        M->>G: push both commits, tests and code
+    else
+        M->>A: back with the reason, three rounds at most
+    end
+```
+
+| Run | Code | Tests | Has to |
 |---|---|---|---|
-| Control | without the patch | gone | **fail**, so the tests do notice the change |
-| Green | with the patch | gone | **pass**, twice |
-| Regression | with the patch | still there | **pass**, so nothing else broke |
+| Control | without the patch | the new ones | **fail**, so they do ask for something |
+| Green | with the patch | the new ones | **pass**, twice |
+| Regression | with the patch | those that were there before | **pass**, so nothing else broke |
 
-In Go, code that does not compile counts as a failed test. So a consumer whose tests do not reach the
-changed code is only proven to compile; `mas doctor` warns of that. The patch also has to raise the
-provider's version in `go.mod`. A commit on the provider's main branch is enough, no tag is needed.
-
-The provider's patches have to pass its own tests and the tests published with the change. The
-removal is also tested against the current main branch of every consumer.
+If the main branch has moved on in the meantime, the merge actor puts the patch on top of it and has it tested again.
 
 ```mermaid
 flowchart LR
@@ -172,124 +165,85 @@ Anyone with the root's public key can check all of this later, without access to
 
 What the evidence does not say:
 
-- that the tests are good enough;
+- that the tests ask for what the ticket means;
+- that an answer to a question is right: it is only recorded;
 - that nobody cheated: the tested code runs as the runner's user and could fake a result. This protects
-  against mistakes, not against an attacker;
-- that anything is rolled out: clusters may still run old versions or store old objects.
+  against mistakes, not against an attacker.
 
 ## Where people come in
 
-No step waits for a review. People decide what should change, and they step in when MAS cannot go on.
-It then opens a *problem* that says what is wrong and what to do. While it is open, nothing is merged
-for that contract, not even for other consumers, unless only the runner is in trouble. Once the cause is
-mended, an owner ends it with `mas problem close`, or with `mas problem retry` if the task has to go
-out again.
+| When | What a maintainer does |
+|---|---|
+| Something is to be done | Write an issue, or read somebody else's, and set the label `mas`, for a question `mas-question`. Agents act on that text. |
+| MAS has opened a new ticket | Set the label if agents are to work on it. |
+| A job is stuck, for example after three rounds that failed | A comment says why. Answer in a comment, take the label off and set it again: the ticket starts anew with the answer. Or `mas problem retry` for one more round of the same job. |
+| It is no longer wanted | Close the issue or take the label off. What was merged stays. |
 
-| When | Who | What to do |
-|---|---|---|
-| A contract is to change | Provider's owner | Write the tests for the change and propose it. |
-| A consumer's **tests** use the old field | Consumer's owner | After step 2: raise the provider's version in `go.mod`, change the tests by hand, push, close the problem. Agents may not change tests. Common in Go, where MAS names the lines. |
-| The provider's own **tests** expect the old field | Provider's owner | Take that out by hand after step 2, before the last consumer is proven. The removal then starts by itself. |
-| The tests pass without any adaptation | Consumer's owner | Find out which of three causes it is. The problem lists them. |
-| An agent has used up its rounds | Realm's owner | Look at the reason, mend it, then `mas problem retry`. |
-| An owner is away or has no worker | That owner, beforehand | `mas delegate` lets a colleague's agent do the work of a consumer. |
-| The runner lacks a module, or its Go is too old | Whoever runs the runner | Give access or update Go. The run is repeated by itself. After 30 minutes, what only the patch asks for counts against the patch. |
-| Something about the contract is unclear | Anybody | `mas ask`. The old field stays until an owner answers with `mas close`. |
+The label counts only if somebody has set it who may triage issues in that repository. If somebody else changes the
+issue or comments on it before MAS has seen the label, it has to be set again.
 
 ## How to use it
 
-**Try it first.** You need Rust, git and Go 1.24 or newer. After the build, this plays a whole change
-with scripted agents in one or two minutes, without a cluster or a model:
+**Try it first.** You need Rust, git and python3. This plays a ticket from the label to the end, with scripted
+agents and a simulated GitHub:
 
 ```sh
-cargo run -- demo --language go
+cargo run -- demo
 ```
 
-**Set up once per group,** in this order. One file, `space.toml`, lists people, repositories, who
-provides and consumes which contract, and what each owner demands before a merge.
+`cargo run -- demo tickets --language go` does the same with Go repositories.
+
+**Set up once per group,** in this order. One file, `space.toml`, lists people and repositories.
 
 | Who | Does | Profile |
 |---|---|---|
 | Organiser | `mas init space.toml --out setup`: makes the keys. Takes the root key offline and hands out the files | none |
-| Operator | `mas serve --config server.toml`, then `mas apply space.toml`: publishes whose key counts for what. Then `mas run flow` | `admin.toml`, `flow.toml` |
+| Operator | `mas serve --config server.toml`, then `mas apply space.toml`: publishes whose key counts for what. Then `mas run flow`, and `mas run bridge` with a token for GitHub in `MAS_GITHUB_TOKEN` | `admin.toml`, `flow.toml`, `bridge.toml` |
 | Repository owner | `mas apply space.toml`: signs what a patch to the repository needs. Then `mas run merge` | `owner.toml`, `merge.toml` |
 | Operator of the runner | `mas doctor`: tries the tests of all repositories. Then `mas run runner` | `runner.toml` |
 | Everybody with an agent | `mas doctor`, then `mas run worker --harness claude` for their own logged-in CLI, or `--harness api --model MODEL` for an API key | `agent.toml` |
 
 Each command acts as the one whose profile it gets, by `--profile` or the variable `MAS_PROFILE`.
 
-**For each change,** the provider's owner writes down the contract as it is after step 2, with the old and
-the new field, and publishes three sets of tests:
-
-| Tests | Show that |
-|---|---|
-| `new` | the new behaviour is there, and the old one can be switched off |
-| `old` | the old behaviour is still there after the first patch |
-| `gone` | the old behaviour is really gone after the removal |
+**From then on** people work in GitHub. The same can be seen and done from the command line:
 
 ```sh
-mas kit publish kits/new  --realm operator --name new  --role new-shape
-mas kit publish kits/old  --realm operator --name old  --role old-shape
-mas kit publish kits/gone --realm operator --name gone --role removal
-mas propose --contract clusters --new clusters-both.yaml \
-    --place api/crds/manifests/clusters.openmcp.cloud_clusters.yaml \
-    --expand-kit new --expand-kit old --removal-kit gone --description "..."
-```
-
-Before proposing, read in the output of `mas kit publish` why `new` and `gone` fail today. A proposed
-change cannot be withdrawn, and a wrong set of tests blocks the contract.
-
-**While it runs,** two commands show everything:
-
-```sh
-mas status clusters     # where the change stands and what it waits for
-mas problem list        # what needs a person, and what to do
-```
-
-**Afterwards,** the proof goes into one file that others can check:
-
-```sh
-mas evidence export clusters -o bundle.json
-mas evidence verify bundle.json --root root.pub.json
+mas status                      # tickets and their jobs, and who is at work
+mas problem list                # what needs a person, and what to do
+mas ticket new --realm gateway --title "Support IPv6" --body text.md    # without GitHub
+mas evidence export ID -o proof.json
+mas evidence verify proof.json --root root.pub.json
 ```
 
 The [README](../README.md#use-it-with-your-own-repositories) has every step in full.
 
-## When it fits
+## A recipe for breaking changes
 
-This is about the change of something shared, which is built in.
-
-| Good fit | Poor fit |
-|---|---|
-| One provider, several consumers, different owners | Everything in one repository |
-| A change that breaks consumers | A change that nobody consumes: it cannot be finished yet |
-| Repositories with tests that reach what changes | Repositories without such tests |
-| People who trust each other | Code from strangers: there is no sandbox yet |
+When a change breaks other repositories, for example because a field gets a new name, the old one has to stay until
+everybody has moved on. MAS has a [recipe for that](CONTRACT-CHANGE.md): it has all consumers adapted and the old
+field removed once each of them is proven to work without it.
 
 ## Limits of v0.1
 
-- Only the change of something shared is built in. Other work is coordinated, but not started or proven.
-- Never tried: a real model, macOS, git over ssh or https, private Go modules.
-- An agent with `--harness api` cannot run tests unless you add `--allow-commands`. Its `mas doctor` needs
-  `--harness api` as well.
-- Agents and tests run with the rights of the user who starts them. Use a user account or a container
-  of its own for the runner and for each worker.
+- Never tried: a real model, github.com itself, macOS, git over ssh or https, private Go modules.
+- Work for which no test can fail beforehand, such as documentation or a dependency update, is not possible yet.
+  Tests are `go test` or Python's `unittest`.
+- No sandbox. Agents and tests run with the rights of the user who starts them. Use a user account or a container of
+  its own for the runner and for each worker, and label no issue that you have not read.
+- The merge actor pushes to the main branch; there are no pull requests, and a branch protection has to let it
+  through. Of its two commits, the first has tests that fail.
+- GitHub is asked every 30 seconds; there are no webhooks. There is no bridge to other ticket systems.
 - One hub with one SQLite file, no TLS of its own, no replication. No container image or Helm chart yet.
-- A consumer that is missing from `space.toml` is not noticed.
-- A push to the main branch while a patch is being judged discards that patch. The task goes out again.
-- Files that tests leave in the agent's checkout become part of its patch. List them in `.gitignore`.
-- Go modules are tested with `go test`, Python with `unittest`. A Go module inside another repository,
-  such as `api/` with its own `go.mod`, needs an entry of its own. Otherwise its tests are neither run
-  nor protected.
+- An agent with `--harness api` cannot run tests unless you add `--allow-commands`.
 
 ## Words
 
 | Word | Meaning |
 |---|---|
 | Realm | One repository, or one Go module, with its owner |
-| Contract | What a provider promises its consumers, such as a custom resource definition |
-| Provider, consumer | The realm that owns a contract, and those that use it |
-| Kit | A set of tests that is published with a change |
+| Ticket | What is to be done: a labelled issue, or one by `mas ticket new` |
+| Job | One piece of a ticket, in one realm |
+| Task | What an agent takes: write the tests of a job, write its code, or find an answer |
 | Policy | What the owner of a realm demands before a patch is merged, signed by them |
 
 More detail: [ARCHITECTURE.md](ARCHITECTURE.md) is the specification, [NOTES.md](NOTES.md) has the

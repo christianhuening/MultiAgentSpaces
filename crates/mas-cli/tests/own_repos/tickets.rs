@@ -259,9 +259,10 @@ fn a_ticket_that_would_be_mistaken_or_not_count_is_refused() {
 #[test]
 fn a_job_that_got_stuck_goes_on_when_an_owner_says_so() {
     let mut g = set_up(NO_GITHUB);
+    // It names a job that is not there. With none at all, a person would be asked at once.
     g.agent(
         "ask",
-        "echo '{\"outcome\": \"blocked\", \"summary\": \"Round \\u001b[1mup\\u001b[0m or down?\"}' > MAS_REPORT.json",
+        "echo '{\"outcome\": \"blocked\", \"needs\": [\"9\"], \"summary\": \"Round \\u001b[1mup\\u001b[0m or down?\"}' > MAS_REPORT.json",
     );
     g.append("setup/operator/flow.toml", "[flow]\nmax_rounds = 2\n");
     g.json(

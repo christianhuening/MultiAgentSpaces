@@ -143,6 +143,9 @@ pub(super) async fn status(p: &Participant, name: Option<String>, out: &Output) 
         if show_one(p, &verifier, &name, out).await? {
             return Ok(());
         }
+        if !tickets::contracts(p, &verifier).await?.contains(&name) {
+            return Err(tickets::nothing_called(&name));
+        }
         let status = mas_flow::status_in(p.space(), &verifier, space, &name).await?;
         return out.show(&status, || {
             let (tickets, contract) = apart(status.clone());

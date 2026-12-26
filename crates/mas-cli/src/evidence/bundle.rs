@@ -5,15 +5,17 @@ use std::time::Duration;
 use mas_core::{EventKind, Space, Stored, Template};
 use mas_trust::Verifier;
 use mas_vocab::kinds::{
-    Change, Delegation, Evidence, MergeRecord, Obligation, Patch, Policy, Realm, TestKit,
-    TrustPolicy, Verdict,
+    Change, Delegation, Evidence, Job, MergeRecord, Obligation, Patch, Policy, Realm, TestKit,
+    Tests, Ticket, TrustPolicy, Verdict,
 };
 use mas_vocab::{
-    check_name, scan_pages, written_by_owner, Announced, Dependencies, Kind, SignedKind,
-    TemplateOf, Typed,
+    check_name, job_counts, scan_pages, ticket_in_force, written_by_merge_actor, written_by_owner,
+    Announced, Dependencies, Kind, SignedKind, TemplateOf, Typed,
 };
 use serde::{Deserialize, Serialize};
 
+use super::ticket::check_labels;
+use crate::tickets::{contracts, nothing_called};
 use crate::{Error, Participant, Result};
 
 /// Says what the file is. A change of its meaning needs another name.
@@ -34,7 +36,8 @@ pub struct Exported {
 
 /// The tuples behind the merges for one contract or one ticket, as the hub has them, envelopes
 /// included: trust policies, realms, realm policies, delegations, the change, dependencies,
-/// obligations, test kits, patches, evidence, verdicts and merge records.
+/// obligations, test kits, patches, evidence, verdicts, merge records and the intents that announced
+/// them. For a ticket also the ticket itself, its jobs and the tests that were accepted for them.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Bundle {
@@ -115,6 +118,48 @@ impl Collector<'_> {
         Ok(())
     }
 
+    /// Leaves out what does not count, with the reason.
+    fn sort_out<T: Kind>(
+        &mut self,
+        items: Vec<Typed<T>>,
+        why: &str,
+        counts: impl Fn(&Typed<T>) -> bool,
+    ) -> Vec<Typed<T>> {
+        let (good, others): (Vec<_>, Vec<_>) = items.into_iter().partition(counts);
+        for other in others {
+            let line = format!("{} tuple {} {why}", T::KIND, other.id());
+            self.left_out.push(line);
+        }
+        good
+    }
+
+    /// The ticket and its jobs. Whether there is any of that.
+    async fn ticket(&mut self, name: &str, id: &str) -> Result<bool> {
+        let tickets = self.all(Ticket::template_in(name).ticket(id)).await?;
+        let jobs = self.all(Job::template_in(name).ticket(id)).await?;
+        let why = "was not written by the flow rules";
+        let jobs = self.sort_out(jobs, why, job_counts);
+        let in_force = ticket_in_force(self.verifier, &tickets, &jobs, id).map(Typed::id);
+        let why = "does not count: another one stands, or nobody who may has written it";
+        let tickets = self.sort_out(tickets, why, |t| Some(t.id()) == in_force);
+        self.keep(&jobs)?;
+        self.keep(&tickets)?;
+        Ok(!jobs.is_empty() || !tickets.is_empty())
+    }
+
+    /// The tests that were accepted for the jobs, newer ones and older ones.
+    async fn tests(&mut self, name: &str, id: &str) -> Result<Vec<Typed<Tests>>> {
+        let tests = self.all(Tests::template_in(name).ticket(id)).await?;
+        // They were in force until then, if the key was revoked later.
+        let ever = self.verifier.without_revocations();
+        let why = "was not written by the merge actor of the realm";
+        let tests = self.sort_out(tests, why, |t| {
+            written_by_merge_actor(&ever, &t.envelope, &t.realm)
+        });
+        self.keep(&tests)?;
+        Ok(tests)
+    }
+
     /// Unsigned tuples of a kind.
     async fn plain<T: Kind>(&mut self, template: TemplateOf<T>) -> Result<()> {
         let items = self.all(template).await?;
@@ -126,6 +171,52 @@ impl Collector<'_> {
     async fn signed<T: SignedKind>(&mut self, template: TemplateOf<T>) -> Result<Vec<Typed<T>>> {
         let items = self.all(template).await?;
         self.sift(items)
+    }
+
+    /// What only the change of a contract has.
+    async fn change(&mut self, p: &Participant, contract: &str) -> Result<()> {
+        let (name, verifier) = (&p.profile.space, self.verifier);
+        self.plain(Change::template_in(name).contract(contract))
+            .await?;
+        // Those in force, even if somebody else has taken the tuple out of the space.
+        let dependencies = Dependencies::read(p.space(), name, verifier, Some(contract)).await?;
+        self.keep(&dependencies.in_force)?;
+        for d in dependencies.foreign {
+            let why = "was not written by an owner of the realm";
+            self.left_out
+                .push(format!("dependency tuple {} {why}", d.id()));
+        }
+        self.plain(Obligation::template_in(name).contract(contract))
+            .await?;
+        // From the log, since a merge stays allowed when its delegation is withdrawn later.
+        let template = Delegation::template_in(name).contract(contract);
+        let mut since = 0;
+        loop {
+            let batch = p
+                .space()
+                .events(&template, since, PAGE, Duration::ZERO)
+                .await?;
+            if batch.events.is_empty() {
+                return Ok(());
+            }
+            since = batch.next_rev;
+            for event in batch.events {
+                if event.kind != EventKind::Out {
+                    continue;
+                }
+                let line = format!("delegation tuple {}", event.tuple.id());
+                match Typed::<Delegation>::try_from(event.tuple) {
+                    Ok(d) if written_by_owner(verifier, &d.envelope, &d.realm) => {
+                        self.sift(vec![d])?;
+                    }
+                    Ok(_) => {
+                        let why = "was not written by an owner of the realm";
+                        self.left_out.push(format!("{line} {why}"));
+                    }
+                    Err(e) => self.left_out.push(format!("{line}: {e}")),
+                }
+            }
+        }
     }
 
     fn sift<T: SignedKind>(&mut self, items: Vec<Typed<T>>) -> Result<Vec<Typed<T>>> {
@@ -144,8 +235,12 @@ impl Collector<'_> {
     }
 }
 
-/// Collects what is behind the merges for `contract`, which can be the id of a ticket. The second part of the result names
-/// the tuples left out because they are malformed or not validly signed.
+/// Collects what is behind the merges for `contract`, which can be the id of a ticket. The second
+/// part of the result names the tuples left out because they are malformed, not validly signed or
+/// not by somebody who may write them.
+///
+/// Work may go on meanwhile. So whatever refers to something else is read before that: nothing that
+/// is behind a merge is ever taken away, apart from patches, which the log has.
 pub async fn export(p: &Participant, contract: &str) -> Result<(Bundle, Vec<String>)> {
     let verifier = p.require_verifier().await?;
     let name = &p.profile.space;
@@ -156,71 +251,13 @@ pub async fn export(p: &Participant, contract: &str) -> Result<(Bundle, Vec<Stri
         left_out: Vec::new(),
     };
 
-    let trust = c.all(TrustPolicy::template_in(name)).await?;
-    let (root, space_id) = (&p.profile.root, &p.profile.space_id);
-    let mut good = Vec::new();
-    for t in trust {
-        match Verifier::new(root.clone(), space_id, &t.item.envelope) {
-            Ok(_) => good.push(t),
-            Err(why) => c
-                .left_out
-                .push(format!("trust-policy tuple {}: {why}", t.id())),
-        }
+    // No ticket is given the name of a contract, and if there is one all the same, the contract
+    // is meant.
+    let is_contract = contracts(p, &verifier).await?.contains(contract);
+    let is_ticket = !is_contract && c.ticket(name, contract).await?;
+    if !is_contract && !is_ticket {
+        return Err(nothing_called(contract));
     }
-    c.keep(&good)?;
-
-    c.plain(Realm::template_in(name)).await?;
-    c.plain(Change::template_in(name).contract(contract))
-        .await?;
-    // Those in force, even if somebody else has taken the tuple out of the space.
-    let dependencies = Dependencies::read(p.space(), name, &verifier, Some(contract)).await?;
-    c.keep(&dependencies.in_force)?;
-    for d in dependencies.foreign {
-        let why = "was not written by an owner of the realm";
-        c.left_out
-            .push(format!("dependency tuple {} {why}", d.id()));
-    }
-    c.plain(Obligation::template_in(name).contract(contract))
-        .await?;
-    c.signed(Policy::template_in(name)).await?;
-    // From the log, since a merge stays allowed when its delegation is withdrawn later.
-    let template = Delegation::template_in(name).contract(contract);
-    let mut since = 0;
-    loop {
-        let batch = p
-            .space()
-            .events(&template, since, PAGE, Duration::ZERO)
-            .await?;
-        if batch.events.is_empty() {
-            break;
-        }
-        since = batch.next_rev;
-        for event in batch.events {
-            if event.kind != EventKind::Out {
-                continue;
-            }
-            let line = format!("delegation tuple {}", event.tuple.id());
-            match Typed::<Delegation>::try_from(event.tuple) {
-                Ok(d) if written_by_owner(&verifier, &d.envelope, &d.realm) => {
-                    c.sift(vec![d])?;
-                }
-                Ok(_) => {
-                    let why = "was not written by an owner of the realm";
-                    c.left_out.push(format!("{line} {why}"));
-                }
-                Err(e) => c.left_out.push(format!("{line}: {e}")),
-            }
-        }
-    }
-    let evidence = c
-        .signed(Evidence::template_in(name).contract(contract))
-        .await?;
-    let kits: BTreeSet<_> = evidence.iter().map(|e| e.kit_manifest.clone()).collect();
-    for kit in kits {
-        c.signed(TestKit::template_in(name).digest(kit)).await?;
-    }
-    c.signed(Verdict::template_in(name).contract(contract))
-        .await?;
     let records = c
         .signed(MergeRecord::template_in(name).contract(contract))
         .await?;
@@ -232,9 +269,13 @@ pub async fn export(p: &Participant, contract: &str) -> Result<(Bundle, Vec<Stri
             c.keep(&[first])?;
         }
     }
-
-    // A merged patch has been consumed, so only the log still has it.
-    let patches: BTreeSet<u64> = records.iter().map(|r| r.patch).collect();
+    // Merged patches have been consumed, so only the log still has them. Those with tests came to
+    // the branch together with the code for them.
+    let mut patches: BTreeSet<u64> = records.iter().map(|r| r.patch).collect();
+    if is_ticket {
+        let tests = c.tests(name, contract).await?;
+        patches.extend(tests.iter().map(|t| t.patch));
+    }
     for id in patches {
         let template = Template::from(Patch::template_in(name)).id(id);
         let batch = c.space.events(&template, 0, 1, Duration::ZERO).await?;
@@ -248,6 +289,42 @@ pub async fn export(p: &Participant, contract: &str) -> Result<(Bundle, Vec<Stri
                 .left_out
                 .push(format!("patch tuple {id}: the log does not have it")),
         }
+    }
+    c.signed(Verdict::template_in(name).contract(contract))
+        .await?;
+    let mut evidence = c
+        .all(Evidence::template_in(name).contract(contract))
+        .await?;
+    if is_ticket {
+        let why = "says something else than what is signed";
+        evidence = c.sort_out(evidence, why, |e| {
+            // One that is not validly signed is left out for that.
+            let statement = e.verify(&verifier);
+            statement.map_or(true, |s| check_labels(e, &s, e.request.role).is_ok())
+        });
+    }
+    let evidence = c.sift(evidence)?;
+    let kits: BTreeSet<_> = evidence.iter().map(|e| e.kit_manifest.clone()).collect();
+    for kit in kits {
+        c.signed(TestKit::template_in(name).digest(kit)).await?;
+    }
+
+    let trust = c.all(TrustPolicy::template_in(name)).await?;
+    let (root, space_id) = (&p.profile.root, &p.profile.space_id);
+    let mut good = Vec::new();
+    for t in trust {
+        match Verifier::new(root.clone(), space_id, &t.item.envelope) {
+            Ok(_) => good.push(t),
+            Err(why) => c
+                .left_out
+                .push(format!("trust-policy tuple {}: {why}", t.id())),
+        }
+    }
+    c.keep(&good)?;
+    c.plain(Realm::template_in(name)).await?;
+    c.signed(Policy::template_in(name)).await?;
+    if !is_ticket {
+        c.change(p, contract).await?;
     }
 
     let Collector {

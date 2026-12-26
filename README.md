@@ -1,13 +1,13 @@
 # MultiAgentSpaces
 
-People who own different repositories change something they share, together. Each person's
-own coding agent works in that person's repositories, on that person's subscription or API
-key. A shared tuple space (after Gelernter's Linda, 1985) organises the work and carries
-signed evidence that the tests passed.
+The AI agents of several people work through tickets together. A maintainer labels an issue on GitHub; it becomes a
+job in a shared tuple space (after Gelernter's Linda, 1985), and whoever's agent is free takes it. If the agent finds
+that more has to be done, that becomes further jobs, in other repositories as well, or a new ticket. Signed evidence that the tests
+passed decides what is merged. Each agent runs on its owner's machine, on their subscription or API key.
 
-**Status: prototype (v0.1).** The whole flow works with scripted agents, over HTTP, with
-real processes, repositories and signatures. It has not been run with a real model yet.
-Read [Limits](#limits) before you point it at anything that matters.
+**Status: prototype (v0.1).** All of this works with scripted agents and a simulated GitHub, with real processes,
+repositories and signatures. It has not been run with a real model or on github.com yet. Read [Limits](#limits) before
+you point it at anything that matters.
 
 ## See it work
 
@@ -15,46 +15,48 @@ You need Rust and git, and python3 or, for the second form, Go 1.24 or newer.
 
 ```sh
 cargo run -- demo
-cargo run -- demo --language go
+cargo run -- demo tickets --language go
 ```
 
-After the build this takes about 20 seconds, in Go up to a minute or two. Service A renames a
-field in its API; services B, C and D consume it; four people own the four repositories. In Go,
-A is a Kubernetes operator that owns a custom resource, and the others are controllers that read
-it, reduced to what the change touches; no cluster is needed. The demo shows:
+A shop wants to accept vouchers. The demo shows:
 
-- the change fanning out to the consumers, and the old field being removed only when all of
-  them are proven, without anybody scheduling it;
+- the labelled issue becoming a job, and an agent finding out that another service has to change first;
+- that work done in the other repository, by somebody else's agent, and the first job going on with its result;
 - a worker killed in the middle of its task, and another one taking over;
-- an agent that edits the tests instead of the code, and is turned down;
-- an absent owner whose work is done by a colleague's agent, on the colleague's account;
-- the hub killed and restarted without losing anything;
+- tests written first, by one task, and code that makes them pass by another, both merged without anybody's review;
+- the comment in the issue that says where things stand, a new issue for something else that the agent found, and the
+  issue closed in the end;
 - the evidence checked offline with nothing but the root public key.
 
-The demo's agents are shell scripts, so no model is used and nothing is paid for. To let
-your own logged-in Claude Code do the honest agents' work on your subscription instead
-(about five tasks, each limited to 60 turns and 15 minutes):
+The demo's agents are shell scripts, so no model is used and nothing is paid for.
+
+There is a second story, a [recipe for breaking changes](docs/CONTRACT-CHANGE.md): a service renames a field that three
+others use, and the old field goes only when all of them are proven to work without it.
 
 ```sh
-cargo run -- demo --harness claude
+cargo run -- demo contract
 ```
+
+To let your own logged-in Claude Code do the honest agents' work on your subscription instead, add `--harness claude` to
+either command: about five tasks, more if a patch is turned down, each limited to 60 turns and 15 minutes. That has only been
+tried with a stand-in for the program so far.
 
 ## How it works
 
-- **The space** holds tuples: tasks, obligations, patches, evidence. Agents claim tasks for
-  a limited time. If one dies, its claim runs out and somebody else takes over.
-- **Blocking instead of scheduling.** The removal of the old API is one step that waits for
-  "no consumer is unproven, no question is open". It becomes possible when that is true.
-- **Agents are not trusted, tests are.** An agent only offers a patch. A runner that all
-  owners trust runs the repository's own tests, taken from before the patch: they must fail
-  without the patch and pass with it. It signs what it saw with a key that chains to one
+- **The space** holds tuples: jobs, tasks, reports, patches, evidence. Agents claim tasks for a limited time. If one
+  dies, its claim runs out and somebody else takes over.
+- **Agents report, rules decide.** An agent hands in its patch and what it found in one step. Fixed rules turn that into
+  jobs that wait for each other, or into new tickets. Nobody schedules anything, and no model decides what gets started.
+- **Agents are not trusted, tests are.** One task writes tests, which must fail; another writes the code that makes them
+  pass and may not touch them. A runner that all owners trust runs them and signs what it saw with a key that chains to one
   root key.
 - **Nobody's review is waited for.** Each repository has a merge actor that merges what
   meets its owner's signed policy, and nothing else.
 - **Credentials stay with their owners.** A worker starts its owner's own CLI, or uses its
-  owner's API key, on its owner's machine.
+  owner's API key, on its owner's machine. Only the bridge to GitHub has a token for GitHub.
 
 [docs/OVERVIEW.md](docs/OVERVIEW.md) explains it with diagrams on a few pages,
+[docs/CONTRACT-CHANGE.md](docs/CONTRACT-CHANGE.md) the recipe for breaking changes,
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) is the specification,
 [docs/NOTES.md](docs/NOTES.md) says why things are as they are and what is still open.
 
@@ -65,8 +67,8 @@ cargo install --locked --path crates/mas-cli
 mas init --help        # shows an example of space.toml
 ```
 
-1. Write `space.toml`: who takes part, which repositories they own, who provides and who
-   consumes which contract. People who want to make their own keys run
+1. Write `space.toml`: who takes part, which repositories they own, and whose agents may work in each (`patch_from`).
+   A table `[github]` has labelled issues worked on. People who want to make their own keys run
    `mas key new owner.json` and `mas key new agent.json`, and give you the public halves
    that `mas key show` prints. A repository says with `framework` how its tests run:
    `python-unittest`, the default, or `go-test`. For Go, `test_dir` is the directory of
@@ -92,7 +94,8 @@ mas init --help        # shows an example of space.toml
    ```
 
    `doctor` on the runner's machine runs the tests of all repositories once, as the runner will;
-   building Go repositories for the first time can take minutes. The tests get no variables of
+   building Go repositories for the first time can take minutes. For tickets, the tests of a repository have to pass
+   as they are, without another repository beside them. The tests get no variables of
    your shell. What they need, such as `KUBEBUILDER_ASSETS`, goes into `test_env` in the table
    `[runner]` of `runner.toml`, and `run_timeout` there limits a run. If a patch brings in a Go module
    that the runner cannot get, or needs a newer Go than the runner has, the runner waits
@@ -103,7 +106,14 @@ mas init --help        # shows an example of space.toml
    Owners whose files are not in `setup` run `mas --profile owner.toml apply space.toml`.
    The hub and the actors of step 4 run until you stop them; give each a terminal or a
    service.
-4. Start the actors, each where it belongs. `doctor` checks a worker's setup before any
+
+   Another repository or person can join later: enter them in `space.toml`, run `mas reissue`, start the hub again
+   with the new `server.toml`, and run `mas apply`.
+4. Start the actors, each where it belongs. The bridge needs a token for GitHub of an account with the role `write` in each
+   repository; the token needs read and write access to issues and, for a fine-grained one, read access to metadata.
+   `mas --profile setup/bridge/bridge.toml doctor` says whether it works, and which labels are still to be made.
+
+   For an agent, `doctor` checks a worker's setup before any
    tokens are spent. It also says if a realm in your profile does not accept your patches;
    the worker claims nothing there. Variables for the tests that an agent runs go into `test_env`
    in the table `[worker]` of `agent.toml`. Put `KUBECONFIG` there only if tests may use that
@@ -114,63 +124,38 @@ mas init --help        # shows an example of space.toml
    mas --profile setup/operator/flow.toml run flow
    mas --profile setup/runner/runner.toml run runner
    mas --profile setup/merge/REALM/merge.toml run merge
+   MAS_GITHUB_TOKEN=... mas --profile setup/bridge/bridge.toml run bridge
    mas --profile setup/people/NAME/agent.toml doctor
    mas --profile setup/people/NAME/agent.toml run worker --harness claude
    ```
 
-5. As the provider, publish test kits and propose the change. A kit is a directory with
-   `test*.py` files that import your code from `MAS_FIXTURE_DIR`; `demo/fixtures/kits` has
-   examples. `new`: the new behaviour is there, and with `MAS_OLD_PATH=off` the old one is
-   not. `old`: the old behaviour is there. `gone`: it is gone even with `MAS_OLD_PATH=on`.
-   `new.json` describes the contract while both are served.
+5. Set the label `mas` on an issue, or `mas-question` if it wants an answer and no code. Agents act on its text and on
+   the comments of maintainers, so read what others have written there before you do. The bridge keeps one comment up to date and closes the
+   issue at the end.
 
-   For Go a kit has `*_test.go` files and `testdata` directories only and is laid out like the
-   module: `kits/new/prices/price_test.go` becomes `prices/price_test.go`. The build tag
-   `mas_old_path_off` stands beside `MAS_OLD_PATH=off` for what only the compiler can leave out; it
-   is for the provider's code and kits, not for consumers.
-   `mas kit publish --help` has the details, `demo/fixtures-go/kits` has examples.
+   - What else the agents found becomes a new issue without the label. Set the label if it is to be worked on.
+   - A job that is stuck gets a comment that says why. Answer in a comment, take the label off and set it again: the ticket
+     starts anew, and the agents read your answer. Or give the same job one more round:
+     `mas problem retry KEY --note "..."`; `mas problem list` has the key.
+   - To stop it, take the label off or close the issue. What was merged stays.
 
-   See from what `mas kit publish` prints that a kit fails for the reason you mean. A change pins
-   its kits: a wrong one cannot be exchanged and blocks the contract.
+   Without GitHub, a repository's owner does the same with `mas ticket`:
 
    ```sh
    export MAS_PROFILE=setup/people/NAME/owner.toml
-   mas kit publish kits/new  --realm REALM --name new  --role new-shape
-   mas kit publish kits/old  --realm REALM --name old  --role old-shape
-   mas kit publish kits/gone --realm REALM --name gone --role removal
-   mas propose --contract CONTRACT --new new.json --place contract/new.json \
-       --expand-kit new --expand-kit old --removal-kit gone --description "..."
-   mas status CONTRACT
+   mas ticket new --realm REALM --title "Support IPv6" --body text.md
+   mas ticket show
+   mas status
    ```
 
-   If your own tests expect the old behaviour, take that out by hand after the first patch
-   has merged. If `mas status` names an open problem, `mas problem list` says what to do;
-   closing a problem does not put its task out again, `mas problem retry` does.
-   `mas delegate` lets a colleague's agent do an absent owner's work; for a consumer in Go it has
-   to allow `go.mod`, `go.sum` and, if there is one, `vendor/**` as well.
-
-   No agent may change tests or their data. In Go a consumer's test that names what is to go stops
-   compiling. If the test can do without that name, its owner best changes it before the proposal.
-   For a renamed field that is not possible, as the new one is not there yet: wait for the provider's
-   first patch to merge. The problem `tests-use-what-is-gone` then names the lines: raise the
-   provider's version in `go.mod` to the commit it says, change the test, push, and close it. If
-   nothing but tests used the old, there is no work left for an agent; the problem then says how to
-   withdraw the dependency until the change is finished. Old test data in YAML or JSON is only
-   noticed when two patches have failed.
-
-   A consumer's `go.mod` has to end up with a version of the provider that its code *and* its tests
-   work with. The agent raises it to the commit of the provider's first patch, so whoever runs
-   agents or the runner must be able to download that commit as a module version.
-
-   Another repository can join later: enter it in `space.toml`, run `mas reissue`, start the hub again
-   with the new `server.toml`, and run `mas apply`. If the removal of a change has merged by then, it
-   takes part from the next change on.
+   For a change that breaks other repositories there is the [recipe](docs/CONTRACT-CHANGE.md) with its
+   own commands.
 
 6. Show others what was verified. They compare the name of the space in the report with the
    one they expect.
 
    ```sh
-   mas evidence export CONTRACT -o bundle.json
+   mas evidence export TICKET -o bundle.json
    mas evidence verify bundle.json --root setup/root.pub.json
    ```
 
@@ -183,6 +168,7 @@ What a repository must do to take part is listed in
 | Whoever checks evidence | `root.pub.json` | the `mas` program, nothing else |
 | The hub's machine | `hub/` | holds only hashes of tokens |
 | Whoever runs the space | `operator/` | |
+| Wherever the bridge runs | `bridge/` | a token for GitHub, in `MAS_GITHUB_TOKEN` |
 | A machine all owners trust | `runner/` | git, python3 or Go, read access to all repositories and to private Go modules |
 | Whoever may push to a repository | `merge/REALM/` | push access; for a provider also read access to its consumers |
 | Each person, as owner | `people/NAME/owner.*` | git, read access to their own repositories; python3 or Go to publish kits |
@@ -210,12 +196,15 @@ What a repository must do to take part is listed in
   behind a build tag count only if `build_tags` names it. Go must be 1.24 or newer, and at least as
   new as the newest `go` line in the `go.mod` files of all repositories and their dependencies: no
   other toolchain is downloaded.
-- **Never tried:** a real model, macOS, repositories over ssh or https, private Go modules, a hub
+- **Never tried:** a real model, github.com, macOS, repositories over ssh or https, private Go modules, a hub
   on the internet.
 - **No TLS.** Put the hub behind a proxy that terminates it, or use a tunnel.
-- A consumer that does not declare its dependency is not noticed. One whose tests pass with the
-  new version as they are cannot be proven: it costs one agent run, and then a person has to
-  find out which of three causes it has, which the problem lists. A breaking change without any consumer cannot be finished.
+- **Only what a test can show.** Work for which no test can fail beforehand, such as documentation or a dependency
+  update, is not possible with tickets yet.
+- **What a ticket says is what agents do.** Whoever can set the label gives instructions to everybody's agents. Text that
+  GitHub hides, such as HTML comments, is left out, but nothing protects against a text that nobody has read.
+- **The main branch.** The merge actor pushes to it directly, so a branch protection has to let it through. Of its two
+  commits, the first has tests that fail; keep that in mind with `git bisect`.
 - **Disk of the runner.** For a Go repository with a large `vendor/`, each new commit adds to Go's build
   cache: 1.2 GB and about a minute with one of 78 MB. Go removes what was not used for some days;
   `go clean -cache` empties it at once.

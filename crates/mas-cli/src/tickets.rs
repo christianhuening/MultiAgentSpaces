@@ -208,6 +208,14 @@ pub(crate) fn no_ticket(ticket: &str) -> Error {
     ))
 }
 
+/// Neither a ticket nor a contract has the name.
+pub(crate) fn nothing_called(name: &str) -> Error {
+    Error::new(format!(
+        "there is no ticket or contract {name}. \"mas status\" lists the contracts and the open \
+         tickets, \"mas ticket show\" all tickets"
+    ))
+}
+
 fn check_id(id: &str) -> Result<()> {
     check_name(id).map_err(|why| Error::new(format!("the id {id:?} {why}")))?;
     if id.trim() != id || id.contains(char::is_whitespace) || id.starts_with('-') {

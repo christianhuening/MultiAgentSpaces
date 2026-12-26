@@ -264,6 +264,16 @@ impl Evaluation {
 
     /// A multi-line, human-readable account of the decision.
     pub fn explain(&self) -> String {
+        self.account(|_| true)
+    }
+
+    /// The part of [`Self::explain`] that says what is missing: neither lines that are satisfied
+    /// nor those that do not apply.
+    pub fn explain_missing(&self) -> String {
+        self.account(|outcome| matches!(outcome, LineOutcome::Unsatisfied { .. }))
+    }
+
+    fn account(&self, tells: impl Fn(&LineOutcome) -> bool) -> String {
         let mut out = String::from(if self.satisfied {
             "satisfied\n"
         } else {
@@ -274,7 +284,8 @@ impl Evaluation {
         }
         let policy = self.lines.iter().enumerate().map(|(i, l)| ("", i, l));
         let extra = self.extra_lines.iter().enumerate();
-        for (kind, i, l) in policy.chain(extra.map(|(i, l)| ("extra ", i, l))) {
+        let all = policy.chain(extra.map(|(i, l)| ("extra ", i, l)));
+        for (kind, i, l) in all.filter(|(_, _, l)| tells(&l.outcome)) {
             out.push_str(&format!("  [{kind}{i}] {:?}: ", l.line.phase));
             match &l.outcome {
                 LineOutcome::Satisfied { statements } => {

@@ -137,7 +137,9 @@ fn how_to_report(role: TaskRole) -> [String; 3] {
         format!(
             "`outcome` is \"done\", or \"blocked\" if you cannot go on before other work is \
              done{tests_wrong}.{kept} `summary` {summary}; without it, your last message counts as \
-             that."
+             that. If you are blocked by a question that only a person can answer, ask it there and \
+             name no other work. The job then stands still until somebody answers, so decide \
+             yourself what you can."
         ),
         format!(
             "`needs` has the numbers of those jobs of this ticket that have to be done first. \

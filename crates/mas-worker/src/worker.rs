@@ -139,6 +139,12 @@ pub enum Outcome {
         /// The task.
         task: String,
     },
+    /// The ticket was withdrawn during the run, which was ended. The task was released, and the
+    /// flow rules take it away.
+    Withdrawn {
+        /// The task.
+        task: String,
+    },
 }
 
 /// One line for a log or a terminal.
@@ -173,6 +179,9 @@ impl fmt::Display for Outcome {
             } => write!(f, "no patch for {task}: {reason}; {pause} {until}"),
             Outcome::LeaseLost { task } => {
                 write!(f, "lost the lease on {task}; the work is discarded")
+            }
+            Outcome::Withdrawn { task } => {
+                write!(f, "stopped work on {task}, as the ticket was withdrawn")
             }
         }
     }
@@ -268,15 +277,22 @@ impl Worker {
     /// Works until cancelled. Trouble with the space is waited out, unless it denies the
     /// worker something, which is an error.
     pub async fn run(&self, cancel: CancellationToken) -> Result<(), WorkerError> {
+        // What keeps the worker from its work is said once.
+        let mut told = String::new();
         while !cancel.is_cancelled() {
             match self.work_one(Duration::from_secs(60 * 60), &cancel).await {
-                Ok(Outcome::Idle | Outcome::Cancelled { task: None }) => {}
+                Ok(Outcome::Idle | Outcome::Cancelled { task: None }) => told.clear(),
                 Ok(outcome) => {
+                    told.clear();
                     tracing::info!(principal = %self.config.principal, "{outcome}");
                 }
                 Err(error) if error.is_permanent() => return Err(error),
                 Err(error) => {
-                    tracing::warn!(principal = %self.config.principal, "trying again: {error}");
+                    let error = error.to_string();
+                    if error != told {
+                        tracing::warn!(principal = %self.config.principal, "trying again: {error}");
+                        told = error;
+                    }
                     let pause = tokio::time::sleep(self.config.poll_interval);
                     let _ = cancel.run_until_cancelled(pause).await;
                 }
@@ -426,6 +442,10 @@ impl Worker {
                 state.returned.insert(id, after(true));
             }
             Outcome::Failed { .. } if !ran => {
+                state.returned.insert(id, after(false));
+            }
+            // Until the task is taken away.
+            Outcome::Withdrawn { .. } => {
                 state.returned.insert(id, after(false));
             }
             _ => {}

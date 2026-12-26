@@ -1,26 +1,29 @@
-//! The story itself. Every sentence is built from tuples and events the demo has seen, from
-//! repositories it has read, or from what a command printed.
+//! The change of a contract: the reference scenario of the specification's section 6. Every sentence
+//! is built from tuples and events the demo has seen, from repositories it has read, or from what a
+//! command printed.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
-use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
+use super::agents::{self, Notes};
 use super::code::{self, Served, Toolchain, NEW, OLD};
-use super::history::{Seen, Stop, Told};
-use super::stage::{Stage, HUB};
+use super::history::{ensure, Stop, Told};
+use super::merged::Merged;
+use super::stage::{args, Files, Mas, Stage, HUB};
 use super::tell::Teller;
+use super::Setting;
 use crate::checkout::Checkout;
-use crate::evidence::named_statements;
-use crate::process::is_running;
+use crate::world::{WorldDir, WorldOptions};
 use crate::{Error, Result};
 use mas_core::{EventKind, Space, Stored, Template};
 use mas_demo::{names, Language, CONSUMERS, CONTRACT, PROVIDER};
 use mas_flow::Removal;
 use mas_trust::{Phase, TaskRole, TestExecution, TestResult};
 use mas_vocab::kinds::{
-    Change, Delegation, Evidence, MergeRecord, Obligation, ObligationState, OpenTo, Patch,
-    Question, Rejection, Task, TestKit, Usage, Verdict, VerifyRequest,
+    Change, Delegation, MergeRecord, Obligation, ObligationState, OpenTo, Patch, Question,
+    Rejection, Task, TestKit, Usage, VerifyRequest,
 };
 use mas_vocab::{BlobStore, Typed, DEFAULT_SPACE};
 
@@ -32,9 +35,6 @@ const BOB_2: &str = "worker-bob-2";
 const CAROL_1: &str = "worker-carol-1";
 const CAROL_2: &str = "worker-carol-2";
 
-/// How long an agent may live on after its worker was killed.
-const GONE: Duration = Duration::from_secs(10);
-
 /// The question Bob raises.
 const LOCUS: &str = "item.quantity";
 const QUESTION: &str = "Can quantity be absent for an item that was never counted?";
@@ -43,102 +43,114 @@ const ANSWER: &str = "No. Every item has a quantity; it is 0 if there are none."
 /// Most lines shown from the log of a test run.
 const LOG_LINES: usize = 3;
 
-/// Limits for one task of the Claude CLI in this demo. Its tasks are small.
-pub(super) const MAX_TURNS: u32 = 60;
-pub(super) const MAX_WALL_CLOCK: Duration = Duration::from_secs(15 * 60);
-
-/// What the honest agents are.
-#[derive(Debug, Clone)]
-pub(super) enum Agents {
-    Scripted,
-    Claude {
-        program: PathBuf,
-        model: Option<String>,
-    },
-}
-
-/// Fails unless something the story is about to claim is so.
-fn ensure(so: bool, claim: &str) -> Told {
-    match so {
-        true => Ok(()),
-        false => Err(Error::new(format!("the story does not hold; it needs that {claim}")).into()),
-    }
-}
-
-fn args<const N: usize>(list: [&str; N]) -> Vec<OsString> {
-    list.map(OsString::from).to_vec()
-}
-
-/// A merge with everything that led to it.
-struct Merged {
-    record: Typed<MergeRecord>,
-    patch: Typed<Patch>,
-    /// What the verdict relies on, in the order of publication.
-    evidence: Vec<Typed<Evidence>>,
-    /// Attempts at the task of the merged patch, as principal and number.
-    claims: Vec<(String, u32)>,
-}
-
-impl Merged {
-    /// `None` until everything about it has been seen.
-    fn find(seen: &Seen, realm: &str, role: TaskRole) -> Option<Self> {
-        let record = seen.first::<MergeRecord>(|r| r.realm == realm && r.role == role)?;
-        let patch = seen.first::<Patch>(|p| p.id() == record.patch)?;
-        let verdict =
-            seen.first::<Verdict>(|v| v.realm == realm && v.subject == record.candidate)?;
-        let evidence: Vec<_> = named_statements(&verdict.evaluation)
-            .iter()
-            .map(|digest| seen.first::<Evidence>(|e| e.statement == *digest))
-            .collect::<Option<_>>()?;
-        let mut evidence = evidence;
-        evidence.sort_by_key(Typed::id);
-        let claims: Vec<_> = seen
-            .of::<Task>(EventKind::Claimed, |t| t.key() == patch.task)
-            .map(|(e, t)| {
-                (
-                    e.principal.clone().unwrap_or_default(),
-                    t.envelope.attempt + 1,
-                )
-            })
-            .collect();
-        (!claims.is_empty()).then_some(Merged {
-            record,
-            patch,
-            evidence,
-            claims,
-        })
-    }
-
-    /// `control FAILED (evidence 12), …`
-    fn proof(&self) -> String {
-        let phase = |e: &Typed<Evidence>| match e.request.phase {
-            Phase::ProviderVerify => format!("{} against the new a", e.request.realm),
-            phase => format!("{phase:?}").to_lowercase(),
+pub(super) async fn play(
+    setting: &Setting,
+    tell: &mut Teller,
+    stage: &mut Option<Stage>,
+) -> Told<String> {
+    introduce(setting, tell).await?;
+    let made = async {
+        let options = WorldOptions {
+            language: setting.code.language(),
+            fixtures: setting.fixtures.clone(),
+            listen: setting.listen,
+            pace: Some(setting.pace),
+            worker: setting.worker.clone(),
         };
-        let runs = self.evidence.iter();
-        let runs = runs.map(|e| format!("{} {} (evidence #{})", phase(e), e.result, e.id()));
-        runs.collect::<Vec<_>>().join(", ")
-    }
-
-    fn merge(&self) -> String {
-        format!(
-            "{} moved main of {} from {} to {} and signed merge record #{}",
-            self.record.envelope.author,
-            self.record.realm,
-            self.record.base,
-            self.record.candidate,
-            self.record.id()
-        )
-    }
+        let world = WorldDir::create(&setting.dir, &options).await?;
+        let stage = open(setting, &world).await?;
+        Ok((world, stage))
+    };
+    let (world, made) = setting.unless_cancelled(made).await?;
+    let stage = stage.insert(made);
+    tell.paragraph(&format!(
+        "Repositories, keys, the hub's database and all logs are in {}.",
+        setting.dir.display()
+    ))?;
+    let mut story = Story {
+        world: &world,
+        stage,
+        tell,
+        setting,
+        used: BTreeMap::new(),
+    };
+    story.tell().await?;
+    Ok(format!(
+        "Look at the evidence:  {mas} evidence verify {0}/evidence.json --root \
+         {0}/keys/root.pub.json\nOpen the space again:  {mas} serve --config \
+         {0}/server.toml\nand ask it questions:  {mas} --profile \
+         {0}/profiles/{1}.toml status {CONTRACT}",
+        setting.dir.display(),
+        names::ADMIN,
+        mas = super::this_program(),
+    ))
 }
 
-pub(super) struct Story<'a> {
-    pub(super) stage: &'a mut Stage,
-    pub(super) tell: Teller,
-    pub(super) agents: Agents,
-    pub(super) code: Toolchain,
+async fn introduce(setting: &Setting, tell: &Teller) -> Told {
+    tell.title("A breaking change travels through four services of four people\n")?;
+    match setting.code.language() {
+        Language::Python => tell.paragraph(
+            "Service a belongs to alice and provides the contract \"inventory\". Services b \
+             (bob), c (carol) and d (dave) consume it. Each has its own repository and its own \
+             policy, signed by its owner, for what may be merged. Alice wants to rename the \
+             field qty to quantity.",
+        )?,
+        Language::Go => {
+            tell.paragraph(
+                "Service a is a Kubernetes operator in Go. It belongs to alice and owns the \
+                 custom resource Item, whose definition is the contract \"inventory\". Services \
+                 b (bob), c (carol) and d (dave) are controllers that read items: b and d with \
+                 the operator's Go types, c as JSON. Each has its own repository and its own \
+                 policy, signed by its owner, for what may be merged. Alice wants to rename the \
+                 field qty in the spec of an item to quantity.",
+            )?;
+            tell.paragraph(
+                "Of operator and controllers there is only what the change touches, so no \
+                 cluster is needed, and nothing is downloaded. If little has been built with Go \
+                 on this machine so far, the first steps take longer: its standard library is \
+                 built along with them.",
+            )?;
+        }
+    }
+    let notes = Notes {
+        scripted: "Everything else is real.",
+        claude: "The agent that is killed and the one that cheats are scripts.",
+    };
+    let agents = &setting.agents;
+    agents.introduce(tell, &notes, &setting.cancel).await
+}
+
+/// Starts the hub, puts the starting state into the space and begins to watch.
+async fn open(setting: &Setting, world: &WorldDir) -> Result<Stage> {
+    let dir = world.world.work_dir().to_owned();
+    let principals = world.world.kernel_config().principals.into_iter();
+    let files = Files {
+        server_config: world.server_config(),
+        database: world.database(),
+        repositories: dir.join("repos"),
+        root_key: world.root_key(),
+        profiles: principals
+            .map(|p| (p.name.clone(), world.profile_path(&p.name)))
+            .collect(),
+        dir: dir.clone(),
+    };
+    let mas = Mas::new(dir.join("tmp"))?;
+    let mut stage = Stage::new(files, mas, setting.patience, setting.cancel.clone())?;
+    stage.start_hub().await?;
+    let mut seed = args(["world", "seed"]);
+    seed.push(dir.into());
+    stage.command(None, seed).await?;
+    stage.follow(setting.verbose).await?;
+    Ok(stage)
+}
+
+struct Story<'a> {
+    world: &'a WorldDir,
+    stage: &'a mut Stage,
+    tell: &'a mut Teller,
+    setting: &'a Setting,
     /// How each consumer gets at the field, as of the last look at its main branch.
-    pub(super) used: BTreeMap<String, String>,
+    used: BTreeMap<String, String>,
 }
 
 /// A patch that was turned down.
@@ -166,7 +178,7 @@ async fn snapshot(space: &mas_client::Client) -> Result<(u64, Vec<Stored>)> {
 }
 
 impl Story<'_> {
-    pub(super) async fn tell(&mut self) -> Told {
+    async fn tell(&mut self) -> Told {
         self.start().await?;
         self.permission().await?;
         self.expand().await?;
@@ -179,36 +191,22 @@ impl Story<'_> {
         self.accounts().await
     }
 
+    fn code(&self) -> &Toolchain {
+        &self.setting.code
+    }
+
     /// Arguments of a worker with an honest agent.
     fn honest(&self) -> Vec<OsString> {
-        let mut run = args(["worker", "--until-stdin-closes", "--harness"]);
-        match &self.agents {
-            Agents::Scripted => {
-                run.push("command".into());
-                let scripts = self.stage.world.world.agents().clone();
-                for (role, script) in [
-                    ("--expand", scripts.expand),
-                    ("--adapt", scripts.adapt),
-                    ("--contract", scripts.contract),
-                ] {
-                    run.push(role.into());
-                    run.push(script.into());
-                }
-            }
-            Agents::Claude { program, model } => {
-                run.extend(args(["claude", "--claude-bin"]));
-                run.push(program.into());
-                if let Some(model) = model {
-                    run.push("--model".into());
-                    run.push(model.into());
-                }
-            }
-        }
-        run
+        let scripts = self.world.world.agents();
+        self.setting.agents.worker(&[
+            ("--expand", Path::new(&scripts.expand)),
+            ("--adapt", Path::new(&scripts.adapt)),
+            ("--contract", Path::new(&scripts.contract)),
+        ])
     }
 
     fn agent_file(&self) -> PathBuf {
-        self.stage.world.world.work_dir().join("bob-agent.pid")
+        self.world.world.work_dir().join("bob-agent.pid")
     }
 
     async fn start(&mut self) -> Told {
@@ -224,13 +222,9 @@ impl Story<'_> {
         self.stage
             .start_actor(ALICE, &names::agent("alice"), honest, false)?;
 
-        let scripts = self.stage.world.world.agents().clone();
-        // The shell leaves its process id behind and becomes the agent, so that the demo can
-        // take the agent down together with the worker.
-        let mut slow = args(["worker", watched, "--harness", "command", "--"]);
-        slow.extend(args(["sh", "-c", "echo $$ > \"$0\"; exec \"$1\" 600"]));
-        slow.push(self.agent_file().into());
-        slow.push(scripts.slow.into());
+        let scripts = self.world.world.agents().clone();
+        let mut slow = args(["worker", watched, "--harness", "command"]);
+        slow.extend(agents::asleep(&self.agent_file(), &scripts.slow));
         let bob = names::agent("bob");
         self.stage.start_actor(BOB_1, &bob, slow, false)?;
 
@@ -265,9 +259,9 @@ impl Story<'_> {
         rows.push([format!("{PROVIDER} (provider)"), head, served.to_string()]);
         for realm in CONSUMERS {
             let head = self.stage.main_head(realm).await?;
-            let info = self.stage.world.world.realm(realm)?;
+            let info = self.world.world.realm(realm)?;
             let consumer = Checkout::of(&info.tuple.repo_url, &info.tuple.branch).await?;
-            let used = code::used(self.code.language(), &consumer)?;
+            let used = code::used(self.code().language(), &consumer)?;
             self.used.insert(realm.into(), used.clone());
             rows.push([realm.into(), head, used]);
         }
@@ -279,10 +273,10 @@ impl Story<'_> {
 
     /// Runs the code on the provider's main branch.
     async fn served(&self) -> Told<Served> {
-        let provider = &self.stage.world.world.realm(PROVIDER)?.tuple;
+        let provider = &self.world.world.realm(PROVIDER)?.tuple;
         let checkout = Checkout::of(&provider.repo_url, &provider.branch).await?;
         let scratch = self.stage.scratch();
-        let served = self.code.served(&checkout, &scratch);
+        let served = self.code().served(&checkout, &scratch);
         match self.stage.cancel.run_until_cancelled(served).await {
             Some(served) => Ok(served?),
             None => Err(Stop::Interrupted),
@@ -301,7 +295,7 @@ impl Story<'_> {
             "--for",
             "7d",
         ]);
-        for path in &self.stage.world.world.realm("d")?.source_paths {
+        for path in &self.world.world.realm("d")?.source_paths {
             delegate.push("--path".into());
             delegate.push(path.into());
         }
@@ -319,7 +313,7 @@ impl Story<'_> {
         let signed: &mas_trust::Delegation = statement
             .get()
             .ok_or_else(|| Error::new("the delegation has a statement of another type"))?;
-        let admitted = &self.stage.world.world.realm("d")?.policy.patch_from;
+        let admitted = &self.world.world.realm("d")?.policy.patch_from;
         let signer = statement.signers().iter().map(|s| s.subject.as_str());
         self.tell.paragraph(&format!(
             "Delegation #{} says that {} may offer patches to service {} for the contract {}, to \
@@ -340,7 +334,7 @@ impl Story<'_> {
         self.tell
             .step("Alice proposes the change; service a learns to serve both versions")?;
         let mut propose = args(["propose"]);
-        propose.push(self.stage.world.proposal().into());
+        propose.push(self.world.proposal().into());
         let alice = names::owner("alice");
         self.stage.command(Some(&alice), propose).await?;
         let (change, merged) = self
@@ -374,7 +368,7 @@ impl Story<'_> {
             merged.patch.author,
             merged.proof(),
             merged.merge(),
-            match self.code.language() {
+            match self.code().language() {
                 Language::Python => "",
                 Language::Go => {
                     " No program can leave a field out of a struct while it runs, so without the \
@@ -441,22 +435,11 @@ impl Story<'_> {
             .stage
             .until("bob's agent to be at work", &[BOB_1], |seen| {
                 let mut claims = seen.of::<Task>(EventKind::Claimed, |t| t.realm == "b");
-                let task = claims.next()?.1;
-                let pid = std::fs::read_to_string(&file).ok()?;
-                Some((task, pid.trim().parse::<u32>().ok()?))
+                Some((claims.next()?.1, agents::pid_in(&file)?))
             })
             .await?;
         let worker = self.stage.pid(BOB_1).unwrap_or_default();
-        ensure(is_running(agent).await, "bob's agent is running")?;
-        self.stage.crash(BOB_1).await?;
-        let killed = chrono::Utc::now().timestamp_millis();
-        let deadline = Instant::now() + GONE;
-        while is_running(agent).await {
-            let claim =
-                format!("bob's agent, process {agent}, ends with the worker that started it");
-            ensure(Instant::now() < deadline, &claim)?;
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        let killed = self.stage.crash_worker(BOB_1, agent).await?;
         let honest = self.honest();
         let bob = names::agent("bob");
         self.stage.start_actor(BOB_2, &bob, honest, false)?;
@@ -521,7 +504,7 @@ impl Story<'_> {
     async fn what_breaks(&self, merged: &Merged) -> Told {
         let mut runs = merged.evidence.iter();
         let control = runs.find(|e| e.request.phase == Phase::Control);
-        let (Language::Go, Some(control)) = (self.code.language(), control) else {
+        let (Language::Go, Some(control)) = (self.code().language(), control) else {
             return Ok(());
         };
         let observer = &self.stage.observer;
@@ -534,7 +517,7 @@ impl Story<'_> {
             false => "it still compiles, but fails when it runs",
         };
         let log = observer.blobs().get(&control.log).await?;
-        let mut lines = code::objections(&String::from_utf8_lossy(&log));
+        let mut lines = code::objections(Language::Go, &String::from_utf8_lossy(&log));
         if lines.is_empty() {
             return Ok(());
         }
@@ -654,7 +637,7 @@ impl Story<'_> {
         let seen = self.stage.history.so_far();
         let mut claims = seen.of::<Task>(EventKind::Claimed, |t| t.id() == first.id());
         ensure(claims.next().is_none(), "nobody claimed dave's first task")?;
-        let admitted = &self.stage.world.world.realm("d")?.policy.patch_from;
+        let admitted = &self.world.world.realm("d")?.policy.patch_from;
         ensure(
             !admitted.contains(&merged.patch.author),
             "the policy of d does not admit the author by itself",
@@ -816,7 +799,7 @@ impl Story<'_> {
             &format!("the code on main of a does not serve {OLD} any more, but {served}"),
         )?;
         // In Go a kit looks at the file.
-        if self.code.language() == Language::Python {
+        if self.code().language() == Language::Python {
             let file = Language::Python.contract_file();
             let contract = self.stage.on_main(PROVIDER, file).await;
             if contract.is_ok_and(|text| text.contains(&format!("\"{OLD}\""))) {
@@ -884,18 +867,7 @@ impl Story<'_> {
             &ledger,
         )?;
 
-        let dir = self.stage.world.world.work_dir();
-        let bundle = dir.join("evidence.json");
-        let mut export = args(["evidence", "export", CONTRACT, "-o"]);
-        export.push(bundle.clone().into());
-        self.stage.command(admin, export).await?;
-        let mut verify = args(["evidence", "verify", "--json"]);
-        verify.push(bundle.clone().into());
-        verify.push("--root".into());
-        verify.push(self.stage.world.root_key().into());
-        let report = self.stage.command(None, verify).await?;
-        let report: serde_json::Value = serde_json::from_str(&report)
-            .map_err(|e| Error::new(format!("mas evidence verify: {e}")))?;
+        let (bundle, report) = self.stage.prove(CONTRACT).await?;
         let merges = report["merges"].as_array().map_or(0, Vec::len);
         let runs = |m: &serde_json::Value| m["runs"].as_array().map_or(0, Vec::len);
         let runs: usize = report["merges"]
@@ -914,34 +886,9 @@ impl Story<'_> {
             report["signed"],
         ))?;
 
-        let errors = self.stage.stop_all().await;
-        if let Some(error) = errors.into_iter().next() {
-            return Err(error.into());
-        }
-        let mut replay = args(["replay", "--database"]);
-        replay.push(self.stage.world.database().into());
-        let replay = self.stage.command(None, replay).await?;
+        let replay = self.stage.close().await?;
         self.tell.paragraph(&format!(
-            "All processes have stopped when asked to. The log of the hub is checked last: {}.",
-            replay.trim()
+            "All processes have stopped when asked to. The log of the hub is checked last: {replay}."
         ))
-    }
-}
-
-/// Used by tests and by the message at the beginning.
-pub(super) fn describe_agents(agents: &Agents) -> String {
-    match agents {
-        Agents::Scripted => "The agents that write the code are SCRIPTED: shell scripts that make \
-                             a prepared change. No model is involved and nothing is paid for. \
-                             Everything else is real."
-            .into(),
-        Agents::Claude { program, .. } => format!(
-            "The honest agents are your own Claude CLI ({}), logged in as you are. They CONSUME \
-             YOUR SUBSCRIPTION: about five tasks, more if a patch is rejected, each with at most \
-             {MAX_TURNS} turns and {} minutes. The agent that is killed and the one that cheats \
-             are scripts.",
-            program.display(),
-            MAX_WALL_CLOCK.as_secs() / 60
-        ),
     }
 }

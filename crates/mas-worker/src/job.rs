@@ -9,12 +9,14 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use mas_core::{Commit, OutOpts, SpaceError, Step};
+use mas_core::{Commit, MetaKey, OutOpts, SpaceError, Step, Template};
 use mas_harness::{Brief, ContextDoc, HarnessEvent, Limits, Work};
 use mas_trust::{sign_statement, Delegation, FixtureRef, Statement, TaskRole};
-use mas_vocab::kinds::{Found, IssueState, Patch, Problem, Realm, Report, ReportOutcome, Usage};
+use mas_vocab::kinds::{
+    self, Found, IssueState, JobState, Patch, Problem, Realm, Report, ReportOutcome, Usage,
+};
 use mas_vocab::{
-    realm_by_owner, scan_pages, CommitId, Git, GitError, Kind, NothingToAdapt, StepExt,
+    realm_by_owner, roles, scan_pages, CommitId, Git, GitError, Kind, NothingToAdapt, StepExt,
     TestsUseWhatIsGone, VocabError,
 };
 use tempfile::TempDir;
@@ -38,6 +40,8 @@ const WARNING: &str = "warning: ";
 const PAGE: usize = 1_000;
 /// Pause after an operation that failed for a passing reason.
 const RETRY: Duration = Duration::from_millis(500);
+/// How long the space is asked at a time whether the work is still wanted.
+const WATCH: Duration = Duration::from_secs(30);
 /// How long the writes that end a run may take together once the worker is cancelled. A
 /// space that hangs would otherwise keep it from stopping.
 const LAST_WRITES: Duration = Duration::from_secs(5);
@@ -104,11 +108,13 @@ pub(crate) struct Job<'a> {
     worker: &'a Worker,
     claim: Claim,
     key: String,
-    /// Ends the work: a child of the worker's token that a lost lease cancels as well.
+    /// Ends the work: a child of the worker's token that a lost lease and a withdrawn ticket
+    /// cancel as well.
     stop: CancellationToken,
     /// The worker's token.
     cancel: CancellationToken,
     lost: AtomicBool,
+    withdrawn: AtomicBool,
     /// When to give up the writes that end the run, once the worker is cancelled.
     last_writes: OnceLock<Instant>,
     progress: Notify,
@@ -129,6 +135,7 @@ impl<'a> Job<'a> {
             worker,
             claim,
             lost: AtomicBool::new(false),
+            withdrawn: AtomicBool::new(false),
             last_writes: OnceLock::new(),
             progress: Notify::new(),
         }
@@ -147,8 +154,16 @@ impl<'a> Job<'a> {
             tokio::select! {
                 biased;
                 result = &mut attempt => result,
-                () = self.keep_lease() => attempt.await,
+                why = self.keep_lease() => {
+                    let result = attempt.await;
+                    // Handing in ends the lease as well, and a renewal may come right after it.
+                    if matches!(result, Err(End::Stopped)) {
+                        tracing::warn!(task = %self.key, %why, "lease lost");
+                    }
+                    result
+                }
                 () = self.keep_capacity() => attempt.await,
+                () = self.until_withdrawn() => attempt.await,
             }
         };
         let task = self.key.clone();
@@ -174,6 +189,10 @@ impl<'a> Job<'a> {
         let until = until.unwrap_or_else(chrono::Utc::now);
         let outcome = match end {
             End::Stopped if self.lost.load(Ordering::SeqCst) => Outcome::LeaseLost { task },
+            End::Stopped if self.withdrawn.load(Ordering::SeqCst) => {
+                self.release("the ticket was withdrawn").await;
+                Outcome::Withdrawn { task }
+            }
             End::Stopped => {
                 self.release("the worker is stopping").await;
                 Outcome::Cancelled { task: Some(task) }
@@ -337,17 +356,19 @@ impl<'a> Job<'a> {
         None
     }
 
-    /// Renews the lease until the space says that it is lost, which stops the work.
+    /// Renews the lease until the space says that it is lost, which stops the work. Returns what
+    /// it has said.
     ///
     /// As long as the space cannot be reached, the work goes on: lease clocks stand still
     /// while the kernel is down (section 3.4). If only the connection is broken, the lease
     /// may in fact run out, but then the fence keeps the patch from being offered.
-    async fn keep_lease(&self) {
+    async fn keep_lease(&self) -> String {
         let config = &self.worker.config;
         let (id, fence) = (self.claim.task.id(), self.claim.fence);
         let mut next = self.claim.since + config.renew_interval;
         // Progress renews it early, but not before this.
         let mut soonest = self.claim.since + config.renew_interval / 2;
+        let mut told = false;
         loop {
             let on_progress = async {
                 self.progress.notified().await;
@@ -361,6 +382,7 @@ impl<'a> Job<'a> {
             let renew = self.worker.space.renew(id, fence, config.lease_ttl);
             let trouble = match tokio::time::timeout(config.lease_ttl, renew).await {
                 Ok(Ok(_)) => {
+                    told = false;
                     next = asked + config.renew_interval;
                     soonest = asked + config.renew_interval / 2;
                     continue;
@@ -368,16 +390,44 @@ impl<'a> Job<'a> {
                 Ok(Err(error)) if is_passing(&error) => error.to_string(),
                 Err(_) => "no answer".to_owned(),
                 Ok(Err(error)) => {
-                    tracing::warn!(task = %self.key, %error, "lease lost");
                     self.lost.store(true, Ordering::SeqCst);
                     self.stop.cancel();
-                    return;
+                    return error.to_string();
                 }
             };
-            tracing::warn!(task = %self.key, %trouble, "cannot renew the lease");
+            if !std::mem::replace(&mut told, true) {
+                tracing::warn!(task = %self.key, %trouble, "cannot renew the lease, will try again");
+            }
             next = Instant::now() + RETRY.min(config.renew_interval);
             soonest = next;
         }
+    }
+
+    /// Waits until nobody wants the work any more, and stops it: the flow rules have dropped the
+    /// job, as its ticket was withdrawn. They cannot take the task away while it is leased, so
+    /// the agent would go on to its end, at the person's expense.
+    async fn until_withdrawn(&self) {
+        let (task, space) = (&self.claim.task, &self.worker.space);
+        if !task.role.is_for_ticket() {
+            return std::future::pending().await;
+        }
+        // Only the flow rules may write jobs.
+        let dropped: Template = kinds::Job::template_in(&self.worker.config.space)
+            .ticket(&*task.contract)
+            .job(&*task.target)
+            .state(JobState::Dropped)
+            .meta(MetaKey::Role, roles::FLOW)
+            .into();
+        loop {
+            match space.rd(&dropped, WATCH).await {
+                Ok(Some(_)) => break,
+                Ok(None) => {}
+                // That it is out of reach, the renewal of the lease says.
+                Err(_) => tokio::time::sleep(RETRY).await,
+            }
+        }
+        self.withdrawn.store(true, Ordering::SeqCst);
+        self.stop.cancel();
     }
 
     /// Shows presence for as long as the work goes on. Never returns.
@@ -822,11 +872,14 @@ impl<'a> Job<'a> {
     /// Stores the diff. The work is done and paid for, so a store that fails is asked
     /// again.
     async fn store(&self, diff: &[u8], until: Instant) -> Result<mas_trust::Digest, End> {
+        let mut told = false;
         loop {
             let put = self.worker.blobs.put(diff);
             match self.step("storing the diff", until, put).await {
                 Err(End::Failed(why)) if Instant::now() + RETRY < until => {
-                    tracing::warn!(task = %self.key, %why, "trying again");
+                    if !std::mem::replace(&mut told, true) {
+                        tracing::warn!(task = %self.key, %why, "trying again");
+                    }
                     tokio::time::sleep(RETRY).await;
                 }
                 result => return result,

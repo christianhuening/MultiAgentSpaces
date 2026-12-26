@@ -219,6 +219,11 @@ fn each_line_fails_for_each_reason() {
             assert!(!eval.satisfied, "line {index}: {name}");
             assert_eq!(reasons(&eval, index), vec![want.clone()], "{index}: {name}");
             assert!(eval.explain().contains(&want.to_string()));
+            // The same without the lines in which nothing is missing.
+            let missing = eval.explain_missing();
+            assert!(missing.contains(&want.to_string()), "{missing}");
+            assert!(eval.explain().contains("satisfied by"));
+            assert!(!missing.contains("satisfied by"), "{missing}");
             for other in (0..3).filter(|o| *o != index) {
                 assert!(matches!(
                     eval.lines[other].outcome,

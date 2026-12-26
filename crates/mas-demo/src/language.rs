@@ -36,6 +36,16 @@ impl Language {
         Path::new(env!("CARGO_MANIFEST_DIR")).join(dir)
     }
 
+    /// The repositories and scripted agents for the story of a ticket, in the same source tree. They
+    /// have nothing to do with the services above.
+    pub fn tickets_dir(self) -> PathBuf {
+        let dir = match self {
+            Language::Python => "../../demo/tickets",
+            Language::Go => "../../demo/tickets-go",
+        };
+        Path::new(env!("CARGO_MANIFEST_DIR")).join(dir)
+    }
+
     /// The test framework of all services and kits.
     pub fn framework(self) -> Framework {
         match self {

@@ -191,6 +191,13 @@ impl Group {
         self.git(&["-C", &repo, "rev-parse", "main"]).trim().into()
     }
 
+    /// Puts a script into a repository that git runs there, `update` before main is moved.
+    pub fn hook(&self, realm: &str, name: &str, script: &str) {
+        let hooks = self.path(&format!("git/{realm}.git/hooks"));
+        std::fs::create_dir_all(&hooks).unwrap();
+        write_script(&hooks.join(name), script);
+    }
+
     /// The owner sets main back to a commit.
     pub fn put_back(&self, realm: &str, commit: &str) {
         let repo = format!("git/{realm}.git");
@@ -434,6 +441,11 @@ file = "contract/price.json"
         options.create(true).append(true).open(path).unwrap()
     }
 
+    /// What an actor has said so far.
+    pub fn log_of(&self, principal: &str) -> String {
+        std::fs::read_to_string(self.path(&format!("{principal}.log"))).unwrap()
+    }
+
     fn actor(&mut self, principal: &str, args: &[&str]) {
         let profile = self.profile(principal);
         let mut run = self.command(&[&["--profile", &profile, "run"], args].concat());
@@ -461,9 +473,7 @@ file = "contract/price.json"
         if !dir.exists() {
             copy(&self.given("agents"), &dir);
         }
-        let path = dir.join(format!("{name}.sh"));
-        std::fs::write(&path, format!("#!/bin/sh\nset -eu\n{script}\n")).unwrap();
-        std::fs::set_permissions(&path, PermissionsExt::from_mode(0o755)).unwrap();
+        write_script(&dir.join(format!("{name}.sh")), script);
     }
 
     /// A worker with these programs of `agents`, by role.
@@ -527,6 +537,9 @@ file = "contract/price.json"
     pub fn nothing_has_leaked(&self) {
         let mut all = String::from_utf8_lossy(&self.printed.borrow()).into_owned();
         all.push_str(&logs(&self.root()));
+        for (name, value) in &self.env {
+            assert!(!name.ends_with("_TOKEN") || !all.contains(value), "{name}");
+        }
         let mut secrets = 0;
         let mut dirs = vec![self.root()];
         while let Some(dir) = dirs.pop() {
@@ -568,6 +581,11 @@ pub fn free_port() -> u16 {
             return port;
         }
     }
+}
+
+fn write_script(path: &Path, script: &str) {
+    std::fs::write(path, format!("#!/bin/sh\nset -eu\n{script}\n")).unwrap();
+    std::fs::set_permissions(path, PermissionsExt::from_mode(0o755)).unwrap();
 }
 
 fn logs(dir: &Path) -> String {

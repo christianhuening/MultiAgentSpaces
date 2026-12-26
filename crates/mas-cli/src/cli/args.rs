@@ -439,9 +439,22 @@ pub enum DemoHarness {
     Claude,
 }
 
+/// What the demo plays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum DemoStory {
+    /// An issue on a simulated GitHub needs changes in two repositories. Three people's agents
+    /// share the work, and one worker is killed on the way.
+    Tickets,
+    /// A breaking change of a contract travels from its provider to three consumers.
+    Contract,
+}
+
 #[allow(missing_docs)]
 #[derive(Debug, Args)]
 pub struct Demo {
+    /// Which story to play.
+    #[arg(value_enum, value_name = "STORY", default_value_t = DemoStory::Tickets)]
+    pub story: DemoStory,
     /// Where to put repositories, keys, database and logs. Must be missing or empty. A
     /// temporary directory if omitted.
     #[arg(long, value_name = "DIR")]
@@ -449,22 +462,22 @@ pub struct Demo {
     /// Keep the temporary directory.
     #[arg(long)]
     pub keep: bool,
-    /// What the four services are written in. The story is the same.
+    /// What the repositories are written in. The story is the same.
     #[arg(long, value_enum, default_value_t = DemoLanguage::Python)]
     pub language: DemoLanguage,
     /// Who does the work of the honest agents.
     #[arg(long, value_enum, default_value_t = DemoHarness::Scripted)]
     pub harness: DemoHarness,
-    /// The Claude CLI to start with --harness claude.
-    #[arg(long, value_name = "PROGRAM", default_value = "claude")]
-    pub claude_bin: PathBuf,
-    /// Model to ask the Claude CLI for.
+    /// With --harness claude: the program to start. Found in PATH as claude if omitted.
+    #[arg(long, value_name = "PROGRAM")]
+    pub claude_bin: Option<PathBuf>,
+    /// With --harness claude: the model to ask for.
     #[arg(long)]
     pub model: Option<String>,
     /// Port of the hub on this machine. A free one if omitted.
     #[arg(long)]
     pub port: Option<u16>,
-    /// Directory with the demo's services, kits and scripted agents in that language.
+    /// Directory with the story's repositories and scripted agents in that language.
     #[arg(long, value_name = "DIR")]
     pub fixtures: Option<PathBuf>,
 }

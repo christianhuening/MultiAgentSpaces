@@ -1,6 +1,6 @@
 //! The rules of section 14.4.
 
-use mas_core::{MetaKey, OutOpts, Space, Step, Template};
+use mas_core::{MetaKey, OutOpts, Space, SpaceError, Step, Template};
 use mas_trust::TaskRole;
 use mas_vocab::kinds::{
     reason, ContextDoc, FollowUpState, IssueState, Job, JobResult, JobState, MergeRecord, Problem,
@@ -9,7 +9,7 @@ use mas_vocab::kinds::{
 use mas_vocab::{
     answered_task, newest_policy, one_line, roles, scan_kind, takes_tickets, ticket_counts,
     written_by_merge_actor, written_by_owner, Kind, Returned, StepExt, Typed, VocabError,
-    FIRST_ROUND,
+    FIRST_ROUND, JOB_FAILED,
 };
 
 use super::board::{is_ours, open_job, Board, Desk};
@@ -25,6 +25,9 @@ const MAX_TESTS: usize = 10;
 /// How often a task that vanished is put out in all, before a person has to look at it. Whoever
 /// takes it may do so again and again, and each time an agent has worked for nothing.
 const MAX_LOST: usize = 10;
+/// Most room for the words of the agent in why a job has failed whose patch was turned down. What
+/// the merge actor says comes after them.
+const MAX_SAID: usize = 4 << 10;
 /// Why tests that had been accepted are of no use, if it is not for how they fit the branch.
 const NONE_COUNT: &str = "None that count are left: the key of the merge actor that had accepted \
                           them is not trusted any more.";
@@ -639,9 +642,14 @@ impl<S: Space> Rules<S> {
             let attempt = self.tests_anew(desk, job.item.clone(), detail).await;
             return self.open(desk, job, attempt, tick).await;
         }
+        // The agent may have said itself what it lacks.
+        let said = match job.result.as_ref().map(|r| r.summary.trim()) {
+            None | Some("") => String::new(),
+            Some(said) => format!("What the agent said: {}\n\n", cut(said, MAX_SAID)),
+        };
         let why = format!(
             "The merge actor has turned the last patch down ({reason}), and there is no other \
-             round. {detail}"
+             round.\n\n{said}{detail}"
         );
         self.give_up(desk, job, &why, tick).await
     }
@@ -802,6 +810,35 @@ impl<S: Space> Rules<S> {
             let step = Step::new().read(desk.ticket.this()).take(follow_up.this());
             if self.step(&step).await?.is_some() {
                 tick.withdrawn.push(follow_up.key());
+            }
+        }
+        self.close_problems(desk, tick).await
+    }
+
+    /// Closes what the rules have raised about jobs of a withdrawn ticket: it asks people for help
+    /// that nobody needs any more.
+    async fn close_problems(&self, desk: &Desk<'_>, tick: &mut Tick) -> Result<(), VocabError> {
+        let failed = Problem::key_for(desk.id(), JOB_FAILED);
+        let open = desk.world.problems.iter().filter(|p| {
+            p.state == IssueState::Open
+                && p.envelope.role == roles::FLOW
+                && p.key.starts_with(&failed)
+        });
+        for problem in open {
+            let closed = Problem {
+                state: IssueState::Closed,
+                text: format!("{}{CLOSED}the ticket was withdrawn.", problem.text),
+                ..problem.item.clone()
+            };
+            let step = Step::new().read(desk.ticket.this()).take(problem.this());
+            let step = out_problem(step, &desk.world.space, &closed)?;
+            match self.step(&step).await {
+                Ok(Some(_)) => tick.closed.push(closed.key),
+                Ok(None) => {}
+                // A hub that was set up before the rules had this permission. An owner can still
+                // close it, and it keeps nobody from anything.
+                Err(VocabError::Space(SpaceError::Denied { .. })) => return Ok(()),
+                Err(e) => return Err(e),
             }
         }
         Ok(())

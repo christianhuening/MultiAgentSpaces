@@ -544,7 +544,12 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
                     return Err(Halt::Defer(why));
                 }
                 if !evaluation.satisfied {
-                    let why = evaluation.explain();
+                    // For a ticket, people read it as well if there is no other round, next to
+                    // lines for contract changes that say nothing to them.
+                    let why = match patch.role.is_for_ticket() {
+                        true => evaluation.explain_missing(),
+                        false => evaluation.explain(),
+                    };
                     let blame = self.blame(&rules, &patch, &plan, &found, &controls, why);
                     return Err(blame.await?);
                 }

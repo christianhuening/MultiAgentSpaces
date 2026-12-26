@@ -166,7 +166,11 @@ Honest limits recorded by the red team:
 | D94 | Who may answer or add work | Only somebody whose patches the realm accepts (`patch_from`) | Permissions on the hub are per role, so any agent can claim any task; an answer has no evidence that would show whether it is good | Until permissions are per realm |
 | D95 | Tickets in the existing kinds | `contract` and `target` carry the ticket and the job; `TaskRole` has `test`, `code` and `answer` | Tasks, patches, evidence, verdicts and merge records, their signatures and all that checks them stay as they are | Better names would touch every kind |
 | D96 | The bridge | A process of its own, without rules of its own and without state | It alone holds the GitHub token; the flow works without GitHub (`mas ticket new`) and other ticket systems can get a bridge of theirs | Keep |
-| D97 | Text that GitHub hides from readers | Left out of the ticket, and the ticket says so | The maintainer who sets the label approves what they see; an HTML comment is the simplest way to slip instructions to an agent past them | Keep |
+| D97 | Text that GitHub hides from readers | Left out of the ticket, and the ticket says so | The maintainer who sets the label approves what they see; an HTML comment is the simplest way to slip instructions to an agent past them. The bridge has a reader of its own for that (`visible.rs`, long); asking GitHub for the rendered text (`body_text`) would be shorter, but loses what is code and where links lead, and could not be tried here | By asking GitHub |
+| D98 | Problems about a stuck job | One, raised by the flow from the merge actor's rejection; it names what to do | Two actors raising one each left one open | Keep |
+| D99 | Contract tasks beside tickets | Wait only for other work on contracts by the same person | Steady ticket work would have starved them | Keep |
+| D100 | `mas demo` | Plays a ticket; the change of a contract is `mas demo contract` | The first thing people see should be the general case | Yes |
+| D101 | An agent that is blocked and names no work | Has a question: a person is asked at once, not after three rounds | Asking an agent the same three times costs somebody three runs | Yes, if agents ask too readily |
 
 ## How the code was built, and what that says about it
 

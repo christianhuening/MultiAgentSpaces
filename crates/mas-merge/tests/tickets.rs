@@ -846,6 +846,11 @@ async fn code_that_fails_its_tests_gets_another_round_with_them() {
     for word in ["provider", "consumer", "contract", "adapt"] {
         assert!(!why.contains(word), "{word}: {why}");
     }
+    // What is wrong, and not the rest of the policy.
+    assert!(why.contains("Green: not satisfied"), "{why}");
+    for word in ["not applicable", "satisfied by"] {
+        assert!(!why.contains(word), "{word}: {why}");
+    }
     assert_eq!(round, 2);
     let task = b.tasks("b").await.remove(0);
     let hint = task.base_hint.clone().expect("where to begin");

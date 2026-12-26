@@ -222,25 +222,39 @@ pub(super) fn used(language: Language, consumer: &Checkout) -> Result<String> {
     Ok(found)
 }
 
-/// What the compiler or the tests object to in the log of a test run in Go: the lines that name
-/// a place in a file, each once.
-pub(super) fn objections(log: &str) -> Vec<String> {
-    let names_a_place = |line: &str| {
-        let Some((place, _)) = line.split_once(": ") else {
-            return false;
-        };
-        let mut parts = place.split(':');
-        let file = parts.next().unwrap_or_default();
-        let numbers: Vec<_> = parts.map(str::parse::<u32>).collect();
-        file.ends_with(".go") && !numbers.is_empty() && numbers.iter().all(Result::is_ok)
+/// What the log of a test run has to say about why tests failed, each once: in Go the lines that
+/// name a place in a file, by the compiler or by tests, and in Python those with an exception.
+pub(super) fn objections(language: Language, log: &str) -> Vec<String> {
+    let is_one = match language {
+        Language::Python => is_exception,
+        Language::Go => names_a_place,
     };
     let mut found: Vec<String> = Vec::new();
     for line in log.lines().map(str::trim) {
-        if names_a_place(line) && !found.iter().any(|f| f == line) {
+        if is_one(line) && !found.iter().any(|f| f == line) {
             found.push(line.to_owned());
         }
     }
     found
+}
+
+/// `TypeError: …`, also with the name of a module before it.
+fn is_exception(line: &str) -> bool {
+    line.split_once(": ").is_some_and(|(name, _)| {
+        let is_name = |c: char| c.is_alphanumeric() || c == '_' || c == '.';
+        name.chars().all(is_name) && (name.ends_with("Error") || name.ends_with("Exception"))
+    })
+}
+
+/// `inventory/inventory.go:12:5: …`
+fn names_a_place(line: &str) -> bool {
+    let Some((place, _)) = line.split_once(": ") else {
+        return false;
+    };
+    let mut parts = place.split(':');
+    let file = parts.next().unwrap_or_default();
+    let numbers: Vec<_> = parts.map(str::parse::<u32>).collect();
+    file.ends_with(".go") && !numbers.is_empty() && numbers.iter().all(Result::is_ok)
 }
 
 /// Whether `word` is somewhere in a program's text, and not just as a part of a longer name.
@@ -273,7 +287,23 @@ at: b.go, twice: no
             "b/b.go:15:22: item.Spec.Qty undefined",
             "c_test.go:69: no number in spec.qty",
         ];
-        assert_eq!(objections(log), expected);
+        assert_eq!(objections(Language::Go, log), expected);
+
+        let log = "\
+ERROR: test_a (test_b.C.test_a)
+Traceback (most recent call last):
+  File \"b.py\", line 3, in test_a
+    raise ValueError(\"x\")
+json.decoder.JSONDecodeError: no value
+TypeError: quote() got an unexpected keyword argument 'voucher'
+    TypeError: quote() got an unexpected keyword argument 'voucher'
+no Error: here
+";
+        let expected = [
+            "json.decoder.JSONDecodeError: no value",
+            "TypeError: quote() got an unexpected keyword argument 'voucher'",
+        ];
+        assert_eq!(objections(Language::Python, log), expected);
     }
 
     #[test]

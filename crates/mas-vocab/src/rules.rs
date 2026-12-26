@@ -48,7 +48,7 @@ pub mod roles {
 ///   step that does so.
 /// - A tuple that is taken by somebody whose business it is not is gone all the same. The
 ///   flow rules put obligations and tasks back that disappeared like that. An open problem
-///   holds up a removal only as long as no owner or merge actor takes it; what the tests of a
+///   holds up a removal only as long as no owner, merge actor or flow takes it; what the tests of a
 ///   realm show is not dismissed by that, which takes an owner concerned.
 pub fn standard_rules(space: &str) -> Vec<Rule> {
     use roles::*;
@@ -104,6 +104,8 @@ pub fn standard_rules(space: &str) -> Vec<Rule> {
         (BRIDGE, &[Out, Take], &["ticket", "follow-up"]),
         (OWNER, &[Out, Take], &["ticket"]),
         (FLOW, &[Out, Take], &["ticket", "job", "follow-up"]),
+        // It closes what it raised about a job once the ticket is withdrawn.
+        (FLOW, &[Take], &["problem"]),
         (AGENT, &[Out], &["report"]),
         (FLOW, &[Take], &["report"]),
         (MERGE_ACTOR, &[Out], &["tests"]),
@@ -172,7 +174,7 @@ mod tests {
             ("merge-record", &[MERGE_ACTOR], &[], &[]),
             ("rejection", &[MERGE_ACTOR], &[], &[]),
             ("question", any, &[OWNER], &[]),
-            ("problem", any, &[OWNER, MERGE_ACTOR], &[]),
+            ("problem", any, &[OWNER, MERGE_ACTOR, FLOW], &[]),
             ("supersede", &[OWNER], &[], &[]),
             ("capacity", &[AGENT], &[AGENT], &[]),
             ("usage", &[AGENT], &[], &[]),

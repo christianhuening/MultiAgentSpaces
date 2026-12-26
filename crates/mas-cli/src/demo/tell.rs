@@ -15,8 +15,16 @@ pub(super) struct Teller {
     begun: Instant,
     steps: usize,
     verbose: bool,
-    /// Whether the last line was an empty one.
-    apart: Cell<bool>,
+    /// What was put out last.
+    last: Cell<Last>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Last {
+    /// Nothing, or an empty line.
+    Gap,
+    Title,
+    Text,
 }
 
 impl Teller {
@@ -25,7 +33,7 @@ impl Teller {
             begun: Instant::now(),
             steps: 0,
             verbose,
-            apart: Cell::new(false),
+            last: Cell::new(Last::Gap),
         }
     }
 
@@ -33,8 +41,9 @@ impl Teller {
         self.begun.elapsed().as_secs_f64()
     }
 
-    fn put(&self, text: &str) -> Told {
-        self.apart.set(text.ends_with('\n'));
+    fn put(&self, text: &str, what: Last) -> Told {
+        let is_apart = text.ends_with('\n');
+        self.last.set(if is_apart { Last::Gap } else { what });
         let mut out = std::io::stdout().lock();
         let put = writeln!(out, "{}", block(text)).and_then(|()| out.flush());
         Ok(put.map_err(|e| Error::new(format!("standard output: {e}")))?)
@@ -42,14 +51,14 @@ impl Teller {
 
     /// A line break, unless there is an empty line already.
     fn gap(&self) -> &'static str {
-        if self.apart.get() {
-            ""
-        } else {
-            "\n"
+        match self.last.get() {
+            Last::Gap => "",
+            Last::Title | Last::Text => "\n",
         }
     }
 
-    fn short(&self, text: &str) -> String {
+    /// With long commit ids and digests cut, unless everything is to be told.
+    pub(super) fn short(&self, text: &str) -> String {
         if self.verbose {
             text.into()
         } else {
@@ -60,20 +69,26 @@ impl Teller {
     /// The title of the next step.
     pub(super) fn step(&mut self, title: &str) -> Told {
         self.steps += 1;
-        self.put(&format!(
+        let title = format!(
             "{}{}. {title}  [{:.0} s]",
             self.gap(),
             self.steps,
             self.seconds()
-        ))
+        );
+        self.put(&title, Last::Title)
     }
 
     pub(super) fn title(&self, title: &str) -> Told {
-        self.put(title)
+        self.put(title, Last::Title)
     }
 
     pub(super) fn paragraph(&self, text: &str) -> Told {
-        self.put(&wrap(&self.short(text), WIDTH, INDENT))
+        let gap = match self.last.get() {
+            Last::Text => "\n",
+            Last::Gap | Last::Title => "",
+        };
+        let text = wrap(&self.short(text), WIDTH, INDENT);
+        self.put(&format!("{gap}{text}"), Last::Text)
     }
 
     /// A text with line breaks of its own, below a line that says what it is.
@@ -84,7 +99,10 @@ impl Teller {
             .collect();
         let caption = wrap(caption, WIDTH, INDENT);
         let gap = self.gap();
-        self.put(&format!("{gap}{caption}\n\n{}\n", lines.join("\n")))
+        self.put(
+            &format!("{gap}{caption}\n\n{}\n", lines.join("\n")),
+            Last::Text,
+        )
     }
 
     pub(super) fn table<const N: usize>(&self, caption: &str, rows: &[[String; N]]) -> Told {
