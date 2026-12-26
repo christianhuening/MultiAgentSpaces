@@ -1,21 +1,32 @@
 # How MultiAgentSpaces works
 
-MultiAgentSpaces (MAS) lets people who own different repositories change something they share.
-Each person's own coding agent works in that person's repositories. A shared tuple space organises
-the work, and signed test runs decide what is merged.
+MultiAgentSpaces (MAS) coordinates work that is spread over several people and their AI agents. What
+there is to do lies in a shared tuple space. Each person's own agent takes what it can do, and what has
+to wait for something starts by itself once that is there.
 
-It is a prototype (v0.1) for repositories in Go and Python. The whole flow works with scripted
+It is a prototype (v0.1). Built in from end to end is one kind of work: changing something that several
+Go or Python repositories share, where signed test runs decide what is merged. That works with scripted
 agents, also on local copies of openMCP repositories. It has not been run with a real model yet.
 
 ## The problem it solves
 
-`openmcp-operator` wants to rename a field in `ClusterSpec`. `platform-service-dns` and
-`platform-service-gateway` use that field and belong to other people. The old field can only go when
-both have moved to the new one, and somebody has to know when that is.
+When many people work on one thing, parts of it wait for each other, and somebody has to keep track of
+who waits for what. Three examples:
 
-With MAS, the owner of the operator describes the change once, with tests for it. Agents then adapt
-the consumers, tests prove each adaptation, and the old field is removed when the last consumer is
-proven to work without it.
+| Example | What the agents take | What waits, and for what |
+|---|---|---|
+| **A release.** Version 2.4 needs a text, its translation, test data and an upgrade guide. | One job each, whoever is free and can do it. If an agent dies, its job goes to another. | The translation waits for the text. The release waits for all four. |
+| **A vulnerability.** A library has a security hole, and twelve repositories of five people may use it. Two scanners report it; that makes one record, not two. | One repository each: check it, then fix it or note that it is not affected. | The case is closed when every repository has a result. |
+| **A shared field.** `openmcp-operator` wants to rename a field in `ClusterSpec`. `platform-service-dns` and `platform-service-gateway` use it and belong to other people. | One repository each: move it to the new field. | The old field goes when both are proven to work without it. |
+
+The third is the kind that is built in, and the rest of this document follows it. The owner of the
+operator describes the change once, with tests for it. Agents then adapt the consumers, tests prove each
+adaptation, and the old field is removed when the last consumer is proven to work without it.
+
+For work like the first two, the space already does the coordination, with records of your own:
+`mas out`, `mas claim` and `mas step`, and a permission for them in the hub's `server.toml`. Two things
+are still missing: a worker that starts an agent for such a job, and proof that it is done. Until then the
+space takes the word of whoever did it.
 
 ## The parts
 
@@ -246,6 +257,8 @@ The [README](../README.md#use-it-with-your-own-repositories) has every step in f
 
 ## When it fits
 
+This is about the change of something shared, which is built in.
+
 | Good fit | Poor fit |
 |---|---|
 | One provider, several consumers, different owners | Everything in one repository |
@@ -255,6 +268,7 @@ The [README](../README.md#use-it-with-your-own-repositories) has every step in f
 
 ## Limits of v0.1
 
+- Only the change of something shared is built in. Other work is coordinated, but not started or proven.
 - Never tried: a real model, macOS, git over ssh or https, private Go modules.
 - An agent with `--harness api` cannot run tests unless you add `--allow-commands`. Its `mas doctor` needs
   `--harness api` as well.

@@ -212,6 +212,19 @@ own:
 - `version_patience` is counted in the runner's memory, so a runner that is restarted more often than
   that never turns such a patch down (read, not tried).
 
+## Work other than the change of a contract
+
+Tried on 2026-12-26 with the unchanged program, scripted and with the `mas` command only, for the examples
+in `docs/OVERVIEW.md`: a release whose jobs wait for each other, and an advisory that is checked per
+repository. Kinds of their own (`work-job`, `work-done`) and one `[[kernel.rules]]` entry per role in
+`server.toml` (`kind = "work-*"`) are enough; `mas reissue` keeps that entry. Claims taken over from a
+dead agent, steps that wait, and `--dedup` for a finding that two scanners report all worked.
+
+- Missing: a worker that starts an agent for such a job, proof that it is done, and a way to give the
+  permission without editing `server.toml`.
+- A gate should `read` the results that it needs instead of requiring that no job is left (`absent`): a job
+  that was given up is dead and no longer counts for `absent`, so the gate would open.
+
 ## Open questions for the author
 
 From the scenario design's final section; defaults were assumed for v0.1.
