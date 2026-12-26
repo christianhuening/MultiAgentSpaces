@@ -216,6 +216,9 @@ What a repository must do to take part is listed in
 - A consumer that does not declare its dependency is not noticed. One whose tests pass with the
   new version as they are cannot be proven: it costs one agent run, and then a person has to
   find out which of three causes it has, which the problem lists. A breaking change without any consumer cannot be finished.
+- **Disk of the runner.** For a Go repository with a large `vendor/`, each new commit adds to Go's build
+  cache: 1.2 GB and about a minute with one of 78 MB. Go removes what was not used for some days;
+  `go clean -cache` empties it at once.
 - One hub on one SQLite file; no replication.
 - Whether a subscription may be used for unattended work is up to each provider's terms.
   API keys are the safe choice for that.
