@@ -737,12 +737,18 @@ line pinning a published provider kit by manifest digest.
   `GOFLAGS` and `GOTOOLCHAIN` are refused, as they would have no effect.
 - `prepare_timeout` covers fetching repositories and modules, the first build and the listing;
   `run_timeout` covers one run, compiling included.
-- The checkouts of all runs are in the same place, `run/subject-xxxxxx` below the actor's work
-  directory (`run-1` for a second run at the same time), as Go's build cache knows packages by
-  their path: only what has changed is compiled again, which matters most with `vendor/`. The six
-  digits depend on all files that are not Go code, because Go does not notice a changed C header in
-  another directory; with a plain fixed name a failing test was signed as passed. Whether a test
-  passes is never taken from a cache.
+- The checkouts of a run are at `run/subject-xxxxxxxxxx` and `run/fixture-xxxxxxxxxx` below the actor's
+  work directory (`run-1` for a second run at the same time). The ten digits depend on the whole content
+  of both, so a path is used again only for the same code. Go's build cache knows packages by their path:
+  further runs of the same code compile nothing again, which matters most with `vendor/`, and nothing
+  that was built or vetted for another commit is ever taken. Go does not notice all differences itself,
+  such as a C header in another directory or a file that build constraints leave out: with a path that
+  did not say so, patches that fail were signed as passed.
+- Whether a test passes is never taken from a cache. Go commands that a test starts get `-count=1` in
+  `GOFLAGS` for the same reason, unless the test sets `GOFLAGS` itself.
+- When a run ends, what it started is ended too: its process group, what has its `MAS_RUN`, and what
+  works in or was started from one of its directories without the `MAS_RUN` of another. The last two need
+  `/proc`.
 - Requests are taken in this order: the one that this runner has given back least often, then the
   oldest. The pause after a failure doubles up to `retry_max` and is at least as long as the try, so
   a host that does not answer delays the requests of others by one try. If fetching runs out of

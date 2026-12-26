@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use mas_trust::Digest;
@@ -31,38 +31,40 @@ pub(crate) fn copy_dir(src: &Path, dest: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// A short text that is another one if a checkout differs in something else than files in Go, which
-/// Go's build cache may not notice: it looks at a package's Go files and at what is beside them, but
-/// not at the headers and libraries that C takes from other directories. If the path depends on this,
-/// a package is never taken for the one of another commit.
-pub(crate) fn besides_go(dir: &Path) -> io::Result<String> {
+/// A short text that is another one if there is any difference between checkouts. A path that has it
+/// is used again only for the same content. That matters for what is kept from one run to the next:
+/// Go's build cache knows packages by their path, but does not notice all that has changed below it,
+/// such as C headers in other directories, or files that are left out on this system, which vet reads.
+pub(crate) fn content(dirs: &[&Path]) -> io::Result<String> {
     let mut found = Vec::new();
-    add_besides_go(dir, Path::new(""), &mut found)?;
-    found.sort();
-    Ok(Digest::of_bytes(found.concat()).hex()[..6].to_owned())
+    for dir in dirs {
+        let mut entries = Vec::new();
+        add_content(dir, Path::new(""), &mut entries)?;
+        entries.sort();
+        found.push(Digest::of_bytes(entries.concat()));
+    }
+    let all: String = found.iter().map(Digest::as_str).collect();
+    Ok(Digest::of_bytes(all).hex()[..10].to_owned())
 }
 
-fn add_besides_go(root: &Path, below: &Path, found: &mut Vec<Vec<u8>>) -> io::Result<()> {
+fn add_content(root: &Path, below: &Path, found: &mut Vec<Vec<u8>>) -> io::Result<()> {
     for entry in fs::read_dir(root.join(below))? {
         let entry = entry?;
         let (path, kind) = (below.join(entry.file_name()), entry.file_type()?);
-        let is = |name: &str| path.file_name().is_some_and(|n| n == name);
-        let content = if kind.is_dir() {
-            add_besides_go(root, &path, found)?;
-            continue;
+        let (kind, content) = if kind.is_dir() {
+            add_content(root, &path, found)?;
+            ("dir", Digest::of_bytes(""))
         } else if kind.is_symlink() {
-            Digest::of_bytes(fs::read_link(entry.path())?.as_os_str().as_bytes())
-        } else if kind.is_file()
-            && path.extension().map_or(true, |e| e != "go")
-            // The go command reads these each time. They change with most changes.
-            && !["go.mod", "go.sum", "modules.txt"].into_iter().any(is)
-        {
-            Digest::of_bytes(fs::read(entry.path())?)
+            let target = fs::read_link(entry.path())?;
+            ("link", Digest::of_bytes(target.as_os_str().as_bytes()))
         } else {
-            continue;
+            let runs = entry.metadata()?.permissions().mode() & 0o111 != 0;
+            let content = Digest::of_bytes(fs::read(entry.path())?);
+            (if runs { "program" } else { "file" }, content)
         };
         let mut line = path.into_os_string().into_vec();
         line.push(0);
+        line.extend_from_slice(kind.as_bytes());
         line.extend_from_slice(content.as_str().as_bytes());
         found.push(line);
     }
@@ -146,6 +148,46 @@ mod tests {
             .status();
         assert!(fifo.unwrap().success());
         assert!(copy_dir(&a, &dir.path().join("c")).is_err());
+    }
+
+    #[test]
+    fn whatever_is_different_makes_another_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        fs::create_dir_all(a.join("sub")).unwrap();
+        for file in ["go.mod", "a.go", "a_windows.go", "sub/a.h"] {
+            fs::write(a.join(file), "1").unwrap();
+        }
+        symlink("a.go", a.join("link")).unwrap();
+        let of = |dir: &Path| content(&[dir]).unwrap();
+        copy_dir(&a, &b).unwrap();
+        assert_eq!(of(&a), of(&b));
+        let mode =
+            |mode| move |path: &Path| fs::set_permissions(path, PermissionsExt::from_mode(mode));
+        type Change<'a> = &'a dyn Fn(&Path) -> io::Result<()>;
+        let changes: [(&str, Change<'_>); 8] = [
+            ("go.mod", &|path| fs::write(path, "2")),
+            ("a.go", &|path| fs::write(path, "2")),
+            ("a_windows.go", &|path| fs::write(path, "2")),
+            ("sub/a.h", &|path| fs::write(path, "2")),
+            ("a.go", &mode(0o755)),
+            ("a.go", &|path| {
+                fs::rename(path, path.with_file_name("b.go"))
+            }),
+            ("empty", &|path| fs::create_dir(path)),
+            ("link", &|path| {
+                fs::remove_file(path).and_then(|()| symlink("sub", path))
+            }),
+        ];
+        for (n, (path, change)) in changes.iter().enumerate() {
+            let c = dir.path().join(n.to_string());
+            copy_dir(&a, &c).unwrap();
+            change(&c.join(path)).unwrap();
+            assert_ne!(of(&a), of(&c), "{n} {path}");
+        }
+        // Which is which counts as well.
+        fs::write(b.join("a.go"), "2").unwrap();
+        assert_ne!(content(&[&a, &b]).unwrap(), content(&[&b, &a]).unwrap());
     }
 
     #[test]

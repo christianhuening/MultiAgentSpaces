@@ -2,6 +2,7 @@
 //! process is itself killed.
 
 use std::io;
+use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
@@ -51,12 +52,16 @@ impl Captured {
 }
 
 /// A process group, and the processes that left it but still carry an environment variable
-/// whose value is unique to it. Killed when dropped.
+/// whose value is unique to it. Killed when dropped. A test can start a server with an environment
+/// of its own and forget it. That is known by where it works or what it runs, as long as it
+/// has no such variable of another run.
 struct Group {
     leader: Option<Pid>,
     guard: Guard,
     /// `NAME=value`.
     mark: Vec<u8>,
+    /// The directories that nothing but this run uses.
+    places: Vec<PathBuf>,
 }
 
 impl Group {
@@ -84,12 +89,23 @@ impl Group {
         processes
             .flatten()
             .filter_map(|p| p.file_name().to_str()?.parse::<i32>().ok())
-            .filter(|pid| {
-                std::fs::read(format!("/proc/{pid}/environ"))
-                    .is_ok_and(|env| env.split(|b| *b == 0).any(|var| var == self.mark))
-            })
+            .filter(|pid| self.has(*pid))
             .filter(|pid| kill(Pid::from_raw(*pid), Signal::SIGKILL).is_ok())
             .count()
+    }
+
+    fn has(&self, pid: i32) -> bool {
+        let Ok(env) = std::fs::read(format!("/proc/{pid}/environ")) else {
+            return false;
+        };
+        let name = [MARK.as_bytes(), b"="].concat();
+        match env.split(|b| *b == 0).find(|var| var.starts_with(&name)) {
+            Some(mark) => mark == self.mark,
+            None => ["cwd", "exe"].iter().any(|link| {
+                std::fs::read_link(format!("/proc/{pid}/{link}"))
+                    .is_ok_and(|to| self.places.iter().any(|place| to.starts_with(place)))
+            }),
+        }
     }
 }
 
@@ -100,9 +116,11 @@ impl Drop for Group {
 }
 
 /// Runs `command` in its own process group, gives it `input` and waits for it to exit, at
-/// most for `timeout`. Then, or if the future is dropped, its descendants are killed.
+/// most for `timeout`. Then, or if the future is dropped, its descendants are killed. `places` are
+/// directories that are used for nothing else.
 pub(crate) async fn run(
     command: &mut Command,
+    places: &[&Path],
     input: &[u8],
     timeout: Duration,
     stdout_limit: usize,
@@ -112,7 +130,9 @@ pub(crate) async fn run(
     getrandom::getrandom(&mut unique).map_err(io::Error::other)?;
     let unique = hex::encode(unique);
     let mark = format!("{MARK}={unique}");
-    let guard = Guard::spawn(&mark)?;
+    let places = places.iter().map(std::fs::canonicalize);
+    let places = places.collect::<io::Result<Vec<PathBuf>>>()?;
+    let guard = Guard::spawn(&mark, &places)?;
     let gone = || io::Error::other("the guard of the process group has ended");
     let leader = guard.group().ok_or_else(gone)?;
     command
@@ -128,6 +148,7 @@ pub(crate) async fn run(
         leader: Some(leader),
         guard,
         mark: mark.into_bytes(),
+        places,
     };
     if let Some(mut stdin) = child.stdin.take() {
         // Fits into the pipe. If the child is gone, its status says so.
@@ -199,19 +220,39 @@ mod tests {
     /// still busy.
     #[tokio::test]
     async fn runs_in_the_same_place_leave_each_other_alone() {
-        let place = std::env::temp_dir();
+        // One of its own, as what works in there without being a run's is ended.
+        let own = tempfile::tempdir().unwrap();
         let run = |script: &'static str| {
-            let place = place.clone();
+            let place = own.path().to_owned();
             async move {
                 let mut command = tokio::process::Command::new("sh");
                 command.args(["-c", script]).current_dir(&place);
-                command.env("MAS_FIXTURE_DIR", &place);
-                let done = run(&mut command, b"", Duration::from_secs(60), 99, 99);
+                let places = [&*place];
+                let done = run(&mut command, &places, b"", Duration::from_secs(60), 99, 99);
                 done.await.unwrap().stdout.bytes
             }
         };
         let (long, short) = tokio::join!(run("sleep 1; echo long"), run("echo short"));
         assert_eq!((&long[..], &short[..]), (&b"long\n"[..], &b"short\n"[..]));
+    }
+
+    /// A server with an environment of its own that a test has forgotten could write into the
+    /// checkout of a later run at the same place, whose tests would take that for theirs.
+    #[tokio::test]
+    async fn what_a_test_leaves_running_ends_with_the_run() {
+        let place = tempfile::tempdir().unwrap();
+        let mut command = tokio::process::Command::new("sh");
+        let script = "env -i PATH=\"$PATH\" setsid sh -c 'echo $$ > pid; sleep 60' &
+                      until [ -s pid ]; do sleep 0.1; done";
+        command.args(["-c", script]).current_dir(&place);
+        let places = [place.path()];
+        let done = run(&mut command, &places, b"", Duration::from_secs(60), 99, 99);
+        assert!(done.await.unwrap().status.unwrap().success());
+        let pid = std::fs::read_to_string(place.path().join("pid")).unwrap();
+        let mut state = Command::new("ps");
+        let state = state.args(["-o", "stat=", "-p", pid.trim()]).output();
+        let state = String::from_utf8(state.unwrap().stdout).unwrap();
+        assert!(state.trim().is_empty() || state.starts_with('Z'), "{state}");
     }
 
     /// Runs itself again as another user, since nothing is hidden from root.

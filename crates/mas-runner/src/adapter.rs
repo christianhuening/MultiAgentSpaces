@@ -866,6 +866,7 @@ impl Sandbox {
             .env("MAS_OLD_PATH", on_off(target.old_path));
         let finished = process::run(
             &mut command,
+            &[target.subject, target.fixture, private.path()],
             format!("{token}\n").as_bytes(),
             limit,
             REPORT_LIMIT,

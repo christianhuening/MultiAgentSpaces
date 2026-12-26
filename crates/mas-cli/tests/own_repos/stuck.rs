@@ -332,18 +332,7 @@ esac",
     // Whoever runs the runner gives it access. Then it finds what the patches lack.
     let library = g.path("extra-source");
     Modules { g: &g }.publish("runner", "v1.0.0", extra, &library);
-    g.until("the invoice is adapted", 4 * A_MINUTE, |g| {
-        is_merged(g, "invoice", "adapt")
-    });
-    // What never turned up has cost a round each, and the next patch was told.
-    assert_eq!(obligation(&g, "invoice"), Some((json!("proven"), json!(3))));
-    let told = rejections(&g, "invoice");
-    assert_eq!(told.len(), 2, "{told:?}");
-    let version = "example.com/catalog v1.9.9: the version does not exist";
-    assert_has(&told[0].1, &[version]);
-    assert_has(&told[1].1, &["example.com/decimal v1.3.1"]);
-
-    g.until("the owner is told", 3 * A_MINUTE, |g| {
+    g.until("the owner is told", 4 * A_MINUTE, |g| {
         is_told(g, "exhausted:shop")
     });
     g.stop_actors();
@@ -358,6 +347,18 @@ esac",
     );
     g.json("owner-ben", &["problem", "retry", &found["id"].to_string()]);
     start(&mut g, "careful");
+    // It may have had to wait for the shop's problem.
+    g.until("the invoice is adapted", 4 * A_MINUTE, |g| {
+        is_merged(g, "invoice", "adapt")
+    });
+    // What never turned up has cost a round each, and the next patch was told.
+    assert_eq!(obligation(&g, "invoice"), Some((json!("proven"), json!(3))));
+    let told = rejections(&g, "invoice");
+    assert_eq!(told.len(), 2, "{told:?}");
+    let version = "example.com/catalog v1.9.9: the version does not exist";
+    assert_has(&told[0].1, &[version]);
+    assert_has(&told[1].1, &["example.com/decimal v1.3.1"]);
+
     g.until("the removal is merged", 3 * A_MINUTE, Group::is_finished);
     g.stop_actors();
     let all = g.json("admin", &["problem", "list", "--all"]);

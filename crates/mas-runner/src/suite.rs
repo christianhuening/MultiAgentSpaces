@@ -118,10 +118,15 @@ impl Workspace {
     ) -> io::Result<Self> {
         let dir = same_dir(work_dir, "run")?;
         blocking(move || {
+            let from: Vec<&Path> = [Some(&subject), fixture.as_ref()]
+                .into_iter()
+                .flatten()
+                .map(PathBuf::as_path)
+                .collect();
+            // Of both, as what is built in one can have something of the other in it.
+            let content = files::content(&from)?;
             let copy = |from: &Path, name: &str| {
-                let to = dir
-                    .path()
-                    .join(format!("{name}-{}", files::besides_go(from)?));
+                let to = dir.path().join(format!("{name}-{content}"));
                 files::copy_dir(from, &to).map(|()| to)
             };
             let subject = copy(&subject, "subject")?;
@@ -267,12 +272,15 @@ mod tests {
         drop(next);
         fs::remove_dir_all(work.join("run")).unwrap();
 
-        // Go looks at its own files, but perhaps not at the others.
-        fs::write(a.join("a.go"), "package b").unwrap();
-        assert_eq!(paths(&place().await.unwrap()), begin);
-        fs::write(a.join("a.h"), "int a;").unwrap();
-        let other = paths(&place().await.unwrap());
-        assert_ne!(other.0, begin.0);
-        assert_eq!(other.1, begin.1);
+        // A path is for one content of both.
+        for (changed, before) in [(&a, "package a"), (&b, "package b")] {
+            let name = changed.file_name().unwrap().to_str().unwrap();
+            let file = changed.join(format!("{name}.go"));
+            fs::write(&file, "package c").unwrap();
+            let other = paths(&place().await.unwrap());
+            assert!(other.0 != begin.0 && other.1 != begin.1, "{name}");
+            fs::write(&file, before).unwrap();
+            assert_eq!(paths(&place().await.unwrap()), begin, "{name}");
+        }
     }
 }

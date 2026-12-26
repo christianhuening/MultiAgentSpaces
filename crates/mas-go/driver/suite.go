@@ -187,7 +187,9 @@ func (s *suite) goCommandIn(ctx context.Context, env []string, args []string) *e
 	cmd := exec.CommandContext(ctx, s.command, args...)
 	cmd.WaitDelay = 5 * time.Second
 	cmd.Dir = s.module
-	flags := "-buildvcs=false"
+	// Tests inherit this. If one of them runs "go test" itself, it must not be told what an earlier
+	// run saw, as Go does not notice that a program which a test starts has changed.
+	flags := "-buildvcs=false -count=1"
 	if s.OwnModules {
 		// Whoever made the directory can then remove it.
 		flags += " -modcacherw"

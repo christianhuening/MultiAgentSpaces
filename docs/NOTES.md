@@ -150,12 +150,13 @@ Honest limits recorded by the red team:
 | D78 | Permissions of an existing hub | `mas reissue` adds the standard ones that are missing and says so | A new version can need new ones; replacing all would undo what an operator has changed | Keep |
 | D79 | A contract declared again after the change | Whoever declares it after the removal has merged takes part from the next change on; no obligation, no problem | The finished obligation came back, started agents again and again, and blocked the next change; found by the third review. There is nothing left to prove, and the next change's control finds whoever still uses the old | Keep |
 | D80 | A module that only a patch asks for | Counts against the patch after `version_patience`, whatever the reason; the same for a newer Go | Agents make modules up, and such a patch was given back for ever, with a text that blamed the runner. A private module that a patch rightly adds needs access within that time | Keep |
-| D81 | Where checkouts are | The same path in every run, with six digits that depend on all files that are not Go code | Go's cache knows packages by path: with `vendor/` each run took minutes and 2.4 GB, now 27 s and 8 MB. With a plain fixed path a changed C header went unnoticed and a failing test was signed as passed. Agents' directories stay random for that reason | Keep |
+| D81 | Where checkouts are | A path that depends on the whole content of the subject and of the provider's checkout | Go's cache knows packages by path, but does not notice all that has changed: with a fixed path, patches that fail were signed as passed three times over (a C header elsewhere, a file that build constraints leave out, the result of a `go test` that a test runs). First only the files that are not Go code counted, which let the second through. Repeated runs of the same code are still fast; each new commit of a repository with `vendor/` is compiled once more | A path that leaves `vendor/` in peace, if that time matters |
 | D82 | Pinning by `replace` | A `replace` by a version of the same module counts like a requirement | Usual around Kubernetes; right patches were refused in every round; found by the third review | Keep |
 | D83 | Files that tests leave behind | The second run of the tests begins with the repository as it was, in the same path | A consumer whose test makes a file could not be adapted, and the text blamed `go.mod` | Keep |
 | D84 | Order of the runner | The request that failed least often first, pauses at least as long as the try | One private module on a host that did not answer kept all other repositories waiting for good | Several runners, fairness across realms |
 | D85 | Requests that nobody waits for | The merge actor takes them back, with a new permission | The runner went on testing patches that were decided, before those that were not | Keep |
 | D86 | Nothing to adapt, because the provider forgot the switch | That open problem does not hold up another first patch of the provider for the same version | It is what mends the cause; closing the problem first had the consumer tested against the same commit again | A command that puts the provider's task out again; today `mas out task` |
+| D87 | What tests leave running | Ended by where it works or what it runs, too, not only by group and variable | A server that a test had started with an environment of its own went on writing into the checkout of a later run, whose test then passed for a patch that crashes | A container per run, which ends everything |
 
 ## How the code was built, and what that says about it
 
@@ -193,6 +194,23 @@ Listed in `ARCHITECTURE.md` §10. The most consequential cuts:
 - **Contract revision mid-flight** (advancing the lineage head while obligations are
   open) is designed (revised design §5) but not implemented.
 - **Flake handling.** A flaky test currently just fails a require line.
+
+## Known gaps in v0.1
+
+Found by the last check of the Go support (2026-12-25) and left, since none makes evidence wrong on its
+own:
+
+- What a consumer's tests write into the agent's workspace becomes part of the patch unless `.gitignore`
+  has it. The agent's check names such files but still ends with "all passed". Better: run the check's
+  first pass in the copy that it makes anyway.
+- A `replace` in `go.mod` for a version that is not in force makes MAS think that the module did not
+  build on its own before, so it does not check that for the patch either (`outside()` in the driver).
+- If the agent forgets to raise `go.mod`, the rejection gives the compiler's line but not the remedy.
+- A repository that joins after a removal and still uses what is gone is shown the wrong commit as the cause.
+- `mas problem list` says that no old behaviour is removed while a problem is open, but not that
+  other consumers' patches wait as well.
+- `version_patience` is counted in the runner's memory, so a runner that is restarted more often than
+  that never turns such a patch down (read, not tried).
 
 ## Open questions for the author
 

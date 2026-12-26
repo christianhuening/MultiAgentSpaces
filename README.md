@@ -54,6 +54,7 @@ cargo run -- demo --harness claude
 - **Credentials stay with their owners.** A worker starts its owner's own CLI, or uses its
   owner's API key, on its owner's machine.
 
+[docs/OVERVIEW.md](docs/OVERVIEW.md) explains it with diagrams on a few pages,
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) is the specification,
 [docs/NOTES.md](docs/NOTES.md) says why things are as they are and what is still open.
 

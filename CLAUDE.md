@@ -7,6 +7,7 @@ space organises the work and carries signed evidence that it was verified.
 
 Read before changing anything:
 
+- `docs/OVERVIEW.md` — how MAS works and is meant to be used, for people who are new to it. Keep it short.
 - `docs/ARCHITECTURE.md` — the specification the code is built against (kernel
   semantics, trust model, tuple vocabulary, flow, crate layout). It is the contract
   between crates; if code and this file disagree, fix one of them in the same change.

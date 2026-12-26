@@ -1987,3 +1987,65 @@ async fn a_header_in_another_directory_counts_as_it_is() {
         assert_eq!(seen.run().failed_tests, failed, "{}", told(&s, &seen).await);
     }
 }
+
+/// The files that build constraints leave out are read by vet, but Go's build cache does not notice
+/// that they have changed.
+#[tokio::test]
+async fn a_file_that_is_left_out_counts_as_it_is() {
+    let Some(s) = setup().await else { return };
+    let left_out = |constraint: &str| {
+        format!(
+            "-- aside/a_plan9.go --\n//go:build {constraint}\n// +build plan9\n\npackage aside\n"
+        )
+    };
+    let files = format!(
+        "{}-- aside/a.go --\npackage aside\n-- aside/a_test.go --\npackage aside\n\n\
+         import \"testing\"\n\nfunc TestAside(t *testing.T) {{}}\n",
+        left_out("plan9")
+    );
+    let base = patch(&s, "b", &s.head("b"), &files).await;
+    let changed = patch(&s, "b", &base, &left_out("plan9 && !arm")).await;
+    let provider = s.head(PROVIDER);
+    let runner = runner(&s);
+    for (subject, result) in [(&base, Passed), (&changed, Failed)] {
+        let request = VerifyRequest {
+            tests_from: base.clone(),
+            base: base.clone(),
+            ..s.request("b", subject, Phase::Regression, Some((&provider, On)))
+        };
+        let seen = s.verify_with(&runner, &request).await;
+        assert_eq!(seen.result(), result, "{}", told(&s, &seen).await);
+    }
+}
+
+/// A test that runs "go test" itself is not told what an earlier run saw.
+#[tokio::test]
+async fn tests_that_tests_run_are_not_cached_either() {
+    let Some(s) = setup().await else { return };
+    let files = "-- inner/go.mod --\nmodule example.com/inner\n\ngo 1.24\n-- inner/a_test.go --\n\
+                 package inner\n\nimport (\n\t\"os/exec\"\n\t\"testing\"\n)\n\n\
+                 func TestInner(t *testing.T) {\n\tif exec.Command(\"../bin/state\").Run() != nil {\n\
+                 \t\tt.Fail()\n\t}\n}\n-- outer/a_test.go --\npackage outer\n\nimport (\n\
+                 \t\"os\"\n\t\"os/exec\"\n\t\"testing\"\n)\n\n\
+                 func TestOuter(t *testing.T) {\n\tscript := \"#!/bin/sh\\n[ \" + \
+                 os.Getenv(\"MAS_OLD_PATH\") + \" = on ]\\n\"\n\
+                 \tif err := os.MkdirAll(\"../bin\", 0o755); err != nil {\n\t\tt.Fatal(err)\n\t}\n\
+                 \tif err := os.WriteFile(\"../bin/state\", []byte(script), 0o755); err != nil {\n\
+                 \t\tt.Fatal(err)\n\t}\n\tinner := exec.Command(\"go\", \"test\", \"./...\")\n\
+                 \tinner.Dir = \"../inner\"\n\tif out, err := inner.CombinedOutput(); err != nil {\n\
+                 \t\tt.Fatalf(\"%s\", out)\n\t}\n}\n";
+    let base = patch(&s, "b", &s.head("b"), files).await;
+    let provider = s.head(PROVIDER);
+    let runner = runner(&s);
+    let test = "example.com/cons/outer.TestOuter";
+    for (old_path, passes) in [(On, true), (Off, false)] {
+        let request = VerifyRequest {
+            tests_from: base.clone(),
+            base: base.clone(),
+            ..s.request("b", &base, Phase::Regression, Some((&provider, old_path)))
+        };
+        let seen = s.verify_with(&runner, &request).await;
+        let failed = seen.run().failed_tests.iter().any(|t| t == test);
+        assert_eq!(failed, !passes, "{}", told(&s, &seen).await);
+    }
+}

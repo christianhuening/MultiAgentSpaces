@@ -2,23 +2,40 @@
 
 use std::ffi::OsStr;
 use std::io;
+use std::path::PathBuf;
 use std::process::Stdio;
 
 use nix::unistd::Pid;
 use tokio::process::{Child, ChildStdin, Command};
 
 /// Waits for the end of its input, which comes when this process ends, however it does.
-/// `$1` is the run's mark, `NAME=value`. Processes that left the group are found only where there is
-/// `/proc`; one look can miss a process that is just being forked.
+/// `$1` is the run's mark, `NAME=value`, and what follows are the directories that only the run uses.
+/// Processes that left the group are found only where there is `/proc`; one look can miss a process
+/// that is just being forked.
 const SCRIPT: &str = "\
 trap '' HUP INT TERM
 read -r nothing
+mark=$1
+shift
 for i in 1 2 3; do
-    for p in $(grep -Fls -- \"$1\" /proc/[0-9]*/environ 2>/dev/null); do
+    for p in $(grep -Fls -- \"$mark\" /proc/[0-9]*/environ 2>/dev/null); do
         # Its id may be that of another process by now.
-        grep -Fqs -- \"$1\" \"$p\" || continue
+        grep -Fqs -- \"$mark\" \"$p\" || continue
         p=${p#/proc/}
         kill -s KILL \"${p%/environ}\" 2>/dev/null
+    done
+    # Those with an environment of their own.
+    for p in /proc/[0-9]*; do
+        for link in cwd exe; do
+            to=$(readlink \"$p/$link\" 2>/dev/null) || continue
+            for place; do
+                case $to in
+                \"$place\"|\"$place\"/*)
+                    grep -Fqs -- \"${mark%%=*}=\" \"$p/environ\" ||
+                        kill -s KILL \"${p#/proc/}\" 2>/dev/null ;;
+                esac
+            done
+        done
     done
 done
 kill -s KILL 0
@@ -35,10 +52,11 @@ pub(crate) struct Guard {
 
 impl Guard {
     /// Starts a new process group with nothing but the guard in it.
-    pub(crate) fn spawn(mark: impl AsRef<OsStr>) -> io::Result<Self> {
+    pub(crate) fn spawn(mark: impl AsRef<OsStr>, places: &[PathBuf]) -> io::Result<Self> {
         let mut child = Command::new("/bin/sh")
             .args(["-c", SCRIPT, "mas-guard"])
             .arg(mark)
+            .args(places)
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .current_dir("/")
@@ -76,15 +94,17 @@ mod tests {
     /// Tells this program to be the one that is killed, and where its tests work.
     const VICTIM: &str = "MAS_RUNNER_TEST_VICTIM";
 
-    /// Tests that hang, with a helper; where it can be found, also with one in a session of
-    /// its own.
+    /// Tests that hang, with a helper; where they can be found, also with one in a session of
+    /// its own, and with one that has an environment of its own, too.
     const TESTS: &str = "\
 echo $$ > leader
 sh -c 'echo $$ > helper; sleep 60' &
 if [ -d /proc/self ]; then
     setsid sh -c 'echo $$ > detached; sleep 60' &
+    env -i PATH=\"$PATH\" setsid sh -c 'echo $$ > forgotten; sleep 60' &
 else
     cp leader detached
+    cp leader forgotten
 fi
 sleep 60; sleep 60";
 
@@ -109,7 +129,8 @@ sleep 60; sleep 60";
             let mut tests = tokio::process::Command::new("sh");
             tests.args(["-c", TESTS]).current_dir(&dir);
             let hour = Duration::from_secs(3_600);
-            let run = crate::process::run(&mut tests, b"", hour, 0, 0);
+            let places = [Path::new(&dir)];
+            let run = crate::process::run(&mut tests, &places, b"", hour, 0, 0);
             run.await.unwrap();
             return;
         }
@@ -123,7 +144,7 @@ sleep 60; sleep 60";
             .spawn()
             .unwrap();
         let read = |file: &Path| std::fs::read_to_string(file).unwrap_or_default();
-        let pids = ["leader", "helper", "detached"].map(|name| {
+        let pids = ["leader", "helper", "detached", "forgotten"].map(|name| {
             let file = dir.path().join(name);
             until(name, || read(&file).ends_with('\n'));
             read(&file).trim().to_owned()
