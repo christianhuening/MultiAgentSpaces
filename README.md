@@ -70,7 +70,8 @@ mas init --help        # shows an example of space.toml
 1. Write `space.toml`: who takes part, which repositories they own, and whose agents may work in each (`patch_from`).
    A table `[github]` has labelled issues worked on. People who want to make their own keys run
    `mas key new owner.json` and `mas key new agent.json`, and give you the public halves
-   that `mas key show` prints. A repository says with `framework` how its tests run:
+   that `mas key show` prints. They go into `space.toml` as `owner_key` and `agent_key` of that
+   person; for a key that is not given, `mas init` makes one. A repository says with `framework` how its tests run:
    `python-unittest`, the default, or `go-test`. For Go, `test_dir` is the directory of
    `go.mod`, the root unless set, and
    `go = { build_tags = ["TAG"], skip_packages = ["./test/e2e/..."] }` sets tags that every build
@@ -84,6 +85,9 @@ mas init --help        # shows an example of space.toml
    mas init space.toml --out setup
    mv setup/root/root.json /somewhere/offline/
    ```
+
+   Keep `space.toml`, `setup/hub/server.toml`, `setup/operator/` and `setup/root.pub.json`: `mas reissue` and `mas apply`
+   need them when somebody joins or leaves. The other files can be removed here once they are handed out.
 
 3. Start the hub, fill the space and check the setup.
 
@@ -174,6 +178,10 @@ mas init --help        # shows an example of space.toml
    mas evidence export acme/shop#12 -o bundle.json     # or the id from mas status: acme.shop.12
    mas evidence verify bundle.json --root setup/root.pub.json
    ```
+
+   If the label was set again, each start is a ticket of its own, and `acme/shop#12` means the last one, for example
+   `acme.shop.12+2`. What was merged before is in the evidence of the earlier ones, such as `acme.shop.12`; `mas ticket show`
+   lists them.
 
 What a repository must do to take part is listed in
 [ARCHITECTURE.md, section 13](docs/ARCHITECTURE.md#13-setting-up-a-group).

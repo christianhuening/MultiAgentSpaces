@@ -183,6 +183,98 @@ async fn the_comment_tells_waiting_from_work() {
     assert_eq!(told(&two, n, "1").0, "waits for a free agent");
 }
 
+/// A merge actor holds a patch only as long as it looks at it, and gives it back again and again
+/// while it waits for the tests. What people want to know is whether these are run.
+#[tokio::test]
+async fn that_a_patch_is_given_back_for_a_while_is_no_news() {
+    let s = Setup::new().await;
+    let n = s.labelled(LABEL);
+    let first = s.put(&job(ID, "1", "Discounts", JobState::Open)).await;
+    let task = s.task_for(&first).await;
+    let claimed = s.claim("agent", &task).await;
+    let patch = s.hand_in(&claimed).await;
+    let request = s.ask(&patch).await;
+    s.pass().await;
+    s.pass().await;
+    assert_eq!(told(&s, n, "1").0, "waits to be tested");
+    let writes = s.writes();
+    for _ in 0..3 {
+        let held = s.claim("merge", &patch).await;
+        assert!(s.pass().await.is_idle());
+        s.release("merge", &held).await;
+        assert!(s.pass().await.is_idle());
+    }
+    assert_eq!(s.writes(), writes);
+
+    // Nor is it, once somebody has to start a runner.
+    let key = format!("{ID}/no-runner:shop");
+    let open = s.put_as("merge", &problem(&key, "Start one.")).await;
+    s.pass().await;
+    assert!(told(&s, n, "1").0.contains("needs a person"));
+    let writes = s.writes();
+    let held = s.claim("merge", &patch).await;
+    assert!(s.pass().await.is_idle());
+    s.release("merge", &held).await;
+    assert!(s.pass().await.is_idle());
+    assert_eq!(s.writes(), writes);
+    s.take("merge", &open).await;
+
+    s.claim("runner", &request).await;
+    s.pass().await;
+    assert_eq!(told(&s, n, "1").0, "being tested");
+    let writes = s.writes();
+    let held = s.claim("merge", &patch).await;
+    s.release("merge", &held).await;
+    assert!(s.pass().await.is_idle());
+    assert_eq!(s.writes(), writes);
+}
+
+/// The branch has moved, or somebody has mended its tests: the merge actor tries again whether the
+/// problem is closed or not. And other jobs have nothing to do with it.
+#[tokio::test]
+async fn a_problem_hides_nobody_who_is_at_work() {
+    let s = Setup::new().await;
+    let n = s.labelled(LABEL);
+    let first = s.put(&job(ID, "1", "Discounts", JobState::Open)).await;
+    let second = s.put(&job(ID, "2", "Prices", JobState::Open)).await;
+    s.put(&job(ID, "3", "Later", JobState::Open)).await;
+    let task = s.task_for(&first).await;
+    let claimed = s.claim("agent", &task).await;
+    let patch = s.hand_in(&claimed).await;
+    let key = format!("{ID}/tests-fail-without-patch:shop#77");
+    s.put_as("merge", &problem(&key, "FAILED.")).await;
+    s.pass().await;
+    s.pass().await;
+    let stopped = "**Agents get no further here without a person.**";
+    let partly = "**Agents are working on this, but a part of it gets no further without a \
+                  person.**";
+    let (line, head) = told(&s, n, "1");
+    assert!(line.contains("needs a person"), "{line}");
+    assert!(head.starts_with(stopped), "{head}");
+    // Nothing is known to be wrong with this one: the flow is about to put out its task.
+    assert_eq!(told(&s, n, "3").0, "waits for a free agent (tests)");
+
+    let task = s.task_for(&second).await;
+    let of_agent = s.claim("agent", &task).await;
+    s.pass().await;
+    assert_eq!(told(&s, n, "2").0, "in work (tests)");
+    let (line, head) = told(&s, n, "1");
+    assert!(line.contains("needs a person"), "{line}");
+    assert!(head.starts_with(partly), "{head}");
+    s.release("agent", &of_agent).await;
+
+    let request = s.ask(&patch).await;
+    s.pass().await;
+    let (line, head) = told(&s, n, "1");
+    assert_eq!(line, "waits to be tested");
+    assert!(head.starts_with(stopped), "{head}");
+    s.claim("runner", &request).await;
+    s.pass().await;
+    let (line, head) = told(&s, n, "1");
+    assert_eq!(line, "being tested");
+    assert!(head.starts_with(partly), "{head}");
+}
+
 /// What it costs to say so: a job without trouble takes two edits more than the three without
 /// which its comment would say nothing.
 #[tokio::test]

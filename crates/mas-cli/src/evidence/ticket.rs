@@ -7,7 +7,9 @@ use mas_trust::{
     EvaluationContext, Lineage, Phase, TaskRole, TestExecution, TestResult, VerifiedStatement,
     Verifier,
 };
-use mas_vocab::kinds::{Evidence, Job, JobState, MergeRecord, Patch, Tests, TicketState, Wants};
+use mas_vocab::kinds::{
+    Evidence, Job, JobState, MergeIntent, MergeRecord, Patch, Tests, TicketState, Wants,
+};
 use mas_vocab::{
     job_counts, job_number, tests_in_force, ticket_in_force, written_by_merge_actor, CommitId,
     Typed,
@@ -123,6 +125,15 @@ pub(super) fn check_labels(
     Ok(())
 }
 
+/// Whether an intent is about just the merge that a record is about, and is not later. The patch is
+/// not signed with the record, so a copy of a genuine one can name another.
+pub(super) fn announces(intent: &Typed<MergeIntent>, record: &Typed<MergeRecord>) -> bool {
+    let (i, r) = (intent, record);
+    i.envelope.rev <= r.envelope.rev
+        && (&i.realm, &i.contract, &i.target, i.role) == (&r.realm, &r.contract, &r.target, r.role)
+        && (&i.base, &i.candidate, i.patch) == (&r.base, &r.candidate, r.patch)
+}
+
 /// Whether a merge record is one that a merge actor makes for a ticket: for code, and announced
 /// before the branch was moved.
 pub(super) fn check_record(
@@ -139,13 +150,10 @@ pub(super) fn check_record(
     }
     // Whatever has become of its key.
     let ever = verifier.without_revocations();
-    let announced = contents.intents.iter().any(|i| {
-        written_by_merge_actor(&ever, &i.envelope, &record.realm)
-            && i.envelope.rev <= record.envelope.rev
-            && (&i.realm, &i.contract, &i.target, i.role)
-                == (&record.realm, &record.contract, &record.target, record.role)
-            && (&i.base, &i.candidate, i.patch) == (&record.base, &record.candidate, record.patch)
-    });
+    let announced = contents
+        .intents
+        .iter()
+        .any(|i| written_by_merge_actor(&ever, &i.envelope, &record.realm) && announces(i, record));
     match announced {
         true => Ok(()),
         false => Err("the bundle does not have the merge intent that announced it".into()),
@@ -340,7 +348,8 @@ fn foreign(bundle: &Bundle) -> Vec<String> {
 }
 
 /// The jobs that there have to be, but that the bundle does not have. The flow rules number them one
-/// by one and take none away, so the last can only be missed if something else names it.
+/// by one and take none away, so the last can only be missed if something else names it. Every merge
+/// actor can write tests for any job, so those of a realm that has no job here say nothing.
 fn gaps(jobs: &BTreeMap<u32, &Typed<Job>>, contents: &Contents) -> Option<String> {
     let last = jobs.keys().next_back().copied();
     let before_last = 1..=last.unwrap_or(1);
@@ -348,7 +357,9 @@ fn gaps(jobs: &BTreeMap<u32, &Typed<Job>>, contents: &Contents) -> Option<String
         .values()
         .flat_map(|j| j.needs.iter().chain(&j.found_by));
     let of_records = contents.records.iter().map(|(r, _)| &r.target);
-    let of_tests = contents.tests.iter().map(|t| &t.job);
+    let realms: BTreeSet<&String> = jobs.values().map(|j| &j.realm).collect();
+    let tests = contents.tests.iter().filter(|t| realms.contains(&t.realm));
+    let of_tests = tests.map(|t| &t.job);
     let named = of_jobs.chain(of_records).chain(of_tests);
     let named = named.filter_map(|job| job_number(job));
     let is_missing = |n: &u32| !jobs.contains_key(n);

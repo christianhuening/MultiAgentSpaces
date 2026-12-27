@@ -139,6 +139,7 @@ pub(crate) fn status(config: &BridgeConfig, world: &World, ticket: &Ticket) -> S
     let at_work = [Activity::Working, Activity::Judged];
     let is_going_on =
         |j: &&Typed<Job>| j.state == JobState::Open && at_work.contains(&world.activity(j));
+    let is_going_on = jobs.iter().any(is_going_on);
     let done = jobs.iter().filter(|j| j.state == JobState::Done).count();
     let head = match ticket.state {
         TicketState::Done => "**Done.**".to_owned(),
@@ -146,11 +147,13 @@ pub(crate) fn status(config: &BridgeConfig, world: &World, ticket: &Ticket) -> S
             "**Agents do not work on this any more.** What has been merged stays. To start anew, \
              set the label `{label}` again while the issue is open."
         ),
-        TicketState::Open if waits_for_person => {
-            "**Agents get no further here without a person.** What to do is in a comment of its \
-             own."
-                .to_owned()
-        }
+        TicketState::Open if waits_for_person => format!(
+            "**Agents {} without a person.** What to do is in a comment of its own.",
+            match is_going_on {
+                true => "are working on this, but a part of it gets no further",
+                false => "get no further here",
+            }
+        ),
         TicketState::Open if jobs.is_empty() => {
             let realm = line(&ticket.realm, IN_LINE);
             match world.lack_of(ticket) {
@@ -168,7 +171,7 @@ pub(crate) fn status(config: &BridgeConfig, world: &World, ticket: &Ticket) -> S
         }
         TicketState::Open => format!(
             "{} {done} of {} jobs are done.",
-            match jobs.iter().any(is_going_on) {
+            match is_going_on {
                 true => "**Agents are working on this.**",
                 false => "**Nobody works on this at the moment.**",
             },

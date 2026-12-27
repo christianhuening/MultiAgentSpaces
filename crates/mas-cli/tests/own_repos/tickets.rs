@@ -176,6 +176,28 @@ fn a_ticket_can_be_started_followed_and_withdrawn() {
         &new("shop", "x", &["--id", "slow+3"]),
         "ticket slow+2 is open already",
     );
+    // What was done in one is not taken for all.
+    for (id, other) in [("slow+2", "slow"), ("slow", "slow+2")] {
+        let ledger = g.json("flow", &["ledger", id]);
+        assert_eq!(
+            (&ledger["name"], &ledger["other_runs"]),
+            (&json!(id), &json!([other]))
+        );
+        let says =
+            format!("this is about {id} only. The same was started more than once: {other} ");
+        for args in [
+            &["ledger", id][..],
+            &["evidence", "export", id, "-o", "runs.json"],
+        ] {
+            let text = said(&g.run("flow", args));
+            assert!(text.contains(&says), "{says}: {text}");
+        }
+    }
+    let all = g.json("flow", &["ledger"]);
+    assert_eq!(
+        (&all["name"], &all["other_runs"]),
+        (&Value::Null, &json!([]))
+    );
     // The tuples themselves can be read, too.
     for (kind, says) in [("ticket", title), ("job", title)] {
         let found = said(&g.run("admin", &["scan", kind]));
@@ -571,14 +593,38 @@ fn the_bridge_says_what_it_lacks_and_works_with_what_it_has() {
         g.json("flow", &["problem", "list", "--ticket", &name]),
         json!([])
     );
-    let exported = g.json("admin", &["evidence", "export", &name, "--output", "-"]);
+    let export = ["evidence", "export", &name, "--output", "-"];
+    let exported = g.json("admin", &export);
     assert_eq!(exported["contract"], format!("acme.catalog.{issue}"));
+    let started_again = "started more than once";
+    for args in [&export[..], &["ledger", &name]] {
+        let text = said(&g.run("admin", args));
+        assert!(!text.contains(started_again), "{text}");
+    }
     assert!(
         shown["body"].as_str().unwrap().contains("Half of it."),
         "{shown}"
     );
     let withdrawn = said(&g.run("owner-ann", &["ticket", "withdraw", &name]));
     assert!(withdrawn.contains("issue on GitHub stays"), "{withdrawn}");
+    // With the label set anew, the name is that of the next run.
+    github.unlabel("acme/catalog", issue, "ann", "mas");
+    github.label("acme/catalog", issue, "ann", "mas");
+    assert_eq!(code(&g.run("bridge", &once)), 0);
+    let (first, second) = (shown["ticket"].clone(), format!("acme.catalog.{issue}+2"));
+    // It is still JSON, and says no more than before.
+    let exported = g.json("admin", &export);
+    assert_eq!(exported["contract"], second.as_str());
+    assert_eq!(exported.as_object().unwrap().len(), 5, "{exported}");
+    let ledger = g.json("admin", &["ledger", &name]);
+    assert_eq!(ledger["name"], second.as_str());
+    assert_eq!(ledger["other_runs"], json!([first]));
+    let first = first.as_str().unwrap();
+    let says = format!("this is about {second} only. The same was {started_again}: {first} ");
+    for args in [&export[..], &["ledger", &name]] {
+        let text = said(&g.run("admin", args));
+        assert!(text.contains(&says), "{says}: {text}");
+    }
     for output in [text, said(&done), withdrawn] {
         assert!(!output.contains(TOKEN), "{output}");
     }

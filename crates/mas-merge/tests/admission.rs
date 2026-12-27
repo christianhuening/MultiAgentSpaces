@@ -108,11 +108,25 @@ async fn the_patches_of_a_stranger_do_not_exhaust_the_work() {
     assert_eq!(task.round, 2);
     let docs = task.brief.context.iter().map(|d| d.name.as_str());
     let docs: Vec<_> = docs.collect();
-    assert_eq!(docs, ["rejection of round 1", "rejected patch"]);
+    // Nothing of what a stranger wrote.
+    assert_eq!(docs, ["rejection of round 1"]);
 
     let _runner = b.runner(truth);
     b.offer("bob", "b", "stock_report/x.py").await;
     b.expect_merge("b").await;
+}
+
+/// Also if the patch is turned down before anybody asks for its author.
+#[tokio::test]
+async fn nothing_of_a_strangers_patch_is_passed_on_whatever_is_wrong_with_it() {
+    let b = Bench::expanded().await;
+    let actor = b.actor("b");
+    b.offer("carol", "b", "tests/evil.py").await;
+    rejected(one(&actor).await, reason::FORBIDDEN_PATH);
+    let task = b.tasks("b").await.remove(0);
+    let told = serde_json::to_string(&task.brief).unwrap();
+    assert!(told.contains(reason::FORBIDDEN_PATH));
+    assert!(!told.contains("evil") && !told.contains("carol"), "{told}");
 }
 
 /// Nor does it matter which task a patch names, only which one its step consumed.

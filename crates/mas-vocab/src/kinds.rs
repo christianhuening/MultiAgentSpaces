@@ -1172,6 +1172,13 @@ pub mod reason {
     pub const NOT_IN_POLICY: &str = "not-in-policy";
     /// The evidence does not satisfy the policy.
     pub const POLICY_UNSATISFIED: &str = "policy-unsatisfied";
+    /// A patch for a ticket, but the step that offered it did not consume the task for it, or the
+    /// job is over or wants no code from this realm. Costs no round.
+    pub const NOT_ASKED_FOR: &str = "not-asked-for";
+    /// Reasons that say that the realm accepts no such work from whoever offered it. Nothing of the
+    /// patch may get into what others are told to do, and that includes the detail of the
+    /// rejection, which can quote it.
+    pub const OF_STRANGERS: [&str; 3] = [AUTHOR_NOT_ADMITTED, BAD_SIGNATURE, NOT_ASKED_FOR];
 }
 
 kind! {

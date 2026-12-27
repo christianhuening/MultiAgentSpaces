@@ -729,6 +729,11 @@ impl<S: Space> Rules<S> {
             let attempt = self.tests_anew(desk, job.item.clone(), detail).await;
             return self.open(desk, job, attempt, tick).await;
         }
+        // This goes into the next brief, too.
+        let detail = match reason::OF_STRANGERS.contains(&reason.as_str()) {
+            true => "It did not come from somebody whose work the realm accepts for this task.",
+            false => detail,
+        };
         // The agent may have said itself what it lacks.
         let said = match job.result.as_ref().map(|r| r.summary.trim()) {
             None | Some("") => String::new(),

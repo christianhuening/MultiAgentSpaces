@@ -247,7 +247,9 @@ fn first_steps(a: &args::Init, plan: &Manifest, issued: &Issued) -> String {
          1. move the root key away from here and off the network{}\n  \
          2. mas serve --config {dir}/hub/server.toml\n  \
          3. mas apply {manifest} --dir {dir}\n  \
-         4. hand the directories to their receivers and remove them here\n\
+         4. hand the directories to their receivers and remove them here, but keep {manifest} and\n     \
+         a copy of hub/server.toml, operator/ and root.pub.json: mas reissue and mas apply need\n     \
+         them when somebody joins or leaves\n\
          Once the actors and a worker run, an owner starts work with \"mas ticket new\"{}",
         match &a.root_key {
             Some(_) => " (yours was not copied)".into(),
@@ -485,8 +487,9 @@ fn ways_out(open: &[Typed<ProblemTuple>], tickets: &BTreeSet<String>) -> String 
     );
     say(
         &passing,
-        "a runner could not do a run. See to what the problem says. The run is tried again by itself, \
-         and the problem closes once it is through. Merges of others do not wait for that",
+        "runs are not done for now: a runner could not do one, or there is none. See to what the \
+         problem says. The runs are tried again by themselves, and the problem closes then. Merges \
+         of others do not wait for that",
     );
     let pinned: Vec<_> = retry
         .into_iter()

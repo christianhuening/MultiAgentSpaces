@@ -14,6 +14,9 @@ pub const TESTS_USE_WHAT_IS_GONE: &str = "tests-use-what-is-gone:";
 /// Begins the slug of a problem that the runner gives a request back again and again; the realm
 /// to test follows. The merge actor that raised it closes it itself.
 pub const RUNNER_CANNOT_RUN: &str = "runner-cannot-run:";
+/// Begins the slug of a problem that no runner takes any request; the realm whose patch waits
+/// follows. The merge actor that raised it closes it itself.
+pub const NO_RUNNER: &str = "no-runner:";
 /// Begins the slug of a problem that the rounds of a task for a contract change are used up; the
 /// key of the task follows. For work on a ticket see [`JOB_FAILED`].
 pub const EXHAUSTED: &str = "exhausted:";
@@ -73,9 +76,10 @@ impl Problem {
 /// need that runner: that could be the very thing the runner is waiting for.
 pub fn is_passing(problem: &Typed<Problem>) -> bool {
     problem.envelope.role == roles::MERGE_ACTOR
-        && problem
-            .slug()
-            .is_some_and(|slug| slug.starts_with(RUNNER_CANNOT_RUN))
+        && problem.slug().is_some_and(|slug| {
+            let begins = |what| slug.starts_with(what);
+            [RUNNER_CANNOT_RUN, NO_RUNNER].into_iter().any(begins)
+        })
 }
 
 /// Whether an open problem says that nobody has to work on an adapt task for now: that there is

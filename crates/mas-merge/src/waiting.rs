@@ -1,20 +1,22 @@
 //! Runs that no runner can do for now. A runner that lacks something gives the request back and
-//! signs nothing, which is no verdict on the patch and costs no round. But somebody has to hear
-//! of it, or the patch would wait for ever.
+//! signs nothing, which is no verdict on the patch and costs no round. Or there is no runner at
+//! all. But somebody has to hear of it, or the patch would wait for ever.
 //!
 //! The problem that says so passes by itself. This actor raises it, closes it as soon as the
-//! run is through or nobody waits for it any more, and nothing waits for it in between.
+//! run is through, a runner is there, or nobody waits for it any more, and nothing waits for it in
+//! between.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use mas_core::{Constraint, MetaKey, OutOpts, Range, Space, SpaceError, Step, Template};
+use mas_core::{Constraint, EventKind, MetaKey, OutOpts, Range, Space, SpaceError, Step, Template};
 use mas_trust::TaskRole;
 use mas_vocab::kinds::{self, IssueState, Problem, VerifyRequest};
 use mas_vocab::{
-    is_passing, BlobStore, CommitId, GivenBack, Kind, Returned, Typed, NOTHING_TO_ADAPT,
+    is_passing, BlobStore, CommitId, GivenBack, Kind, Returned, Typed, NOTHING_TO_ADAPT, NO_RUNNER,
     RUNNER_CANNOT_RUN,
 };
+use tokio::time::Instant;
 
 use crate::evidence::Gathered;
 use crate::rules::Rules;
@@ -25,6 +27,8 @@ use crate::{MergeActor, MergeError};
 const REASON: usize = 1_000;
 /// Most problems of this sort that a merge is made to pass by. Each makes its step longer.
 const PASSED_BY: usize = 100;
+/// Events read at a time.
+const EVENTS: usize = 1_000;
 
 /// What this actor waits for, by the id of the patch.
 #[derive(Default)]
@@ -32,6 +36,8 @@ pub(crate) struct Waiting {
     patches: BTreeMap<u64, Wait>,
     /// By contract, which requests have been given back.
     returned: BTreeMap<String, Returned>,
+    /// While requests are out, how long no runner has taken any.
+    idle: Option<Idle>,
     /// Whether the space has refused to let a problem go.
     refused: bool,
     /// The commits that patches amount to, each with the head of the branch it was built for, by
@@ -46,6 +52,14 @@ struct Wait {
     requests: Vec<VerifyRequest>,
     /// Whether the merge is in the branch already. Then it does not end with the patch tuple.
     landed: bool,
+}
+
+/// A time in which no runner has begun or done anything.
+struct Idle {
+    /// Up to which revision that is known.
+    until: u64,
+    looked: Instant,
+    lasted: Duration,
 }
 
 /// A request that is given back again and again.
@@ -156,9 +170,28 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
                 .iter()
                 .all(|p| waiting.patches.contains_key(&p.id()))
         };
-        let mut stuck = self.stuck(contract, asked).await?;
+        let space = &self.config.space;
+        let out = match asked.is_empty() {
+            true => Vec::new(),
+            false => self.all(&VerifyRequest::template_in(space)).await?,
+        };
+        let mut stuck = self.stuck(contract, &asked, &out).await?;
+        let mut idle = self.without_runner(&asked, &out).await?;
+        if !stuck.is_empty() {
+            // One hint at the runner is enough.
+            idle = None;
+        }
         for open in self.own_passing(rules, &format!("{contract}/")).await? {
             let slug = open.slug().unwrap_or_default();
+            if slug.starts_with(NO_RUNNER) {
+                idle = None;
+                let is_over = asked.is_empty() && all_known;
+                if is_over || self.has_run_since(open.envelope.rev).await?.0 {
+                    let why = "a runner is there, or nobody waits for one any more.";
+                    self.close_own(open, why).await?;
+                }
+                continue;
+            }
             let realm = slug.strip_prefix(RUNNER_CANNOT_RUN).unwrap_or_default();
             // One at a time. If there is another, or the reason has changed, mas status tells.
             if stuck.remove(realm).is_some() {
@@ -166,34 +199,117 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             }
             // After a restart, or beside another instance, this one may not know who waits.
             if all_known {
-                self.close_passing(open).await?;
+                let why = "the run is through, or nobody waits for it any more.";
+                self.close_own(open, why).await?;
             }
         }
-        for (realm, stuck) in stuck {
-            let problem = self.cannot_run(contract, &realm, &stuck);
-            let same = Problem::template_in(&self.config.space)
+        let stuck = stuck.iter();
+        let stuck = stuck.map(|(realm, stuck)| self.cannot_run(contract, realm, stuck));
+        let idle = idle.map(|(patch, lasted)| self.no_runner(contract, patch, lasted));
+        for problem in stuck.chain(idle) {
+            let same = Problem::template_in(space)
                 .key(problem.key.as_str())
                 .state(IssueState::Open);
             let step = Step::new().absent(by(&rules.identity, same));
-            let step = out_undeduped(step, &self.config.space, &problem)?;
+            let step = out_undeduped(step, space, &problem)?;
             self.space.step(&step, Duration::ZERO).await?;
         }
         Ok(())
+    }
+
+    /// How long no runner has taken any of the requests that are `out`, if that is longer than a
+    /// patch is given in one go, and a patch that waits for one of them.
+    ///
+    /// A runner takes whatever there is, one after the other. So it is there as long as it holds
+    /// any request, and if it has begun with one since this actor looked last.
+    async fn without_runner(
+        &self,
+        asked: &[(u64, VerifyRequest)],
+        out: &[Typed<VerifyRequest>],
+    ) -> Result<Option<(u64, Duration)>, MergeError> {
+        let is_out = |r: &VerifyRequest| out.iter().any(|o| o.item == *r);
+        let waits = asked.iter().find(|(_, request)| is_out(request));
+        let Some((patch, _)) = waits else {
+            self.waiting().idle = None;
+            return Ok(None);
+        };
+        // Not held across the calls, like what is known of the requests given back.
+        let known = self.waiting().idle.take();
+        let is_held = out.iter().any(|r| r.envelope.lease.is_some());
+        let limit = self.config.evidence_timeout;
+        let (until, lasted) = match known {
+            None => {
+                let any = VerifyRequest::template_in(&self.config.space);
+                (self.space.scan(&any, 0).await?.rev, Duration::ZERO)
+            }
+            Some(idle) => match self.has_run_since(idle.until).await? {
+                (false, until) if !is_held => {
+                    // While the space was out of reach, no runner could take anything either, and
+                    // each needs a moment to come back.
+                    let since = idle.looked.elapsed().min(limit / 2);
+                    (until, idle.lasted.saturating_add(since))
+                }
+                (_, until) => (until, Duration::ZERO),
+            },
+        };
+        self.waiting().idle = Some(Idle {
+            until,
+            looked: Instant::now(),
+            lasted,
+        });
+        Ok((lasted > limit).then_some((*patch, lasted)))
+    }
+
+    /// Whether a runner has begun with any request after a revision, and up to which revision that
+    /// is known.
+    async fn has_run_since(&self, rev: u64) -> Result<(bool, u64), MergeError> {
+        let any = VerifyRequest::template_in(&self.config.space).into();
+        let (mut until, mut has_run) = (rev, false);
+        loop {
+            let batch = self
+                .space
+                .events(&any, until, EVENTS, Duration::ZERO)
+                .await?;
+            until = batch.next_rev.max(until);
+            if batch.events.is_empty() {
+                return Ok((has_run, until));
+            }
+            let claimed = |e: &mas_core::Event| e.kind == EventKind::Claimed;
+            has_run |= batch.events.iter().any(claimed);
+        }
+    }
+
+    fn no_runner(&self, contract: &str, patch: u64, lasted: Duration) -> Problem {
+        let realm = &self.config.realm;
+        let since = match lasted.as_secs() / 60 {
+            0 => "for a while".to_owned(),
+            1 => "for a minute".to_owned(),
+            n => format!("for {n} minutes"),
+        };
+        Problem {
+            key: Problem::key_for(contract, &format!("{NO_RUNNER}{realm}")),
+            state: IssueState::Open,
+            text: format!(
+                "Nobody runs the tests that patch #{patch} for realm {realm:?} waits for: no \
+                 runner has taken any run {since}. Most likely none is running, or it does not \
+                 reach the space. Whoever is to run the tests starts one with mas run runner and \
+                 leaves it on, or looks at what the one there is prints. Nothing is lost \
+                 meanwhile, and no round is used up. The problem is closed by itself once a runner \
+                 takes a run or nobody waits for any."
+            ),
+        }
     }
 
     /// Of these requests the ones that are given back again and again, one for each realm.
     async fn stuck(
         &self,
         contract: &str,
-        asked: Vec<(u64, VerifyRequest)>,
+        asked: &[(u64, VerifyRequest)],
+        out: &[Typed<VerifyRequest>],
     ) -> Result<BTreeMap<String, Stuck>, MergeError> {
         let mut stuck = BTreeMap::<String, Stuck>::new();
-        if asked.is_empty() {
-            return Ok(stuck);
-        }
         let space = &self.config.space;
-        let out = VerifyRequest::template_in(space).contract(contract);
-        let out = self.all(&out).await?;
+        let out: Vec<_> = out.iter().filter(|r| r.contract == contract).collect();
         let Some(first) = out.iter().map(|r| r.envelope.rev).min() else {
             return Ok(stuck);
         };
@@ -220,7 +336,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
                 let one = Stuck {
                     patch: *patch,
                     back: back.clone(),
-                    request: request.item,
+                    request: request.item.clone(),
                 };
                 stuck.insert(one.request.realm.clone(), one);
             }
@@ -265,17 +381,18 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         }
     }
 
-    /// Closes a problem that is over.
-    async fn close_passing(&self, open: Typed<Problem>) -> Result<(), MergeError> {
+    /// Closes a problem that this actor has raised and that is over.
+    pub(crate) async fn close_own(
+        &self,
+        open: Typed<Problem>,
+        why: &str,
+    ) -> Result<(), MergeError> {
         if self.waiting().refused {
             return Ok(());
         }
         let closed = Problem {
             state: IssueState::Closed,
-            text: format!(
-                "{}\n\nClosed: the run is through, or nobody waits for it any more.",
-                open.text
-            ),
+            text: format!("{}\n\nClosed: {why}", open.text),
             ..open.item.clone()
         };
         let step = Step::new().take(open.this());

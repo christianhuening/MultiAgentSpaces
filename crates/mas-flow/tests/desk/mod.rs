@@ -613,13 +613,18 @@ impl Desk {
 
     /// The patch for a job is turned down, and the merge actor puts out this round next, if any.
     pub async fn turn_down(&self, job: &str, reason: &str, next: Option<u32>) {
+        self.turn_down_saying(job, reason, next, "The detail.")
+            .await;
+    }
+
+    pub async fn turn_down_saying(&self, job: &str, reason: &str, next: Option<u32>, why: &str) {
         let (actor, patch, step) = self.judge(job).await;
         let rejection = Rejection {
             realm: patch.realm.clone(),
             reason: reason.into(),
             patch: patch.id(),
             task: patch.task.clone(),
-            detail: "The detail.".into(),
+            detail: why.into(),
         };
         let mut step = step.out_kind(DEFAULT_SPACE, &rejection).unwrap();
         if let Some(round) = next {

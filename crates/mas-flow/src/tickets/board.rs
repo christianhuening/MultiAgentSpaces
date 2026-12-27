@@ -6,7 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use mas_core::{Constraint, MetaKey, Space, Step, Template};
 use mas_trust::{TaskRole, Verifier};
 use mas_vocab::kinds::{
-    FollowUp, Job, JobState, MergeRecord, Patch, Report, Task, Tests, Ticket, Wants,
+    FollowUp, FollowUpState, Job, JobState, MergeRecord, Patch, Report, Task, Tests, Ticket,
+    TicketState, Wants,
 };
 use mas_vocab::{
     follow_up_counts, job_counts, job_number, split_run, task_counts, tests_in_force,
@@ -238,6 +239,21 @@ impl<'a> Desk<'a> {
 
     pub fn follow_ups(&self) -> impl Iterator<Item = &'a Typed<FollowUp>> {
         self.board.follow_ups(self.id())
+    }
+
+    /// What was found on the way in earlier runs of the ticket and is filed, or is going to be.
+    pub fn found_earlier(&self) -> impl Iterator<Item = &'a Typed<FollowUp>> {
+        let (base, run) = split_run(self.id());
+        let runs = self.board.runs(base).into_iter();
+        let runs = runs.filter(move |(earlier, _)| *earlier < run);
+        let (board, verifier) = (self.board, &self.world.verifier);
+        runs.flat_map(move |(_, id)| {
+            // Nobody files anything for a ticket that is withdrawn.
+            let ticket = board.ticket(verifier, id);
+            let goes_on = ticket.is_some_and(|t| t.state != TicketState::Withdrawn);
+            let all = board.follow_ups(id);
+            all.filter(move |f| goes_on || f.state == FollowUpState::Filed)
+        })
     }
 
     /// The first report on a job that nobody has looked at yet.

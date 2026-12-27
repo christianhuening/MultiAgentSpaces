@@ -149,6 +149,78 @@ async fn a_run_given_back_now_and_then_is_no_problem() {
     }
 }
 
+fn no_runner(realm: &str) -> String {
+    Problem::key_for(CONTRACT, &format!("no-runner:{realm}"))
+}
+
+fn impatient(b: &Bench) -> MergeConfig {
+    MergeConfig {
+        evidence_timeout: Duration::from_millis(300),
+        ..config(b, "b")
+    }
+}
+
+/// Nobody has started one, or its machine is off. Without a word all would look like work.
+#[tokio::test]
+async fn that_there_is_no_runner_becomes_known_and_passes_by_itself() {
+    let b = Bench::expanded().await;
+    let patch = b.offer("bob", "b", PATCH).await;
+    let actor = b.actor_with(impatient(&b));
+    // Not at once: one that is just being restarted is no news.
+    deferred(one(&actor).await);
+    assert!(b.problems().await.is_empty());
+    for _ in 0..3 {
+        deferred(one(&actor).await);
+    }
+    let problem = raised(&b).await;
+    assert_eq!(problem.key, no_runner("b"));
+    for part in ["mas run runner", &format!("patch #{patch}"), "by itself"] {
+        assert!(problem.text.contains(part), "{part}: {}", problem.text);
+    }
+    // Neither time nor a restart changes anything about it.
+    let actor = b.actor_with(impatient(&b));
+    actor.reconcile(&CancellationToken::new()).await.unwrap();
+    deferred(one(&actor).await);
+    let open = b.problems().await;
+    assert_eq!((open.len(), open[0].id()), (1, problem.id()));
+
+    let _runner = b.runner(truth);
+    b.expect_merge("b").await;
+    assert!(b.problems().await.is_empty());
+    assert_eq!(b.all::<Problem>().await.len(), 1);
+    assert_eq!(b.answered("b").await, 3);
+}
+
+/// It does one run after the other, and some take long.
+#[tokio::test]
+async fn a_runner_that_is_busy_is_there() {
+    let b = Bench::expanded().await;
+    b.offer("bob", "b", PATCH).await;
+    let actor = b.actor_with(impatient(&b));
+    deferred(one(&actor).await);
+    let runner = b.handle(names::RUNNER);
+    let (any, lease) = (VerifyRequest::template(), Duration::from_secs(60));
+    let held = runner.claim(&any, lease, NOW).await.unwrap().unwrap();
+    for _ in 0..4 {
+        deferred(one(&actor).await);
+    }
+    assert!(b.all::<Problem>().await.is_empty());
+    // It stops, and is started again only after a while. What it does then is a sign of it even if
+    // the run is still not done.
+    runner
+        .release(held.id(), held.fence, "stopping")
+        .await
+        .unwrap();
+    for _ in 0..4 {
+        deferred(one(&actor).await);
+    }
+    assert_eq!(raised(&b).await.key, no_runner("b"));
+    let held = runner.claim(&any, lease, NOW).await.unwrap();
+    deferred(one(&actor).await);
+    assert!(b.problems().await.is_empty());
+    drop(held);
+}
+
 /// The runner may need the merge of another realm to go on. And it says nothing about the work
 /// of others.
 #[tokio::test]

@@ -42,6 +42,7 @@ space.toml:
   [[people]]
   name = "ben"                     # made his keys himself, with "mas key new"
   owner_key = { public = "<64 hex digits>", file = "/home/ben/.mas/owner.json" }
+  agent_key = { public = "<64 hex digits>", file = "/home/ben/.mas/agent.json" }
   [[realms]]
   name = "catalog"
   owner = "ann"
@@ -932,10 +933,14 @@ mod tests {
     #[test]
     fn the_example_in_the_help_is_a_manifest() {
         let example = super::MANIFEST.rsplit_once("\n\n").unwrap().1;
-        let key = mas_trust::KeyPair::from_seed([1; 32]).public().to_hex();
-        let example = example.replace("<64 hex digits>", &key);
+        let key = |seed| mas_trust::KeyPair::from_seed([seed; 32]).public().to_hex();
+        let owner = example.replacen("<64 hex digits>", &key(1), 1);
+        let example = owner.replace("<64 hex digits>", &key(2));
         let manifest = Manifest::parse(&example).unwrap();
         assert_eq!(manifest.realms.len(), 4);
+        // Both of the keys that people make themselves.
+        let ben = &manifest.people[1];
+        assert!(ben.owner_key.is_some() && ben.agent_key.is_some());
         assert_eq!(manifest.warnings(), Vec::<String>::new());
         let repositories = manifest.repositories();
         assert_eq!(repositories["catalog"], "acme/catalog");

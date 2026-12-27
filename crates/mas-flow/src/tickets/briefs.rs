@@ -2,7 +2,9 @@
 //! that is what reads the report.
 
 use mas_trust::TaskRole;
-use mas_vocab::kinds::{ContextDoc, Job, JobState, Realm, Task, TaskBrief, Ticket, Wants};
+use mas_vocab::kinds::{
+    ContextDoc, FollowUp, Job, JobState, Realm, Task, TaskBrief, Ticket, Wants,
+};
 use mas_vocab::{one_line, split_run, Typed};
 
 use super::board::Desk;
@@ -184,6 +186,15 @@ impl Scene<'_> {
                     text.push_str(&format!("\n\n{said}\n"));
                 }
             }
+            let found = self.desk.found_earlier().filter(|f| f.ticket == *id);
+            let found: Vec<_> = found.map(|f| found_line(f)).collect();
+            if !found.is_empty() {
+                text.push_str(&format!(
+                    "\nFound on the way then, and an issue of its own by now or soon. It need not \
+                     be reported again:\n{}\n",
+                    found.concat()
+                ));
+            }
             text.push('\n');
         }
         let intro = "The ticket was started before. What was merged then is in the repositories.";
@@ -225,6 +236,14 @@ fn list(text: &mut String, job: &Job) {
     text.push_str(&format!(
         "\n- job {number}, realm {realm}, {state}: {title}"
     ));
+}
+
+/// A line about what was found on the way.
+fn found_line(follow_up: &FollowUp) -> String {
+    let title = one_line(&title(&follow_up.title, MAX_TITLE));
+    let url = follow_up.url.as_deref();
+    let url = url.map_or_else(String::new, |url| format!(" ({})", one_line(url)));
+    format!("\n- realm {}: {title}{url}", follow_up.realm)
 }
 
 fn realms(all: &[Typed<Realm>], this: &str) -> String {

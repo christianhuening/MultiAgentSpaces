@@ -315,10 +315,10 @@ esac",
     let list = said(&g.run("owner-ben", &["problem", "list"]));
     let number = format!("#{}", found["id"]);
     let passes =
-        "See to what the problem says. The run is tried again by itself, and the problem closes";
+        "See to what the problem says. The runs are tried again by themselves, and the problem closes";
     assert_has(
         &list,
-        &[&format!("{number}: a runner could not do a run. {passes}")],
+        &[&format!("{number}: runs are not done for now: a runner could not do one, or there is none. {passes}")],
     );
     assert!(!list.contains("mas problem close NUMBER"), "{list}");
     let id = found["id"].to_string();

@@ -88,9 +88,6 @@ pub mod reason {
     /// The realm's tests pass without the old behaviour before anybody has changed anything, so
     /// no patch could show that it adapted something. Costs no round.
     pub const NOTHING_TO_ADAPT: &str = "nothing-to-adapt";
-    /// A patch for a ticket, but the step that offered it did not consume the task for it, or the
-    /// job is over or wants no code from this realm. Costs no round.
-    pub const NOT_ASKED_FOR: &str = "not-asked-for";
     /// The realm does not depend on the contract any more, by its owner's word. The work is not
     /// reopened.
     pub const DEPENDENCY_WITHDRAWN: &str = "dependency-withdrawn";

@@ -145,6 +145,7 @@ pub fn reissue(
     root_key: Option<&Path>,
     revoke: &Revoke,
 ) -> Result<Issued> {
+    check_kept(dir)?;
     let public = read_root_key(&dir.join(ROOT_PUBLIC))?;
     let own = dir.join(ROOT_KEY);
     let path = root_key.unwrap_or(&own);
@@ -205,6 +206,29 @@ pub fn reissue(
     };
     desk.revoke(revoke)?;
     desk.issue()
+}
+
+/// Refuses a directory without what tells [`reissue`] how things stand, and says who else has it.
+fn check_kept(dir: &Path) -> Result<()> {
+    let policy = format!("operator/{TRUST_POLICY_FILE}");
+    let missing: Vec<String> = [
+        (ROOT_PUBLIC, "everybody who checks evidence has it"),
+        (SERVER_CONFIG, "it is on the machine of the hub"),
+        (&policy, "whoever runs the space has it"),
+    ]
+    .into_iter()
+    .map(|(file, who)| (dir.join(file), who))
+    .filter(|(file, _)| !file.exists())
+    .map(|(file, who)| format!("{} ({who})", file.display()))
+    .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(Error::new(format!(
+        "mas reissue needs what mas init or the last mas reissue wrote, and this is not there: {}. \
+         Put a copy back in its place",
+        missing.join(", ")
+    )))
 }
 
 /// Reads a root-signed trust policy as `mas init` writes it.
@@ -804,7 +828,10 @@ impl Desk<'_> {
              but root.pub.json and trust-policy.json a private key: hand each directory to its\n\
              receiver over a channel you trust, with mode 0600 for the files, and to nobody\n\
              else. Paths in the files are relative to them, so keep the files of a directory\n\
-             together.\n\n",
+             together.\n\n\
+             What is handed out can be removed here, but for hub/server.toml, operator/ and\n\
+             root.pub.json: mas reissue and mas apply need these, and the manifest, when somebody\n\
+             joins or leaves.\n\n",
             manifest.space_id, self.trust.version
         );
         let mut say = |what: &str, lines: &[String]| {

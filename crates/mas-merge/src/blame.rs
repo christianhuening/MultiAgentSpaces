@@ -145,7 +145,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
     ) -> Result<Halt, MergeError> {
         if patch.role.is_for_ticket() {
             return self
-                .blame_for_ticket(rules, plan, found, controls, why)
+                .blame_for_ticket(rules, patch, plan, found, controls, why)
                 .await;
         }
         let off = self.off(rules, plan, found);
@@ -247,6 +247,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
     async fn blame_for_ticket(
         &self,
         rules: &Rules,
+        patch: &Patch,
         plan: &Plan,
         found: &Gathered<'_>,
         controls: &Gathered<'_>,
@@ -306,6 +307,9 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             if !ended(answer) || with_patch.is_subset(&before) {
                 return self.unusable_tests(rules, request, answer).await;
             }
+        }
+        if role == TaskRole::Code && without.is_empty() {
+            self.tests_pass_again(rules, &patch.contract).await?;
         }
         let mut refusal = Refusal::new(reason::POLICY_UNSATISFIED, "");
         for (request, answer) in &off {
@@ -652,7 +656,9 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         text.push_str(" Once that is seen to, close this problem: the tests are then run again.");
         let key = answer_key(request, TESTS_FAIL_WITHOUT_PATCH, answer);
         let more = repairs.map(|_| REPAIRS);
-        self.unusable(rules, answer, key, &what, text, more).await
+        let same = Constraint::from(key.as_str());
+        self.unusable(rules, answer, open(key, text), &what, more, same)
+            .await
     }
 
     /// Raises the problem that tests, which no agent may change, use what is to go.
@@ -676,8 +682,9 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         };
         let key =
             Problem::tests_use_what_is_gone(&request.contract, &request.realm, &request.target);
-        let (what, text) = (uses.reason(), uses.text());
-        self.unusable(rules, answer, key, &what, text, None).await
+        let (what, same) = (uses.reason(), Constraint::from(key.as_str()));
+        self.unusable(rules, answer, open(key, uses.text()), &what, None, same)
+            .await
     }
 
     /// Raises the problem that a realm's tests are no use as they are.
@@ -738,6 +745,16 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         } else {
             format!(" Failed: {tests}.")
         };
+        let key = answer_key(request, TESTS_FAIL_WITHOUT_PATCH, answer);
+        // The branch goes on while people have not seen to it, and the patches for a ticket go with
+        // it. They hear of it once, and again only if it is about other tests.
+        let (same, more) = match request.role.is_for_ticket() {
+            true => (
+                failing_tests(&request.contract, realm),
+                Some(tests.as_str()),
+            ),
+            false => (Constraint::from(key.as_str()), None),
+        };
         let text = format!(
             "The tests of realm {realm:?} {result} at {}{against}. That is without the patch, so \
              it is not the patch that does it.{tests} {what} Once that is seen to, close this \
@@ -745,20 +762,39 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             request.subject
         );
         let what = format!("the tests of realm {realm} {result} without the patch too");
-        let key = answer_key(request, TESTS_FAIL_WITHOUT_PATCH, answer);
-        self.unusable(rules, answer, key, &what, text, None).await
+        self.unusable(rules, answer, open(key, text), &what, more, same)
+            .await
+    }
+
+    /// Closes the problems of this actor that tests fail without the patch as well: a patch with
+    /// code for the ticket has got past them, so somebody has mended them, or the code has.
+    pub(crate) async fn tests_pass_again(
+        &self,
+        rules: &Rules,
+        ticket: &str,
+    ) -> Result<(), MergeError> {
+        let open = Problem::template_in(&self.config.space)
+            .key(failing_tests(ticket, &self.config.realm))
+            .state(IssueState::Open);
+        for problem in self.all(&open).await? {
+            if problem.envelope.author == rules.identity {
+                let why = "a patch for the ticket has got past the tests that failed.";
+                self.close_own(problem, why).await?;
+            }
+        }
+        Ok(())
     }
 
     /// Raises the problem that a realm's tests are no use, with what the compiler says, and
-    /// defers. See [`Self::raise`] for `more`.
+    /// defers. See [`Self::raise`] for `more` and `same`.
     async fn unusable(
         &self,
         rules: &Rules,
         answer: &Answer,
-        key: String,
+        mut problem: Problem,
         what: &str,
-        text: String,
         more: Option<&str>,
+        same: Constraint,
     ) -> Result<Halt, MergeError> {
         let log = self.log(answer).await.unwrap_or_default();
         let mut lines = reasons(answer, &log, self.framework(rules, answer).await?);
@@ -766,7 +802,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             // Then it is something else, and what is said last is the likeliest to tell.
             lines = last_lines(&log);
         }
-        let mut text = format!("{text} Log: {}.", printed_by(&answer.log));
+        let mut text = format!("{} Log: {}.", problem.text, printed_by(&answer.log));
         if !lines.is_empty() {
             text.push_str(" From it:\n");
         }
@@ -774,13 +810,9 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             text.push('\n');
             text.push_str(&line);
         }
-        let problem = Problem {
-            key,
-            state: IssueState::Open,
-            text: cut(text, 2 * LOG_TAIL),
-        };
-        self.raise(rules, &problem, more).await?;
-        Ok(Halt::Defer(format!("{what}, see problem {}", problem.key)))
+        problem.text = cut(text, 2 * LOG_TAIL);
+        let key = self.raise(rules, problem, more, same).await?;
+        Ok(Halt::Defer(format!("{what}, see problem {key}")))
     }
 
     /// If runners keep giving answers about different tests of the same realm, raises a problem
@@ -849,8 +881,9 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
                 2 * LOG_TAIL,
             ),
         };
-        self.raise(rules, &problem, None).await?;
-        Ok(Some(see(&problem.key)))
+        let same = Constraint::from(problem.key.as_str());
+        let key = self.raise(rules, problem, None, same).await?;
+        Ok(Some(see(&key)))
     }
 
     /// The realm's own tests that a run was about: those on the list the runner has published,
@@ -941,8 +974,9 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
                 LOG_TAIL,
             ),
         };
-        self.raise(rules, &problem, None).await?;
-        Ok(Halt::Defer(format!("see problem {}: {why}", problem.key)))
+        let same = Constraint::from(problem.key.as_str());
+        let key = self.raise(rules, problem, None, same).await?;
+        Ok(Halt::Defer(format!("see problem {key}: {why}")))
     }
 
     /// The owner of a realm, as the subject of a sentence.
@@ -959,33 +993,36 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         Ok(found.map_or(NONE.into(), |realm| realm.branch.to_string()))
     }
 
-    /// Raises a problem unless this actor has and it is still open. If more is known by now, so
-    /// that `more` is in the new text and not in the one there is, the new one takes its place.
+    /// Raises a problem unless this actor has and one with the `same` key is still open. If more is
+    /// known by now, so that `more` is in the new text and not in the one there is, the new text
+    /// takes its place. Returns the key of the one there is then.
     async fn raise(
         &self,
         rules: &Rules,
-        problem: &Problem,
+        mut problem: Problem,
         more: Option<&str>,
-    ) -> Result<(), MergeError> {
+        same: Constraint,
+    ) -> Result<String, MergeError> {
         // Without a dedup key, under which somebody else may have put up a closed one.
         let space = &self.config.space;
         let known = Problem::template_in(space)
-            .key(problem.key.as_str())
+            .key(same)
             .state(IssueState::Open);
         let (open, last) = self.all_seen(&known).await?;
         let own = open.iter().find(|p| p.envelope.author == rules.identity);
         let mut step = Step::new().absent(by(&rules.identity, newer_than(known, last)));
         if let Some(own) = own {
+            problem.key.clone_from(&own.key);
             if more.map_or(true, |more| own.text.contains(more)) {
-                return Ok(());
+                return Ok(problem.key);
             }
             step = step.take(own.this());
         }
-        let step = out_undeduped(step, space, problem)?;
+        let step = out_undeduped(step, space, &problem)?;
         match self.space.step(&step, Duration::ZERO).await {
             // The space is older than the permission for that. What it says is true all the same.
-            Err(SpaceError::Denied { .. }) if own.is_some() => Ok(()),
-            done => Ok(done.map(drop)?),
+            Err(SpaceError::Denied { .. }) if own.is_some() => Ok(problem.key),
+            done => Ok(done.map(|_| problem.key)?),
         }
     }
 }
@@ -997,6 +1034,19 @@ fn printed_by(log: &Digest) -> String {
 
 /// Part of the sentence that a patch repairs a realm which was broken before it.
 const REPAIRS: &str = "repairs that, but proves nothing";
+
+/// Matches the keys of all problems that tests of a realm fail without the patch as well.
+fn failing_tests(contract: &str, realm: &str) -> Constraint {
+    Constraint::Prefix(problem_prefix(contract, TESTS_FAIL_WITHOUT_PATCH, realm))
+}
+
+fn open(key: String, text: String) -> Problem {
+    Problem {
+        key,
+        state: IssueState::Open,
+        text,
+    }
+}
 
 /// Key of a problem with what an answer shows.
 fn answer_key(request: &VerifyRequest, what: &str, answer: &Answer) -> String {

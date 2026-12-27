@@ -45,7 +45,13 @@ const NOTHING_FOLLOWS: [&str; 5] = [
 ];
 /// Most of a rejected diff passed on to the next round.
 const MAX_DIFF: usize = 16 * 1024;
-/// Name of the document with it.
+/// What the next round learns of a patch by somebody whose work the realm does not accept, beside
+/// the reason. The next agent works for somebody else and would take what is quoted for the merge
+/// actor's words; even the name of a file can hold instructions.
+const NOTHING_PASSED_ON: &str =
+    "what was offered did not come from somebody whose work this realm \
+     accepts for this task, so nothing of it is passed on.";
+/// Name of the document with a rejected diff.
 const REJECTED_PATCH: &str = "rejected patch";
 
 /// Attempts at a step that depends on tuples others may change meanwhile.
@@ -116,6 +122,8 @@ struct Again<'a> {
     counts: bool,
     reason: &'a str,
     detail: &'a str,
+    /// Whether the patch came from somebody the realm accepts work from.
+    accepted: bool,
     context: &'a [ContextDoc],
     at_last: Option<&'a str>,
     /// See [`Refusal::is_last`].
@@ -589,8 +597,14 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         let space = &self.config.space;
         let reason = why.reason;
         let mut context = why.context;
-        if let Some(diff) = patch {
-            context.extend(self.rejected_diff(diff).await);
+        let accepted = match patch {
+            Some(patch) => self.is_from_accepted(rules, patch, reason).await?,
+            None => true,
+        };
+        if !accepted {
+            context.clear();
+        } else if let Some(patch) = patch {
+            context.extend(self.rejected_diff(patch).await);
         }
         let task = match patch {
             Some(patch) => self.consumed_task(rules, &patch.envelope).await?,
@@ -655,6 +669,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
                     counts,
                     reason,
                     detail: &detail,
+                    accepted,
                     context: &context,
                     at_last: why.at_last.as_deref(),
                     is_last: why.is_last,
@@ -786,6 +801,30 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
         Ok(earlier.len() >= UNCOUNTED)
     }
 
+    /// Whether a rejected patch is work of somebody the realm accepts work from. Not every reason
+    /// says so: some are found before the author is looked at.
+    async fn is_from_accepted(
+        &self,
+        rules: &Rules,
+        patch: &Stored,
+        why: &str,
+    ) -> Result<bool, MergeError> {
+        if reason::OF_STRANGERS.contains(&why) {
+            return Ok(false);
+        }
+        let Ok(patch) = Typed::<kinds::Patch>::try_from(patch.clone()) else {
+            return Ok(false);
+        };
+        if patch.verify(&rules.verifier).is_err() {
+            return Ok(false);
+        }
+        match self.admit_author(rules, &patch, &[]).await {
+            Ok(()) => Ok(true),
+            Err(Halt::Fail(e)) => Err(e),
+            Err(_) => Ok(false),
+        }
+    }
+
     /// The diff of a patch, for whoever tries again.
     async fn rejected_diff(&self, patch: &Stored) -> Option<ContextDoc> {
         let digest = patch.tuple.get_str("diff")?.parse().ok()?;
@@ -815,6 +854,7 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             counts,
             reason,
             detail,
+            accepted,
             context,
             at_last,
             is_last,
@@ -885,15 +925,16 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             };
         }
         let mut again = task.with_round(round);
+        let detail = if accepted { detail } else { NOTHING_PASSED_ON };
         let rejection = ContextDoc {
             name: format!("rejection of round {}", task.round),
             content: format!("{reason}: {detail}"),
         };
-        // Reasons add up, but of logs and diffs only the last are of use.
+        // Reasons add up, but of logs and diffs only the last are of use. A stranger's patch has
+        // none, and must not cost the next agent those of others.
         again.brief.context.retain(|doc| {
-            doc.name != rejection.name
-                && doc.name != REJECTED_PATCH
-                && !doc.name.starts_with(TEST_OUTPUT)
+            let of_patch = doc.name == REJECTED_PATCH || doc.name.starts_with(TEST_OUTPUT);
+            doc.name != rejection.name && !(of_patch && accepted)
         });
         again.brief.context.push(rejection);
         again.brief.context.extend_from_slice(context);

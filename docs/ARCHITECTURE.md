@@ -422,9 +422,7 @@ Unsigned tuples count by who wrote them:
   back.
 - A `problem` that the rules raise counts as raised only if the flow wrote it, and an
   `exhausted:` one only if the realm's merge actor did. The same key used by somebody else
-  silences nothing. Most problems wait for a person, who closes them. `runner-cannot-run`
-  is about what a runner cannot do and passes by itself: the merge actor that raised it closes
-  it, and no merge waits for it. That is why merge actors may take `problem` tuples; permissions
+  silences nothing. Most problems wait for a person, who closes them. `runner-cannot-run` is about what a runner cannot do, and `no-runner` says that there is none. Both pass by themselves: the merge actor that raised one closes it, and no merge waits for it. For a ticket, it also closes its `tests-fail-without-patch` (§14.6). That is why merge actors may take `problem` tuples; permissions
   are per kind, so any merge actor could take any problem. Closing one dismisses no evidence,
   but it stops holding up removals. The flow may take them, too: it closes what it raised about a job once the ticket is withdrawn. Merge actors may take `verify-request` tuples as well, to take
   back what nobody waits for any more (§11.6). If one takes a request that somebody else waits for,
@@ -844,6 +842,7 @@ cannot hide or block the genuine ones.
 
 - A patch with a stale base, one that was given up, one with a bad signature and one by
   somebody without permission do not use up a round. After 20 of them they do.
+- What a rejection says and the diff that was turned down go into the brief of the next task, but only if the patch came from somebody the realm accepts work from. Otherwise (`author-not-admitted`, `bad-signature`, `not-asked-for`, and any other reason if signature or author do not hold) the brief gets the reason and one fixed sentence, and nothing that is in the patch, not even the name of a file: any agent can take any task, and the next one works for somebody else. The `rejection` tuple keeps the whole detail for people. The diff and test output of an earlier patch by somebody accepted stay in the brief.
 - A run that was cut off without a failed test is asked for again until there are three
   such runs; then it counts. Otherwise the first complete answer to a request stands, and
   later ones change nothing.
@@ -856,6 +855,7 @@ cannot hide or block the genuine ones.
   at least `stuck_after` (5 minutes), it raises `<contract>/runner-cannot-run:<realm>` with the run and
   the runner's last reason, and closes it when the evidence is there. Merges do not wait for it, but
   the runner spends time on each try.
+- If requests that a merge actor waits for are out and no runner has taken any request in the space for longer than `evidence_timeout` (10 minutes), it raises `<contract>/no-runner:<realm>`, with the realm whose patch waits. The text names `mas run runner`. A runner takes whatever there is, one run after the other, so one that holds any request, or has begun with one since the merge actor looked last, is there. Of the time between two looks at most half of `evidence_timeout` counts, as no runner can take anything either while the hub is out of reach. The merge actor closes the problem once a runner has taken a request or nobody waits any more; a restart of the merge actor does not close it. It is not raised as long as `runner-cannot-run` holds for the same contract, and no merge waits for it.
 - When a patch is decided, and in each pass, the merge actor takes back its realm's open requests that
   no patch and no unrecorded merge needs. One that a runner has begun is left to it. A space made by
   an older version lacks the permission until `mas reissue`; the actor says so once.
@@ -1108,6 +1108,7 @@ are listed as such. A bundle without a valid merge record does not verify.
 Not shown for a ticket is that the tests say what it asks for, or that two people's agents did tests and code; the report names the tests that failed without the change and pass
 with it. The ticket's text, the list of its jobs and their states are the hub's word and unsigned, and answers are not proven. A missing job number, or a missing job that something else in the
 bundle names, makes verification fail; a last job that was removed with every trace of it cannot be noticed, so the report never says that the ticket is complete.
+Every merge actor can add `tests` and `merge-record` tuples about any ticket, and nobody can take them away. So `export` leaves out, by name, tests that are not for a job of the ticket in their realm, records of a realm that has no job in the ticket, and records that no intent of the realm's merge actor announced just like that, the number of the patch included. `verify` does not take tests of a realm without a job in the ticket for a sign that a job is missing.
 
 `mas evidence export` writes the trust policies, realms (with the addresses of their
 repositories), realm policies, kits, changes, dependencies, obligations, patches,
@@ -1120,6 +1121,7 @@ merge of every declared consumer, and the report lists the consumers covered, in
 those whose owner's key was revoked since.
 
 A merge recorded again under a new key is judged by the time of its first intent.
+The number of the patch in a merge record is not signed, so anybody can put a copy up with another one. A record that does not hold is no failure if an earlier one in the bundle has the same signed statement and holds. A later copy never makes up for an earlier record that does not hold.
 
 It does not prove: revisions and times (they are the hub's word), that the tests really
 ran (the runner's word), that a commit is what its patch makes of its base, that all
@@ -1135,7 +1137,8 @@ participant. People can make their keys themselves and give only the public halv
 root key goes offline and is needed again only for `mas reissue`: somebody joins or
 leaves, or a key is revoked. `mas apply` puts the manifest into the space (the admin the
 trust policy; each owner their own realms, policies, dependencies and first contract
-versions) and can be repeated without effect. The hub has to be started again to learn new
+versions) and can be repeated without effect.
+`mas reissue` works with `hub/server.toml`, `operator/trust-policy.json` and `root.pub.json` as `mas init` or the last `mas reissue` wrote them, and `mas apply --dir` with `operator/`; these stay with whoever keeps the manifest, and `mas reissue` names those that are missing. The hub has to be started again to learn new
 tokens and forget withdrawn ones. The id of a space cannot change, as everything signed
 names it. A space made before 2026-12-24, whose trust policy names no space, cannot be
 continued. After an update of MAS, `mas reissue` adds the permissions that the new version needs
@@ -1313,7 +1316,7 @@ run twice.
      realm, `wants` and title (ignoring case and spacing), that one is meant instead.
    - A ticket that wants an answer gets no code merged. Needed work that wants code becomes a follow-up there. If the outcome is `blocked` and nothing else is named that the job could wait for, the job becomes `failed`, and
      the reason says that the agent holds a change of code necessary, which this ticket does not ask for.
-   - Found work without it becomes a follow-up, once per realm and title and ticket, and not if a job of the ticket is the same, one of this report included.
+   - Found work without it becomes a follow-up, once per realm and title and ticket, and not if a job of the ticket is the same, one of this report included. The follow-ups of earlier runs of the ticket (`<id>`, `<id>+2`, … with a lower number) count as well if they are `filed`, or `wanted` for a run that is not withdrawn. One that was only `wanted` when its run was withdrawn was never filed, and can be found again. Numbers and `max_follow_ups` are for each run.
    - `outcome: blocked`: the job becomes `waiting` for the found `needed` jobs and those in `needs`. Naming
      none that exists, only itself, or only jobs that are done, counts as a failed round. A report that names and finds no work at all is a question: the job becomes `failed` at
      once with the agent's words, so that a person is asked, as other rounds would only ask the same. Jobs that would wait for each
@@ -1339,6 +1342,7 @@ run twice.
    The flow raises the problem `<ticket>/failed:<job>#<id of the job tuple>`; the merge actor raises none for ticket roles, so that there is one to close. When an owner of the
    job's realm or of the ticket's closes it (`mas problem retry KEY --note TEXT`, or `close`), the job is `open` again and gets one more attempt with the owner's note in the brief, at its present `role`, or at `code` if there are
    tests in force that no `code` task has followed yet.
+   If the last rejection is `author-not-admitted`, `bad-signature` or `not-asked-for`, the reason of the job, and so the problem and the next brief, says so without the detail of the rejection, which can quote the patch.
 7. **Done.** An `open` ticket all of whose jobs are `done`, with no report left, becomes `done`.
 8. **Withdrawn.** The jobs of a `withdrawn` ticket that are not done become `dropped`, their tasks are taken,
    and `wanted` follow-ups too. What was merged stays. An undecided patch is turned down by the merge actor (`ticket-withdrawn`, no new round), also if the ticket is `done`.
@@ -1362,7 +1366,7 @@ not know does the same; a follow-up in one goes to the realm of the job, and say
 
 The flow writes the brief: objective from the role and the job's title; as documents the ticket's text, the
 job's description, the other jobs of the ticket with number, realm, title and state, the realms of the
-space, the results of needed jobs, what earlier runs of the ticket have done (those of `<id>`, `<id>+2`, … that the space knows, whatever their numbers), and why the last round failed.
+space, the results of needed jobs, what earlier runs of the ticket have done (those of `<id>`, `<id>+2`, … that the space knows, whatever their numbers), with the follow-ups they have found, by realm, title and link, so that they are not reported again, and why the last round failed.
 For a ticket that wants an answer it also says that nothing is changed for it anywhere.
 
 The worker adds how to report, as it reads the result: the agent leaves `MAS_REPORT.json` at the root of its workspace:
@@ -1420,8 +1424,7 @@ built by the merge actor and published as candidates (§11.3).
 - What reaches the branch are the two commits `T` and `C`. Their messages name ticket and job.
 - An open problem holds up no merge of a ticket role. A delegation never covers one. The author is checked before anything else, so a stranger's patch costs no round. A diff that is missing from
   the store or corrupt counts as one that does not apply. While the realm's policy can take no work on tickets, patches wait.
-- **Tests that already fail at `H`.** If all tests that fail with the code fail at `H` without it as well, the merge actor raises `<ticket>/tests-fail-without-patch:<realm>#<id>` and
-  the patch waits, without using a round. If only some of them do, the patch is turned down and the detail names those.
+- **Tests that already fail at `H`.** If all tests that fail with the code fail at `H` without it as well, the merge actor raises `<ticket>/tests-fail-without-patch:<realm>#<id>` and the patch waits, without using a round. There is at most one such open problem per ticket and realm, however many patches wait and however often the branch moves: its key stays the same, and its text is replaced only if other tests fail. An owner of the realm who closes it dismisses all evidence for the ticket up to then, and the tests run again. Nobody has to close it once the tests are mended: the merge actor does, as soon as a patch with code for the ticket gets past them, whether it is merged or turned down for faults of its own. That dismisses no evidence. A patch with tests says nothing about those that are there, and closes nothing. If only some of the tests that fail with the code fail at `H` as well, the patch is turned down and the detail names those.
 
 In the policy, `control` and `green` lines for `test` and `code` therefore mean the candidate's tests, and `regression` those of
 the base. `mas init` writes these lines: `control` for `test` and `code`, `green` (twice) and `regression` for
@@ -1460,12 +1463,11 @@ no state: everything is in the space or in GitHub. Every pass, by default each 3
    if there is none, create one, without the label, naming the ticket it comes from; then replace it by a `filed` one. If another issue was recorded meanwhile, the bridge closes its own as not planned. For a withdrawn ticket nothing is filed.
    Whether the fleet works on it is for a maintainer to say, with the label.
 4. **Show.** One comment per ticket, found again by a hidden mark and its author: the state, a checklist of the jobs with realm, state and commit, and the
-   follow-ups. It is only written if it differs. An open job `waits for a free agent` if nobody has its task, is `in work` if an agent has it, `waits to be tested` if no merge actor has its patch, and is `being tested` if one
-   has. If neither an agent nor a merge actor has anything of the ticket, the head says that nobody works on it. That somebody has taken a task or a patch does not wake the bridge, so a job without trouble costs about five
+   follow-ups. It is only written if it differs. An open job `waits for a free agent` if nobody has its task, is `in work` if an agent has it, and for its patch the runs that are out decide: it `waits to be tested` as long as no runner has begun with any of them, and is `being tested` if one has. A merge actor holds a patch only from time to time while it waits for these runs, so that says nothing. If no runs are out, it is `being tested` if a merge actor has the patch, and `waits to be tested` otherwise. If nobody has anything of the ticket, the head says that nobody works on it. That somebody has taken a task or a patch does not wake the bridge, so a job without trouble costs about five
    edits. If the ticket cannot be started (rule 1 of §14.4), the comment says what an owner has to do.
-   What waits for a person gets a comment of its own, as an edit notifies nobody, and the head and the line of the job say that a person is needed. For a job that is `failed` it says why, that answering and setting the label
+   What waits for a person gets a comment of its own, as an edit notifies nobody, and the head says that a person is needed. If somebody works on another part of the ticket meanwhile, the head says both. The line of a job says that it needs a person if it is `failed`, or if its patch waits because of a problem with the tests or the runner. It does not if an agent has its task, or if runs for its patch are out again and the problem is `tests-fail-without-patch`. For a job that is `failed` it says why, that answering and setting the label
    again starts anew, and, if the space has the problem, `mas problem retry` with its key. For every other open problem whose key begins with `<ticket>/`, there is one comment for each key, with the text of the problem and
-   `mas problem close`; one that passes by itself (`runner-cannot-run`) says that nobody has to close it. As everybody in the space may raise problems, at most five of these are written per ticket at a time, those by agents
+   `mas problem close`; one that passes by itself (`runner-cannot-run`, `no-runner`) says that nobody has to close it. As everybody in the space may raise problems, at most five of these are written per ticket at a time, those by agents
    last, and keys over 600 bytes are ignored. Once the job goes on or the problem is closed, its comment is edited to say so and keeps the reason. For a withdrawn ticket the comment about a failed job stays as it is, as it
    asks for the label to be taken off and set again. Tickets that are over are looked at for seven more days.
 5. **Close.** When the ticket is `done`: the answer as a comment if it wanted one, the last state, then close the issue as completed, if the label is still there, nobody has closed the issue or changed the label since the
@@ -1512,7 +1514,7 @@ there, and `mas ticket new` and `mas doctor` say so. `max_rounds` in `[flow]` of
   that are done. If a bridge has written anything in the space, they name the bridge instead, which opens an issue for each.
 - `mas status` shows the open tickets with their jobs, then the contracts, or only what is named. For a job that nobody is at work on it says what it waits for and which process that is: a worker for a free task, the merge
   actor of the realm for a patch that none holds, a runner if none has taken a test run that was asked for, the flow rules if there is neither task nor patch, or a person if the merge actor has raised a problem. It cannot say
-  which processes run: they show themselves in the space only by what they hold. `mas ledger`, `mas problem list` and `mas evidence export` take a ticket as well, by its id or its name on GitHub, and fail for a name that nobody knows.
+  which processes run: they show themselves in the space only by what they hold. `mas ledger`, `mas problem list` and `mas evidence export` take a ticket as well, by its id or its name on GitHub, which means its last run (earlier ones have ids of their own), and fail for a name that nobody knows. If there are other runs, `mas ledger` and `mas evidence export` name them by their ids; in the JSON of the ledger they are in `other_runs`, and `name` is the id that it is about. The bundle does not say it, so `mas evidence verify` cannot either.
 - `mas problem retry` and `mas problem close` give a job that has failed one more attempt; what `--note` says goes to its agent. Both refuse if the caller owns neither the realm of the job nor that of the ticket.
 - For the bridge, `mas doctor` asks GitHub about the token, the repositories and the labels, and whether the token may know who has changed a text. On the runner it also runs each realm's tests without a provider, as for tickets.
   For an agent it fails if no policy has the person in `patch_from` and nobody has delegated anything, or if the profile names none of the realms that accept the person. The worker logs the same as a warning when it starts, and

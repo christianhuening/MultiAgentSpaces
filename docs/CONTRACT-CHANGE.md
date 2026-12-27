@@ -84,14 +84,14 @@ mas propose --contract clusters --new clusters-both.yaml \
 Before proposing, read in the output of `mas kit publish` why `new` and `gone` fail today. A proposed
 change cannot be withdrawn, and a wrong set of tests blocks the contract.
 
-`mas status clusters` shows where the change stands and what it waits for. Afterwards `mas evidence export clusters`
-writes the proof to a file, as for a ticket.
+`mas status clusters` shows where the change stands and what it waits for. Afterwards
+`mas evidence export clusters -o proof.json` writes the proof to a file, as for a ticket.
 
 ### Details
 
 A kit is a directory with
-`test*.py` files that import your code from `MAS_FIXTURE_DIR`; `demo/fixtures/kits` has
-examples. `new`: the new behaviour is there, and with `MAS_OLD_PATH=off` the old one is
+the `test*.py` files directly in it, which import your code from `MAS_FIXTURE_DIR`; the directories
+`demo/fixtures/kits/*/tests` are examples. `new`: the new behaviour is there, and with `MAS_OLD_PATH=off` the old one is
 not. `old`: the old behaviour is there. `gone`: it is gone even with `MAS_OLD_PATH=on`.
 
 For Go a kit has `*_test.go` files and `testdata` directories only and is laid out like the

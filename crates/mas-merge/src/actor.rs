@@ -565,6 +565,9 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
                         return Ok(Decision::Done(outcome));
                     }
                 } else {
+                    if patch.role.is_for_ticket() {
+                        self.tests_pass_again(&rules, &patch.contract).await?;
+                    }
                     let intent = self
                         .decide(
                             &rules,

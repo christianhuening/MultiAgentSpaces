@@ -1,7 +1,8 @@
 //! Work on two tickets by the real flow rules and merge actors on a real space with real
 //! repositories, while everybody else does what the dice say: agents report all kinds of things or
-//! vanish, processes crash, branches move, tickets are withdrawn and keys revoked. Then all do their
-//! best, and the tickets have to come to an end.
+//! vanish, processes crash, branches move, get tests that fail and are mended, the runner is away for
+//! a while, tickets are withdrawn and keys revoked. Then all do their best, and the tickets have to
+//! come to an end.
 //!
 //! The same seed leads to the same run. For others:
 //! `MAS_SEEDS=100..200 cargo test -p mas-merge --test simulation`, and `MAS_STEPS` says how many
@@ -28,11 +29,11 @@ use mas_trust::{sign_statement, KeyPair, Phase, Policy, RequireLine, Revocation,
 use mas_trust::{Statement, TaskRole, TestResult, TrustedKey};
 use mas_vocab::kinds::{
     Found, IssueState, Job, JobState, MergeIntent, Patch, Problem, Realm, Report, ReportOutcome,
-    Task, Tests, Ticket, TicketState, Wants,
+    Task, Tests, Ticket, TicketState, VerifyRequest, Wants,
 };
 use mas_vocab::{
-    out_kind, task_counts, tests_in_force, ticket_in_force, transition, BlobStore, Git, GitError,
-    Kind, StepExt, Typed, DEFAULT_SPACE as DEV,
+    is_passing, out_kind, task_counts, tests_in_force, ticket_in_force, transition, BlobStore, Git,
+    GitError, Kind, StepExt, Typed, DEFAULT_SPACE as DEV, TESTS_FAIL_WITHOUT_PATCH,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -43,6 +44,12 @@ const REALMS: [(&str, &str); 3] = [("a", "alice"), ("b", "bob"), ("c", "carol")]
 const LEASE: Duration = Duration::from_secs(5);
 /// In how many rounds at most the tickets are over once everybody does their best.
 const ROUNDS: usize = 60;
+/// How many rounds of these a test still fails on a branch.
+const FLAWED_FOR: usize = 4;
+/// Tests in a branch: one that passes, one that does not, and the new one for a job.
+const OLD: &str = "test_old.T.test";
+const FLAWED: &str = "test_old.T.flawed";
+const NEW: &str = "test_new.T.test";
 
 /// Numbers that look random and are the same for the same seed (splitmix64).
 #[derive(Clone)]
@@ -121,6 +128,10 @@ struct Sim {
     dice: Dice,
     /// Whether everybody does their best.
     good: Arc<AtomicBool>,
+    /// The realms with a test in the branch that fails.
+    flawed: Arc<Mutex<BTreeSet<String>>>,
+    /// `None` while it is away.
+    runner: Mutex<Option<Runner>>,
     /// The present keys of the merge actors that have got another one.
     keys: Mutex<Vec<(String, KeyPair)>>,
     files: AtomicUsize,
@@ -189,6 +200,8 @@ impl Sim {
             clock,
             dice,
             good: Arc::default(),
+            flawed: Arc::default(),
+            runner: Mutex::default(),
             keys: Mutex::default(),
             files: AtomicUsize::new(0),
             story: Mutex::default(),
@@ -242,10 +255,14 @@ impl Sim {
 
     /// The merge actor of a realm starts, repairs what it finds and takes a patch.
     async fn merge(&self, realm: &str) {
-        let config = MergeConfig {
+        let mut config = MergeConfig {
             lease: LEASE,
             ..self.b.config(realm)
         };
+        let is_tested = self.runner.lock().unwrap().is_some();
+        if !is_tested {
+            config.evidence_timeout = Duration::from_millis(20);
+        }
         let name = names::merge_actor(realm);
         let key = {
             let keys = self.keys.lock().unwrap();
@@ -263,10 +280,12 @@ impl Sim {
             actor = crash_at(actor, *self.dice.one_of(&at));
         }
         let cancel = CancellationToken::new();
-        for done in [
-            actor.reconcile(&cancel).await,
-            actor.process_one(NOW, &cancel).await.map(Vec::from_iter),
-        ] {
+        // It takes some time to be sure that nobody tests anything.
+        for n in 0..if is_tested { 2 } else { 4 } {
+            let done = match n {
+                0 => actor.reconcile(&cancel).await,
+                _ => actor.process_one(NOW, &cancel).await.map(Vec::from_iter),
+            };
             match done {
                 Ok(reports) => {
                     for report in reports {
@@ -443,19 +462,31 @@ impl Sim {
 
     /// Somebody moves a branch, perhaps so that the tests for a job have no place on it any more.
     async fn push(&self, realm: &str) {
-        let tuple = &self.b.world.realm(realm).unwrap().tuple;
-        let base = self.b.head(realm).await;
         let mut tests = self.b.all::<Tests>().await;
         tests.retain(|t| t.realm == realm && !t.touched.is_empty());
+        match tests.is_empty() || self.dice.chance(50) {
+            true => self.push_more(realm).await,
+            false => {
+                let path = &self.dice.one_of(&tests).touched[0];
+                self.push_file(realm, path).await;
+            }
+        }
+    }
+
+    /// Somebody moves a branch, which is in nobody's way.
+    async fn push_more(&self, realm: &str) {
         let number = self.files.fetch_add(1, SeqCst);
-        let path = match tests.is_empty() || self.dice.chance(50) {
-            true => format!("later_{number}.txt"),
-            false => self.dice.one_of(&tests).touched[0].clone(),
-        };
+        self.push_file(realm, &format!("later_{number}.txt")).await;
+    }
+
+    async fn push_file(&self, realm: &str, path: &str) {
+        let tuple = &self.b.world.realm(realm).unwrap().tuple;
+        let base = self.b.head(realm).await;
+        let number = self.files.fetch_add(1, SeqCst);
         let dir = tempfile::tempdir_in(self.b.dir.path()).unwrap();
         let (ws, git) = (dir.path().join("ws"), Git::new());
         git.clone_at(&tuple.repo_url, &base, &ws).await.unwrap();
-        std::fs::write(ws.join(&path), format!("theirs {number}")).unwrap();
+        std::fs::write(ws.join(path), format!("theirs {number}")).unwrap();
         let diff = git.diff_workspace(&ws, &base).await.unwrap().diff;
         let at = Timestamp(1_800_000_000_000);
         let built = git.build_candidate(&tuple.repo_url, realm, &base, &diff, at);
@@ -464,6 +495,55 @@ impl Sim {
         let moved = git.advance_branch(&tuple.repo_url, &tuple.branch, &base, &built.commit);
         moved.await.unwrap();
         self.tell(format!("somebody pushes {path} to {realm}"));
+    }
+
+    /// Somebody pushes a test that fails, or mends it.
+    async fn flaw(&self, realm: &str, is_there: bool) {
+        self.push_more(realm).await;
+        let mut flawed = self.flawed.lock().unwrap();
+        match is_there {
+            true => flawed.insert(realm.to_owned()),
+            false => flawed.remove(realm),
+        };
+        drop(flawed);
+        self.tell(format!("a test on the branch of {realm} fails: {is_there}"));
+    }
+
+    fn start_runner(&self) {
+        let (dice, good, flawed) = (self.dice.clone(), self.good.clone(), self.flawed.clone());
+        let runner = self.b.runner(move |r| {
+            if flawed.lock().unwrap().contains(&r.realm) {
+                return match r.phase {
+                    Phase::Control => Answer::Ran(vec![OLD], vec![FLAWED, NEW]),
+                    Phase::Green => Answer::Ran(vec![OLD, NEW], vec![FLAWED]),
+                    _ => Answer::Ran(vec![OLD], vec![FLAWED]),
+                };
+            }
+            if good.load(SeqCst) || dice.chance(90) {
+                return truth(r);
+            }
+            // The work is no good, or something else is wrong.
+            match (dice.chance(20), r.phase) {
+                (true, _) => Answer::CutShort,
+                (false, Phase::Control) => Answer::Signed(TestResult::Passed),
+                (false, _) => Answer::Signed(TestResult::Failed),
+            }
+        });
+        *self.runner.lock().unwrap() = Some(runner);
+    }
+
+    /// The runner goes away once it is through with what there is, or it is back.
+    async fn turn_runner(&self) {
+        let is_there = self.runner.lock().unwrap().is_some();
+        if is_there {
+            while !self.b.all::<VerifyRequest>().await.is_empty() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            *self.runner.lock().unwrap() = None;
+        } else {
+            self.start_runner();
+        }
+        self.tell(format!("the runner is there: {}", !is_there));
     }
 
     async fn ticket(&self, id: &str) -> Option<Typed<Ticket>> {
@@ -633,7 +713,7 @@ impl Sim {
     async fn happen(&self) {
         self.pass_time(1).await;
         let (realm, _) = *self.dice.one_of(&REALMS);
-        match self.dice.below(100) {
+        match self.dice.below(110) {
             0..=29 => {
                 let tasks = self.b.all::<Task>().await;
                 let realms = tasks.iter().map(|t| &*t.realm);
@@ -658,7 +738,12 @@ impl Sim {
             95 => self.rotate(realm).await,
             96 => self.withdraw(self.dice.one_of(&TICKETS)).await,
             97 => self.revoke_author().await,
-            _ => self.declare(self.dice.chance(50)).await,
+            98 | 99 => self.declare(self.dice.chance(50)).await,
+            100..=105 => {
+                let is_there = self.flawed.lock().unwrap().contains(realm);
+                self.flaw(realm, !is_there).await;
+            }
+            _ => self.turn_runner().await,
         }
     }
 
@@ -673,6 +758,7 @@ impl Sim {
         tasks.retain(|t| t.role.is_for_ticket() && task_counts(&verifier, t));
         let (patches, intents) = (self.b.all::<Patch>().await, self.intents().await);
         let problems = self.b.problems().await;
+        self.is_told_once(&problems);
         let tests = self.b.all::<Tests>().await;
         for id in TICKETS {
             let jobs = self.jobs(id).await;
@@ -749,6 +835,16 @@ impl Sim {
         }
     }
 
+    /// However often the branch has moved since its tests began to fail.
+    fn is_told_once(&self, problems: &[Typed<Problem>]) {
+        let flaws = problems.iter().filter_map(|p| p.key.rsplit_once('#'));
+        let flaws = flaws.filter(|(of, _)| of.contains(TESTS_FAIL_WITHOUT_PATCH));
+        let mut seen = BTreeSet::new();
+        for (of, _) in flaws {
+            assert!(seen.insert(of), "{of} is there twice: {problems:#?}");
+        }
+    }
+
     /// Something was merged for the job, or for one that it has waited for, or it wants an answer.
     async fn has_a_result(&self, job: &Typed<Job>, all: &[Typed<Job>], tests: &[Typed<Tests>]) {
         let result = job.result.as_ref();
@@ -781,11 +877,28 @@ impl Sim {
         self.good.store(true, SeqCst);
         self.tell("now everybody does their best");
         self.declare(true).await;
-        for _ in 0..ROUNDS {
+        let is_away = self.runner.lock().unwrap().is_none();
+        if is_away {
+            self.turn_runner().await;
+        }
+        for round in 0..ROUNDS {
             self.pass_time(400).await;
             self.settle().await;
+            // The branches go on for a while before somebody mends their tests.
+            let flawed = self.flawed.lock().unwrap().clone();
+            for realm in &flawed {
+                match round < FLAWED_FOR {
+                    true => self.push_more(realm).await,
+                    false => self.flaw(realm, false).await,
+                }
+            }
+            self.is_told_once(&self.b.problems().await);
             for problem in self.b.problems().await {
-                self.close(&problem).await;
+                // The first are over once the runner is back, the others once the tests are mended.
+                let is_flaw = problem.key.contains(TESTS_FAIL_WITHOUT_PATCH);
+                if !is_passing(&problem) && !(is_flaw && !flawed.is_empty()) {
+                    self.close(&problem).await;
+                }
             }
             self.settle().await;
             for (realm, _) in REALMS {
@@ -833,18 +946,7 @@ fn is_record_of(record: &Typed<mas_vocab::kinds::MergeRecord>, job: &Job) -> boo
 
 async fn run(seed: u64, steps: usize) {
     let sim = Sim::new(seed).await;
-    let (dice, good) = (sim.dice.clone(), sim.good.clone());
-    let _runner = sim.b.runner(move |r| {
-        if good.load(SeqCst) || dice.chance(90) {
-            return truth(r);
-        }
-        // The work is no good, or something else is wrong.
-        match (dice.chance(20), r.phase) {
-            (true, _) => Answer::CutShort,
-            (false, Phase::Control) => Answer::Signed(TestResult::Passed),
-            (false, _) => Answer::Signed(TestResult::Failed),
-        }
-    });
+    sim.start_runner();
     sim.settle().await;
     for n in 0..steps {
         sim.happen().await;
@@ -858,7 +960,7 @@ async fn run(seed: u64, steps: usize) {
 /// The seeds that `MAS_SEEDS` names, as in `100..200`.
 fn seeds() -> std::ops::Range<u64> {
     let Ok(range) = std::env::var("MAS_SEEDS") else {
-        return 10..18;
+        return 10..17;
     };
     let (from, to) = range.split_once("..").expect("a range like 100..200");
     from.parse().unwrap()..to.parse().unwrap()

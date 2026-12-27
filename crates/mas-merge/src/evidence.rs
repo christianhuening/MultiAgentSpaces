@@ -9,8 +9,8 @@ use mas_trust::{
 };
 use mas_vocab::kinds::{Evidence, IssueState, Patch, Problem, VerifyRequest};
 use mas_vocab::{
-    out_kind, written_by_merge_actor, written_by_owner, BlobStore, CommitId, Kind, KitSelector,
-    Typed, NOTHING_TO_ADAPT, TESTS_FAIL_WITHOUT_PATCH, TESTS_USE_WHAT_IS_GONE,
+    out_kind, roles, written_by_merge_actor, written_by_owner, BlobStore, CommitId, Kind,
+    KitSelector, Typed, NOTHING_TO_ADAPT, TESTS_FAIL_WITHOUT_PATCH, TESTS_USE_WHAT_IS_GONE,
 };
 
 use crate::plan::Plan;
@@ -387,6 +387,10 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
     /// Problems about what one run shows have the id of the answer in their key. The others
     /// stay the same whatever is run, and closing them dismisses all that was there when they
     /// were raised.
+    ///
+    /// For a ticket there is one problem about the tests that fail without the patch, however often
+    /// the branch moves. So closing that dismisses what there was until then: whoever closes it has
+    /// seen to the tests, not to the run that was the first to show them.
     pub(crate) async fn dismissed(
         &self,
         rules: &Rules,
@@ -404,10 +408,16 @@ impl<S: Space, B: BlobStore> MergeActor<S, B> {
             let closed = Problem::template_in(&self.config.space)
                 .key(Constraint::Prefix(prefix.clone()))
                 .state(IssueState::Closed);
+            let is_one_for_all = request.role.is_for_ticket()
+                && prefix == problem_prefix(contract, TESTS_FAIL_WITHOUT_PATCH, realm);
             for problem in self.all(&closed).await? {
+                if problem.envelope.role == roles::MERGE_ACTOR {
+                    // It passed by itself, and what has shown it says the truth.
+                    continue;
+                }
                 // Nothing it could dismiss is newer than itself.
                 let id = match problem.key.strip_prefix(&prefix) {
-                    Some(id) if has_id => match id.parse::<u64>() {
+                    Some(id) if has_id && !is_one_for_all => match id.parse::<u64>() {
                         Ok(id) => id,
                         Err(_) => continue,
                     },

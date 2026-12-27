@@ -247,6 +247,90 @@ fn from_an_empty_directory_to_the_finished_removal() {
     g.nothing_has_leaked();
 }
 
+/// Whoever has handed everything out and removed it keeps three things, and is told which.
+#[test]
+fn what_has_to_stay_is_said_and_is_enough_for_somebody_to_join() {
+    let mut g = Group::new();
+    let ben = g.own_keys("ben");
+    g.write_manifest(&ben);
+    let made = g.ok(&["init", "space.toml", "--out", "setup"]);
+    let hand_out = std::fs::read_to_string(g.path("setup/HANDOUT.txt")).unwrap();
+    for text in [made, hand_out] {
+        let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let says = "hub/server.toml, operator/ and root.pub.json: mas reissue and mas apply need";
+        assert!(words.contains(says), "{text}");
+    }
+    g.serve();
+    g.ok(&["apply", "space.toml", "--dir", "setup"]);
+
+    let kept = [
+        "setup/hub/server.toml",
+        "setup/operator/admin.toml",
+        "setup/operator/trust-policy.json",
+        "setup/operator/flow.toml",
+        "setup/root.pub.json",
+        "setup/root/root.json",
+    ];
+    let keep = g.path("kept");
+    for file in kept {
+        std::fs::create_dir_all(keep.join(file).parent().unwrap()).unwrap();
+        std::fs::copy(g.path(file), keep.join(file)).unwrap();
+    }
+    std::fs::rename(g.path("setup"), g.path("handed-out")).unwrap();
+    std::fs::rename(keep.join("setup"), g.path("setup")).unwrap();
+    g.append("space.toml", "[[people]]\nname = \"cara\"\n");
+
+    let reissue = ["reissue", "space.toml", "--dir", "setup"];
+    let needed = [
+        (
+            "setup/root.pub.json",
+            "everybody who checks evidence has it",
+        ),
+        ("setup/hub/server.toml", "it is on the machine of the hub"),
+        (
+            "setup/operator/trust-policy.json",
+            "whoever runs the space has it",
+        ),
+    ];
+    let mut missing = Vec::new();
+    for (file, who) in needed {
+        std::fs::rename(g.path(file), g.path(file).with_extension("away")).unwrap();
+        missing.push((file, who));
+        let output = g.mas(&reissue);
+        assert_eq!(code(&output), 1);
+        let text = said(&output);
+        for (file, who) in &missing {
+            assert!(text.contains(&format!("{file} ({who})")), "{file}: {text}");
+        }
+        let says = "mas reissue needs what mas init or the last mas reissue wrote";
+        assert!(text.contains(says) && !text.contains("os error"), "{text}");
+    }
+    for (file, _) in needed {
+        std::fs::rename(g.path(file).with_extension("away"), g.path(file)).unwrap();
+    }
+    let issued = g.ok_json(&reissue);
+    assert_eq!(issued["version"], 2, "{issued}");
+    assert!(g.path("setup/people/cara/agent.toml").exists());
+    assert!(!g.path("setup/people/ann").exists());
+    g.crash_hub();
+    // Its database stays where it is.
+    for file in [
+        "space.sqlite",
+        "space.sqlite-wal",
+        "space.sqlite-shm",
+        "blobs",
+    ] {
+        let from = g.path("handed-out/hub").join(file);
+        if from.exists() {
+            std::fs::rename(from, g.path("setup/hub").join(file)).unwrap();
+        }
+    }
+    g.serve();
+    let applied = g.ok_json(&["apply", "space.toml", "--dir", "setup"]);
+    let trust = applied["done"].to_string();
+    assert!(trust.contains("trust policy"), "{applied}");
+}
+
 #[test]
 fn people_join_and_keys_are_revoked() {
     let mut g = Group::new();

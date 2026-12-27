@@ -158,6 +158,25 @@ fn check(bundle: &Value) -> Report {
     evidence::verify(&bundle, &finished().1)
 }
 
+/// The number of the patch is not signed, and anybody can put a record up again with another one.
+#[test]
+fn a_spoilt_copy_of_a_merge_record_says_nothing_against_the_merge() {
+    let of_b = |t: &Value| t["fields"]["realm"] == "b";
+    let mut bundle = serde_json::to_value(&finished().0).unwrap();
+    let mut copy = pick(&mut bundle, "merge-record", of_b)[0].clone();
+    copy["tuple"]["payload"]["patch"] = json!(999_999);
+    let end = bundle["exported"]["rev"].as_u64().unwrap();
+    copy["envelope"]["id"] = json!(1_000_000);
+    copy["envelope"]["rev"] = json!(end + 1);
+    bundle["tuples"].as_array_mut().unwrap().push(copy);
+    let report = check(&bundle);
+    assert_eq!(report.failures, Vec::<String>::new());
+    assert_eq!(report.merges.len(), 5);
+    // By itself it is nothing.
+    drop_tuples(&mut bundle, "evidence", of_b);
+    assert!(!check(&bundle).verified);
+}
+
 type Tamper = fn(&mut Value);
 
 #[test]

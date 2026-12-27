@@ -167,13 +167,21 @@ pub async fn run(cli: Cli) -> Result<End> {
             if let (Some((name, false)), true) = (&work, entries.is_empty()) {
                 return Err(tickets::nothing_called(name));
             }
+            let other_runs = match id {
+                Some(id) => tickets::other_runs(&p, id).await?,
+                None => Vec::new(),
+            };
             let json = serde_json::json!({
                 "note": ledger::CAVEAT, "entries": entries, "unreadable": unreadable,
+                "name": id, "other_runs": other_runs,
             });
             out.show(&json, || {
                 let mut text = ledger::render(&entries);
                 if unreadable > 0 {
                     text.push_str(&format!("\n{unreadable} usage tuples cannot be read."));
+                }
+                if let Some(line) = id.and_then(|id| tickets::only_one_run(id, &other_runs)) {
+                    text.push_str(&format!("\n{line}."));
                 }
                 text
             })?;
@@ -191,6 +199,10 @@ pub async fn run(cli: Cli) -> Result<End> {
                 bundle.tuples.len(),
                 bundle.exported.rev
             );
+            let other_runs = tickets::other_runs(&p, &contract).await?;
+            if let Some(line) = tickets::only_one_run(&contract, &other_runs) {
+                tracing::warn!("{line}");
+            }
         }
         Command::Evidence(Evidence::Verify { file, root }) => {
             let root = evidence::read_root_key(&root)?;

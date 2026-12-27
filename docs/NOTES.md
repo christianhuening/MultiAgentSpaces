@@ -182,6 +182,11 @@ Honest limits recorded by the red team:
 | D110 | The author of a ticket loses the key | Unfinished jobs are dropped and a problem says how to write it again | The ticket vanished while its tasks went on | Keep |
 | D111 | A random simulation of ticket work is part of the tests | 8 fixed seeds always, more with `MAS_SEEDS` | It uses the real rules, merge actors and git, with crashes, withdrawals and stolen keys, and finds six of the faults of the review when they are put back, most of them only with more seeds than 8 | Run some hundred seeds after changes to the rules |
 | D112 | The comment on GitHub tells waiting from work, and every open problem with a ticket gets a comment | As in §14.7, at most five at a time | Tests that failed on the main branch, or a merge actor that was not running, left the issue silent | If agents raise problems that nobody has to look at |
+| D113 | Nothing that somebody the realm does not accept has written gets into the next task | Reason and a fixed sentence only; the detail stays in the `rejection` tuple | Any agent can take any task, and its diff or the name of a file went into the brief of the next agent under the merge actor's name | If people miss the detail in the text of a failed job |
+| D114 | One open problem per ticket and realm that tests fail without the patch, closed by the merge actor | The first keeps its key; closing by an owner dismisses all evidence for the ticket up to then | Each new head of the branch raised another problem and another comment on GitHub, and nobody closed them once the tests were mended | If one text cannot say what several jobs run into |
+| D115 | That no runner takes any run becomes a problem that passes by itself (`no-runner`) | After `evidence_timeout` without a sign of a runner; one that is busy is a sign | The ticket looked as if it were being tested for ever | If runners get limited to some realms: then a run held for another realm is no sign any more |
+| D116 | Follow-ups of earlier runs count as found | Compared by realm and title as within a run; one that was taken away with a withdrawn run does not count | Setting the label again filed the same issues once more | If the same title means something else in a later run |
+| D117 | Tuples by which others could spoil the evidence for a ticket | Left out on export, by name; in verify a record that fails is forgiven only if an earlier one with the same signed statement holds | Any merge actor could keep a finished ticket from verifying for good. Without "earlier", a copy put up later could cover up a record that was made before there was a verdict | Keep |
 
 ## How the code was built, and what that says about it
 
@@ -236,6 +241,10 @@ own:
   other consumers' patches wait as well.
 - `version_patience` is counted in the runner's memory, so a runner that is restarted more often than
   that never turns such a patch down (read, not tried).
+- `no-runner` is raised by each merge actor for its own realm, so a ticket with patches in two realms gets two of them.
+- A `wanted` follow-up of a ticket without a bridge stays `wanted` and counts as found in later runs.
+- A merge actor whose realm has a job in a ticket can still keep the evidence from verifying, by announcing and signing a
+  record for a job that is not there. Its signature is on it, and hiding it could hide a job that was removed.
 
 ## Work other than the change of a contract
 

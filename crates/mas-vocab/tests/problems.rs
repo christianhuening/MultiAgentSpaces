@@ -111,7 +111,9 @@ async fn only_a_merge_actor_says_that_something_passes_by_itself() {
     let k = kernel();
     for (who, key, passing) in [
         ("merge-b", "price/runner-cannot-run:b", true),
+        ("merge-b", "price/no-runner:b", true),
         ("agent-bob", "price/runner-cannot-run:b", false),
+        ("agent-bob", "price/no-runner:b", false),
         ("flow", "price/runner-cannot-run:b", false),
         ("merge-b", "price/tests-use-what-is-gone:b/v2", false),
         ("merge-b", "runner-cannot-run:b", false),

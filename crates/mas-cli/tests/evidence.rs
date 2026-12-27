@@ -15,7 +15,7 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 use mas_cli::evidence::{self, Bundle, Report, Shown, LIMITS, TICKET_LIMITS};
-use mas_core::Stored;
+use mas_core::{Step, Stored};
 use mas_trust::{
     bundle_digest, sign_statement, Audience, Digest, DsseEnvelope, FixtureRun, KeyPair, OnOff,
     Phase, Predicate, PublicKey, Revocation, Role, Statement, TaskRole, TestExecution, TestResult,
@@ -171,12 +171,18 @@ fn keys(g: &Group) -> BTreeMap<String, KeyPair> {
 }
 
 fn export(g: &Group, ticket: &str) -> Bundle {
+    let (bundle, text) = export_and_say(g, ticket);
+    assert!(!text.contains("left out"), "{text}");
+    bundle
+}
+
+/// The bundle, and what the command has said.
+fn export_and_say(g: &Group, ticket: &str) -> (Bundle, String) {
     let path = g.path(&format!("{ticket}.json"));
     let file = path.to_str().unwrap();
     let output = g.run("owner-ann", &["evidence", "export", ticket, "-o", file]);
     assert_eq!(code(&output), 0, "{}", said(&output));
-    assert!(!said(&output).contains("left out"), "{}", said(&output));
-    Bundle::load(&path).unwrap()
+    (Bundle::load(&path).unwrap(), said(&output))
 }
 
 /// The end and the output of "mas evidence verify" for what was last exported.
@@ -251,6 +257,7 @@ fn run() -> Finished {
     let root = evidence::read_root_key(&g.path("setup/root.pub.json")).unwrap();
     let keys = keys(&g);
     g.stop_actors();
+    others_spoil_nothing(&mut g, &bundle);
     g.crash_hub();
     // Tickets are replayed like everything else: the log alone gives the same space.
     let replay = || g.ok_json(&["replay", "--database", "setup/hub/space.sqlite"]);
@@ -267,6 +274,68 @@ fn run() -> Finished {
         root,
         keys,
     }
+}
+
+/// Merge records and tests can be added by every merge actor, and nobody can take them away. Neither
+/// one who works for the ticket, nor one who has nothing to do with it, can keep it from being
+/// verified.
+fn others_spoil_nothing(g: &mut Group, before: &Bundle) {
+    g.repository("kiosk", SHOP);
+    let repo = g.path("git/kiosk.git");
+    let kiosk = format!("[[realms]]\nname = \"kiosk\"\nowner = \"cleo\"\nrepo = {repo:?}\n");
+    g.append("space.toml", &kiosk);
+    g.ok(&["reissue", "space.toml", "--dir", "setup"]);
+    g.serve();
+    g.ok(&["apply", "space.toml", "--dir", "setup"]);
+
+    let tuple = |kind: &str, realm: &str| {
+        let mut all = before.tuples.iter().map(|t| &t.tuple);
+        let is = |t: &&mas_core::Tuple| t.kind == kind && t.get_str("realm") == Some(realm);
+        all.find(is).unwrap().clone()
+    };
+    let shop = MergeRecord::from_tuple(&tuple(MergeRecord::KIND, SHOP)).unwrap();
+    let mut left_out = Vec::new();
+    let mut put = |by: &str, tuple: mas_core::Tuple| {
+        let kind = tuple.kind.clone();
+        let done = g.step(by, &Step::new().out(tuple));
+        let id = done["outs"][0]["tuple"]["envelope"]["id"].clone();
+        left_out.push(format!("left out {kind} tuple {id} "));
+    };
+    for (by, realm) in [("merge-pricing", PRICING), ("merge-kiosk", "kiosk")] {
+        // For a job that there is not, and for one in another realm.
+        for job in ["99", "1"] {
+            let mut tests = Tests::from_tuple(&tuple(Tests::KIND, PRICING)).unwrap();
+            (tests.realm, tests.job) = (realm.into(), job.into());
+            put(by, tests.to_tuple("dev").unwrap());
+        }
+        // What stands beside the signature.
+        let mut copy = shop.clone();
+        copy.patch += 1;
+        put(by, copy.to_tuple("dev").unwrap());
+    }
+    // One of its own, signed and announced, for work that nobody has asked it for.
+    let mut own = shop.clone();
+    own.realm = "kiosk".into();
+    let mut says: mas_trust::MergeRecord = predicate(&own.envelope);
+    says.realm = own.realm.clone();
+    own.envelope = sign(says, &keys(g)["merge-kiosk"]);
+    let mut intent = MergeIntent::from_tuple(&tuple(MergeIntent::KIND, SHOP)).unwrap();
+    intent.realm = own.realm.clone();
+    let announced = Step::new().out(intent.to_tuple("dev").unwrap());
+    g.step("merge-kiosk", &announced);
+    put("merge-kiosk", own.to_tuple("dev").unwrap());
+
+    let (after, text) = export_and_say(g, TICKET);
+    for line in &left_out {
+        assert!(text.contains(line), "{line}: {text}");
+    }
+    assert_eq!(text.matches("left out").count(), left_out.len(), "{text}");
+    // What the export has besides is about the new realm, not about the ticket.
+    let news = after.tuples.iter().filter(|t| !before.tuples.contains(t));
+    let news: Vec<_> = news.map(|t| &*t.tuple.kind).collect();
+    assert_eq!(news, [TrustPolicy::KIND, Realm::KIND, Policy::KIND]);
+    let (end, text) = verify(g, TICKET);
+    assert_eq!(end, 0, "{text}");
 }
 
 /// Every run of an agent for a ticket is in the ledger, and no other.
@@ -1241,6 +1310,81 @@ fn a_merge_is_counted_once() {
     let report = f.report();
     assert!(report.verified, "{report}");
     assert_eq!(report.merges.len(), 2);
+}
+
+/// The fields `patch` and `task` of a record are not signed, so anybody can put it up again with
+/// others. That says nothing against the merge.
+#[test]
+fn a_spoilt_copy_of_a_record_does_not_count() {
+    let copy = |f: &Forger| {
+        let mut record = f.at(|r: &Typed<MergeRecord>| r.realm == SHOP).1.item;
+        record.patch += 1;
+        record
+    };
+    let stranger = ("merge-pricing", "merge-actor");
+    let mut f = Forger::new();
+    f.add(&copy(&f), stranger, None);
+    let report = f.report();
+    assert_eq!(report.failures, Vec::<String>::new());
+    assert_eq!(report.merges.len(), 2, "{report}");
+    // It does not help one that has nothing else.
+    f.b.tuples.retain(|t| {
+        let theirs = t.envelope.author == stranger.0;
+        t.tuple.kind != MergeRecord::KIND || t.tuple.get_str("realm") != Some(SHOP) || theirs
+    });
+    f.is_refused("the bundle does not have the merge intent that announced it");
+
+    // Nor does it stand in for a run that is missing.
+    let mut f = Forger::new();
+    f.add(&copy(&f), stranger, None);
+    f.remove(|e: &Typed<Evidence>| is_of_shop(e, TaskRole::Code, Phase::Green));
+    f.is_refused("the bundle does not have the evidence sha256:");
+    assert_eq!(f.report().merges.len(), 1);
+}
+
+/// What is wrong with a record stays wrong if somebody puts the same up again later, when there is
+/// more that speaks for it.
+#[test]
+fn a_later_copy_of_a_record_does_not_mend_it() {
+    let mut f = Forger::new();
+    let (_, record) = f.at(|r: &Typed<MergeRecord>| r.realm == SHOP);
+    let is = |v: &Typed<Verdict>| v.subject == record.candidate;
+    let (at, _) = f.at(is);
+    f.b.tuples[at].envelope.rev = record.envelope.rev + 1;
+    let why = "the bundle has no positive verdict on this commit from before the merge";
+    f.is_refused(why);
+    f.add(&record.item, ("merge-pricing", "merge-actor"), None);
+    f.is_refused(why);
+    assert_eq!(f.report().merges.len(), 2, "the copy by itself would do");
+}
+
+/// Another commit is another statement, whoever signed it and whatever verifies beside it.
+#[test]
+fn a_record_of_something_else_is_not_forgiven() {
+    let mut f = Forger::new();
+    let mut record = f.at(|r: &Typed<MergeRecord>| r.realm == SHOP).1.item;
+    let mut says: mas_trust::MergeRecord = predicate(&record.envelope);
+    says.candidate = "ab".repeat(20);
+    record.candidate = CommitId::new(says.candidate.clone()).unwrap();
+    record.envelope = sign(says, key("merge-shop"));
+    f.add(&record, ("merge-shop", "merge-actor"), None);
+    f.is_refused("the bundle does not have the merge intent that announced it");
+}
+
+/// The merge actor of a realm that has no job in the ticket cannot invent one. If the realm has
+/// one, its tests still show that a job is gone.
+#[test]
+fn tests_tell_of_a_missing_job_only_if_the_realm_is_in_the_ticket() {
+    let with_tests_of = |realm: &str| {
+        let mut f = Forger::new();
+        let mut tests = f.at(|t: &Typed<Tests>| t.realm == PRICING).1.item;
+        (tests.realm, tests.job) = (realm.into(), "99".into());
+        f.add(&tests, (&format!("merge-{realm}"), "merge-actor"), None);
+        f
+    };
+    let report = with_tests_of("kiosk").report();
+    assert_eq!(report.failures, Vec::<String>::new());
+    with_tests_of(PRICING).is_refused("jobs of the ticket are missing in the bundle: 99");
 }
 
 /// Titles come from outside, and hold up nothing.

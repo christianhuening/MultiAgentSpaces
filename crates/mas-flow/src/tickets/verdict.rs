@@ -389,8 +389,8 @@ impl Findings {
         meant: Option<&str>,
     ) {
         let same = |r: &str, t: &str| r == realm && is_same_title(t, &found.title);
-        let there = desk.follow_ups().map(|f| &f.item);
-        let mut there = there.chain(&self.follow_ups);
+        let there = desk.follow_ups().chain(desk.found_earlier());
+        let mut there = there.map(|f| &f.item).chain(&self.follow_ups);
         let mut jobs = desk.jobs.iter().map(|j| &j.item).chain(&self.new_jobs);
         // What the ticket does anyway needs no other one.
         if there.any(|f| same(&f.realm, &f.title)) || jobs.any(|j| same(&j.realm, &j.title)) {

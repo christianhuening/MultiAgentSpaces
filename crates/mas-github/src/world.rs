@@ -6,10 +6,11 @@ use std::sync::{Mutex, PoisonError};
 use mas_core::Space;
 use mas_trust::Verifier;
 use mas_vocab::kinds::{
-    FollowUp, IssueState, Job, Patch, Problem, Realm, Task, Ticket, TicketState, TrustPolicy, Wants,
+    FollowUp, IssueState, Job, Patch, Problem, Realm, Task, Ticket, TicketState, TrustPolicy,
+    VerifyRequest, Wants,
 };
 use mas_vocab::{
-    adopt, follow_up_counts, job_counts, newest_policy, roles, scan_pages, task_counts,
+    adopt, follow_up_counts, is_passing, job_counts, newest_policy, roles, scan_pages, task_counts,
     ticket_counts, written_by_owner, GithubIssue, Kind, Typed, VocabError, JOB_FAILED,
 };
 use tracing::debug;
@@ -86,6 +87,8 @@ pub(crate) struct World {
     tasks: Vec<Typed<Task>>,
     /// Those for tickets that a merge actor has yet to decide on.
     patches: Vec<Typed<Patch>>,
+    /// The runs that these still wait for.
+    requests: Vec<Typed<VerifyRequest>>,
     /// The open ones about open tickets, one for each key. Those by agents come last: they can say
     /// anything under any key.
     problems: Vec<Typed<Problem>>,
@@ -109,9 +112,9 @@ pub(crate) enum Activity {
     Free,
     /// An agent has it.
     Working,
-    /// No merge actor has the patch yet.
+    /// No merge actor has the patch yet, or no runner has begun with its tests.
     HandedIn,
-    /// The patch is tested.
+    /// The patch is tested, or a merge actor looks at what has come of that.
     Judged,
     /// The patch waits for a person, as there is a problem with the tests of the realm.
     Stuck,
@@ -147,6 +150,7 @@ impl World {
             follow_ups: Vec::new(),
             tasks: Vec::new(),
             patches: Vec::new(),
+            requests: Vec::new(),
             problems: Vec::new(),
             lacking: Vec::new(),
         };
@@ -207,6 +211,9 @@ impl World {
         let mut patches = scan_pages(space, &Patch::template_in(name), PAGE).await?;
         patches.items.retain(|p| p.role.is_for_ticket());
         self.patches = patches.items;
+        let mut requests = scan_pages(space, &VerifyRequest::template_in(name), PAGE).await?;
+        requests.items.retain(|r| r.role.is_for_ticket());
+        self.requests = requests.items;
 
         let problems = Problem::template_in(name).state(IssueState::Open);
         let mut problems = scan_pages(space, &problems, PAGE).await?.items;
@@ -291,19 +298,34 @@ impl World {
                 None => Activity::Free,
             };
         }
-        let mut problems = self.problems_with(&job.ticket);
-        if problems.any(|p| is_with_tests_of(p, &job.realm)) {
-            return Activity::Stuck;
-        }
         let mut patches = self.patches.iter();
         // The space has given up those of another role, and they stay.
         let patch =
             patches.find(|p| p.role == job.role && job_is(&p.contract, &p.target, &p.realm));
-        match patch.map(|p| &p.envelope.lease) {
-            Some(Some(_)) => Activity::Judged,
-            Some(None) => Activity::HandedIn,
+        let Some(patch) = patch else {
             // The flow rules are about to go on.
-            None => Activity::Free,
+            return Activity::Free;
+        };
+        let problems = self.problems_with(&job.ticket);
+        let problems = problems.filter(|p| is_with_tests_of(p, &job.realm));
+        let problems: Vec<_> = problems.collect();
+        // While runs are out, a merge actor holds the patch only from time to time, to see whether
+        // they are through. They stay out meanwhile.
+        let requests = self.requests.iter();
+        let mut requests =
+            requests.filter(|r| r.role == job.role && job_is(&r.contract, &r.target, &r.realm));
+        let held = |r: &Typed<VerifyRequest>| r.envelope.lease.is_some();
+        let is_run = match requests.next() {
+            // They wait for a person to see to the runner, however often it tries.
+            _ if problems.iter().any(|p| is_passing(p)) => return Activity::Stuck,
+            Some(first) => held(first) || requests.any(held),
+            // What the runs that are through have shown.
+            None if !problems.is_empty() => return Activity::Stuck,
+            None => patch.envelope.lease.is_some(),
+        };
+        match is_run {
+            true => Activity::Judged,
+            false => Activity::HandedIn,
         }
     }
 

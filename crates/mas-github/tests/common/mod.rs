@@ -18,11 +18,11 @@ use mas_trust::{
 };
 use mas_vocab::kinds::{
     FollowUp, FollowUpState, GoSettings, IssueState, Job, JobResult, JobState, Patch, Policy,
-    Problem, Realm, Task, TaskBrief, Ticket, TicketState, Wants,
+    Problem, Realm, Task, TaskBrief, Ticket, TicketState, VerifyRequest, Wants,
 };
 use mas_vocab::{
-    out_kind, roles, scan_kind, standard_rules, transition, BranchName, CommitId, Kind, RepoDir,
-    RepoUrl, StepExt, Typed, DEFAULT_SPACE,
+    out_kind, roles, scan_kind, standard_rules, transition, BranchName, CommitId, Kind,
+    KitSelector, RepoDir, RepoUrl, StepExt, Typed, DEFAULT_SPACE,
 };
 
 pub const NOW: Duration = Duration::ZERO;
@@ -91,6 +91,7 @@ impl Setup {
                 Principal::new("bridge", roles::BRIDGE),
                 Principal::new("agent", roles::AGENT).owner("bob"),
                 Principal::new("merge", roles::MERGE_ACTOR),
+                Principal::new("runner", roles::RUNNER),
             ],
             rules: standard_rules(DEFAULT_SPACE),
             ..Config::default()
@@ -268,6 +269,33 @@ impl Setup {
         let step = step.out_kind(DEFAULT_SPACE, &patch).unwrap();
         let done = self.handle("agent").step(&step, NOW).await.unwrap();
         done.unwrap().outs.remove(0).tuple.try_into().unwrap()
+    }
+
+    /// The merge actor has a patch tested.
+    pub async fn ask(&self, patch: &Patch) -> Typed<VerifyRequest> {
+        let request = VerifyRequest {
+            contract: patch.contract.clone(),
+            target: patch.target.clone(),
+            realm: patch.realm.clone(),
+            role: patch.role,
+            phase: Phase::Regression,
+            base: patch.base.clone(),
+            subject: commit('c'),
+            tests_from: patch.base.clone(),
+            kit: KitSelector::PreExisting,
+            fixture: None,
+            obligation: None,
+            runs: 1,
+            policy: None,
+        };
+        self.put_as("merge", &request).await
+    }
+
+    /// Gives a lease back.
+    pub async fn release(&self, who: &str, claimed: &Claimed) {
+        let given_back = self.handle(who);
+        let given_back = given_back.release(claimed.id(), claimed.fence, "later");
+        given_back.await.unwrap();
     }
 
     /// Raises a problem without the key that keeps others from doing so, as merge actors do.

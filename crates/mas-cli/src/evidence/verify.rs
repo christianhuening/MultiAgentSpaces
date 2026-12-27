@@ -512,11 +512,29 @@ pub fn verify(bundle: &Bundle, root: &PublicKey) -> Report {
         }
         report.failures.push(line);
     }
-    for (record, _) in &contents.records {
-        match check_merge(bundle, &verifier, &contents, record) {
+    let checked: Vec<_> = contents
+        .records
+        .iter()
+        .map(|(record, says)| {
+            let merge = check_merge(bundle, &verifier, &contents, record);
+            (record, says.digest(), merge)
+        })
+        .collect();
+    // The number of the patch is not signed, so anybody can put a record up again with another one.
+    // Such a copy is later than the genuine record, and says nothing against it. One that comes
+    // before all that verify is no copy.
+    let mut genuine = BTreeMap::new();
+    for (record, says, _) in checked.iter().filter(|(_, _, merge)| merge.is_ok()) {
+        let first = genuine.entry(*says).or_insert(record.id());
+        *first = record.id().min(*first);
+    }
+    let is_copy = |id: u64, says| genuine.get(says).is_some_and(|first| *first < id);
+    for (record, says, merge) in checked {
+        match merge {
             // A valid record can be there twice: anybody may put it there again.
             Ok(merge) if report.is_ticket && report.has(&merge) => {}
             Ok(merge) => report.merges.push(merge),
+            Err(_) if is_copy(record.id(), says) => {}
             Err(e) => report.failures.push(format!(
                 "merge of {} into realm {}: {e}",
                 record.candidate, record.realm

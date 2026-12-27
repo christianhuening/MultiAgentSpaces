@@ -81,7 +81,8 @@ pub use kind::{
 pub use links::{copy_checkout, Missing, MissingLink};
 pub use problems::{
     holds_back, is_passing, NothingToAdapt, TestsUseWhatIsGone, EXHAUSTED, JOB_FAILED,
-    NOTHING_TO_ADAPT, RUNNER_CANNOT_RUN, TESTS_FAIL_WITHOUT_PATCH, TESTS_USE_WHAT_IS_GONE,
+    NOTHING_TO_ADAPT, NO_RUNNER, RUNNER_CANNOT_RUN, TESTS_FAIL_WITHOUT_PATCH,
+    TESTS_USE_WHAT_IS_GONE,
 };
 pub use rules::{roles, standard_rules};
 pub use test_files::{Framework, KitFiles, TestFiles};

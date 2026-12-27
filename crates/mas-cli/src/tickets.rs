@@ -189,6 +189,30 @@ pub(crate) async fn called(p: &Participant, name: &str) -> Result<(String, bool)
     Ok((name.to_owned(), is_contract))
 }
 
+/// The other runs of the ticket with this id, by their ids, in their order. None for a contract.
+pub(crate) async fn other_runs(p: &Participant, id: &str) -> Result<Vec<String>> {
+    let verifier = p.require_verifier().await?;
+    if contracts(p, &verifier).await?.contains(id) {
+        return Ok(Vec::new());
+    }
+    let mut runs = runs_of(p, &verifier, id).await?.known;
+    runs.retain(|run| run != id);
+    runs.sort_by_key(|run| split_run(run).1);
+    runs.dedup();
+    Ok(runs)
+}
+
+/// That what is said of the ticket `id` leaves out what was done for it in `others`.
+pub(crate) fn only_one_run(id: &str, others: &[String]) -> Option<String> {
+    (!others.is_empty()).then(|| {
+        format!(
+            "this is about {id} only. The same was started more than once: {} (each has to be asked \
+             for by its id)",
+            others.join(", ")
+        )
+    })
+}
+
 /// All tickets, the open ones first.
 pub async fn all(p: &Participant, verifier: &Verifier) -> Result<Tickets> {
     let mut all = mas_flow::tickets(p.space(), verifier, &p.profile.space, None).await?;

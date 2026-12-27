@@ -14,7 +14,7 @@ use mas_vocab::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::ticket::check_labels;
+use super::ticket::{announces, check_labels};
 use crate::tickets::{contracts, nothing_called};
 use crate::{Error, Participant, Result};
 
@@ -133,8 +133,8 @@ impl Collector<'_> {
         good
     }
 
-    /// The ticket and its jobs. Whether there is any of that.
-    async fn ticket(&mut self, name: &str, id: &str) -> Result<bool> {
+    /// The ticket and its jobs, which are returned. `None` if there is neither.
+    async fn ticket(&mut self, name: &str, id: &str) -> Result<Option<Vec<Typed<Job>>>> {
         let tickets = self.all(Ticket::template_in(name).ticket(id)).await?;
         let jobs = self.all(Job::template_in(name).ticket(id)).await?;
         let why = "was not written by the flow rules";
@@ -144,11 +144,16 @@ impl Collector<'_> {
         let tickets = self.sort_out(tickets, why, |t| Some(t.id()) == in_force);
         self.keep(&jobs)?;
         self.keep(&tickets)?;
-        Ok(!jobs.is_empty() || !tickets.is_empty())
+        Ok((!jobs.is_empty() || !tickets.is_empty()).then_some(jobs))
     }
 
     /// The tests that were accepted for the jobs, newer ones and older ones.
-    async fn tests(&mut self, name: &str, id: &str) -> Result<Vec<Typed<Tests>>> {
+    async fn tests(
+        &mut self,
+        name: &str,
+        id: &str,
+        jobs: &[Typed<Job>],
+    ) -> Result<Vec<Typed<Tests>>> {
         let tests = self.all(Tests::template_in(name).ticket(id)).await?;
         // They were in force until then, if the key was revoked later.
         let ever = self.verifier.without_revocations();
@@ -156,8 +161,31 @@ impl Collector<'_> {
         let tests = self.sort_out(tests, why, |t| {
             written_by_merge_actor(&ever, &t.envelope, &t.realm)
         });
+        // Every merge actor can write some for any job.
+        let why = "is not for a job of the ticket in that realm";
+        let tests = self.sort_out(tests, why, |t| {
+            jobs.iter()
+                .any(|j| (&j.job, &j.realm) == (&t.job, &t.realm))
+        });
         self.keep(&tests)?;
         Ok(tests)
+    }
+
+    /// Merge records for a ticket, without those that others can add to spoil the evidence:
+    /// nobody can ever take one away. Signatures are not looked at here.
+    fn of_ticket(
+        &mut self,
+        records: Vec<Typed<MergeRecord>>,
+        jobs: &[Typed<Job>],
+        announced: &[Announced],
+    ) -> Vec<Typed<MergeRecord>> {
+        // A realm with a job signs for what it says. That another job is missing has to show.
+        let why = "is of a realm that has no job in the ticket";
+        let records = self.sort_out(records, why, |r| jobs.iter().any(|j| j.realm == r.realm));
+        let why = "was not announced like that by the merge actor of the realm";
+        self.sort_out(records, why, |r| {
+            announced.iter().any(|a| announces(&a.first, r))
+        })
     }
 
     /// Unsigned tuples of a kind.
@@ -254,15 +282,24 @@ pub async fn export(p: &Participant, contract: &str) -> Result<(Bundle, Vec<Stri
     // No ticket is given the name of a contract, and if there is one all the same, the contract
     // is meant.
     let is_contract = contracts(p, &verifier).await?.contains(contract);
-    let is_ticket = !is_contract && c.ticket(name, contract).await?;
-    if !is_contract && !is_ticket {
+    let jobs = match is_contract {
+        true => None,
+        false => c.ticket(name, contract).await?,
+    };
+    if !is_contract && jobs.is_none() {
         return Err(nothing_called(contract));
     }
-    let records = c
-        .signed(MergeRecord::template_in(name).contract(contract))
+    let is_ticket = jobs.is_some();
+    let mut records = c
+        .all(MergeRecord::template_in(name).contract(contract))
         .await?;
+    let announced = Announced::read(p.space(), name, &verifier, None).await?;
+    if let Some(jobs) = &jobs {
+        records = c.of_ticket(records, jobs, &announced);
+    }
+    let records = c.sift(records)?;
     // They tell when a merge was decided on, however often it was put on record since.
-    for merge in Announced::read(p.space(), name, &verifier, None).await? {
+    for merge in announced {
         let first = merge.first;
         let mut merged = records.iter();
         if merged.any(|r| (&r.realm, &r.candidate) == (&first.realm, &first.candidate)) {
@@ -272,8 +309,8 @@ pub async fn export(p: &Participant, contract: &str) -> Result<(Bundle, Vec<Stri
     // Merged patches have been consumed, so only the log still has them. Those with tests came to
     // the branch together with the code for them.
     let mut patches: BTreeSet<u64> = records.iter().map(|r| r.patch).collect();
-    if is_ticket {
-        let tests = c.tests(name, contract).await?;
+    if let Some(jobs) = &jobs {
+        let tests = c.tests(name, contract, jobs).await?;
         patches.extend(tests.iter().map(|t| t.patch));
     }
     for id in patches {
