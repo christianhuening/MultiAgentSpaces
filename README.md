@@ -62,6 +62,8 @@ tried with a stand-in for the program so far.
 
 ## Use it with your own repositories
 
+For a first try with one small repository, follow the [step-by-step guide](docs/FIRST-RUN.md).
+
 ```sh
 cargo install --locked --path crates/mas-cli
 mas init --help        # shows an example of space.toml

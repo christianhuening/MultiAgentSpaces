@@ -221,7 +221,8 @@ mas evidence export acme/shop#12 -o proof.json
 mas evidence verify proof.json --root root.pub.json
 ```
 
-The [README](../README.md#use-it-with-your-own-repositories) has every step in full.
+The [README](../README.md#use-it-with-your-own-repositories) has every step in full. For a first try with one small
+repository there is a [guide](FIRST-RUN.md).
 
 ## A recipe for breaking changes
 
